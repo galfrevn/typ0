@@ -2,6 +2,7 @@
 namespace app.markdown
 
 /// Renders a complete text. Rows are indented two cells and never wider than `cols`.
+@overflow(wrap)
 pub fn render(md: str, cols: u64) -> Vec<str> {
     let out: Vec<str> = []
     if cols == 0 { return out }
@@ -11,7 +12,7 @@ pub fn render(md: str, cols: u64) -> Vec<str> {
     loop {
         while pos < n {
             let e = line_end(md, pos)
-            if is_blank(md[pos..e]) {
+            if is_blank(trim_cr(md[pos..e])) {
                 pos = next_line_start(md, e, n)
             } else {
                 break
@@ -19,7 +20,6 @@ pub fn render(md: str, cols: u64) -> Vec<str> {
         }
         if pos >= n { break }
         let e = line_end(md, pos)
-        let line = md[pos..e]
         let kind = block_kind(md, pos, e, n)
         let before = out.len()
         let was_have = have
@@ -27,7 +27,7 @@ pub fn render(md: str, cols: u64) -> Vec<str> {
         if kind == 1 {
             pos = render_fence(md, pos, e, n, cols, mut out)
         } else if kind == 2 {
-            render_heading(line, cols, mut out)
+            render_heading(trim_cr(md[pos..e]), cols, mut out)
             pos = next_line_start(md, e, n)
         } else if kind == 3 {
             render_hr(cols, mut out)
@@ -62,22 +62,28 @@ pub fn render(md: str, cols: u64) -> Vec<str> {
 
 /// Byte offset up to which `md` holds only finished blocks, so later text cannot change their rows.
 /// Always a block boundary; 0 when the first block is still open.
+@overflow(wrap)
 pub fn settled(md: str) -> u64 {
     let n = md.len()
     let pos: u64 = 0
     let good: u64 = 0
     let finished = false
     loop {
+        let stop = false
         while pos < n {
             let e = line_end(md, pos)
-            if is_blank(md[pos..e]) {
-                pos = next_line_start(md, e, n)
+            if is_blank(trim_cr(md[pos..e])) {
+                if e >= n {
+                    stop = true
+                    break
+                }
+                pos = e + 1
                 if finished { good = pos }
             } else {
                 break
             }
         }
-        if pos >= n { break }
+        if stop || pos >= n { break }
         let e = line_end(md, pos)
         let closed = e < n
         let kind = block_kind(md, pos, e, n)
@@ -89,12 +95,12 @@ pub fn settled(md: str) -> u64 {
             finished = true
         } else if kind == 2 {
             if !closed { break }
-            pos = next_line_start(md, e, n)
+            pos = e + 1
             good = pos
             finished = true
         } else if kind == 3 {
             if !closed { break }
-            pos = next_line_start(md, e, n)
+            pos = e + 1
             good = pos
             finished = true
         } else if kind == 4 {
@@ -116,6 +122,7 @@ pub fn settled(md: str) -> u64 {
             good = pos
             finished = true
         } else {
+            if !closed { break }
             let r = settle_paragraph(md, pos, e, n)
             if r == 0 { break }
             pos = r
@@ -126,6 +133,7 @@ pub fn settled(md: str) -> u64 {
     good
 }
 
+@overflow(wrap)
 priv fn line_end(s: str, at: u64) -> u64 {
     let n = s.len()
     let i = at
@@ -136,10 +144,13 @@ priv fn line_end(s: str, at: u64) -> u64 {
     n
 }
 
+@inline(never)
+@overflow(wrap)
 priv fn next_line_start(s: str, e: u64, n: u64) -> u64 {
     if e < n { e + 1 } else { n }
 }
 
+@overflow(wrap)
 priv fn is_blank(s: str) -> bool {
     let i: u64 = 0
     while i < s.len() {
@@ -150,34 +161,36 @@ priv fn is_blank(s: str) -> bool {
     true
 }
 
-priv fn trim_cr(s: str) -> str {
-    let out = ""
-    if s.len() > 0 && s.byte(s.len() - 1) == '\r' {
-        out.push(s[0..s.len() - 1])
-    } else {
-        out.push(s)
-    }
-    out
+@overflow(wrap)
+priv fn trim_cr(s: view str) -> view str {
+    if s.len() > 0 && s.byte(s.len() - 1) == '\r' { s[0..s.len() - 1] } else { s }
 }
 
+@inline(never)
+@overflow(wrap)
 priv fn is_ws(c: u8) -> bool { c == ' ' || c == '\t' }
 
+@inline(never)
+@overflow(wrap)
 priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
 
+@overflow(wrap)
 priv fn is_alnum(c: u8) -> bool {
     (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
 }
 
+@overflow(wrap)
 priv fn spaces(n: u64) -> str {
     let s = ""
     let i: u64 = 0
     while i < n {
-        s.push(" ".clone())
+        s.push(" ")
         i += 1
     }
     s
 }
 
+@overflow(wrap)
 priv fn repeat(s: str, n: u64) -> str {
     let out = ""
     let i: u64 = 0
@@ -188,6 +201,7 @@ priv fn repeat(s: str, n: u64) -> str {
     out
 }
 
+@overflow(wrap)
 priv fn leading_spaces(s: str) -> u64 {
     let i: u64 = 0
     while i < s.len() && (s.byte(i) == ' ' || s.byte(i) == '\t') {
@@ -196,55 +210,52 @@ priv fn leading_spaces(s: str) -> u64 {
     i
 }
 
-priv fn fence_at(line: str) -> u64 {
+@overflow(wrap)
+priv fn max1(n: u64) -> u64 { if n < 1 { 1 } else { n } }
+
+@inline(never)
+@overflow(wrap)
+priv fn gutter_for(cols: u64) -> u64 { if cols >= 3 { 2 } else if cols == 2 { 1 } else { 0 } }
+
+@inline(never)
+priv fn cat(a: str, b: str) -> str {
+    let s = a.clone()
+    s.push(b)
+    s
+}
+
+@overflow(wrap)
+priv fn fence_run(line: str) -> u64 {
     let i = leading_spaces(line)
     if i >= line.len() { return 0 }
     let c = line.byte(i)
     if c != '`' && c != '~' { return 0 }
-    let run = i
-    while run < line.len() && line.byte(run) == c { run += 1 }
-    if run - i < 3 { return 0 }
-    if c == '`' {
-        let j = run
-        while j < line.len() {
-            if line.byte(j) == '`' { return 0 }
-            j += 1
-        }
-    }
-    run - i
+    let j = i
+    while j < line.len() && line.byte(j) == c { j += 1 }
+    if j - i < 3 { return 0 }
+    j - i
 }
 
+@overflow(wrap)
 priv fn fence_char(line: str) -> u8 {
     let i = leading_spaces(line)
     if i >= line.len() { return 0 }
     line.byte(i)
 }
 
-priv fn fence_run(line: str) -> u64 {
-    let i = leading_spaces(line)
-    if i >= line.len() { return 0 }
-    let c = line.byte(i)
-    if c != '`' && c != '~' { return 0 }
-    let run = i
-    while run < line.len() && line.byte(run) == c { run += 1 }
-    run - i
-}
-
+@overflow(wrap)
 priv fn fence_info(line: str) -> str {
     let run = fence_run(line)
-    let i = leading_spaces(line) + run
-    if i >= line.len() { return "" }
-    let rest = std.text.trim(line[i..])
-    let sp = first_ws(rest)
-    rest[0..sp].clone()
-}
-
-priv fn first_ws(s: str) -> u64 {
+    let start = leading_spaces(line) + run
+    if start >= line.len() { return "" }
+    let rest = std.text.trim_view(line[start..])
     let i: u64 = 0
-    while i < s.len() && !is_ws(s.byte(i)) { i += 1 }
-    i
+    while i < rest.len() && !is_ws(rest.byte(i)) { i += 1 }
+    let part: view str = rest[0..i]
+    part.to_owned()
 }
 
+@overflow(wrap)
 priv fn closes_fence(line: str, marker: u8, run: u64) -> bool {
     let i = leading_spaces(line)
     if i >= line.len() || line.byte(i) != marker { return false }
@@ -258,35 +269,43 @@ priv fn closes_fence(line: str, marker: u8, run: u64) -> bool {
     true
 }
 
+@overflow(wrap)
+priv fn strip_fence_indent(line: str, indent: u64) -> str {
+    let i: u64 = 0
+    while i < line.len() && i < indent && (line.byte(i) == ' ' || line.byte(i) == '\t') { i += 1 }
+    line[i..].clone()
+}
+
+@overflow(wrap)
 priv fn heading_level(line: str) -> u64 {
-    let i = leading_spaces(line)
-    if i > 3 { return 0 }
+    let i: u64 = 0
+    while i < 3 && i < line.len() && line.byte(i) == ' ' { i += 1 }
     let start = i
-    while i < line.len() && line.byte(i) == '#' && i - start < 7 { i += 1 }
+    while i < line.len() && line.byte(i) == '#' && i - start < 6 { i += 1 }
     let level = i - start
-    if level == 0 || level > 6 { return 0 }
-    if i < line.len() && !is_ws(line.byte(i)) { return 0 }
+    if level == 0 { return 0 }
+    if i >= line.len() || line.byte(i) != ' ' { return 0 }
     level
 }
 
-priv fn heading_text(line: str) -> str {
+@overflow(wrap)
+priv fn heading_text(line: str) -> view str {
     let i = leading_spaces(line)
-    let start = i
     while i < line.len() && line.byte(i) == '#' { i += 1 }
     if i < line.len() { i += 1 }
-    let _ = start
-    let rest = trim_cr(std.text.trim(line[i..]))
+    let rest = trim_cr(std.text.trim_view(line[i..]))
     let mut_end = rest.len()
     while mut_end > 0 && rest.byte(mut_end - 1) == '#' { mut_end -= 1 }
     if mut_end < rest.len() {
         if mut_end == 0 { return "" }
-        if is_ws(rest.byte(mut_end - 1)) {
-            return std.text.trim_end(rest[0..mut_end]).clone()
+        if rest.byte(mut_end - 1) == ' ' {
+            return std.text.trim_end_view(rest[0..mut_end])
         }
     }
     rest
 }
 
+@overflow(wrap)
 priv fn is_hr(line: str) -> bool {
     let i = leading_spaces(line)
     if i >= line.len() { return false }
@@ -301,14 +320,30 @@ priv fn is_hr(line: str) -> bool {
     count >= 3
 }
 
+@overflow(wrap)
+priv fn has_pipe(line: str) -> bool {
+    let i: u64 = 0
+    while i < line.len() {
+        if line.byte(i) == '|' {
+            let k = i
+            let bs: u64 = 0
+            while k > 0 && line.byte(k - 1) == '\\' { bs += 1; k -= 1 }
+            if bs % 2 == 0 { return true }
+        }
+        i += 1
+    }
+    false
+}
+
+@overflow(wrap)
 priv fn is_table_delimiter(line: str) -> bool {
     let s = trim_cr(line)
-    let trimmed = std.text.trim(s)
+    let trimmed = std.text.trim_view(s)
     if trimmed.len() == 0 { return false }
-    let cells = split_cells(trimmed)
+    let cells = split_cells(trimmed, 0)
     if cells.len() == 0 { return false }
     for cell in cells {
-        let t = std.text.trim(cell)
+        let t = std.text.trim_view(cell)
         if t.len() == 0 { return false }
         let a: u64 = if t.byte(0) == ':' { 1 } else { 0 }
         let b: u64 = if t.len() > 0 && t.byte(t.len() - 1) == ':' { 1 } else { 0 }
@@ -322,26 +357,25 @@ priv fn is_table_delimiter(line: str) -> bool {
     true
 }
 
-priv fn split_cells(line: str) -> Vec<str> {
+@overflow(wrap)
+priv fn split_cells(line: str, mask: u64) -> Vec<str> {
     let out: Vec<str> = []
-    let s = std.text.trim(trim_cr(line))
-    let mut_s = if s.len() > 0 && s.byte(0) == '|' { s[1..].clone() } else { s }
-    if mut_s.len() > 0 && mut_s.byte(mut_s.len() - 1) == '|' {
-        mut_s = mut_s[0..mut_s.len() - 1].clone()
-    }
-    let start: u64 = 0
-    let i: u64 = 0
-    while i <= mut_s.len() {
-        let at_end = i == mut_s.len()
+    let s = std.text.trim_view(trim_cr(line))
+    let a: u64 = if s.len() > 0 && s.byte(0) == '|' { 1 } else { 0 }
+    let b: u64 = if s.len() > a && s.byte(s.len() - 1) == '|' { s.len() - 1 } else { s.len() }
+    let start: u64 = a
+    let i: u64 = a
+    while i <= b {
+        let at_end = i == b
         let mut_sep = false
-        if !at_end && mut_s.byte(i) == '|' {
+        if !at_end && s.byte(i) == '|' {
             let mut_bs: u64 = 0
             let mut_k = i
-            while mut_k > 0 && mut_s.byte(mut_k - 1) == '\\' { mut_bs += 1; mut_k -= 1 }
+            while mut_k > a && s.byte(mut_k - 1) == '\\' { mut_bs += 1; mut_k -= 1 }
             mut_sep = mut_bs % 2 == 0
         }
         if at_end || mut_sep {
-            out.push(std.text.trim(mut_s[start..i]).clone())
+            out.push(inline_emit(std.text.trim_view(s[start..i]), mask))
             start = i + 1
         }
         i += 1
@@ -349,428 +383,416 @@ priv fn split_cells(line: str) -> Vec<str> {
     out
 }
 
+priv struct QLine {
+    indent: u64
+    depth: u64
+    start: u64
+}
+
+@overflow(wrap)
+priv fn parse_quote_line(line: str) -> Option<QLine> {
+    let i = leading_spaces(line)
+    let indent = i
+    if i >= line.len() || line.byte(i) != '>' { return .None }
+    i += 1
+    if i >= line.len() {
+        return .Some(QLine { indent: indent, depth: 1, start: i })
+    }
+    if line.byte(i) != ' ' { return .None }
+    i += 1
+    let depth: u64 = 1
+    let mut_d = depth
+    loop {
+        if i >= line.len() || line.byte(i) != '>' { break }
+        let after = i + 1
+        if after < line.len() && line.byte(after) != ' ' { break }
+        mut_d += 1
+        i = after
+        if i >= line.len() { break }
+        i += 1
+    }
+    .Some(QLine { indent: indent, depth: mut_d, start: i })
+}
+
+@overflow(wrap)
+priv fn quote_depth(line: str) -> u64 {
+    if parse_quote_line(line) is .Some(q) { q.depth } else { 0 }
+}
+
+@overflow(wrap)
+priv fn list_shift(indent: u64, mut cols: Vec<u64>, mut shifts: Vec<u64>) -> u64 {
+    loop {
+        let l = cols.len()
+        if l == 0 { return 0 }
+        if indent >= cols[l - 1] { return shifts[l - 1] }
+        let _ = cols.pop() ?? 0
+        let _ = shifts.pop() ?? 0
+    }
+}
+
+priv struct ListItem {
+    indent: u64
+    ordered: bool
+    task: u64
+    mark_start: u64
+    mark_len: u64
+    text_start: u64
+}
+
+@overflow(wrap)
+priv fn list_like(line: str) -> bool {
+    parse_list_line(line) is .Some(_)
+}
+
+@overflow(wrap)
+priv fn parse_list_line(line: str) -> Option<ListItem> {
+    let i = leading_spaces(line)
+    if i >= line.len() { return .None }
+    let indent = i
+    let c = line.byte(i)
+    let ordered = false
+    let mark_start: u64 = 0
+    let mark_len: u64 = 0
+    let mut_i = i
+    if c == '-' || c == '*' || c == '+' {
+        if i + 1 >= line.len() || !is_ws(line.byte(i + 1)) { return .None }
+        mut_i = i + 2
+    } else if is_digit(c) {
+        let ds = i
+        while i < line.len() && is_digit(line.byte(i)) { i += 1 }
+        if i - ds > 9 || i + 1 >= line.len() { return .None }
+        if line.byte(i) != '.' && line.byte(i) != ')' { return .None }
+        if !is_ws(line.byte(i + 1)) { return .None }
+        ordered = true
+        mark_start = ds
+        mark_len = i + 1 - ds
+        mut_i = i + 2
+    } else {
+        return .None
+    }
+    let mut_ts = mut_i
+    let task: u64 = 0
+    if line.len() >= mut_i + 3 && line.byte(mut_i) == '[' && line.byte(mut_i + 2) == ']' {
+        let t = line.byte(mut_i + 1)
+        if t == ' ' || t == 'x' || t == 'X' {
+            if line.len() == mut_i + 3 {
+                task = if t == ' ' { 1 } else { 2 }
+                mut_ts = line.len()
+            } else if line.byte(mut_i + 3) == ' ' {
+                task = if t == ' ' { 1 } else { 2 }
+                mut_ts = mut_i + 4
+            }
+        }
+    }
+    .Some(ListItem { indent: indent, ordered: ordered, task: task, mark_start: mark_start, mark_len: mark_len, text_start: mut_ts })
+}
+
+@overflow(wrap)
 priv fn block_kind(md: str, pos: u64, e: u64, n: u64) -> u64 {
-    let line = md[pos..e]
-    if fence_at(line) > 0 { return 1 }
+    let line = trim_cr(md[pos..e])
+    if fence_run(line) > 0 { return 1 }
     if heading_level(line) > 0 { return 2 }
     if is_hr(line) { return 3 }
-    if list_depth(line) > 0 { return 4 }
+    if list_like(line) { return 4 }
     if quote_depth(line) > 0 { return 5 }
     let next = next_line_start(md, e, n)
-    if std.text.contains(line, "|") && next < n {
+    if has_pipe(line) && next < n {
         let e2 = line_end(md, next)
         if is_table_delimiter(md[next..e2]) { return 6 }
     }
     0
 }
 
-priv fn quote_depth(line: str) -> u64 {
-    let i = leading_spaces(line)
-    let depth: u64 = 0
-    while i < line.len() && line.byte(i) == '>' {
-        depth += 1
-        i += 1
-        if i < line.len() && line.byte(i) == ' ' { i += 1 }
-    }
-    depth
-}
-
-priv fn list_depth(line: str) -> u64 {
-    let i = leading_spaces(line)
-    if i >= line.len() { return 0 }
-    let c = line.byte(i)
-    if c == '-' || c == '*' || c == '+' {
-        if i + 1 < line.len() && !is_ws(line.byte(i + 1)) { return 0 }
-    } else if is_digit(c) {
-        let j = i
-        while j < line.len() && is_digit(line.byte(j)) { j += 1 }
-        if j >= line.len() || (line.byte(j) != '.' && line.byte(j) != ')') { return 0 }
-        if j + 1 < line.len() && !is_ws(line.byte(j + 1)) { return 0 }
-    } else {
-        return 0
-    }
-    let depth: u64 = if i >= 2 { (i - 2) / 3 + 1 } else { 0 }
-    depth + 1
-}
-
-priv struct ListItem {
-    depth: u64
-    ordered: bool
-    number: str
-    task: u64
-    text: str
-}
-
-priv fn parse_list_line(line: str) -> Option<ListItem> {
-    let i = leading_spaces(line)
-    if i >= line.len() { return .None }
-    let depth: u64 = if i >= 2 { (i - 2) / 3 + 1 } else { 0 }
-    let c = line.byte(i)
-    let mut_ordered = false
-    let mut_number = ""
-    let mut_content = ""
-    if c == '-' || c == '*' || c == '+' {
-        if i + 1 < line.len() && !is_ws(line.byte(i + 1)) { return .None }
-        mut_ordered = false
-        i += 1
-    } else if is_digit(c) {
-        let ds = i
-        while i < line.len() && is_digit(line.byte(i)) { i += 1 }
-        if i >= line.len() || (line.byte(i) != '.' && line.byte(i) != ')') { return .None }
-        if i + 1 < line.len() && !is_ws(line.byte(i + 1)) { return .None }
-        mut_ordered = true
-        mut_number = line[ds..i].clone()
-        i += 1
-    } else {
-        return .None
-    }
-    while i < line.len() && is_ws(line.byte(i)) { i += 1 }
-    let mut_task: u64 = 0
-    if i + 2 < line.len() && line.byte(i) == '[' && line.byte(i + 2) == ']' {
-        let t = line.byte(i + 1)
-        if t == ' ' || t == 'x' || t == 'X' {
-            if i + 3 >= line.len() || is_ws(line.byte(i + 3)) {
-                mut_task = if t == ' ' { 1 } else { 2 }
-                i += 3
-                while i < line.len() && is_ws(line.byte(i)) { i += 1 }
-            }
+@overflow(wrap)
+priv fn esc_skip(s: str, at: u64) -> u64 {
+    let n = s.len()
+    if at + 1 >= n { return n }
+    let k = s.byte(at + 1)
+    if k == '[' {
+        let i = at + 2
+        while i < n {
+            let b = s.byte(i)
+            if b >= 0x40 && b <= 0x7e { return i + 1 }
+            i += 1
         }
+        return n
     }
-    mut_content = trim_cr(line[i..]).clone()
-    .Some(ListItem { depth: depth, ordered: mut_ordered, number: mut_number, task: mut_task, text: mut_content })
+    if k == ']' {
+        let i = at + 2
+        while i < n {
+            let b = s.byte(i)
+            if b == 0x07 { return i + 1 }
+            if b == 0x1b && i + 1 < n && s.byte(i + 1) == '\\' { return i + 2 }
+            i += 1
+        }
+        return n
+    }
+    at + 2
 }
 
+@overflow(wrap)
+priv fn last_space_after(s: str, from: u64) -> u64 {
+    let mut_i = from
+    let mut_last: u64 = 0
+    let mut_seen = false
+    while mut_i < s.len() {
+        let b = s.byte(mut_i)
+        if b == 0x1b { mut_i = esc_skip(s, mut_i); continue }
+        if b == ' ' {
+            if mut_seen { mut_last = mut_i }
+        } else if b > 0x20 {
+            mut_seen = true
+        }
+        mut_i += 1
+    }
+    mut_last
+}
+
+@overflow(wrap)
+priv fn has_space(s: str, from: u64) -> bool {
+    let mut_i = from
+    while mut_i < s.len() {
+        let b = s.byte(mut_i)
+        if b == 0x1b { mut_i = esc_skip(s, mut_i); continue }
+        if b == ' ' { return true }
+        mut_i += 1
+    }
+    false
+}
+
+// Moves the previous row's last word down when the last row holds one word.
+@overflow(wrap)
+priv fn orphan_fix(mut rows: Vec<str>, first: str, rest: str) {
+    let n = rows.len()
+    if n < 2 { return }
+    let last = rows[n - 1]
+    let lfrom = rest.len()
+    if last.len() < lfrom || has_space(last, lfrom) { return }
+    let prev = rows[n - 2]
+    let pfrom = if n == 2 { first.len() } else { rest.len() }
+    if prev.len() <= pfrom { return }
+    let cut = last_space_after(prev, pfrom)
+    if cut <= pfrom { return }
+    let nl = cat(cat(cat(rest, prev[cut + 1..]), " "), last[lfrom..])
+    rows[n - 2] = prev[0..cut].clone()
+    rows[n - 1] = nl
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn emit_wrapped(s: str, cols: u64, first: str, rest: str, mut out: Vec<str>) {
+    let rows = app.width.wrap(s, max1(cols), first, rest)
+    orphan_fix(mut rows, first, rest)
+    out.append_cloned(rows)
+}
+
+@overflow(wrap)
+priv fn ordered_pad(mark_len: u64) -> u64 {
+    let digits = if mark_len > 1 { mark_len - 1 } else { 0 }
+    if digits < 3 { 3 - digits } else { 0 }
+}
+
+@overflow(wrap)
+priv fn list_marker(it: ListItem, line: str) -> str {
+    let s = ""
+    if it.ordered {
+        let m = line[it.mark_start..it.mark_start + it.mark_len].clone()
+        s = cat(m, " ")
+    }
+    if it.task == 1 {
+        return cat(s, "☐ ")
+    }
+    if it.task == 2 {
+        return cat(s, "✓ ")
+    }
+    if !it.ordered {
+        return cat(s, "• ")
+    }
+    s
+}
+
+@inline(never)
+@overflow(wrap)
 priv fn render_list(md: str, start: u64, n: u64, cols: u64, mut out: Vec<str>) -> u64 {
     let pos = start
+    let any = false
+    let cols_stack: Vec<u64> = []
+    let shifts_stack: Vec<u64> = []
+    let gutter = gutter_for(cols)
     loop {
         if pos >= n { break }
         let e = line_end(md, pos)
-        let line = md[pos..e]
-        if is_blank(line) { break }
+        let line = trim_cr(md[pos..e])
+        if is_blank(line) || fence_run(line) > 0 { break }
         let item = parse_list_line(line)
         if item is .Some(it) {
-            let base = spaces(4 + it.depth * 3)
-            let marker = if it.task == 1 { "☐ ".clone() } else if it.task == 2 { "☑ ".clone() } else if it.ordered { let mm = it.number.clone(); mm.push(". "); mm } else { "• ".clone() }
-            let first = cat(base, marker)
-            let text_cells = if it.task > 0 { 2 } else if it.ordered { it.number.len() + 2 } else { 2 }
-            let rest = spaces(4 + it.depth * 3 + text_cells)
-            let styled = inline_emit(it.text, false, false, false, false)
-            let rows = app.width.wrap(styled, max1(cols), first, rest)
-            for row in rows { out.push(row.clone()) }
+            let shift = list_shift(it.indent, mut cols_stack, mut shifts_stack)
+            let pad = if it.ordered { ordered_pad(it.mark_len) } else { 0 }
+            let marker = list_marker(it, line)
+            let pre = spaces(gutter + shift + it.indent + pad)
+            let first = cat(pre, marker)
+            let rest = spaces(gutter + shift + it.indent + pad + app.width.cells(marker))
+            let styled = inline_emit(line[it.text_start..], 0)
+            emit_wrapped(styled, cols, first, rest, mut out)
+            if it.ordered {
+                cols_stack.push(it.indent + it.mark_len + 1)
+                shifts_stack.push(shift + pad)
+            }
+            any = true
+            pos = next_line_start(md, e, n)
+        } else if any && leading_spaces(line) >= 2 {
+            let indent = leading_spaces(line)
+            let shift = list_shift(indent, mut cols_stack, mut shifts_stack)
+            let pre = spaces(gutter + shift)
+            let styled = inline_emit(line, 0)
+            emit_wrapped(styled, cols, pre, pre, mut out)
             pos = next_line_start(md, e, n)
         } else {
-            // A lazy continuation line of the previous item.
-            let text = trim_cr(line)
-            if out.len() > 0 && leading_spaces(line) >= 2 {
-                let styled = inline_emit(text, false, false, false, false)
-                let rows = app.width.wrap(styled, max1(cols), spaces(6), spaces(6))
-                for row in rows { out.push(row.clone()) }
-                pos = next_line_start(md, e, n)
-            } else {
-                break
-            }
+            break
         }
     }
     pos
 }
 
-priv fn max1(n: u64) -> u64 { if n < 1 { 1 } else { n } }
-
-priv fn gutter_for(cols: u64) -> u64 { if cols >= 3 { 2 } else if cols == 2 { 1 } else { 0 } }
-
-priv fn cat(a: str, b: str) -> str {
-    let s = a.clone()
-    s.push(b)
-    s
+// Whether a non-quote line continues the quote as lazy prose.
+@overflow(wrap)
+priv fn quote_para(content: str) -> bool {
+    if is_blank(content) { return false }
+    if heading_level(content) > 0 { return false }
+    if list_like(content) { return false }
+    if fence_run(content) > 0 { return false }
+    if is_hr(content) { return false }
+    if has_pipe(content) { return false }
+    true
 }
 
-priv fn find_from_str(s: str, needle: str, from: u64) -> u64 {
-    if from >= s.len() { return s.len() + 1 }
-    let i = from
-    while i + needle.len() <= s.len() {
-        if std.text.matches_at(s, i, needle) { return i }
-        i += 1
+@inline(never)
+@overflow(wrap)
+priv fn quote_row(content: str, prefix: str, cols: u64, mut out: Vec<str>) {
+    if is_blank(content) {
+        out.push(prefix.clone())
+        return
     }
-    s.len() + 1
-}
-
-priv fn style_prefix(bold: bool, italic: bool, strike: bool, link: bool) -> str {
-    let p = ""
-    if link {
-        p.push(app.style.LINK)
-        p.push(app.style.UNDERLINE)
+    if heading_level(content) > 0 {
+        let text = heading_text(content)
+        let styled = inline_emit(text, 1)
+        emit_wrapped(styled, cols, prefix, prefix, mut out)
+        return
     }
-    if bold { p.push(app.style.BOLD) }
-    if italic { p.push(app.style.ITALIC) }
-    if strike { p.push(app.style.STRIKE) }
-    p
-}
-
-priv fn emit_styled(mut out: str, text: str, bold: bool, italic: bool, strike: bool, link: bool) {
-    if text.len() == 0 { return }
-    let p = style_prefix(bold, italic, strike, link)
-    out.push(p)
-    out.push(text)
-    if p.len() > 0 { out.push(app.style.RESET) }
-}
-
-priv fn emit_link(mut out: str, text: str, url: str, bold: bool, italic: bool, strike: bool) {
-    out.push("\x1b]8;;")
-    out.push(url)
-    out.push("\x1b\\")
-    emit_styled(mut out, text, bold, italic, strike, true)
-    out.push("\x1b]8;;")
-    out.push("\x1b\\")
-}
-
-priv fn inline_emit(s: str, bold: bool, italic: bool, strike: bool, link: bool) -> str {
-    let out = ""
-    let i: u64 = 0
-    let seg: u64 = 0
-    let n = s.len()
-    while i < n {
-        let c = s.byte(i)
-        if c == '\\' && i + 1 < n && s.byte(i + 1) < 0x80 {
-            emit_styled(mut out, s[seg..i], bold, italic, strike, link)
-            let nx = s[i + 1..i + 2].clone()
-            emit_styled(mut out, nx, bold, italic, strike, link)
-            i += 2
-            seg = i
-            continue
-        }
-        if c == '`' {
-            let run = backtick_run(s, i)
-            let close = find_from_str(s, repeat("`".clone(), run), i + run)
-            if close <= n {
-                emit_styled(mut out, s[seg..i], bold, italic, strike, link)
-                let code = s[i + run..close]
-                let p = style_prefix(bold, italic, strike, link)
-                let cp = code.trim().clone()
-                out.push(p)
-                out.push(app.style.BRIGHT)
-                out.push(cp)
-                out.push(app.style.RESET)
-                i = close + run
-                seg = i
-                continue
-            }
-        }
-        if c == '!' && i + 1 < n && s.byte(i + 1) == '[' {
-            let close = find_byte(s, ']', i + 2)
-            if close < n && close + 1 < n && s.byte(close + 1) == '(' {
-                let rp = find_byte(s, ')', close + 2)
-                if rp < n {
-                    emit_styled(mut out, s[seg..i], bold, italic, strike, link)
-                    emit_styled(mut out, s[i + 2..close], bold, italic, strike, link)
-                    i = rp + 1
-                    seg = i
-                    continue
-                }
-            }
-        }
-        if c == '[' {
-            let close = find_byte(s, ']', i + 1)
-            if close < n && close + 1 < n && s.byte(close + 1) == '(' {
-                let rp = find_byte(s, ')', close + 2)
-                if rp < n {
-                    emit_styled(mut out, s[seg..i], bold, italic, strike, link)
-                    let label = s[i + 1..close]
-                    let url = s[close + 2..rp]
-                    out.push("\x1b]8;;")
-                    out.push(url)
-                    out.push("\x1b\\")
-                    let inner = inline_emit(label, bold, italic, strike, true)
-                    out.push(inner)
-                    out.push("\x1b]8;;")
-                    out.push("\x1b\\")
-                    i = rp + 1
-                    seg = i
-                    continue
-                }
-            }
-        }
-        if c == '<' {
-            let gt = find_byte(s, '>', i + 1)
-            if gt < n {
-                let inner = s[i + 1..gt]
-                if std.text.starts_with(inner, "https://") || std.text.starts_with(inner, "http://") {
-                    emit_styled(mut out, s[seg..i], bold, italic, strike, link)
-                    emit_link(mut out, inner, inner, bold, italic, strike)
-                    i = gt + 1
-                    seg = i
-                    continue
-                }
-            }
-        }
-        if c == '*' || c == '_' || c == '~' {
-            if (c == '*' || c == '_') && i + 1 < n && s.byte(i + 1) == c {
-                let close = find_from_str(s, repeat("**".clone(), 1), i + 2)
-                if close < n {
-                    emit_styled(mut out, s[seg..i], bold, italic, strike, link)
-                    let inner = inline_emit(s[i + 2..close], true, italic, strike, link)
-                    out.push(inner)
-                    i = close + 2
-                    seg = i
-                    continue
-                }
-            }
-            if c == '~' && i + 1 < n && s.byte(i + 1) == '~' {
-                let close = find_from_str(s, "~~".clone(), i + 2)
-                if close < n {
-                    emit_styled(mut out, s[seg..i], bold, italic, strike, link)
-                    let inner = inline_emit(s[i + 2..close], bold, italic, true, link)
-                    out.push(inner)
-                    i = close + 2
-                    seg = i
-                    continue
-                }
-            }
-            if c == '*' || c == '_' {
-                let close = find_byte(s, c, i + 1)
-                if close < n && close > i + 1 {
-                    emit_styled(mut out, s[seg..i], bold, italic, strike, link)
-                    let inner = inline_emit(s[i + 1..close], bold, true, strike, link)
-                    out.push(inner)
-                    i = close + 1
-                    seg = i
-                    continue
-                }
-            }
-        }
-        if c == 'h' {
-            let rest = s[i..]
-            if (std.text.starts_with(rest, "https://") || std.text.starts_with(rest, "http://")) && (i == 0 || is_ws(s.byte(i - 1)) || s.byte(i - 1) == '(') {
-                let mut_end = i
-                while mut_end < n {
-                    let b = s.byte(mut_end)
-                    if is_ws(b) || b == ')' || b == ']' || b == '>' || b == '<' { break }
-                    mut_end += 1
-                }
-                while mut_end > i {
-                    let b = s.byte(mut_end - 1)
-                    if b == '.' || b == ',' || b == ';' || b == ':' || b == '!' || b == '?' { mut_end -= 1 } else { break }
-                }
-                if mut_end > i {
-                    emit_styled(mut out, s[seg..i], bold, italic, strike, link)
-                    let url = s[i..mut_end]
-                    emit_link(mut out, url, url, bold, italic, strike)
-                    i = mut_end
-                    seg = i
-                    continue
-                }
-            }
-        }
-        i += 1
+    let item = parse_list_line(content)
+    if item is .Some(it) {
+        let marker = list_marker(it, content)
+        let pre = cat(prefix, spaces(it.indent))
+        let first = cat(pre, marker)
+        let rest = spaces(app.width.cells(prefix) + it.indent + app.width.cells(marker))
+        let styled = inline_emit(content[it.text_start..], 0)
+        emit_wrapped(styled, cols, first, rest, mut out)
+        return
     }
-    emit_styled(mut out, s[seg..n], bold, italic, strike, link)
-    out
+    let styled = inline_emit(content, 0)
+    emit_wrapped(styled, cols, prefix, prefix, mut out)
 }
 
-priv fn backtick_run(s: str, at: u64) -> u64 {
-    let i = at
-    while i < s.len() && s.byte(i) == '`' { i += 1 }
-    i - at
-}
-
-priv fn find_byte(s: str, c: u8, from: u64) -> u64 {
-    let i = from
-    while i < s.len() {
-        if s.byte(i) == c { return i }
-        i += 1
-    }
-    s.len() + 1
-}
-
-priv fn render_paragraph(md: str, start: u64, first_end: u64, n: u64, cols: u64, mut out: Vec<str>) -> u64 {
-    let text = std.text.trim(trim_cr(md[start..first_end])).clone()
-    let pos = next_line_start(md, first_end, n)
-    let cur = pos
-    loop {
-        if cur >= n { break }
-        let e = line_end(md, cur)
-        let line = md[cur..e]
-        if is_blank(line) { break }
-        let kind = block_kind(md, cur, e, n)
-        if kind != 0 { break }
-        if text.len() > 0 { text.push(" ".clone()) }
-        text.push(std.text.trim(trim_cr(line)))
-        cur = next_line_start(md, e, n)
-    }
-    let styled = inline_emit(text, false, false, false, false)
-    let g = spaces(gutter_for(cols))
-    let rows = app.width.wrap(styled, max1(cols), g.clone(), g.clone())
-    for row in rows { out.push(row.clone()) }
-    cur
-}
-
-priv fn render_heading(line: str, cols: u64, mut out: Vec<str>) {
-    let text = heading_text(line)
-    let styled = inline_emit(text, true, false, false, false)
-    let g = spaces(gutter_for(cols))
-    let rows = app.width.wrap(styled, max1(cols), g.clone(), g.clone())
-    for row in rows { out.push(row.clone()) }
-}
-
-priv fn render_hr(cols: u64, mut out: Vec<str>) {
-    let gutter: u64 = if cols >= 3 { 2 } else if cols == 2 { 1 } else { 0 }
-    let w = if cols > gutter { cols - gutter } else { 0 }
-    let row = "  ".clone(); row.push(repeat("─".clone(), w)); out.push(row.clone())
-}
-
+@inline(never)
+@overflow(wrap)
 priv fn render_quote(md: str, start: u64, n: u64, cols: u64, mut out: Vec<str>) -> u64 {
     let pos = start
-    while pos < n {
+    let active = false
+    let q_indent: u64 = 0
+    let q_depth: u64 = 1
+    let gutter = gutter_for(cols)
+    loop {
+        if pos >= n { break }
         let e = line_end(md, pos)
-        let line = md[pos..e]
-        let depth = quote_depth(line)
-        if depth == 0 { break }
-        let text = quote_text(line, depth)
-        if !is_blank(text) {
-            let prefix = cat("  ".clone(), repeat("│ ".clone(), depth))
-            let styled = inline_emit(std.text.trim(text), false, false, false, false)
-            let rows = app.width.wrap(styled, max1(cols), prefix, prefix)
-            for row in rows { out.push(row.clone()) }
+        let line = trim_cr(md[pos..e])
+        let q = parse_quote_line(line)
+        if q is .Some(ql) {
+            q_indent = ql.indent
+            q_depth = ql.depth
+            let content = line[ql.start..]
+            active = quote_para(content)
+            let prefix = cat(spaces(gutter + ql.indent), repeat("│ ", ql.depth))
+            quote_row(content, prefix, cols, mut out)
+            pos = next_line_start(md, e, n)
+        } else if active && quote_para(line) {
+            let prefix = cat(spaces(gutter + q_indent), repeat("│ ", q_depth))
+            quote_row(line, prefix, cols, mut out)
+            pos = next_line_start(md, e, n)
+        } else {
+            break
         }
+    }
+    pos
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn render_paragraph(md: str, start: u64, first_end: u64, n: u64, cols: u64, mut out: Vec<str>) -> u64 {
+    let pos = start
+    let first = true
+    let gutter = gutter_for(cols)
+    loop {
+        if pos >= n { break }
+        let e = line_end(md, pos)
+        let line = trim_cr(md[pos..e])
+        if is_blank(line) { break }
+        if !first && block_kind(md, pos, e, n) != 0 { break }
+        let mut_end = line.len()
+        if mut_end > 0 && line.byte(mut_end - 1) == '\\' {
+            let k = mut_end
+            while k > 0 && line.byte(k - 1) == '\\' { k -= 1 }
+            if (mut_end - k) % 2 == 1 { mut_end -= 1 }
+        }
+        let styled = inline_emit(line[0..mut_end], 0)
+        let g = spaces(gutter)
+        emit_wrapped(styled, cols, g, g, mut out)
+        first = false
         pos = next_line_start(md, e, n)
     }
     pos
 }
 
-priv fn quote_text(line: str, depth: u64) -> str {
-    let i = leading_spaces(line)
-    let d: u64 = 0
-    while d < depth && i < line.len() && line.byte(i) == '>' {
-        i += 1
-        if i < line.len() && line.byte(i) == ' ' { i += 1 }
-    }
-    line[i..].clone()
+@overflow(wrap)
+priv fn render_heading(line: str, cols: u64, mut out: Vec<str>) {
+    let text = heading_text(line)
+    let styled = inline_emit(text, 1)
+    let g = spaces(gutter_for(cols))
+    emit_wrapped(styled, cols, g, g, mut out)
 }
 
+@overflow(wrap)
+priv fn render_hr(cols: u64, mut out: Vec<str>) {
+    let gutter = gutter_for(cols)
+    let w = if cols > gutter { cols - gutter } else { 0 }
+    out.push(cat(spaces(gutter), repeat("─", w)))
+}
+
+@inline(never)
+@overflow(wrap)
 priv fn render_fence(md: str, start: u64, e: u64, n: u64, cols: u64, mut out: Vec<str>) -> u64 {
-    let open_line = md[start..e]
+    let open_line = trim_cr(md[start..e])
     let marker = fence_char(open_line)
     let run = fence_run(open_line)
+    let indent = leading_spaces(open_line)
     let lang = fence_info(open_line)
     let pos = next_line_start(md, e, n)
     let cur = pos
-    let closed = false
     let code: Vec<str> = []
     while cur < n {
         let ce = line_end(md, cur)
-        let line = md[cur..ce]
+        let line = trim_cr(md[cur..ce])
         if closes_fence(line, marker, run) {
             cur = next_line_start(md, ce, n)
-            closed = true
             break
         }
-        code.push(trim_cr(line))
+        code.push(strip_fence_indent(line, indent))
         cur = next_line_start(md, ce, n)
     }
-    let _ = closed
     render_code_panel(code, lang, cols, mut out)
     cur
 }
 
+@overflow(wrap)
 priv fn max_code_width(code: Vec<str>) -> u64 {
     let w: u64 = 0
     for line in code {
@@ -780,8 +802,10 @@ priv fn max_code_width(code: Vec<str>) -> u64 {
     w
 }
 
+@inline(never)
+@overflow(wrap)
 priv fn render_code_panel(code: Vec<str>, lang: str, cols: u64, mut out: Vec<str>) {
-    let gutter: u64 = if cols >= 3 { 2 } else if cols == 2 { 1 } else { 0 }
+    let gutter = gutter_for(cols)
     let avail = if cols > gutter { cols - gutter } else { 0 }
     if avail == 0 { return }
     let mw = max_code_width(code)
@@ -795,246 +819,208 @@ priv fn render_code_panel(code: Vec<str>, lang: str, cols: u64, mut out: Vec<str
         let label = app.width.fit(lang, limit)
         let lw = app.width.cells(label)
         let edge = if pw > 3 + lw { pw - 3 - lw } else { 0 }
-        let hdr = g.clone(); hdr.push("─ "); hdr.push(label); hdr.push(" "); hdr.push(repeat("─".clone(), edge)); out.push(hdr)
+        let hdr = cat(cat(cat(cat(g.clone(), "─ "), label), " "), repeat("─", edge)); out.push(hdr)
     } else {
-        out.push(cat(g.clone(), repeat("─".clone(), pw)))
+        out.push(cat(g, repeat("─", pw)))
     }
     let mut_state: u64 = 0
     for raw in code {
-        let ln = trim_cr(raw)
-        let hl = app.highlight.line(ln, lang, mut mut_state)
-        let cw = app.width.cells(hl)
-        if cw <= pw {
-            if cw == 0 { out.push("".clone()) } else { out.push(cat(g.clone(), hl)) }
-        } else {
-            let ind = leading_spaces(ln)
-            let pre = if ind < pw && ind > 0 { spaces(ind) } else { "" }
-            let skip = if ind > 0 && hl.len() >= ind && hl.byte(0) == ' ' { ind } else { 0 }
-            let body = if skip > 0 { hl[skip..].clone() } else { hl }
-            let rows = app.width.wrap(body, pw, pre.clone(), pre.clone())
-            let mut_any = false
-            for row in rows {
-                if row.len() == 0 { out.push("".clone()) } else { out.push(cat(g.clone(), row)) }
-                mut_any = true
-            }
-            if !mut_any { out.push("".clone()) }
-        }
+        let hl = app.highlight.line(raw, lang, mut mut_state)
+        let rows = app.width.wrap(hl, pw + gutter, g, g)
+        out.append_cloned(rows)
     }
-    out.push(cat(g, repeat("─".clone(), pw)))
+    out.push(cat(g, repeat("─", pw)))
 }
 
+@overflow(wrap)
 priv fn min_u64(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
 
+@overflow(wrap)
 priv fn parse_align(cell: str) -> u64 {
-    let t = std.text.trim(cell)
+    let t = std.text.trim_view(cell)
     if t.len() >= 2 && t.byte(0) == ':' && t.byte(t.len() - 1) == ':' { return 2 }
     if t.len() >= 1 && t.byte(t.len() - 1) == ':' { return 1 }
     0
 }
 
-priv fn render_table_block(md: str, start: u64, header_end: u64, n: u64, cols: u64, mut out: Vec<str>) -> u64 {
-    let header = split_cells(md[start..header_end])
-    let delim_start = next_line_start(md, header_end, n)
-    let delim_end = line_end(md, delim_start)
-    let delim = split_cells(md[delim_start..delim_end])
-    let align: Vec<u64> = []
-    for c in delim { align.push(parse_align(c)) }
-    let body: Vec<Vec<str>> = []
-    let cur = next_line_start(md, delim_end, n)
-    let pos = cur
-    while pos < n {
-        let e = line_end(md, pos)
-        let line = md[pos..e]
-        if is_blank(line) { break }
-        if !std.text.contains(line, "|") { break }
-        body.push(split_cells(line))
-        pos = next_line_start(md, e, n)
-    }
-    let mut_nc = header.len()
-    for row in body {
-        if row.len() > mut_nc { mut_nc = row.len() }
-    }
-    if mut_nc == 0 { return pos }
-    let nc = mut_nc
-    let head_r: Vec<str> = []
-    let nat: Vec<u64> = []
-    for c in 0..nc {
-        nat.push(2)
-        head_r.push("".clone())
-    }
-    for c in 0..nc {
-        let raw = if c < header.len() { header[c] } else { "" }
-        let r = inline_emit(raw, true, false, false, false)
-        let w = app.width.cells(r)
-        if w > nat[c] { nat[c] = w }
-        head_r[c] = r
-    }
-    let body_r: Vec<Vec<str>> = []
-    for row in body {
-        let rr: Vec<str> = []
-        for c in 0..nc {
-            let raw = if c < row.len() { row[c] } else { "" }
-            let r = inline_emit(raw, false, false, false, false)
-            let w = app.width.cells(r)
-            if w > nat[c] { nat[c] = w }
-            rr.push(r)
-        }
-        body_r.push(rr)
-    }
-    let gutter: u64 = if cols >= 3 { 2 } else if cols == 2 { 1 } else { 0 }
-    let area = if cols > gutter { cols - gutter } else { 0 }
-    let frame = nc * 3 + 1
-    if area < frame + nc {
-        let head_join = join_cells(head_r)
-        let rows = app.width.wrap(head_join, max1(cols), "  ".clone(), "  ".clone())
-        for row in rows { out.push(row.clone()) }
-        for row in body_r {
-            let joined = join_cells(row)
-            let rs = app.width.wrap(joined, max1(cols), "  ".clone(), "  ".clone())
-            for r in rs { out.push(r.clone()) }
-        }
-        return pos
-    }
-    let avail = if area > frame { area - frame } else { 0 }
-    let widths: Vec<u64> = []
-    let total: u64 = 0
-    let sum_min: u64 = 0
-    for c in 0..nc {
-        widths.push(nat[c])
-        total += nat[c]
-        let mn = if nat[c] < 3 { nat[c] } else { 3 }
-        sum_min += mn
-    }
-    if total > avail {
-        if avail >= sum_min {
-            let w2: Vec<u64> = []
-            for c in 0..nc {
-                let mn = if nat[c] < 3 { nat[c] } else { 3 }
-                w2.push(mn)
-            }
-            let mut_sum = sum_min
-            let k: u64 = 0
-            while mut_sum < avail {
-                let idx = k % nc
-                if w2[idx] < nat[idx] { w2[idx] += 1; mut_sum += 1 }
-                k += 1
-                let mut_room = false
-                for c in 0..nc { if w2[c] < nat[c] { mut_room = true } }
-                if !mut_room { break }
-            }
-            for c in 0..nc { widths[c] = w2[c] }
-        } else if nc > 0 {
-            let base = if avail >= nc { avail / nc } else { 1 }
-            for c in 0..nc {
-                let mn = if nat[c] < 3 { nat[c] } else { 3 }
-                widths[c] = if base < mn { base } else { mn }
-            }
-            if avail >= nc {
-                let mut_sum = 0
-                for c in 0..nc { mut_sum += widths[c] }
-                let k: u64 = 0
-                let mut_guard: u64 = 0
-                while mut_sum < avail && mut_guard < avail + nc + 2 {
-                    let idx = k % nc
-                    if widths[idx] < nat[idx] { widths[idx] += 1; mut_sum += 1 }
-                    k += 1
-                    mut_guard += 1
-                }
-            }
-        }
-    }
-    let g = spaces(gutter)
-    out.push(cat(g.clone(), table_border(widths, "┌".clone(), "┬".clone(), "┐".clone())))
-    render_table_row(head_r, widths, align, true, g.clone(), mut out)
-    out.push(cat(g.clone(), table_border(widths, "├".clone(), "┼".clone(), "┤".clone())))
-    let bi: u64 = 0
-    for row in body_r {
-        let mut_cells: Vec<Vec<str>> = []
-        for c in 0..nc {
-            let w = widths[c]
-            let r = app.width.wrap(row[c], w, "".clone(), "".clone())
-            if r.len() == 0 { mut_cells.push([""]) } else { mut_cells.push(r) }
-        }
-        let height: u64 = 1
-        for c in 0..nc {
-            if mut_cells[c].len() > height { height = mut_cells[c].len() }
-        }
-        for li in 0..height {
-            let line = cat(g.clone(), "│".clone())
-            let mut_line = line
-            for c in 0..nc {
-                let cell_line = if li < mut_cells[c].len() { mut_cells[c][li] } else { "" }
-                let a = if c < align.len() { align[c] } else { 0 }
-                let padded = align_cell(cell_line, widths[c], a)
-                mut_line.push(" ".clone())
-                mut_line.push(padded)
-                mut_line.push(" ".clone())
-                if c + 1 < nc { mut_line.push("│".clone()) }
-            }
-            mut_line.push("│".clone())
-            out.push(mut_line)
-        }
-        bi += 1
-        if bi < body_r.len() {
-            out.push(cat(g.clone(), table_border(widths, "├".clone(), "┼".clone(), "┤".clone())))
-        }
-    }
-    out.push(cat(g, table_border(widths, "└".clone(), "┴".clone(), "┘".clone())))
-    pos
-}
-
-priv fn join_cells(cells: Vec<str>) -> str {
-    let s = ""
+@overflow(wrap)
+priv fn max_word(s: str) -> u64 {
+    let longest: u64 = 0
+    let n = s.len()
+    let start: u64 = 0
     let i: u64 = 0
-    for c in cells {
-        if i > 0 { s.push("  ".clone()) }
-        s.push(c)
+    while i <= n {
+        if i == n || s.byte(i) == ' ' {
+            if i > start {
+                let w = app.width.cells(s[start..i])
+                if w > longest { longest = w }
+            }
+            start = i + 1
+        }
         i += 1
     }
-    s
+    longest
 }
 
+@inline(never)
+@overflow(wrap)
 priv fn table_border(widths: Vec<u64>, left: str, mid: str, right: str) -> str {
     let s = left.clone()
     let i: u64 = 0
     for w in widths {
-        if i > 0 { s.push(mid) }
-        s.push(repeat("─".clone(), w + 2))
+        if i > 0 { s = cat(s, mid) }
+        s = cat(s, repeat("─", w + 2))
         i += 1
     }
-    s.push(right)
-    s
+    cat(s, right)
 }
 
-priv fn render_table_row(cells: Vec<str>, widths: Vec<u64>, align: Vec<u64>, header: bool, g: str, mut out: Vec<str>) {
-    let _ = align
-    let _ = header
-    let line = cat(g, "│".clone())
-    let nc = widths.len()
-    let mut_cells: Vec<Vec<str>> = []
-    for c in 0..nc {
-        let raw = if c < cells.len() { cells[c] } else { "" }
-        let r = app.width.wrap(raw, widths[c], "".clone(), "".clone())
-        if r.len() == 0 { mut_cells.push([""]) } else { mut_cells.push(r) }
+@inline(never)
+@overflow(wrap)
+priv fn render_table_block(md: str, start: u64, header_end: u64, n: u64, cols: u64, mut out: Vec<str>) -> u64 {
+    let rows: Vec<Vec<str>> = []
+    rows.push(split_cells(md[start..header_end], 1))
+    let delim_start = next_line_start(md, header_end, n)
+    let delim_end = line_end(md, delim_start)
+    let delim = split_cells(md[delim_start..delim_end], 0)
+    let cur = next_line_start(md, delim_end, n)
+    let pos = cur
+    while pos < n {
+        let e = line_end(md, pos)
+        let line = trim_cr(md[pos..e])
+        if is_blank(line) || !has_pipe(line) { break }
+        rows.push(split_cells(line, 0))
+        pos = next_line_start(md, e, n)
     }
-    let height: u64 = 1
-    for c in 0..nc {
-        if mut_cells[c].len() > height { height = mut_cells[c].len() }
+    let nc: u64 = 0
+    for row in rows {
+        if row.len() > nc { nc = row.len() }
     }
-    for li in 0..height {
-        let row = line.clone()
-        for c in 0..nc {
-            let cl = if li < mut_cells[c].len() { mut_cells[c][li] } else { "" }
-            row.push(" ".clone())
-            row.push(align_cell(cl, widths[c], 0))
-            row.push(" ".clone())
-            if c + 1 < nc { row.push("│".clone()) }
+    if nc == 0 { return pos }
+    let align: Vec<u64> = []
+    for c in 0..nc {
+        if c < delim.len() { align.push(parse_align(delim[c])) } else { align.push(0) }
+    }
+    let nat: Vec<u64> = []
+    let need: Vec<u64> = []
+    for _ in 0..nc {
+        nat.push(0)
+        need.push(0)
+    }
+    for row in rows {
+        let c: u64 = 0
+        for cell in row {
+            if c < nc {
+                let w = app.width.cells(cell)
+                if w > nat[c] { nat[c] = w }
+                let mw = max_word(cell)
+                if mw > need[c] { need[c] = mw }
+            }
+            c += 1
         }
-        row.push("│".clone())
-        out.push(row.clone())
     }
+    let mut_nat_total: u64 = 0
+    let mut_need_total: u64 = 0
+    let c: u64 = 0
+    while c < nc {
+        let k = if need[c] < 16 { need[c] } else { 16 }
+        let nd0 = if k < 3 { 3 } else { k }
+        let nd = if nd0 < nat[c] { nd0 } else { nat[c] }
+        need[c] = nd
+        mut_nat_total += nat[c]
+        mut_need_total += nd
+        c += 1
+    }
+    let gutter = gutter_for(cols)
+    let area = if cols > gutter { cols - gutter } else { 0 }
+    let frame = nc * 3 + 1
+    let avail = if area > frame { area - frame } else { 0 }
+    let widths: Vec<u64> = []
+    for c in 0..nc { widths.push(nat[c]) }
+    if mut_nat_total > avail {
+        let OPEN: u64 = 18446744073709551615
+        for c in 0..nc { widths[c] = OPEN }
+        let settled: u64 = 0
+        let need_left: u64 = mut_need_total
+        let mut_open: u64 = nc
+        let again = true
+        while again && mut_open > 0 {
+            again = false
+            let share = (avail - settled) / mut_open
+            for c in 0..nc {
+                if widths[c] == OPEN && nat[c] <= share && settled + nat[c] + (need_left - need[c]) <= avail {
+                    widths[c] = nat[c]
+                    settled += nat[c]
+                    need_left -= need[c]
+                    mut_open -= 1
+                    again = true
+                }
+            }
+        }
+        if mut_open > 0 {
+            let left = avail - settled
+            let mut_sum = 0
+            for c in 0..nc {
+                if widths[c] == OPEN { mut_sum += nat[c] }
+            }
+            let mut_assigned = settled
+            for c in 0..nc {
+                if widths[c] == OPEN {
+                    let w = if mut_sum > 0 { left * nat[c] / mut_sum } else { left / mut_open }
+                    let lo = if w < need[c] { need[c] } else { w }
+                    widths[c] = if lo > nat[c] { nat[c] } else { lo }
+                    mut_assigned += widths[c]
+                }
+            }
+            while mut_assigned < avail {
+                let before = mut_assigned
+                for c in 0..nc {
+                    if mut_assigned >= avail { break }
+                    if widths[c] != OPEN && widths[c] < nat[c] {
+                        widths[c] += 1
+                        mut_assigned += 1
+                    }
+                }
+                if mut_assigned == before { break }
+            }
+            let _ = OPEN
+        }
+    }
+    let g = spaces(gutter)
+    out.push(cat(g, table_border(widths, "┌", "┬", "┐")))
+    let ri2: u64 = 0
+    while ri2 < rows.len() {
+        let row = rows[ri2]
+        let hdr = ri2 == 0
+        let cell_lines: Vec<Vec<str>> = []
+        let height: u64 = 1
+        for c in 0..nc {
+            let cell = if c < row.len() { row[c] } else { "" }
+            let rs = app.width.wrap(cell, widths[c], "", "")
+            if rs.len() > height { height = rs.len() }
+            cell_lines.push(rs)
+        }
+        let li: u64 = 0
+        while li < height {
+            let line = cat(g, "│")
+            for c in 0..nc {
+                let cl = if li < cell_lines[c].len() { cell_lines[c][li] } else { "" }
+                let a = if hdr { 0 } else { align[c] }
+                line = cat(cat(cat(cat(line, " "), align_cell(cl, widths[c], a)), " "), "│")
+            }
+            out.push(line)
+            li += 1
+        }
+        if ri2 + 1 < rows.len() || ri2 == 0 {
+            out.push(cat(g, table_border(widths, "├", "┼", "┤")))
+        }
+        ri2 += 1
+    }
+    out.push(cat(g, table_border(widths, "└", "┴", "┘")))
+    pos
 }
 
+@overflow(wrap)
 priv fn align_cell(text: str, w: u64, alignment: u64) -> str {
     let cw = app.width.cells(text)
     let pad = if w > cw { w - cw } else { 0 }
@@ -1048,91 +1034,394 @@ priv fn align_cell(text: str, w: u64, alignment: u64) -> str {
     app.width.pad(text, w)
 }
 
+priv const PREFIX: [str; 16] = [
+    "",
+    "\x1b[1m",
+    "\x1b[3m",
+    "\x1b[1m\x1b[3m",
+    "\x1b[9m",
+    "\x1b[1m\x1b[9m",
+    "\x1b[3m\x1b[9m",
+    "\x1b[1m\x1b[3m\x1b[9m",
+    "\x1b[38;5;75m\x1b[4m",
+    "\x1b[38;5;75m\x1b[4m\x1b[1m",
+    "\x1b[38;5;75m\x1b[4m\x1b[3m",
+    "\x1b[38;5;75m\x1b[4m\x1b[1m\x1b[3m",
+    "\x1b[38;5;75m\x1b[4m\x1b[9m",
+    "\x1b[38;5;75m\x1b[4m\x1b[1m\x1b[9m",
+    "\x1b[38;5;75m\x1b[4m\x1b[3m\x1b[9m",
+    "\x1b[38;5;75m\x1b[4m\x1b[1m\x1b[3m\x1b[9m",
+]
+priv const ESC_OPEN: str = "\x1b]8;;"
+priv const ESC_CLOSE: str = "\x1b]8;;\x1b\\"
+priv const ESC_MID: str = "\x1b\\"
+priv const ESC_END: str = "\x1b[0m\x1b]8;;\x1b\\"
+
+@inline(never)
+@overflow(wrap)
+priv fn push_range(mut out: std.bytes.Bytes, s: str, from: u64, to: u64) {
+    if to > from { out.push_str_range(s, from, to - from) }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn push_lit(mut out: std.bytes.Bytes, lit: str) {
+    out.push_str(lit)
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn push_styled(mut out: std.bytes.Bytes, s: str, from: u64, to: u64, mask: u64) {
+    if to <= from { return }
+    if mask != 0 { push_lit(mut out, PREFIX[mask & 15]) }
+    push_range(mut out, s, from, to)
+    if mask != 0 { push_lit(mut out, app.style.RESET) }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn entity_at(s: str, at: u64) -> u64 {
+    if std.text.matches_at(s, at, "&amp;") { return (5 << 32) | 38 }
+    if std.text.matches_at(s, at, "&lt;") { return (4 << 32) | 60 }
+    if std.text.matches_at(s, at, "&gt;") { return (4 << 32) | 62 }
+    if std.text.matches_at(s, at, "&quot;") { return (6 << 32) | 34 }
+    if std.text.matches_at(s, at, "&#39;") { return (5 << 32) | 39 }
+    if std.text.matches_at(s, at, "&nbsp;") { return (6 << 32) | 32 }
+    0
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn push_link(mut out: std.bytes.Bytes, s: str, from: u64, to: u64, mask: u64) {
+    push_lit(mut out, ESC_OPEN)
+    push_range(mut out, s, from, to)
+    push_lit(mut out, ESC_MID)
+    push_lit(mut out, PREFIX[(mask & 7) | 8])
+    push_range(mut out, s, from, to)
+    push_lit(mut out, ESC_END)
+}
+
+@overflow(wrap)
+priv fn find_run(s: str, c: u8, count: u64, from: u64) -> u64 {
+    let n = s.len()
+    let i = from
+    while i + count <= n {
+        let k: u64 = 0
+        while k < count && s.byte(i + k) == c { k += 1 }
+        if k == count { return i }
+        i += 1
+    }
+    n + 1
+}
+
+@overflow(wrap)
+priv fn find_byte(s: str, c: u8, from: u64) -> u64 {
+    let i = from
+    while i < s.len() {
+        if s.byte(i) == c { return i }
+        i += 1
+    }
+    s.len() + 1
+}
+
+@overflow(wrap)
+priv fn find_under(s: str, count: u64, from: u64) -> u64 {
+    let n = s.len()
+    let at = from
+    loop {
+        if at + count > n { return n + 1 }
+        let ok = loop (k: u64 = 0) {
+            if k >= count { break true }
+            if s.byte(at + k) != '_' { break false }
+            continue(k + 1)
+        }
+        if ok {
+            let after = at + count
+            if after >= n || !is_alnum(s.byte(after)) { return at }
+        }
+        at += 1
+    }
+}
+
+@overflow(wrap)
+priv fn backtick_run(s: str, at: u64) -> u64 {
+    let i = at
+    while i < s.len() && s.byte(i) == '`' { i += 1 }
+    i - at
+}
+
+@overflow(wrap)
+priv fn is_url_at(s: str, at: u64) -> bool {
+    std.text.matches_at(s, at, "https://") || std.text.matches_at(s, at, "http://")
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn inline_into(mut out: std.bytes.Bytes, s: str, from: u64, to: u64, mask: u64) {
+    let i = from
+    let seg = from
+    let n = to
+    while i < n {
+        let c = s.byte(i)
+        if c == '\\' && i + 1 < n && s.byte(i + 1) < 0x80 {
+            push_styled(mut out, s, seg, i, mask)
+            push_styled(mut out, s, i + 1, i + 2, mask)
+            i += 2
+            seg = i
+            continue
+        }
+        if c == '&' {
+            let e = entity_at(s, i)
+            if e != 0 {
+                push_styled(mut out, s, seg, i, mask)
+                out.push_byte((e & 255).to_u8())
+                i += e >> 32
+                seg = i
+                continue
+            }
+        }
+        if c == '`' {
+            let run = backtick_run(s, i)
+            let close = find_run(s, '`', run, i + run)
+            if close <= n {
+                push_styled(mut out, s, seg, i, mask)
+                let a = i + run
+                let b = close
+                while a < b && is_ws(s.byte(a)) { a += 1 }
+                while b > a && is_ws(s.byte(b - 1)) { b -= 1 }
+                if mask != 0 { push_lit(mut out, PREFIX[mask & 15]) }
+                push_lit(mut out, app.style.BRIGHT)
+                push_range(mut out, s, a, b)
+                push_lit(mut out, app.style.RESET)
+                i = close + run
+                seg = i
+                continue
+            }
+        }
+        if c == '[' || (c == '!' && i + 1 < n && s.byte(i + 1) == '[') {
+            let img = c == '!'
+            let lb = if img { i + 2 } else { i + 1 }
+            let close = find_byte(s, ']', lb)
+            if close < n && close + 1 < n && s.byte(close + 1) == '(' {
+                let rp = find_byte(s, ')', close + 2)
+                if rp < n {
+                    push_styled(mut out, s, seg, i, mask)
+                    if img {
+                        if mask != 0 { push_lit(mut out, PREFIX[mask & 15]) }
+                        push_lit(mut out, "▧ ")
+                        if mask != 0 { push_lit(mut out, app.style.RESET) }
+                        inline_into(mut out, s, lb, close, mask)
+                    } else {
+                        push_lit(mut out, ESC_OPEN)
+                        push_range(mut out, s, close + 2, rp)
+                        push_lit(mut out, ESC_MID)
+                        inline_into(mut out, s, lb, close, mask | 8)
+                        push_lit(mut out, ESC_CLOSE)
+                    }
+                    i = rp + 1
+                    seg = i
+                    continue
+                }
+            }
+        }
+        if c == '<' {
+            let gt = find_byte(s, '>', i + 1)
+            if gt < n && is_url_at(s, i + 1) {
+                push_styled(mut out, s, seg, i, mask)
+                push_link(mut out, s, i + 1, gt, mask)
+                i = gt + 1
+                seg = i
+                continue
+            }
+        }
+        if c == '~' && i + 1 < n && s.byte(i + 1) == '~' {
+            let close = find_run(s, '~', 2, i + 2)
+            if close < n && close > i + 2 {
+                push_styled(mut out, s, seg, i, mask)
+                inline_into(mut out, s, i + 2, close, mask | 4)
+                i = close + 2
+                seg = i
+                continue
+            }
+        }
+        if c == '*' || c == '_' {
+            let can_open = if c == '_' { i == from || !is_alnum(s.byte(i - 1)) } else { true }
+            if can_open {
+                let count: u64 = if i + 2 < n && s.byte(i + 1) == c && s.byte(i + 2) == c {
+                    3
+                } else if i + 1 < n && s.byte(i + 1) == c {
+                    2
+                } else {
+                    1
+                }
+                let close = if c == '*' {
+                    find_run(s, '*', count, i + count)
+                } else {
+                    find_under(s, count, i + count)
+                }
+                if close < n && close > i + count {
+                    push_styled(mut out, s, seg, i, mask)
+                    let add: u64 = if count == 3 { 3 } else if count == 2 { 1 } else { 2 }
+                    inline_into(mut out, s, i + count, close, mask | add)
+                    i = close + count
+                    seg = i
+                    continue
+                }
+            }
+        }
+        if c == 'h' && is_url_at(s, i) && (i == from || is_ws(s.byte(i - 1)) || s.byte(i - 1) == '(') {
+            let mut_end = i
+            while mut_end < n {
+                let b = s.byte(mut_end)
+                if is_ws(b) || b == ')' || b == ']' || b == '>' || b == '<' { break }
+                mut_end += 1
+            }
+            while mut_end > i {
+                let b = s.byte(mut_end - 1)
+                if b == '.' || b == ',' || b == ';' || b == ':' || b == '!' || b == '?' { mut_end -= 1 } else { break }
+            }
+            if mut_end > i {
+                push_styled(mut out, s, seg, i, mask)
+                push_link(mut out, s, i, mut_end, mask)
+                i = mut_end
+                seg = i
+                continue
+            }
+        }
+        i += 1
+    }
+    push_styled(mut out, s, seg, n, mask)
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn inline_emit(s: str, mask: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    inline_into(mut out, s, 0, s.len(), mask)
+    out.into_str() ?? ""
+}
+
+@overflow(wrap)
 priv fn settle_fence(md: str, start: u64, e: u64, n: u64) -> u64 {
-    let line = md[start..e]
+    let line = trim_cr(md[start..e])
     let marker = fence_char(line)
     let run = fence_run(line)
     let mut_cur = next_line_start(md, e, n)
     while mut_cur < n {
         let ce = line_end(md, mut_cur)
-        if closes_fence(md[mut_cur..ce], marker, run) {
+        if closes_fence(trim_cr(md[mut_cur..ce]), marker, run) {
             if ce >= n { return 0 }
-            return next_line_start(md, ce, n)
+            return ce + 1
         }
         mut_cur = next_line_start(md, ce, n)
     }
     0
 }
 
+@overflow(wrap)
 priv fn settle_list(md: str, start: u64, first_end: u64, n: u64) -> u64 {
     let mut_cur = start
     let mut_first = true
     loop {
         if mut_cur >= n { return 0 }
         let e = line_end(md, mut_cur)
-        let line = md[mut_cur..e]
-        if is_blank(line) {
-            return next_line_start(md, e, n)
-        }
+        let line = trim_cr(md[mut_cur..e])
+        let closed = e < n
         if !mut_first {
-            if list_depth(line) == 0 && leading_spaces(line) < 2 {
+            if is_blank(line) {
+                if closed { return e + 1 }
+                return 0
+            }
+            if fence_run(line) > 0 {
                 return mut_cur
             }
+            if !list_like(line) {
+                if leading_spaces(line) >= 2 {
+                    if !closed { return 0 }
+                    mut_cur = e + 1
+                    continue
+                }
+                if closed { return mut_cur }
+                return 0
+            }
         }
+        if !closed { return 0 }
         mut_first = false
-        mut_cur = next_line_start(md, e, n)
+        mut_cur = e + 1
     }
 }
 
+@overflow(wrap)
 priv fn settle_quote(md: str, start: u64, n: u64) -> u64 {
     let mut_cur = start
-    while mut_cur < n {
+    let active = false
+    let have = false
+    loop {
+        if mut_cur >= n {
+            if have && !active { return n }
+            return 0
+        }
         let e = line_end(md, mut_cur)
-        let line = md[mut_cur..e]
+        let line = trim_cr(md[mut_cur..e])
+        let closed = e < n
+        let q = parse_quote_line(line)
+        if q is .Some(ql) {
+            if !closed { return 0 }
+            active = quote_para(line[ql.start..])
+            have = true
+            mut_cur = e + 1
+            continue
+        }
+        if active && quote_para(line) {
+            if !closed { return 0 }
+            have = true
+            mut_cur = e + 1
+            continue
+        }
         if is_blank(line) {
-            return next_line_start(md, e, n)
+            if closed { return e + 1 }
+            return 0
         }
-        if quote_depth(line) == 0 {
-            return mut_cur
-        }
-        mut_cur = next_line_start(md, e, n)
+        if closed { return mut_cur }
+        return 0
     }
-    0
 }
 
+@overflow(wrap)
 priv fn settle_table(md: str, start: u64, header_end: u64, n: u64) -> u64 {
-    let delim_start = next_line_start(md, header_end, n)
+    let delim_start = header_end + 1
     if delim_start >= n { return 0 }
     let delim_end = line_end(md, delim_start)
     if delim_end >= n { return 0 }
-    let mut_cur = next_line_start(md, delim_end, n)
-    while mut_cur < n {
+    let mut_cur = delim_end + 1
+    loop {
+        if mut_cur >= n { return 0 }
         let e = line_end(md, mut_cur)
-        let line = md[mut_cur..e]
+        let line = trim_cr(md[mut_cur..e])
+        let closed = e < n
         if is_blank(line) {
-            return next_line_start(md, e, n)
+            if closed { return e + 1 }
+            return 0
         }
-        if !std.text.contains(line, "|") {
-            return mut_cur
+        if !has_pipe(line) {
+            if closed { return mut_cur }
+            return 0
         }
-        mut_cur = next_line_start(md, e, n)
+        if !closed { return 0 }
+        mut_cur = e + 1
     }
-    0
 }
 
+@overflow(wrap)
 priv fn settle_paragraph(md: str, start: u64, first_end: u64, n: u64) -> u64 {
-    let mut_cur = next_line_start(md, first_end, n)
-    while mut_cur < n {
+    let mut_cur = first_end + 1
+    loop {
+        if mut_cur >= n { return 0 }
         let e = line_end(md, mut_cur)
-        let line = md[mut_cur..e]
-        if is_blank(line) {
-            return next_line_start(md, e, n)
-        }
-        let kind = block_kind(md, mut_cur, e, n)
-        if kind != 0 {
-            return mut_cur
-        }
-        mut_cur = next_line_start(md, e, n)
+        let line = trim_cr(md[mut_cur..e])
+        if e >= n { return 0 }
+        if is_blank(line) { return e + 1 }
+        if block_kind(md, mut_cur, e, n) != 0 { return mut_cur }
+        mut_cur = e + 1
     }
-    0
 }
