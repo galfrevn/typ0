@@ -11,6 +11,48 @@ pub struct Screen {
     hidden: bool = false
 }
 
+/// End of the color or hyperlink escape that starts at `at`, or `at` when it is anything else.
+@overflow(wrap)
+priv fn style_end(b: [u8], at: u64) -> u64 {
+    let n = b.len
+    let i = at + 2
+    if i > n { return at }
+    if b[at + 1] == '[' {
+        while i < n && ((b[i] >= '0' && b[i] <= '9') || b[i] == ';') { i += 1 }
+        return if i < n && b[i] == 'm' { i + 1 } else { at }
+    }
+    if b[at + 1] != ']' || i + 1 >= n || b[i] != '8' || b[i + 1] != ';' { return at }
+    while i < n && b[i] >= 0x20 && b[i] != 0x7f { i += 1 }
+    if i < n && b[i] == 0x07 { return i + 1 }
+    if i + 1 < n && b[i] == 0x1b && b[i + 1] == '\\' { i + 2 } else { at }
+}
+
+/// The only way for a row to the terminal: styles and hyperlinks pass, every other control byte is dropped, wherever it came from.
+@overflow(wrap)
+priv fn put_row(mut out: std.bytes.Bytes, row: str) {
+    let b: [u8] = row
+    let n = b.len
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let c = b[i]
+        let c1 = c == 0xc2 && i + 1 < n && b[i + 1] < 0xa0
+        if c >= 0x20 && c != 0x7f && !c1 {
+            i += 1
+            continue
+        }
+        let end = if c == 0x1b { style_end(b, i) } else { i }
+        if end > i {
+            i = end
+            continue
+        }
+        out.push_bytes(b[from..i])
+        i += if c1 { 2 } else { 1 }
+        from = i
+    }
+    out.push_bytes(b[from..n])
+}
+
 pub struct Frame {
     /// Rows to print above the live area for good.
     pub commit: Vec<str>
@@ -125,7 +167,7 @@ pub fn Screen.paint(mut s: Screen, move f: Frame, mut out: std.bytes.Bytes) {
             if live[i2] != s.live[old_start + i2] {
                 screen_down(mut out, i2 - cur)
                 out.push_str("\r\x1b[K")
-                out.push_str(live[i2])
+                put_row(mut out, live[i2])
                 cur = i2
             }
             i2 += 1
@@ -146,12 +188,12 @@ pub fn Screen.paint(mut s: Screen, move f: Frame, mut out: std.bytes.Bytes) {
         out.push_u64(top + 1)
         out.push_str(";1H")
         for row in commit {
-            out.push_str(row)
+            put_row(mut out, row)
             out.push_str("\r\n")
         }
         let j0: u64 = 0
         while j0 < new_n {
-            out.push_str(live[j0])
+            put_row(mut out, live[j0])
             if j0 + 1 < new_n {
                 out.push_str("\r\n")
             }
@@ -170,13 +212,13 @@ pub fn Screen.paint(mut s: Screen, move f: Frame, mut out: std.bytes.Bytes) {
     screen_up(mut out, old_at)
     out.push_str("\x1b[J")
     for row in commit {
-        out.push_str(row)
+        put_row(mut out, row)
         out.push_str("\r\n")
     }
     if new_n > 0 {
         let j: u64 = 0
         while j < new_n {
-            out.push_str(live[j])
+            put_row(mut out, live[j])
             if j + 1 < new_n {
                 out.push_str("\r\n")
             }
@@ -217,7 +259,7 @@ pub fn Screen.resize(mut s: Screen, cols: u64, rows: u64, mut out: std.bytes.Byt
         out.push_str(";1H")
         let i: u64 = 0
         while i < new_n {
-            out.push_str(s.live[i])
+            put_row(mut out, s.live[i])
             if i + 1 < new_n {
                 out.push_str("\r\n")
             }
