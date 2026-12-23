@@ -89,8 +89,8 @@ pub struct Agent {
     buf: [u8; 65536] = [0; 65536]
     decoded: Vec<app.types.StreamEvent> = []
     http_body: std.bytes.Bytes = std.bytes.Bytes.new()
-    stream_text: str = ""
-    stream_reason: str = ""
+    stream_text: std.bytes.Bytes = std.bytes.Bytes.new()
+    stream_reason: std.bytes.Bytes = std.bytes.Bytes.new()
     stream_finish: bool = false
     stream_truncated: bool = false
     stream_shown: bool = false
@@ -340,8 +340,8 @@ priv fn agent_kill_jobs(mut a: Agent) needs { app.sys.C } {
 }
 
 priv fn agent_reset_attempt(mut a: Agent) {
-    a.stream_text = ""
-    a.stream_reason = ""
+    a.stream_text.clear()
+    a.stream_reason.clear()
     a.stream_finish = false
     a.stream_truncated = false
     a.stream_shown = false
@@ -484,8 +484,8 @@ priv fn agent_commit_assistant(mut a: Agent) {
     }
     a.msgs.push(app.types.Msg {
         role: .Assistant,
-        text: a.stream_text.clone(),
-        reasoning: a.stream_reason.clone(),
+        text: a.stream_text.to_str() ?? "",
+        reasoning: a.stream_reason.to_str() ?? "",
         calls: calls,
     })
 }
@@ -501,8 +501,8 @@ priv fn agent_commit_stream_partial(mut a: Agent) -> bool {
     if !has_msg { return false }
     a.msgs.push(app.types.Msg {
         role: .Assistant,
-        text: a.stream_text.clone(),
-        reasoning: a.stream_reason.clone(),
+        text: a.stream_text.to_str() ?? "",
+        reasoning: a.stream_reason.to_str() ?? "",
         calls: calls,
     })
     for i in 0..a.calls.len() {
@@ -558,8 +558,8 @@ priv fn agent_interrupt_open_stream(mut a: Agent) needs { std.sys.Fs, std.sys.En
     }
     a.msgs.push(app.types.Msg {
         role: .Assistant,
-        text: a.stream_text.clone(),
-        reasoning: a.stream_reason.clone(),
+        text: a.stream_text.to_str() ?? "",
+        reasoning: a.stream_reason.to_str() ?? "",
         calls: calls,
     })
     agent_append_tool_results(mut a)
@@ -602,7 +602,7 @@ priv fn agent_declined_result(call: app.types.ToolCall) -> app.types.ToolResult 
         ok: false,
         output: "The user declined this call",
         act: agent_act_of(call.name),
-        label: "Declined ${call.name}",
+        label: std.text.concat("Declined ", call.name),
     }
 }
 
@@ -626,18 +626,20 @@ priv fn agent_needs_async(call: app.types.ToolCall) -> bool {
 }
 
 priv fn agent_approval_key(call: app.types.ToolCall) -> str {
-    let key = call.name.clone()
     if call.name == "bash" {
         let parsed = app.shell.parse(call.args)
         if parsed is .Some(spec) {
             let progs = app.shell.programs(spec.command)
             if progs.len() > 0 {
-                key.push(" ")
-                key.push(progs[0].clone())
+                let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(call.name.len() + 1 + progs[0].len())
+                b.push_str(call.name)
+                b.push_byte(' ')
+                b.push_str(progs[0])
+                return b.into_str() ?? ""
             }
         }
     }
-    return key
+    call.name.clone()
 }
 
 priv fn agent_may_run(mut a: Agent, pos: u64, call: app.types.ToolCall) -> bool {
@@ -657,9 +659,11 @@ priv fn agent_note_failure(mut a: Agent, name: str, args: str, mut r: app.types.
         a.fail_count = 0
         return
     }
-    let key = name.clone()
-    key.push("\x00")
-    key.push(args)
+    let kb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(name.len() + 1 + args.len())
+    kb.push_str(name)
+    kb.push_byte(0)
+    kb.push_str(args)
+    let key = kb.into_str() ?? ""
     if key == a.fail_key {
         a.fail_count += 1
     } else {
@@ -667,7 +671,11 @@ priv fn agent_note_failure(mut a: Agent, name: str, args: str, mut r: app.types.
         a.fail_count = 1
     }
     if a.fail_count >= 3 {
-        r.output.push("\n\nNote: this exact call failed the same way three times in a row. Try a different approach.")
+        let note = "\n\nNote: this exact call failed the same way three times in a row. Try a different approach."
+        let ob: std.bytes.Bytes = std.bytes.Bytes.with_capacity(r.output.len() + note.len())
+        ob.push_str(r.output)
+        ob.push_str(note)
+        r.output = ob.into_str() ?? ""
     }
 }
 
@@ -702,12 +710,25 @@ priv fn agent_id_used(a: Agent, id: str) -> bool {
 }
 
 priv fn agent_unique_id(a: Agent, move raw: str) -> str {
-    let id: str = if raw.len() > 0 { raw } else { "call_${a.step}_${a.calls.len()}" }
+    let id: str = if raw.len() > 0 {
+        raw
+    } else {
+        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(24)
+        b.push_str("call_")
+        b.push_u64(a.step)
+        b.push_byte('_')
+        b.push_u64(a.calls.len())
+        b.into_str() ?? ""
+    }
     if !agent_id_used(a, id) { return id }
     let base = id
     let suffix: u64 = 1
     loop {
-        let candidate = "${base}_${suffix}"
+        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(base.len() + 24)
+        b.push_str(base)
+        b.push_byte('_')
+        b.push_u64(suffix)
+        let candidate = b.into_str() ?? ""
         if !agent_id_used(a, candidate) { return candidate }
         suffix += 1
     }
@@ -727,14 +748,14 @@ priv fn agent_process_events(mut a: Agent, mut out: Vec<Event>) needs { std.sys.
     for ev in move evs {
         match ev {
             .Text(s) => {
-                a.stream_text.push(s.clone())
+                a.stream_text.push_str(s)
                 if chat {
                     a.stream_shown = true
                     out.push(.Text(s))
                 }
             }
             .Reasoning(s) => {
-                a.stream_reason.push(s.clone())
+                a.stream_reason.push_str(s)
                 if chat {
                     a.stream_shown = true
                     out.push(.Reasoning(s))
@@ -951,6 +972,13 @@ priv fn agent_lower_byte(b: u8) -> u8 {
     if b >= 'A' && b <= 'Z' { b + 32 } else { b }
 }
 
+priv fn agent_http_status(status: i32) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16)
+    b.push_str("HTTP ")
+    b.push_u64(status.to_u64())
+    b.into_str() ?? ""
+}
+
 priv fn agent_has_ci(text: str, needle: str) -> bool {
     let n = needle.len()
     if n == 0 || text.len() < n { return false }
@@ -1001,7 +1029,7 @@ priv fn agent_handle_compact_eof(mut a: Agent, mut out: Vec<Event>) needs { app.
         agent_handle_transport_error(mut a, mut out, "Connection closed before the response finished")
         return
     }
-    let summary = a.stream_text.clone()
+    let summary = a.stream_text.to_str() ?? ""
     let old = std.mem.take(mut a.msgs)
     a.msgs = app.compact.apply(move old, summary)
     a.saved = a.msgs.len()
@@ -1176,7 +1204,7 @@ priv fn agent_start_fetch(mut a: Agent, pos: u64, call: app.types.ToolCall, mut 
     let empty = std.bytes.Bytes.new()
     let h = app.sys.C.net_open(url, headers, empty)
     if h < 0 {
-        let msg = "Could not fetch ${host}"
+        let msg = std.text.concat("Could not fetch ", host)
         let r = app.types.ToolResult { ok: false, output: msg.clone(), act: .Fetch, label: msg }
         agent_record_result(mut a, pos, mut r, mut out)
         return
@@ -1274,15 +1302,15 @@ priv fn agent_poll_fetches(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C,
         if !eof && status < 0 {
             let msg = agent_error_msg(mut a, h, "Fetch failed")
             app.sys.C.net_close(h)
-            let label = "Could not fetch ${j.host}"
+            let label = std.text.concat("Could not fetch ", j.host)
             let r = app.types.ToolResult { ok: false, output: msg, act: .Fetch, label: label }
             agent_record_result(mut a, slot, mut r, mut out)
             continue
         }
         if !eof && status >= 400 {
             app.sys.C.net_close(h)
-            let msg = "HTTP $status"
-            let label = "Could not fetch ${j.host}"
+            let msg = agent_http_status(status)
+            let label = std.text.concat("Could not fetch ", j.host)
             let r = app.types.ToolResult { ok: false, output: msg, act: .Fetch, label: label }
             agent_record_result(mut a, slot, mut r, mut out)
             continue
@@ -1294,17 +1322,17 @@ priv fn agent_poll_fetches(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C,
         if status == 200 {
             let text = app.html.to_text(j.body, FETCH_TEXT_MAX)
             app.sys.C.net_close(h)
-            let label = "Fetched ${j.host}"
+            let label = std.text.concat("Fetched ", j.host)
             let r = app.types.ToolResult { ok: true, output: text, act: .Fetch, label: label }
             agent_record_result(mut a, slot, mut r, mut out)
         } else {
             let msg = if status <= 0 {
                 agent_error_msg(mut a, h, "Fetch failed")
             } else {
-                "HTTP $status"
+                agent_http_status(status)
             }
             app.sys.C.net_close(h)
-            let label = "Could not fetch ${j.host}"
+            let label = std.text.concat("Could not fetch ", j.host)
             let r = app.types.ToolResult { ok: false, output: msg, act: .Fetch, label: label }
             agent_record_result(mut a, slot, mut r, mut out)
         }

@@ -53,11 +53,11 @@ priv fn cut_tool(s: str) -> str {
     while tail_start < s.len() && !s.is_char_boundary(tail_start) {
         tail_start += 1
     }
-    let b = std.bytes.Bytes.new()
-    b.push_str_range(s, 0, head_end)
-    b.push_str(CUT_MARK)
-    b.push_str_range(s, tail_start, s.len() - tail_start)
-    b.to_str() ?? ""
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(head_end + CUT_MARK.len() + s.len() - tail_start)
+    out.push_str_range(s, 0, head_end)
+    out.push_str(CUT_MARK)
+    out.push_str_range(s, tail_start, s.len() - tail_start)
+    out.into_str() ?? ""
 }
 
 priv fn has_tool(msgs: Vec<app.types.Msg>, base: u64, from: u64, to: u64, id: str) -> bool {
@@ -210,35 +210,27 @@ pub fn apply(move msgs: Vec<app.types.Msg>, summary: str) -> Vec<app.types.Msg> 
     let end = trim_end(msgs, base, body_len)
     let start = tail_start(msgs, base, end)
 
-    let systems: Vec<app.types.Msg> = []
-    let tail: Vec<app.types.Msg> = []
+    let from = base + start
+    let to = base + end
+    let out = Vec.with_capacity(to - start + 1)
+    let note = std.text.concat(SUMMARY_NOTE, summary)
     let idx: u64 = 0
     for m in move msgs {
-        if idx < base {
-            systems.push(m)
-        } else {
-            let bi = idx - base
-            if bi >= start && bi < end {
-                if m.role == .Tool && m.text.len() > TOOL_SIDE * 2 {
-                    let cut = cut_tool(m.text)
-                    tail.push(app.types.Msg { text: cut, ..m })
-                } else {
-                    tail.push(m)
-                }
+        if idx == base {
+            out.push(app.types.Msg { role: .User, text: std.mem.take(mut note) })
+        }
+        if idx < base || (idx >= from && idx < to) {
+            if idx >= from && m.role == .Tool && m.text.len() > TOOL_SIDE * 2 {
+                let cut = cut_tool(m.text)
+                out.push(app.types.Msg { text: cut, ..m })
+            } else {
+                out.push(m)
             }
         }
         idx += 1
     }
-
-    let note = "${SUMMARY_NOTE}${summary}"
-    let summary_msg = app.types.Msg { role: .User, text: note }
-    let out = Vec.with_capacity(systems.len() + tail.len() + 1)
-    for s in move systems {
-        out.push(s)
-    }
-    out.push(summary_msg)
-    for t in move tail {
-        out.push(t)
+    if note.len() > 0 {
+        out.push(app.types.Msg { role: .User, text: note })
     }
     out
 }
