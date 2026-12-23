@@ -21,7 +21,7 @@
 #define SLOT_COUNT 16
 #define MAX_BUFFERED ((size_t)64 * 1024 * 1024)
 typedef CURLcode (*FnGlobalInit)(long); typedef CURL *(*FnEasyInit)(void);
-typedef void (*FnEasyCleanup)(CURL *); typedef CURLcode (*FnEasySetopt)(CURL *, CURLoption, ...);
+typedef void (*FnEasyCleanup)(CURL *); typedef CURLcode (*FnEasySetopt)(CURL *, CURLoption, ...); typedef void (*FnEasyReset)(CURL *);
 typedef CURLcode (*FnEasyGetinfo)(CURL *, CURLINFO, ...); typedef const char *(*FnEasyStrerror)(CURLcode);
 typedef struct curl_slist *(*FnSlistAppend)(struct curl_slist *, const char *);
 typedef void (*FnSlistFreeAll)(struct curl_slist *); typedef CURLM *(*FnMultiInit)(void);
@@ -54,10 +54,16 @@ static char *g_warm_pending, *g_warm_url;
 static CURL *g_warm_easy;
 static FnGlobalInit p_global_init; static FnEasyInit p_easy_init; static FnEasyCleanup p_easy_cleanup;
 static FnEasySetopt p_easy_setopt; static FnEasyGetinfo p_easy_getinfo; static FnEasyStrerror p_easy_strerror;
+static FnEasyReset p_easy_reset;
+static CURL *g_idle_easy;
 static FnSlistAppend p_slist_append; static FnSlistFreeAll p_slist_free_all;
 static FnMultiInit p_multi_init; static FnMultiAdd p_multi_add; static FnMultiRemove p_multi_remove;
 static FnMultiPerform p_multi_perform; static FnMultiPoll p_multi_poll; static FnMultiWakeup p_multi_wakeup;
 static FnMultiInfoRead p_multi_info_read;
+#if defined(__APPLE__)
+typedef CURLsslset (*FnGlobalSslset)(curl_sslbackend, const char *, const curl_ssl_backend ***);
+static FnGlobalSslset p_global_sslset;
+#endif
 
 #define OPT(e, o, v) p_easy_setopt((e), CURLOPT_##o, (v))
 static void wake_pipe(void) {
@@ -76,10 +82,17 @@ static void set_err(Slot *s, const char *msg) {
     if (n >= sizeof(s->err)) n = sizeof(s->err) - 1;
     memcpy(s->err, msg, n); s->err[n] = '\0'; s->err_len = n;
 }
-static void free_request_locked(Slot *s) {
+static CURL *take_easy(void) {
+    CURL *e = g_idle_easy;
+    if (e) { g_idle_easy = NULL; p_easy_reset(e); return e; }
+    return p_easy_init();
+}
+static void free_request_locked(Slot *s, int park) {
     if (s->easy) {
         if (s->added && g_multi) p_multi_remove(g_multi, s->easy);
-        p_easy_cleanup(s->easy); s->easy = NULL;
+        if (park && !g_idle_easy && p_easy_reset) { p_easy_reset(s->easy); g_idle_easy = s->easy; }
+        else p_easy_cleanup(s->easy);
+        s->easy = NULL;
     }
     s->added = 0;
     if (s->slist) p_slist_free_all(s->slist);
@@ -89,7 +102,7 @@ static void free_request_locked(Slot *s) {
     s->url_len = s->hdr_len = s->body_len = 0;
 }
 static void release_slot_locked(Slot *s) {
-    free_request_locked(s); free(s->buf); s->buf = NULL;
+    free_request_locked(s, 0); free(s->buf); s->buf = NULL;
     s->rpos = s->wpos = s->bcap = s->status = 0;
     s->err[0] = '\0'; s->err_len = 0;
     s->is_get = s->pending_status = s->saw_location = 0;
@@ -178,7 +191,7 @@ static int append_header(Slot *s, const char *line) {
     return s->slist != NULL;
 }
 static int fail_transfer(Slot *s, const char *msg) {
-    free_request_locked(s); s->status = -1; set_err(s, msg); s->state = SLOT_DONE; return 0;
+    free_request_locked(s, 0); s->status = -1; set_err(s, msg); s->state = SLOT_DONE; return 0;
 }
 static void set_common(CURL *e) {
     OPT(e, NOSIGNAL, 1L); OPT(e, TCP_NODELAY, 1L); OPT(e, TCP_KEEPALIVE, 1L); OPT(e, CONNECTTIMEOUT, 15L);
@@ -190,7 +203,7 @@ static int start_transfer_locked(Slot *s) {
     s->is_get = s->body_len == 0;
     if (!s->url_len || !valid_url(s->url) || strlen(s->url) != s->url_len)
         return fail_transfer(s, "only http and https URLs are supported");
-    CURL *e = p_easy_init();
+    CURL *e = take_easy();
     if (!e) return fail_transfer(s, "curl_easy_init failed");
     s->easy = e;
     if (s->hdr && s->hdr_len) {
@@ -209,6 +222,7 @@ static int start_transfer_locked(Slot *s) {
     OPT(e, WRITEDATA, s); OPT(e, HEADERFUNCTION, header_cb); OPT(e, HEADERDATA, s);
     OPT(e, XFERINFOFUNCTION, progress_cb); OPT(e, XFERINFODATA, s); OPT(e, NOPROGRESS, 0L);
     OPT(e, TIMEOUT, 0L); OPT(e, LOW_SPEED_LIMIT, 1L); OPT(e, LOW_SPEED_TIME, 300L);
+    OPT(e, UPLOAD_BUFFERSIZE, 16384L);
     set_common(e);
     if (s->is_get) {
         OPT(e, HTTPGET, 1L); OPT(e, FOLLOWLOCATION, 1L); OPT(e, MAXREDIRS, 5L); OPT(e, ACCEPT_ENCODING, "gzip");
@@ -267,7 +281,7 @@ static void drain_info(void) {
             if (atomic_load(&s->cancel)) { release_slot_locked(s); break; }
             long code = 0;
             p_easy_getinfo(easy, CURLINFO_RESPONSE_CODE, &code);
-            free_request_locked(s);
+            free_request_locked(s, rc == CURLE_OK);
             if ((int)rc != CURLE_OK) {
                 s->status = -1;
                 if (!s->err_len) { const char *m = p_easy_strerror(rc); set_err(s, m ? m : "transport error"); }
@@ -288,7 +302,7 @@ static int load_curl(void) {
     void *lib = NULL;
     const char *last = "unknown error";
     for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]) && !lib; i++) {
-        lib = dlopen(paths[i], RTLD_NOW | RTLD_LOCAL);
+        lib = dlopen(paths[i], RTLD_LAZY | RTLD_LOCAL);
         if (!lib) { const char *e = dlerror(); if (e) last = e; }
     }
     if (!lib) { snprintf(g_load_error, sizeof(g_load_error), "libcurl could not be loaded: %s", last); return 0; }
@@ -296,12 +310,19 @@ static int load_curl(void) {
 #define LOAD(field, name) do { void *sym_ = dlsym(lib, "curl_" name); memcpy(&p_##field, &sym_, sizeof(sym_)); if (!sym_) ok = 0; } while (0)
     LOAD(global_init, "global_init"); LOAD(easy_init, "easy_init"); LOAD(easy_cleanup, "easy_cleanup");
     LOAD(easy_setopt, "easy_setopt"); LOAD(easy_getinfo, "easy_getinfo"); LOAD(easy_strerror, "easy_strerror");
+    LOAD(easy_reset, "easy_reset");
     LOAD(slist_append, "slist_append"); LOAD(slist_free_all, "slist_free_all"); LOAD(multi_init, "multi_init");
     LOAD(multi_add, "multi_add_handle"); LOAD(multi_remove, "multi_remove_handle"); LOAD(multi_perform, "multi_perform");
     LOAD(multi_poll, "multi_poll"); LOAD(multi_info_read, "multi_info_read");
 #undef LOAD
     { void *sym_ = dlsym(lib, "curl_multi_wakeup"); memcpy(&p_multi_wakeup, &sym_, sizeof(sym_)); }
+#if defined(__APPLE__)
+    { void *sym_ = dlsym(lib, "curl_global_sslset"); memcpy(&p_global_sslset, &sym_, sizeof(sym_)); }
+#endif
     if (!ok) { snprintf(g_load_error, sizeof(g_load_error), "libcurl could not be loaded: missing symbols"); return 0; }
+#if defined(__APPLE__)
+    if (p_global_sslset) p_global_sslset(CURLSSLBACKEND_SECURETRANSPORT, NULL, NULL);
+#endif
     if (p_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) {
         snprintf(g_load_error, sizeof(g_load_error), "libcurl could not be initialized"); return 0; }
     CURLM *m = p_multi_init();
@@ -320,7 +341,7 @@ static void fail_loop(void) {
             if (s->state == SLOT_FREE) continue;
             if (atomic_load(&s->cancel)) { release_slot_locked(s); continue; }
             if (s->state != SLOT_DONE) {
-                free_request_locked(s); s->status = -1; set_err(s, g_load_error); s->state = SLOT_DONE; wake = 1;
+                free_request_locked(s, 0); s->status = -1; set_err(s, g_load_error); s->state = SLOT_DONE; wake = 1;
             }
         }
         pthread_mutex_unlock(&g_mu);
@@ -353,7 +374,12 @@ static int ensure_thread(void) {
     }
     atomic_store(&g_wake_rfd, fds[0]); atomic_store(&g_wake_wfd, fds[1]);
     pthread_t tid;
-    if (pthread_create(&tid, NULL, net_thread, NULL) != 0) {
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 128 * 1024);
+    int trc = pthread_create(&tid, &attr, net_thread, NULL);
+    pthread_attr_destroy(&attr);
+    if (trc != 0) {
         close(fds[0]); close(fds[1]);
         atomic_store(&g_wake_rfd, -1); atomic_store(&g_wake_wfd, -1);
         pthread_mutex_unlock(&g_mu); return 0;
