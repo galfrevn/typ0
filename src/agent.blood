@@ -118,6 +118,7 @@ pub struct Agent {
     fail_count: u64 = 0
     pending_fail: str = ""
     seen_paths: Vec<str> = []
+    last_req_ms: u64 = 0
     script: Option<app.script.Script> = .None
     script_outer: u64 = 0
     script_call: app.types.ToolCall = app.types.ToolCall { id: "", name: "", args: "" }
@@ -437,6 +438,13 @@ priv fn agent_reopen_job(mut a: Agent, mut out: Vec<Event>, job: Job) needs { ap
 }
 
 priv fn agent_open_net(mut a: Agent, job: Job) -> str needs { app.sys.C } {
+    let now = app.sys.C.now_ms()
+    if job == .Chat {
+        let idle = if a.last_req_ms > 0 && now > a.last_req_ms { now - a.last_req_ms } else { 0 }
+        let context = a.context
+        let _ = app.prune.run(mut a.msgs, context, idle)
+    }
+    a.last_req_ms = now
     let tmp: Vec<app.types.Msg> = []
     for i in 0..a.msgs.len() {
         tmp.push(a.msgs[i].clone())
