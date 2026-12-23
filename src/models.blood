@@ -5,37 +5,20 @@ namespace app.models
 @overflow(wrap)
 pub fn parse(body: [u8]) -> Vec<app.types.Model> {
     let out: Vec<app.types.Model> = Vec.new()
-    let n = body.len()
-    let i = skip_ws(body, 0)
-    if i >= n || body[i] != '{' { return out }
-    i += 1
-    while i < n {
-        i = skip_ws(body, i)
-        if i >= n { return out }
-        if body[i] == '}' { return out }
-        let key = scan_string(body, i)
-        if key.next == 0 { return out }
-        i = skip_ws(body, key.next)
-        if i >= n || body[i] != ':' { return out }
-        i = skip_ws(body, i + 1)
-        if i >= n { return out }
-        if span_eq(body, key.start, key.end, "data") && body[i] == '[' {
-            let next = parse_entries(body, i + 1, mut out)
-            if next == 0 { return out }
-            i = next
-        } else {
-            let next = skip_value(body, i)
-            if next == 0 { return out }
-            i = next
-        }
-        i = skip_ws(body, i)
-        if i >= n { return out }
-        if body[i] == ',' {
-            i += 1
-        } else if body[i] == '}' {
-            return out
-        } else {
-            return out
+    let pos: u64 = 0
+    loop {
+        let step_opt = app.json.next_field(body, pos)
+        let .Some(step) = step_opt else { return out }
+        let .Some(f) = step.0 else { return out }
+        pos = step.1
+        if app.json.key_is(body, f.key_start, f.key_end, "data") && f.val_start < f.val_end && body[f.val_start] == '[' {
+            let items_opt = app.json.array_items(body, f.val_start, f.val_end)
+            let .Some(items) = items_opt else { return out }
+            for item in items {
+                if item.0 < item.1 && body[item.0] == '{' {
+                    if !parse_entry(body, item.0, item.1, mut out) { return out }
+                }
+            }
         }
     }
     out
@@ -107,164 +90,16 @@ pub fn price(m: app.types.Model, u: app.types.Usage) -> u64 {
     input.saturating_add(output) / 1_000_000
 }
 
-priv struct StrSpan {
-    start: u64 = 0
-    end: u64 = 0
-    next: u64 = 0
-}
-
-priv struct Tags {
-    tool: bool = false
-    reasoning: bool = false
-    next: u64 = 0
-}
-
-priv struct Pricing {
-    input: u64 = 0
-    output: u64 = 0
-    next: u64 = 0
-}
-
 @overflow(wrap)
 priv fn is_digit(c: u8) -> bool {
     c >= '0' && c <= '9'
 }
 
 @overflow(wrap)
-priv fn skip_ws(body: [u8], at: u64) -> u64 {
-    let n = body.len()
-    let i = at
-    while i < n {
-        let c = body[i]
-        if c == ' ' || c == '\n' || c == '\r' || c == '\t' {
-            i += 1
-        } else {
-            break
-        }
-    }
-    i
-}
-
-@overflow(wrap)
-priv fn scan_string(body: [u8], at: u64) -> StrSpan {
-    let n = body.len()
-    if at >= n || body[at] != '"' { return StrSpan {} }
-    let i = at + 1
-    while i < n {
-        let c = body[i]
-        if c == '"' {
-            return StrSpan { start: at + 1, end: i, next: i + 1 }
-        }
-        if c == '\\' {
-            i += 1
-            if i >= n { return StrSpan {} }
-            i += 1
-        } else {
-            i += 1
-        }
-    }
-    StrSpan {}
-}
-
-@overflow(wrap)
-priv fn span_eq(body: [u8], start: u64, end: u64, needle: str) -> bool {
-    if start > end || end > body.len() { return false }
-    let len = end - start
-    if len != needle.len() { return false }
-    let i: u64 = 0
-    while i < len {
-        if body[start + i] != needle.byte(i) { return false }
-        i += 1
-    }
-    true
-}
-
-@overflow(wrap)
-priv fn skip_value(body: [u8], at: u64) -> u64 {
-    let n = body.len()
-    let i = skip_ws(body, at)
-    if i >= n { return 0 }
-    let c = body[i]
-    if c == '"' {
-        return scan_string(body, i).next
-    }
-    if c == '{' || c == '[' {
-        let close: u8 = if c == '{' { '}' } else { ']' }
-        i += 1
-        i = skip_ws(body, i)
-        if i >= n { return 0 }
-        if body[i] == close { return i + 1 }
-        while i < n {
-            i = skip_ws(body, i)
-            if i >= n { return 0 }
-            if c == '{' {
-                let key = scan_string(body, i)
-                if key.next == 0 { return 0 }
-                i = skip_ws(body, key.next)
-                if i >= n || body[i] != ':' { return 0 }
-                i = skip_ws(body, i + 1)
-            }
-            let val = skip_value(body, i)
-            if val == 0 { return 0 }
-            i = skip_ws(body, val)
-            if i >= n { return 0 }
-            if body[i] == ',' {
-                i += 1
-                continue
-            }
-            if body[i] == close { return i + 1 }
-            return 0
-        }
-        return 0
-    }
-    let start = i
-    while i < n {
-        let b = body[i]
-        if b == ',' || b == '}' || b == ']' || b == ' ' || b == '\n' || b == '\r' || b == '\t' {
-            break
-        }
-        i += 1
-    }
-    if i == start { return 0 }
-    i
-}
-
-@overflow(wrap)
-priv fn parse_entries(body: [u8], at: u64, mut out: Vec<app.types.Model>) -> u64 {
-    let n = body.len()
-    let i = at
-    while i < n {
-        i = skip_ws(body, i)
-        if i >= n { return 0 }
-        if body[i] == ']' { return i + 1 }
-        if body[i] == '{' {
-            let next = parse_entry(body, i, mut out)
-            if next == 0 { return 0 }
-            i = next
-        } else {
-            let next = skip_value(body, i)
-            if next == 0 { return 0 }
-            i = next
-        }
-        i = skip_ws(body, i)
-        if i >= n { return 0 }
-        if body[i] == ',' {
-            i += 1
-        } else if body[i] == ']' {
-            return i + 1
-        } else {
-            return 0
-        }
-    }
-    0
-}
-
-@overflow(wrap)
-priv fn parse_entry(body: [u8], at: u64, mut out: Vec<app.types.Model>) -> u64 {
-    let n = body.len()
-    let i = at + 1
-    let id_start: u64 = 0
-    let id_end: u64 = 0
+priv fn parse_entry(body: [u8], start: u64, end: u64, mut out: Vec<app.types.Model>) -> bool {
+    if start >= end || end > body.len() { return false }
+    let sub: [u8] = body[start..end]
+    let id: str = ""
     let has_id = false
     let context: u64 = 0
     let max_output: u64 = 0
@@ -273,97 +108,50 @@ priv fn parse_entry(body: [u8], at: u64, mut out: Vec<app.types.Model>) -> u64 {
     let is_language = false
     let has_tool = false
     let has_reasoning = false
-    let closed = false
-    while i < n {
-        i = skip_ws(body, i)
-        if i >= n { return 0 }
-        if body[i] == '}' {
-            closed = true
-            break
-        }
-        let key = scan_string(body, i)
-        if key.next == 0 { return 0 }
-        i = skip_ws(body, key.next)
-        if i >= n || body[i] != ':' { return 0 }
-        i = skip_ws(body, i + 1)
-        if i >= n { return 0 }
-        if span_eq(body, key.start, key.end, "id") {
-            if body[i] == '"' {
-                let value = scan_string(body, i)
-                if value.next == 0 { return 0 }
-                id_start = value.start
-                id_end = value.end
-                has_id = true
-                i = value.next
-            } else {
-                let next = skip_value(body, i)
-                if next == 0 { return 0 }
-                i = next
+    let pos: u64 = 0
+    loop {
+        let step_opt = app.json.next_field(sub, pos)
+        let .Some(step) = step_opt else { return false }
+        let .Some(f) = step.0 else { break }
+        pos = step.1
+        if app.json.key_is(sub, f.key_start, f.key_end, "id") {
+            if f.val_start < f.val_end && sub[f.val_start] == '"' {
+                if app.json.string_span(sub, f.val_start, f.val_end) is .Some(v) {
+                    id = v
+                    has_id = true
+                } else { return false }
             }
-        } else if span_eq(body, key.start, key.end, "type") {
-            if body[i] == '"' {
-                let value = scan_string(body, i)
-                if value.next == 0 { return 0 }
-                is_language = span_eq(body, value.start, value.end, "language")
-                i = value.next
-            } else {
-                let next = skip_value(body, i)
-                if next == 0 { return 0 }
-                i = next
+        } else if app.json.key_is(sub, f.key_start, f.key_end, "type") {
+            if f.val_start < f.val_end && sub[f.val_start] == '"' {
+                is_language = app.json.key_is(sub, f.val_start, f.val_end, "language")
             }
-        } else if span_eq(body, key.start, key.end, "tags") {
-            if body[i] == '[' {
-                let tags = parse_tags(body, i)
-                if tags.next == 0 { return 0 }
-                has_tool = tags.tool
-                has_reasoning = tags.reasoning
-                i = tags.next
-            } else {
-                let next = skip_value(body, i)
-                if next == 0 { return 0 }
-                i = next
+        } else if app.json.key_is(sub, f.key_start, f.key_end, "tags") {
+            if f.val_start < f.val_end && sub[f.val_start] == '[' {
+                let items_opt = app.json.array_items(sub, f.val_start, f.val_end)
+                let .Some(items) = items_opt else { return false }
+                for item in items {
+                    if item.0 < item.1 && sub[item.0] == '"' {
+                        if app.json.key_is(sub, item.0, item.1, "tool-use") { has_tool = true }
+                        if app.json.key_is(sub, item.0, item.1, "reasoning") { has_reasoning = true }
+                    }
+                }
             }
-        } else if span_eq(body, key.start, key.end, "context_window") {
-            let end = skip_value(body, i)
-            if end == 0 { return 0 }
-            context = parse_u64(body, i, end)
-            i = end
-        } else if span_eq(body, key.start, key.end, "max_tokens") {
-            let end = skip_value(body, i)
-            if end == 0 { return 0 }
-            max_output = parse_u64(body, i, end)
-            i = end
-        } else if span_eq(body, key.start, key.end, "pricing") {
-            if body[i] == '{' {
-                let pricing = parse_pricing(body, i)
-                if pricing.next == 0 { return 0 }
-                price_in = pricing.input
-                price_out = pricing.output
-                i = pricing.next
-            } else {
-                let next = skip_value(body, i)
-                if next == 0 { return 0 }
-                i = next
+        } else if app.json.key_is(sub, f.key_start, f.key_end, "context_window") {
+            context = parse_u64(sub, f.val_start, f.val_end)
+        } else if app.json.key_is(sub, f.key_start, f.key_end, "max_tokens") {
+            max_output = parse_u64(sub, f.val_start, f.val_end)
+        } else if app.json.key_is(sub, f.key_start, f.key_end, "pricing") {
+            if f.val_start < f.val_end && sub[f.val_start] == '{' {
+                let pp_opt = parse_pricing(sub, f.val_start, f.val_end)
+                let .Some(pp) = pp_opt else { return false }
+                price_in = pp.0
+                price_out = pp.1
             }
-        } else {
-            let next = skip_value(body, i)
-            if next == 0 { return 0 }
-            i = next
-        }
-        i = skip_ws(body, i)
-        if i >= n { return 0 }
-        if body[i] == ',' {
-            i += 1
-        } else if body[i] == '}' {
-            closed = true
-            break
-        } else {
-            return 0
         }
     }
-    if closed && has_id && is_language && has_tool {
+    if has_id && is_language && has_tool {
         out.push(app.types.Model {
-            id: decode_string(body, id_start, id_end)
+            id: id
             context: context
             max_output: max_output
             price_in: price_in
@@ -371,115 +159,50 @@ priv fn parse_entry(body: [u8], at: u64, mut out: Vec<app.types.Model>) -> u64 {
             reasoning: has_reasoning
         })
     }
-    i + 1
+    true
 }
 
 @overflow(wrap)
-priv fn parse_tags(body: [u8], at: u64) -> Tags {
-    let n = body.len()
-    let i = at + 1
-    let tags = Tags {}
-    while i < n {
-        i = skip_ws(body, i)
-        if i >= n { return Tags {} }
-        if body[i] == ']' {
-            tags.next = i + 1
-            return tags
-        }
-        if body[i] == '"' {
-            let value = scan_string(body, i)
-            if value.next == 0 { return Tags {} }
-            if span_eq(body, value.start, value.end, "tool-use") { tags.tool = true }
-            if span_eq(body, value.start, value.end, "reasoning") { tags.reasoning = true }
-            i = value.next
-        } else {
-            let next = skip_value(body, i)
-            if next == 0 { return Tags {} }
-            i = next
-        }
-        i = skip_ws(body, i)
-        if i >= n { return Tags {} }
-        if body[i] == ',' {
-            i += 1
-        } else if body[i] == ']' {
-            tags.next = i + 1
-            return tags
-        } else {
-            return Tags {}
+priv fn parse_pricing(body: [u8], start: u64, end: u64) -> Option<(u64, u64)> {
+    let sub: [u8] = body[start..end]
+    let inp: u64 = 0
+    let outp: u64 = 0
+    let pos: u64 = 0
+    loop {
+        let step_opt = app.json.next_field(sub, pos)
+        let .Some(step) = step_opt else { return .None }
+        let .Some(f) = step.0 else { return .Some((inp, outp)) }
+        pos = step.1
+        if app.json.key_is(sub, f.key_start, f.key_end, "input") {
+            inp = price_value(sub, f.val_start, f.val_end)
+        } else if app.json.key_is(sub, f.key_start, f.key_end, "output") {
+            outp = price_value(sub, f.val_start, f.val_end)
         }
     }
-    Tags {}
 }
 
 @overflow(wrap)
-priv fn parse_pricing(body: [u8], at: u64) -> Pricing {
-    let n = body.len()
-    let i = at + 1
-    let pricing = Pricing {}
-    while i < n {
-        i = skip_ws(body, i)
-        if i >= n { return Pricing {} }
-        if body[i] == '}' {
-            pricing.next = i + 1
-            return pricing
-        }
-        let key = scan_string(body, i)
-        if key.next == 0 { return Pricing {} }
-        i = skip_ws(body, key.next)
-        if i >= n || body[i] != ':' { return Pricing {} }
-        i = skip_ws(body, i + 1)
-        if i >= n { return Pricing {} }
-        let is_input = span_eq(body, key.start, key.end, "input")
-        let is_output = span_eq(body, key.start, key.end, "output")
-        if is_input || is_output {
-            let start = i
-            let end = skip_value(body, i)
-            if end == 0 { return Pricing {} }
-            let value = parse_price(body, start, end)
-            if body[i] == '"' {
-                let text = scan_string(body, i)
-                if text.next == 0 { return Pricing {} }
-                value = parse_price(body, text.start, text.end)
-                i = text.next
-            } else {
-                i = end
-            }
-            if is_input {
-                pricing.input = value
-            } else {
-                pricing.output = value
-            }
-        } else {
-            let next = skip_value(body, i)
-            if next == 0 { return Pricing {} }
-            i = next
-        }
-        i = skip_ws(body, i)
-        if i >= n { return Pricing {} }
-        if body[i] == ',' {
-            i += 1
-        } else if body[i] == '}' {
-            pricing.next = i + 1
-            return pricing
-        } else {
-            return Pricing {}
-        }
+priv fn price_value(sub: [u8], start: u64, end: u64) -> u64 {
+    if start >= end || end > sub.len { return 0 }
+    if sub[start] == '"' {
+        if end < start + 2 { return 0 }
+        return parse_price(sub, start + 1, end - 1)
     }
-    Pricing {}
+    parse_price(sub, start, end)
 }
 
 @overflow(wrap)
 priv fn parse_u64(body: [u8], start: u64, end: u64) -> u64 {
-    if start > end || end > body.len() { return 0 }
+    if start > end || end > body.len { return 0 }
     let i = start
-    let value: u64 = 0
+    let v: u64 = 0
     while i < end {
         let c = body[i]
         if !is_digit(c) { break }
-        value = value.saturating_mul(10).saturating_add((c - '0').to_u64())
+        v = v.saturating_mul(10).saturating_add((c - '0').to_u64())
         i += 1
     }
-    value
+    v
 }
 
 @overflow(wrap)
@@ -506,8 +229,6 @@ priv fn parse_price(body: [u8], start: u64, end: u64) -> u64 {
             }
         } else if c == '.' && !dot {
             dot = true
-        } else if c == 'e' || c == 'E' {
-            break
         } else {
             break
         }
@@ -519,74 +240,4 @@ priv fn parse_price(body: [u8], start: u64, end: u64) -> u64 {
         frac_digits += 1
     }
     whole.saturating_mul(1_000_000_000_000).saturating_add(frac)
-}
-
-@overflow(wrap)
-priv fn parse_hex4(body: [u8], start: u64, end: u64) -> u32 {
-    let i: u64 = 0
-    let value: u32 = 0
-    while i < 4 {
-        if start + i >= end { return 0 }
-        let c = body[start + i]
-        let d: u32 = if c >= '0' && c <= '9' {
-            (c - '0').to_u32()
-        } else if c >= 'a' && c <= 'f' {
-            (c - 'a').to_u32() + 10
-        } else if c >= 'A' && c <= 'F' {
-            (c - 'A').to_u32() + 10
-        } else {
-            return 0
-        }
-        value = value * 16 + d
-        i += 1
-    }
-    value
-}
-
-@overflow(wrap)
-priv fn decode_string(body: [u8], start: u64, end: u64) -> str {
-    if start > end || end > body.len() { return "" }
-    let has_escape = false
-    let i = start
-    while i < end {
-        if body[i] == '\\' {
-            has_escape = true
-            break
-        }
-        i += 1
-    }
-    if !has_escape {
-        return std.text.from_utf8_slice(body[start..end]) ?? ""
-    }
-    let out = std.bytes.Bytes.new()
-    i = start
-    while i < end {
-        let c = body[i]
-        if c != '\\' {
-            out.push_byte(c)
-            i += 1
-            continue
-        }
-        i += 1
-        if i >= end { break }
-        let esc = body[i]
-        i += 1
-        if esc == '"' { out.push_byte('"') }
-        else if esc == '\\' { out.push_byte('\\') }
-        else if esc == '/' { out.push_byte('/') }
-        else if esc == 'b' { out.push_byte(8) }
-        else if esc == 'f' { out.push_byte(12) }
-        else if esc == 'n' { out.push_byte(10) }
-        else if esc == 'r' { out.push_byte(13) }
-        else if esc == 't' { out.push_byte(9) }
-        else if esc == 'u' {
-            let cp = parse_hex4(body, i, end)
-            let adv = if i + 4 <= end { i + 4 } else { end }
-            i = adv
-            let _ = out.push_scalar(cp)
-        } else {
-            out.push_byte(esc)
-        }
-    }
-    out.to_str() ?? ""
 }
