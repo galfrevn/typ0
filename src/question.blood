@@ -1,380 +1,208 @@
-/// A question batch for the user and its panel.
 namespace app.question
-
-priv const MAX_Q: u64 = 3
-priv const MAX_OPT: u64 = 5
-priv const BAD: str = "ask_user needs 1-3 questions, each with a non-empty question and 2-5 options with non-empty labels; multi is an optional bool"
-
-pub struct Ask {
-    qtext: Vec<str> = []
-    labels: Vec<str> = []
-    abouts: Vec<str> = []
-    start: [u8; 3] = [0; 3]
-    nopt: [u8; 3] = [0; 3]
-    multi: [bool; 3] = [false; 3]
-    typed: str = ""
-    journal: str = ""
-    label: str = ""
-    qn: u64 = 0
-    at: u64 = 0
-    choice: u64 = 0
-    picks: u64 = 0
-    cancelled: bool = false
-    done: bool = false
+priv const MAXQ:u64=3
+priv const MAXO:u64=5
+priv const BAD:str="bad ask_user args"
+pub struct Ask{qx:Vec<str>=[]
+ls:Vec<str>=[]
+ab:Vec<str>=[]
+st:[u8;3]=[0;3]
+no:[u8;3]=[0;3]
+mu:[bool;3]=[false;3]
+ty:str=""
+jr:str=""
+lb:str=""
+qn:u64=0
+at:u64=0
+ch:u64=0
+pk:u64=0
+ca:bool=false
+dn:bool=false}
+pub fn schema()->str{r#"[{"type":"function","function":{"name":"ask_user","description":"Ask the user.","parameters":{"type":"object","properties":{"questions":{"type":"array","items":{"properties":{"question":{"type":"string"},"options":{"type":"array","items":{"properties":{"label":{"type":"string"},"about":{"type":"string"}}}},"multi":{"type":"boolean"}}},"required":["questions"]}}}]"#
 }
-
-/// One OpenAI function tool as JSON text.
-pub fn schema() -> str {
-    r#"[{"type":"function","function":{"name":"ask_user","description":"Ask only when a decision belongs to the user and guessing would be costly. 1-3 questions, 2-5 options; no Other.","parameters":{"type":"object","properties":{"questions":{"type":"array","items":{"properties":{"question":{"type":"string"},"options":{"type":"array","items":{"properties":{"label":{"type":"string"},"about":{"type":"string"}}}},"multi":{"type":"boolean"}}},"required":["questions"]}}}]"#
+priv fn qitem(sl:[u8],mut a:Ask)->bool{
+let o=std.text.from_utf8_lossy(sl)
+let t=(app.json.text_at(o,"question")??"").trim_view()
+if t.is_empty(){return false}
+let p:u64=0
+let n:u64=0
+let base=a.ls.len()
+loop{
+let .Some(x)=app.json.next_field(sl,p) else{return false}
+let .Some(d)=x.0 else{break}
+p=x.1
+if !app.json.key_is(sl,d.key_start,d.key_end,"options"){continue}
+let .Some(it)=app.json.array_items(sl,d.val_start,d.val_end) else{return false}
+n=it.len()
+if n<2||n>MAXO{return false}
+for i in 0..n{
+let sp=it[i]
+let so=std.text.from_utf8_lossy(sl[sp.0..sp.1])
+let v=(app.json.text_at(so,"label")??"").trim_view()
+if v.is_empty(){return false}
+a.ls.push(v.to_owned())
+a.ab.push((app.json.text_at(so,"about")??"").trim_view().to_owned())
 }
-
-@overflow(wrap)
-@inline(never)
-priv fn question_dec(mut out: Vec<str>, b: [u8], vs: u64, ve: u64, must: bool) -> bool {
-    let s_opt = app.json.string_span(b, vs, ve)
-    let .Some(s) = s_opt else { return false }
-    let t: view str = s.trim_view()
-    if must && t.is_empty() { return false }
-    out.push(t.to_owned())
-    true
 }
-
-@overflow(wrap)
-@inline(never)
-priv fn question_opt(mut labels: Vec<str>, mut abouts: Vec<str>, b: [u8]) -> bool {
-    let pos: u64 = 0
-    let has_label = false
-    let has_about = false
-    loop {
-        let f_opt = app.json.next_field(b, pos)
-        let .Some(f) = f_opt else { return false }
-        let .Some(fld) = f.0 else { break }
-        pos = f.1
-        if app.json.key_is(b, fld.key_start, fld.key_end, "label") {
-            if has_label { return false }
-            if !question_dec(mut labels, b, fld.val_start, fld.val_end, true) { return false }
-            has_label = true
-        } else if app.json.key_is(b, fld.key_start, fld.key_end, "about") {
-            if has_about { return false }
-            if !question_dec(mut abouts, b, fld.val_start, fld.val_end, false) { return false }
-            has_about = true
-        }
-    }
-    if !has_label { return false }
-    if !has_about { abouts.push("") }
-    true
+if n==0{return false}
+a.qx.push(t.to_owned())
+a.st[a.qn]=base.to_u8()
+a.no[a.qn]=n.to_u8()
+a.mu[a.qn]=app.json.bool_at(o,"multi")??false
+a.qn+=1
+true
 }
-
-@overflow(wrap)
-@inline(never)
-priv fn question_item(mut qtext: Vec<str>, mut labels: Vec<str>, mut abouts: Vec<str>, b: [u8]) -> Option<(u64, bool)> {
-    let pos: u64 = 0
-    let has_text = false
-    let has_opts = false
-    let has_multi = false
-    let nopt: u64 = 0
-    let multi = false
-    loop {
-        let f_opt = app.json.next_field(b, pos)
-        let .Some(f) = f_opt else { return .None }
-        let .Some(fld) = f.0 else { break }
-        pos = f.1
-        if app.json.key_is(b, fld.key_start, fld.key_end, "question") {
-            if has_text { return .None }
-            if !question_dec(mut qtext, b, fld.val_start, fld.val_end, true) { return .None }
-            has_text = true
-        } else if app.json.key_is(b, fld.key_start, fld.key_end, "options") {
-            if has_opts { return .None }
-            let a_opt = app.json.array_items(b, fld.val_start, fld.val_end)
-            let .Some(items) = a_opt else { return .None }
-            let n = items.len()
-            if n < 2 || n > MAX_OPT { return .None }
-            for i in 0..n {
-                let sp = items[i]
-                if !question_opt(mut labels, mut abouts, b[sp.0..sp.1]) { return .None }
-            }
-            nopt = n
-            has_opts = true
-        } else if app.json.key_is(b, fld.key_start, fld.key_end, "multi") {
-            if has_multi { return .None }
-            has_multi = true
-            let v: [u8] = b[fld.val_start..fld.val_end]
-            if v.len == 4 && v[0] == 't' && v[1] == 'r' && v[2] == 'u' && v[3] == 'e' {
-                multi = true
-            } else if v.len == 5 && v[0] == 'f' && v[1] == 'a' && v[2] == 'l' && v[3] == 's' && v[4] == 'e' {
-                multi = false
-            } else {
-                return .None
-            }
-        }
-    }
-    if !has_text || !has_opts { return .None }
-    .Some((nopt, multi))
+pub fn Ask.parse(args:str)->Result<Ask,str>{
+if !app.json.is_object(args){return .Err(BAD)}
+let b:[u8]=args
+let p:u64=0
+let a=Ask{}
+let seen=false
+loop{
+let .Some(x)=app.json.next_field(b,p) else{return .Err(BAD)}
+let .Some(d)=x.0 else{break}
+p=x.1
+if app.json.key_is(b,d.key_start,d.key_end,"questions"){
+let .Some(sp)=app.json.array_items(b,d.val_start,d.val_end) else{return .Err(BAD)}
+let n=sp.len()
+if n==0||n>MAXQ{return .Err(BAD)}
+for i in 0..n{
+if !qitem(b[sp[i].0..sp[i].1],mut a){return .Err(BAD)}
 }
-
-@overflow(wrap)
-pub fn Ask.parse(args: str) -> Result<Ask, str> {
-    if !app.json.is_object(args) { return .Err(BAD) }
-    let b: [u8] = args
-    let pos: u64 = 0
-    let spans: Vec<(u64, u64)> = []
-    let seen = false
-    loop {
-        let f_opt = app.json.next_field(b, pos)
-        let .Some(f) = f_opt else { return .Err(BAD) }
-        let .Some(fld) = f.0 else { break }
-        pos = f.1
-        if app.json.key_is(b, fld.key_start, fld.key_end, "questions") {
-            let a_opt = app.json.array_items(b, fld.val_start, fld.val_end)
-            let .Some(a) = a_opt else { return .Err(BAD) }
-            spans = a
-            seen = true
-        }
-    }
-    let n = spans.len()
-    if !seen || n == 0 || n > MAX_Q { return .Err(BAD) }
-    let a = Ask { qn: n }
-    for i in 0..n {
-        let sp = spans[i]
-        a.start[i] = a.labels.len().to_u8()
-        let m_opt = question_item(mut a.qtext, mut a.labels, mut a.abouts, b[sp.0..sp.1])
-        let .Some(m) = m_opt else { return .Err(BAD) }
-        a.nopt[i] = m.0.to_u8()
-        a.multi[i] = m.1
-    }
-    let first = a.qtext[0]
-    a.label = "Asked: $first"
-    .Ok(a)
+seen=true
 }
-
-@overflow(wrap)
-@inline(never)
-priv fn question_step(cur: u64, total: u64, down: bool) -> u64 {
-    if total == 0 { return 0 }
-    if down {
-        let n = cur + 1
-        if n >= total { 0 } else { n }
-    } else {
-        if cur == 0 { total - 1 } else { cur - 1 }
-    }
 }
-
-@inline(never)
-priv fn question_push(mut j: str, s: str) {
-    j.push(s)
+if !seen{return .Err(BAD)}
+a.lb=std.text.concat("Asked: ",a.qx[0])
+.Ok(a)
 }
-
-@overflow(wrap)
-@inline(never)
-priv fn question_head(mut a: Ask) {
-    let idx = a.at
-    question_push(mut a.journal, "Q: ")
-    question_push(mut a.journal, a.qtext[idx])
-    question_push(mut a.journal, "\nA: ")
+priv fn ans(mut a:Ask,s:str){
+let i=a.at
+a.jr.push("Q: ")
+a.jr.push(a.qx[i])
+a.jr.push("\nA: ")
+a.jr.push(s)
+a.jr.push("\n")
+a.ty=""
+a.pk=0
+a.ch=0
+let n=i+1
+if n>=a.qn{a.dn=true}else{a.at=n}
 }
-
-@overflow(wrap)
-@inline(never)
-priv fn question_end(mut a: Ask) {
-    question_push(mut a.journal, "\n")
-    a.typed = ""
-    a.picks = 0
-    a.choice = 0
-    let next = a.at + 1
-    if next >= a.qn {
-        a.done = true
-        return
-    }
-    a.at = next
+priv fn enter(mut a:Ask)->bool{
+let nopt=a.no[a.at].to_u64()
+let base=a.st[a.at].to_u64()
+if a.ch>=nopt{
+let t=a.ty.trim_view()
+if t.is_empty(){return false}
+let v=t.to_owned()
+ans(mut a,v)
+return a.dn
 }
-
-@overflow(wrap)
-@inline(never)
-priv fn question_enter(mut a: Ask) -> bool {
-    let idx = a.at
-    let nopt = a.nopt[idx].to_u64()
-    let base = a.start[idx].to_u64()
-    if a.choice >= nopt {
-        let t: view str = a.typed.trim_view()
-        if t.is_empty() { return false }
-        question_head(mut a)
-        question_push(mut a.journal, t)
-        question_end(mut a)
-        return a.done
-    }
-    if a.multi[idx] {
-        if a.picks == 0 { return false }
-        question_head(mut a)
-        let first = true
-        for j in 0..nopt {
-            if (a.picks & (1u64 << j)) != 0 {
-                if !first { question_push(mut a.journal, ", ") }
-                question_push(mut a.journal, a.labels[base + j])
-                first = false
-            }
-        }
-        question_end(mut a)
-        return a.done
-    }
-    question_head(mut a)
-    question_push(mut a.journal, a.labels[base + a.choice])
-    question_end(mut a)
-    a.done
+if a.mu[a.at]{
+if a.pk==0{return false}
+let s=std.text.with_capacity(64)
+let first=true
+for j in 0..nopt{
+if (a.pk&(1u64<<j))!=0{
+if !first{s.push(", ")}
+s.push(a.ls[base+j])
+first=false
 }
-
-@overflow(wrap)
-@inline(never)
-priv fn question_text(mut a: Ask, s: str) -> bool {
-    if s.len() == 0 { return false }
-    let idx = a.at
-    let nopt = a.nopt[idx].to_u64()
-    let base = a.start[idx].to_u64()
-    if s.len() == 1 && a.choice < nopt {
-        let c = s.byte(0)
-        if c == ' ' {
-            if a.multi[idx] { a.picks = a.picks ^ (1u64 << a.choice) }
-            return false
-        }
-        if c >= '1' && c <= '9' {
-            let k = (c - '1').to_u64()
-            if k < nopt {
-                a.choice = k
-                if a.multi[idx] {
-                    a.picks = a.picks ^ (1u64 << k)
-                    return false
-                }
-                question_head(mut a)
-                question_push(mut a.journal, a.labels[base + k])
-                question_end(mut a)
-                return a.done
-            }
-        }
-    }
-    if a.choice < nopt { a.choice = nopt }
-    a.typed.push(s)
-    false
 }
-
-@overflow(wrap)
-pub fn Ask.key(mut a: Ask, k: app.keys.Key) -> bool {
-    if a.done { return true }
-    if a.cancelled { return false }
-    if a.at >= a.qn {
-        a.done = true
-        return true
-    }
-    let nopt = a.nopt[a.at].to_u64()
-    if a.choice > nopt { a.choice = nopt }
-    let dir: u64 = 0
-    match k {
-        .Up => { dir = 1 },
-        .Left => { dir = 1 },
-        .BackTab => { dir = 1 },
-        .Down => { dir = 2 },
-        .Right => { dir = 2 },
-        .Tab => { dir = 2 },
-        .Enter => { return question_enter(mut a) },
-        .Esc => { a.cancelled = true },
-        .Backspace => {
-            if a.choice >= nopt && a.typed.len() > 0 {
-                let cut = std.text.floor_char_boundary(a.typed, a.typed.len() - 1)
-                let kept: str = a.typed[0..cut].clone()
-                a.typed = kept
-            }
-        },
-        .Text(s) => { return question_text(mut a, s) },
-        _ => {}
-    }
-    if dir != 0 { a.choice = question_step(a.choice, nopt + 1, dir == 2) }
-    false
+ans(mut a,s)
+return a.dn
 }
-
-pub fn Ask.cancel(mut a: Ask) {
-    a.cancelled = true
+let v=a.ls[base+a.ch].clone()
+ans(mut a,v)
+a.dn
 }
-
-pub fn Ask.result(a: Ask) -> app.types.ToolResult {
-    let ok = a.done
-    let label = a.label.clone()
-    let empty = a.cancelled || a.journal.is_empty()
-    let text: str = if empty { "The user did not answer".clone() } else { a.journal.clone() }
-    app.types.ToolResult { ok: ok, output: text, act: .Other, label: label }
+priv fn text(mut a:Ask,s:str)->bool{
+if s.len()==0{return false}
+let nopt=a.no[a.at].to_u64()
+let base=a.st[a.at].to_u64()
+if s.len()==1&&a.ch<nopt{
+let c=s.byte(0)
+if c==' '{
+if a.mu[a.at]{a.pk=a.pk^(1u64<<a.ch)}
+return false
 }
-
-priv const SEL_LINE: str = "\x1b[38;5;255m\x1b[1m    "
-priv const DIM_LINE: str = "\x1b[38;5;245m    "
-priv const NUMS: [str; 6] = ["1) ", "2) ", "3) ", "4) ", "5) ", ""]
-priv const HINTS: [str; 12] = [
-    "\x1b[38;5;245m  ↑↓ navigate     enter choose     esc cancel\x1b[0m",
-    "\x1b[38;5;245m  ↑↓ navigate     enter choose     esc cancel    1 of 2\x1b[0m",
-    "\x1b[38;5;245m  ↑↓ navigate     enter choose     esc cancel    2 of 2\x1b[0m",
-    "\x1b[38;5;245m  ↑↓ navigate     enter choose     esc cancel    1 of 3\x1b[0m",
-    "\x1b[38;5;245m  ↑↓ navigate     enter choose     esc cancel    2 of 3\x1b[0m",
-    "\x1b[38;5;245m  ↑↓ navigate     enter choose     esc cancel    3 of 3\x1b[0m",
-    "\x1b[38;5;245m  ↑↓ navigate     space select     enter choose     esc cancel\x1b[0m",
-    "\x1b[38;5;245m  ↑↓ navigate     space select     enter choose     esc cancel    1 of 2\x1b[0m",
-    "\x1b[38;5;245m  ↑↓ navigate     space select     enter choose     esc cancel    2 of 2\x1b[0m",
-    "\x1b[38;5;245m  ↑↓ navigate     space select     enter choose     esc cancel    1 of 3\x1b[0m",
-    "\x1b[38;5;245m  ↑↓ navigate     space select     enter choose     esc cancel    2 of 3\x1b[0m",
-    "\x1b[38;5;245m  ↑↓ navigate     space select     enter choose     esc cancel    3 of 3\x1b[0m",
-]
-
-@inline(never)
-priv fn question_opt_row(mark: str, tick: str, num: u64, label: str, about: str, cols: u64) -> str {
-    let b = std.bytes.Bytes.with_capacity(96)
-    b.push_str(mark)
-    b.push_str(tick)
-    b.push_str(NUMS[num])
-    b.push_str(label)
-    b.push_str(app.style.RESET)
-    if !about.is_empty() {
-        b.push_str("  ")
-        b.push_str(app.style.DIM)
-        b.push_str(about)
-        b.push_str(app.style.RESET)
-    }
-    let row = b.to_str() ?? ""
-    app.width.fit(row, cols)
+if c>='1'&&c<='9'{
+let k=(c-'1').to_u64()
+if k<nopt{
+a.ch=k
+if a.mu[a.at]{
+a.pk=a.pk^(1u64<<k)
+return false
 }
-
-@inline(never)
-priv fn question_hint_row(multi: bool, qn: u64, at: u64, cols: u64) -> str {
-    let base = if qn == 1 { 0 } else if qn == 2 { 1 + at } else { 3 + at }
-    let i = if multi { 6 + base } else { base }
-    app.width.fit(HINTS[i], cols)
+let v=a.ls[base+k].clone()
+ans(mut a,v)
+return a.dn
 }
-
-@inline(never)
-priv fn question_add_row(mut rows: Vec<str>, move row: str) {
-    rows.push(move row)
 }
-
-pub fn Ask.view(a: Ask, cols: u64) -> Vec<str> {
-    let rows: Vec<str> = []
-    if cols == 0 || a.at >= a.qn { return rows }
-    let idx = a.at
-    let nopt = a.nopt[idx].to_u64()
-    let multi = a.multi[idx]
-    let sel = if a.choice > nopt { nopt } else { a.choice }
-    let base = a.start[idx].to_u64()
-    let rule_n = if cols > 400 { 400 } else { cols }
-    let dashes = std.text.repeat("─", rule_n)
-    let rule = app.style.paint(app.style.RULE, dashes)
-    question_add_row(mut rows, move rule.clone())
-    let qlines = app.width.wrap(a.qtext[idx], cols, "  ", "  ")
-    for line in qlines {
-        question_add_row(mut rows, move app.style.paint(app.style.BOLD, line))
-    }
-    for i in 0..nopt {
-        let li = base + i
-        let tick = if !multi { "" } else if (a.picks & (1u64 << i)) != 0 { "[x] " } else { "[ ] " }
-        let mark = if sel == i { SEL_LINE } else { DIM_LINE }
-        question_add_row(mut rows, move question_opt_row(mark, tick, i, a.labels[li], a.abouts[li], cols))
-    }
-    let typed_label: str = if a.typed.is_empty() { "Type something else" } else { a.typed }
-    let free_mark = if sel == nopt { SEL_LINE } else { DIM_LINE }
-    question_add_row(mut rows, move question_opt_row(free_mark, "", 5, typed_label, "", cols))
-    question_add_row(mut rows, move rule)
-    question_add_row(mut rows, move question_hint_row(multi, a.qn, a.at, cols))
-    rows
+}
+if a.ch<nopt{a.ch=nopt}
+a.ty.push(s)
+false
+}
+pub fn Ask.key(mut a:Ask,k:app.keys.Key)->bool{
+if a.dn{return true}
+if a.ca{return false}
+if a.at>=a.qn{
+a.dn=true
+return true
+}
+let nopt=a.no[a.at].to_u64()
+if a.ch>nopt{a.ch=nopt}
+match k{
+.Up|.Left|.BackTab=>{a.ch=if a.ch==0{nopt}else{a.ch-1}},
+.Down|.Right|.Tab=>{a.ch=if a.ch>=nopt{0}else{a.ch+1}},
+.Enter=>{return enter(mut a)},
+.Esc=>{a.ca=true},
+.Backspace=>{if a.ch>=nopt&&a.ty.len()>0{a.ty=a.ty[0..std.text.floor_char_boundary(a.ty,a.ty.len()-1)].clone()}},
+.Text(s)=>{return text(mut a,s)},
+_=>{}
+}
+false
+}
+pub fn Ask.cancel(mut a:Ask){a.ca=true}
+pub fn Ask.result(a:Ask)->app.types.ToolResult{
+let t=if a.ca||a.jr.is_empty(){"The user did not answer".clone()}else{a.jr.clone()}
+app.types.ToolResult{ok:a.dn,output:t,act:.Other,label:a.lb.clone()}
+}
+priv const SEL:str="\x1b[38;5;255m\x1b[1m    "
+priv const DIM:str="\x1b[38;5;245m    "
+pub fn Ask.view(a:Ask,cols:u64)->Vec<str>{
+let rows:Vec<str>=[]
+if cols==0||a.at>=a.qn{return rows}
+let n=a.no[a.at].to_u64()
+let mu=a.mu[a.at]
+let sel=if a.ch>n{n}else{a.ch}
+let base=a.st[a.at].to_u64()
+let rule=app.style.paint(app.style.RULE,std.text.repeat("─",std.num.min(cols,400)))
+rows.push(rule.clone())
+for l in app.width.wrap(a.qx[a.at],cols,"  ","  "){
+rows.push(app.style.paint(app.style.BOLD,l))
+}
+for i in 0..n+1{
+let lab=if i<n{a.ls[base+i].clone()}else if a.ty.is_empty(){"Type something else".clone()}else{a.ty.clone()}
+let ab=if i<n{a.ab[base+i].clone()}else{"".clone()}
+let b=std.bytes.Bytes.with_capacity(80)
+b.push_str(if sel==i{SEL}else{DIM})
+if i<n&&mu{b.push_str(if (a.pk&(1u64<<i))!=0{"[x] "}else{"[ ] "})}
+b.push_u64(i+1)
+b.push_str(") ")
+b.push_str(lab)
+b.push_str(app.style.RESET)
+if !ab.is_empty(){
+b.push_str("  ")
+b.push_str(app.style.DIM)
+b.push_str(ab)
+b.push_str(app.style.RESET)
+}
+rows.push(app.width.fit(b.to_str()??"",cols))
+}
+rows.push(rule)
+let h=if mu{"  ↑↓ move  space select  enter  esc"}else{"  ↑↓ move  enter  esc"}
+rows.push(app.width.fit(app.style.paint(app.style.DIM,h),cols))
+rows
 }
