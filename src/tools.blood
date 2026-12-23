@@ -1,0 +1,122 @@
+/// The tool list the model sees, and the calls that finish at once.
+namespace app.tools
+
+/// JSON array of OpenAI function tools: read, write, edit, bash, grep, glob, list, fetch.
+pub fn schemas() -> str {
+    r#"[{"type":"function","function":{"name":"read","description":"Read a file. Read before editing; batch independent calls in one step.","parameters":{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer"},"limit":{"type":"integer"}},"required":["path"]}}},{"type":"function","function":{"name":"write","description":"Create or overwrite a file. Read it first.","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}}},{"type":"function","function":{"name":"edit","description":"Replace text. Read first; use edits for several changes in one call.","parameters":{"type":"object","properties":{"path":{"type":"string"},"old_text":{"type":"string"},"new_text":{"type":"string"},"all":{"type":"boolean"},"edits":{"type":"array","items":{"type":"object","properties":{"old_text":{"type":"string"},"new_text":{"type":"string"}},"required":["old_text","new_text"]}}},"required":["path"]}}},{"type":"function","function":{"name":"bash","description":"Run a command. Use grep, glob and read instead for code.","parameters":{"type":"object","properties":{"command":{"type":"string"},"timeout_ms":{"type":"integer"}},"required":["command"]}}},{"type":"function","function":{"name":"grep","description":"Search file contents. Batch independent calls in one step.","parameters":{"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"},"glob":{"type":"string"},"ignore_case":{"type":"boolean"},"context":{"type":"integer"},"max":{"type":"integer"}},"required":["pattern"]}}},{"type":"function","function":{"name":"glob","description":"Find files by glob. Batch independent calls in one step.","parameters":{"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"}},"required":["pattern"]}}},{"type":"function","function":{"name":"list","description":"List a directory.","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}},{"type":"function","function":{"name":"fetch","description":"Fetch a URL as text.","parameters":{"type":"object","properties":{"url":{"type":"string"}},"required":["url"]}}}]"#
+}
+
+/// Runs any tool except bash and fetch, which the agent drives itself.
+pub fn run(call: app.types.ToolCall, cwd: str, mut u: app.files.Undo) -> app.types.ToolResult
+needs { std.sys.Fs, std.sys.Env } {
+    let name = app.tools.canonical(call.name)
+    if name == "bash" || name == "fetch" {
+        return app.types.ToolResult {
+            ok: false
+            output: "$name is driven by the agent loop, not tools.run. Call it through the agent."
+            act: .Other
+            label: "Not run"
+        }
+    }
+    let known = name == "read" || name == "write" || name == "edit" || name == "grep" || name == "glob" || name == "list"
+    if !known {
+        return app.types.ToolResult {
+            ok: false
+            output: "unknown tool \"$name\". Use one of: read, write, edit, bash, grep, glob, list, fetch."
+            act: .Other
+            label: "Unknown tool"
+        }
+    }
+    if !app.json.is_object(call.args) {
+        return app.tools.bad_args(name)
+    }
+    if name == "read" {
+        app.files.read(call.args, cwd)
+    } else if name == "write" {
+        app.files.write(call.args, cwd, mut u)
+    } else if name == "edit" {
+        app.files.edit(call.args, cwd, mut u)
+    } else if name == "grep" {
+        app.search.grep(call.args, cwd)
+    } else if name == "glob" {
+        app.search.glob(call.args, cwd)
+    } else {
+        app.search.list(call.args, cwd)
+    }
+}
+
+/// What a running call is doing, for the transcript: "Running ls", "Reading a.txt".
+pub fn doing(call: app.types.ToolCall) -> str {
+    let name = app.tools.canonical(call.name)
+    if name == "read" {
+        let path = app.json.text_at(call.args, "path") ?? ""
+        if path.is_empty() { "Reading a file" } else { "Reading $path" }
+    } else if name == "write" {
+        let path = app.json.text_at(call.args, "path") ?? ""
+        if path.is_empty() { "Writing a file" } else { "Writing $path" }
+    } else if name == "edit" {
+        let path = app.json.text_at(call.args, "path") ?? ""
+        if path.is_empty() { "Editing a file" } else { "Editing $path" }
+    } else if name == "bash" {
+        let command = app.json.text_at(call.args, "command") ?? ""
+        if command.is_empty() { "Running a command" } else { "Running $command" }
+    } else if name == "grep" {
+        let pattern = app.json.text_at(call.args, "pattern") ?? ""
+        if pattern.is_empty() { "Searching" } else { "Searching for $pattern" }
+    } else if name == "glob" {
+        let pattern = app.json.text_at(call.args, "pattern") ?? ""
+        if pattern.is_empty() { "Finding files" } else { "Finding $pattern" }
+    } else if name == "list" {
+        let path = app.json.text_at(call.args, "path") ?? ""
+        if path.is_empty() { "Listing ." } else { "Listing $path" }
+    } else if name == "fetch" {
+        let url = app.json.text_at(call.args, "url") ?? ""
+        if url.is_empty() { "Fetching a URL" } else { "Fetching $url" }
+    } else if name.is_empty() {
+        "Running a tool"
+    } else {
+        "Running $name"
+    }
+}
+
+priv fn canonical(name: str) -> str {
+    if name == "read_file" {
+        "read"
+    } else if name == "write_file" {
+        "write"
+    } else if name == "edit_file" || name == "str_replace" {
+        "edit"
+    } else if name == "shell" {
+        "bash"
+    } else if name == "ls" {
+        "list"
+    } else if name == "search" {
+        "grep"
+    } else if name == "find" {
+        "glob"
+    } else {
+        name.clone()
+    }
+}
+
+priv fn bad_args(name: str) -> app.types.ToolResult {
+    let example = if name == "read" {
+        "{\"path\":\"a.txt\"}"
+    } else if name == "write" {
+        "{\"path\":\"a.txt\",\"content\":\"hi\"}"
+    } else if name == "edit" {
+        "{\"path\":\"a.txt\",\"old_text\":\"old\",\"new_text\":\"new\"}"
+    } else if name == "grep" {
+        "{\"pattern\":\"foo\"}"
+    } else if name == "glob" {
+        "{\"pattern\":\"*.rs\"}"
+    } else {
+        "{}"
+    }
+    app.types.ToolResult {
+        ok: false
+        output: "arguments must be a JSON object, for example $example"
+        act: .Other
+        label: "Bad arguments"
+    }
+}

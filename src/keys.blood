@@ -1,0 +1,478 @@
+/// Turns raw terminal input into keys.
+namespace app.keys
+
+pub enum Key {
+    Text(str)
+    Paste(str)
+    Enter
+    Newline
+    Tab
+    BackTab
+    Esc
+    Backspace
+    Delete
+    Left
+    Right
+    Up
+    Down
+    Home
+    End
+    PageUp
+    PageDown
+    WordLeft
+    WordRight
+    DeleteWord
+    /// Lower-case letter pressed with Ctrl.
+    Ctrl(u8)
+}
+
+pub struct Parser { pub buf: std.bytes.Bytes, pub pasting: bool = false, priv scan: u64 = 0 }
+
+pub fn Parser.new() -> Parser { Parser { buf: std.bytes.Bytes.new() } }
+
+const ESC: u8 = 0x1b
+const BEL: u8 = 0x07
+
+priv fn key_num(x: u64, d: u64) -> u64 {
+    if x > 1_000_000 { 1_000_000 } else { x * 10 + d }
+}
+
+/// Main value, sub value after ':', and whether a colon appeared, for field `want`.
+priv fn key_field(ps: [u8], want: u64) -> (u64, u64, bool) {
+    let i: u64 = 0
+    let f: u64 = 0
+    let main: u64 = 0
+    let sub: u64 = 0
+    let in_sub = false
+    let seen_sub = false
+    while i < ps.len() {
+        let c = ps[i]
+        if c == ';' {
+            if f == want { return (main, sub, seen_sub) }
+            f += 1
+            main = 0
+            sub = 0
+            in_sub = false
+            seen_sub = false
+        } else if c == ':' {
+            if f == want {
+                in_sub = true
+                seen_sub = true
+            }
+        } else if c >= '0' && c <= '9' {
+            let d = (c - '0').to_u64()
+            if f == want {
+                if in_sub { sub = key_num(sub, d) } else { main = key_num(main, d) }
+            }
+        }
+        i += 1
+    }
+    (main, sub, seen_sub)
+}
+
+priv fn key_numeric(ps: [u8]) -> bool {
+    let i: u64 = 0
+    while i < ps.len() {
+        let c = ps[i]
+        if !(c >= '0' && c <= '9') && c != ';' && c != ':' { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn key_mods(raw: u64) -> u64 {
+    if raw > 0 { raw - 1 } else { 0 }
+}
+
+priv fn key_actionable(sub: u64, has_sub: bool) -> bool {
+    if !has_sub { return true }
+    sub == 1 || sub == 2
+}
+
+pub fn Parser.feed(mut p: Parser, data: [u8], mut out: Vec<Key>) {
+    if data.len() > 0 { p.buf.push_bytes(data) }
+    key_process(mut p, mut out)
+}
+
+/// Call after about 30 ms without input: a lone ESC becomes Key.Esc.
+pub fn Parser.flush(mut p: Parser, mut out: Vec<Key>) {
+    if p.pasting { return }
+    if p.buf.len() == 0 { return }
+    let b = p.buf.view_of()
+    if b.len() == 1 && b[0] == ESC {
+        p.buf.clear()
+        out.push(Key.Esc)
+        return
+    }
+    p.buf.clear()
+    p.scan = 0
+}
+
+/// True while an unfinished escape sequence is buffered.
+pub fn Parser.pending(p: Parser) -> bool { p.buf.len() > 0 }
+
+priv fn key_process(mut p: Parser, mut out: Vec<Key>) {
+    loop {
+        if p.pasting {
+            if !key_paste_step(mut p, mut out) { break }
+            continue
+        }
+        let n = p.buf.len()
+        if n == 0 { break }
+        let used = key_one(mut p, mut out)
+        if used == 0 { break }
+        p.buf.consume(used)
+    }
+}
+
+priv fn key_paste_step(mut p: Parser, mut out: Vec<Key>) -> bool {
+    let b = p.buf.view_of()
+    let n = b.len()
+    let i = p.scan
+    while i + 5 < n {
+        if b[i] == ESC && b[i + 1] == '[' && b[i + 2] == '2' && b[i + 3] == '0' && b[i + 4] == '1' && b[i + 5] == '~' {
+            key_push_paste(mut p, i, mut out)
+            p.buf.consume(i + 6)
+            p.pasting = false
+            p.scan = 0
+            return true
+        }
+        i += 1
+    }
+    p.scan = if n > 5 { n - 5 } else { 0 }
+    false
+}
+
+priv fn key_push_paste(mut p: Parser, end: u64, mut out: Vec<Key>) {
+    let b = p.buf.view_of()
+    let tmp = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < end {
+        let c = b[i]
+        if c == '\r' {
+            tmp.push_byte('\n')
+            if i + 1 < end && b[i + 1] == '\n' { i += 2 } else { i += 1 }
+        } else {
+            tmp.push_byte(c)
+            i += 1
+        }
+    }
+    let s = tmp.to_str() ?? std.text.from_utf8_lossy(tmp.view_of())
+    out.push(Key.Paste(s))
+}
+
+/// Expected UTF-8 length from a lead byte, or 0 when invalid.
+priv fn key_utf8_len(b: u8) -> u64 {
+    if b >= 0xc2 && b <= 0xdf { 2 }
+    else if b >= 0xe0 && b <= 0xef { 3 }
+    else if b >= 0xf0 && b <= 0xf4 { 4 }
+    else { 0 }
+}
+
+/// 1 valid, 0 incomplete (need more bytes), -1 invalid.
+priv fn key_utf8_check(b: [u8], at: u64, len: u64) -> i64 {
+    if at + len > b.len() { return 0 }
+    let b0 = b[at]
+    let b1 = b[at + 1]
+    if len == 2 {
+        return if b1 >= 0x80 && b1 <= 0xbf { 1 } else { -1 }
+    }
+    if len == 3 {
+        let ok1 = if b0 == 0xe0 { b1 >= 0xa0 && b1 <= 0xbf }
+            else if b0 == 0xed { b1 >= 0x80 && b1 <= 0x9f }
+            else { b1 >= 0x80 && b1 <= 0xbf }
+        let b2 = b[at + 2]
+        return if ok1 && b2 >= 0x80 && b2 <= 0xbf { 1 } else { -1 }
+    }
+    let ok1 = if b0 == 0xf0 { b1 >= 0x90 && b1 <= 0xbf }
+        else if b0 == 0xf4 { b1 >= 0x80 && b1 <= 0x8f }
+        else { b1 >= 0x80 && b1 <= 0xbf }
+    let b2 = b[at + 2]
+    let b3 = b[at + 3]
+    if ok1 && b2 >= 0x80 && b2 <= 0xbf && b3 >= 0x80 && b3 <= 0xbf { 1 } else { -1 }
+}
+
+/// Consumes the start of a printable run. Returns 0 when more bytes are needed.
+priv fn key_text(p: Parser, mut out: Vec<Key>, skip: u64) -> u64 {
+    let b = p.buf.view_of()
+    let at = skip
+    let i = at
+    while i < b.len() {
+        let c = b[i]
+        if c >= 0x20 && c < 0x7f {
+            i += 1
+        } else if c >= 0x80 {
+            let len = key_utf8_len(c)
+            if len == 0 {
+                if i == at { return 1 }
+                break
+            }
+            let chk = key_utf8_check(b, i, len)
+            if chk < 0 {
+                if i == at { return 1 }
+                break
+            }
+            if chk == 0 { break }
+            // C1 controls (U+0080..U+009F) are not printable.
+            if len == 2 && c == 0xc2 && b[i + 1] <= 0x9f {
+                if i == at { return 2 }
+                break
+            }
+            i += len
+        } else {
+            if i == at { return 0 }
+            break
+        }
+    }
+    if i == at { return 0 }
+    let s = p.buf.to_str_range(at, i) ?? ""
+    out.push(Key.Text(s))
+    i - at
+}
+
+priv fn key_one(mut p: Parser, mut out: Vec<Key>) -> u64 {
+    let b = p.buf.view_of()
+    let c = b[0]
+    if c == ESC { return key_escape(mut p, mut out) }
+    if c == '\r' { out.push(Key.Enter); return 1 }
+    if c == '\n' { out.push(Key.Newline); return 1 }
+    if c == '\t' { out.push(Key.Tab); return 1 }
+    if c == 0x7f || c == 0x08 { out.push(Key.Backspace); return 1 }
+    if c >= 0x01 && c <= 0x1a {
+        if c == 0x17 { out.push(Key.DeleteWord) } else { out.push(Key.Ctrl(c + 96)) }
+        return 1
+    }
+    if c >= 0x20 && c < 0x7f {
+        return key_text(p, mut out, 0)
+    }
+    if c >= 0x80 {
+        let len = key_utf8_len(c)
+        if len == 0 { return 1 }
+        let chk = key_utf8_check(b, 0, len)
+        if chk == 0 { return 0 }
+        if chk < 0 { return 1 }
+        if len == 2 && c == 0xc2 && b[1] <= 0x9f { return 2 }
+        let s = p.buf.to_str_range(0, len) ?? ""
+        out.push(Key.Text(s))
+        return len
+    }
+    // Unknown control byte or NUL: drop it.
+    1
+}
+
+/// Offset just past a control string terminator, or 0 when incomplete.
+priv fn key_string_end(b: [u8], from: u64, allow_bel: bool) -> u64 {
+    let i = from
+    while i < b.len() {
+        if allow_bel && b[i] == BEL { return i + 1 }
+        if b[i] == ESC {
+            if i + 1 >= b.len() { return 0 }
+            if b[i + 1] == '\\' { return i + 2 }
+        }
+        i += 1
+    }
+    0
+}
+
+priv fn key_escape(mut p: Parser, mut out: Vec<Key>) -> u64 {
+    let b = p.buf.view_of()
+    let n = b.len()
+    if n < 2 { return 0 }
+    let c = b[1]
+    if c == ESC { out.push(Key.Esc); return 1 }
+    if c == '\r' { out.push(Key.Newline); return 2 }
+    if c == 0x7f || c == 0x08 { out.push(Key.DeleteWord); return 2 }
+    if c == 'b' { out.push(Key.WordLeft); return 2 }
+    if c == 'f' { out.push(Key.WordRight); return 2 }
+    if c == '[' { return key_csi(mut p, mut out, b) }
+    if c == 'O' { return key_ss3(mut out, b) }
+    if c == ']' {
+        let e = key_string_end(b, 2, true)
+        if e == 0 { return 0 }
+        return e
+    }
+    if c == 'P' || c == '_' || c == '^' || c == 'X' {
+        let e = key_string_end(b, 2, false)
+        if e == 0 { return 0 }
+        return e
+    }
+    if c >= 0x20 && c <= 0x2f {
+        let i: u64 = 2
+        while i < n {
+            let d = b[i]
+            if d >= 0x30 && d <= 0x7e { return i + 1 }
+            if !(d >= 0x20 && d <= 0x2f) { return i }
+            i += 1
+        }
+        return 0
+    }
+    // Unknown ESC sequence: drop the whole pair.
+    2
+}
+
+priv fn key_ss3(mut out: Vec<Key>, b: [u8]) -> u64 {
+    let n = b.len()
+    if n < 3 { return 0 }
+    let c = b[2]
+    if c >= 0x40 && c <= 0x7e {
+        key_nav(mut out, c, 0)
+        return 3
+    }
+    if c >= '0' && c <= '9' {
+        let i: u64 = 2
+        while i < n {
+            let d = b[i]
+            if d >= 0x40 && d <= 0x7e {
+                let ps = b[2..i]
+                if key_numeric(ps) {
+                    let (p0, _, _) = key_field(ps, 0)
+                    let (p1, sub1, has1) = key_field(ps, 1)
+                    if key_actionable(sub1, has1) { key_nav(mut out, d, key_mods(p1)) }
+                }
+                return i + 1
+            }
+            if !(d >= '0' && d <= '9') && d != ';' && d != ':' { return i }
+            i += 1
+        }
+        return 0
+    }
+    3
+}
+
+priv fn key_nav(mut out: Vec<Key>, letter: u8, mods: u64) {
+    let alt = (mods & 2) != 0
+    let ctrl = (mods & 4) != 0
+    if letter == 'A' { out.push(Key.Up); return }
+    if letter == 'B' { out.push(Key.Down); return }
+    if letter == 'C' {
+        if alt || ctrl { out.push(Key.WordRight) } else { out.push(Key.Right) }
+        return
+    }
+    if letter == 'D' {
+        if alt || ctrl { out.push(Key.WordLeft) } else { out.push(Key.Left) }
+        return
+    }
+    if letter == 'H' { out.push(Key.Home); return }
+    if letter == 'F' { out.push(Key.End); return }
+    if letter == 'Z' { out.push(Key.BackTab); return }
+}
+
+priv fn key_csi(mut p: Parser, mut out: Vec<Key>, b: [u8]) -> u64 {
+    let n = b.len()
+    let i: u64 = 2
+    while i < n {
+        let c = b[i]
+        if c >= 0x40 && c <= 0x7e {
+            // Linux console function keys start with CSI [ [ and end in A..E.
+            if c == '[' {
+                if i + 1 >= n { return 0 }
+                return i + 2
+            }
+            return key_csi_done(mut p, mut out, b, i)
+        }
+        if c >= 0x20 && c <= 0x3f {
+            i += 1
+            continue
+        }
+        return i
+    }
+    0
+}
+
+priv fn key_csi_done(mut p: Parser, mut out: Vec<Key>, b: [u8], end: u64) -> u64 {
+    let used = end + 1
+    let ps = b[2..end]
+    let last = b[end]
+    if !key_numeric(ps) { return used }
+    let (p0, _, _) = key_field(ps, 0)
+    let (p1, sub1, has1) = key_field(ps, 1)
+    let (p2, _, _) = key_field(ps, 2)
+    let event = if has1 { sub1 } else { 1 }
+    if !key_actionable(event, has1) { return used }
+    let mods = key_mods(p1)
+    if last == 'u' {
+        key_kitty(mut out, p0, mods)
+        return used
+    }
+    if last == '~' {
+        if p0 == 200 {
+            p.pasting = true
+            p.scan = 0
+            return used
+        }
+        if p0 == 201 { return used }
+        if p0 == 27 {
+            key_kitty(mut out, p2, mods)
+            return used
+        }
+        if p0 == 1 || p0 == 7 { out.push(Key.Home); return used }
+        if p0 == 4 || p0 == 8 { out.push(Key.End); return used }
+        if p0 == 3 { out.push(Key.Delete); return used }
+        if p0 == 5 { out.push(Key.PageUp); return used }
+        if p0 == 6 { out.push(Key.PageDown); return used }
+        return used
+    }
+    if last == 'A' || last == 'B' || last == 'C' || last == 'D' || last == 'H' || last == 'F' || last == 'Z' {
+        key_nav(mut out, last, mods)
+    }
+    used
+}
+
+priv fn key_kitty(mut out: Vec<Key>, code: u64, mods: u64) {
+    if code == 27 { out.push(Key.Esc); return }
+    if code == 13 {
+        if (mods & 3) != 0 { out.push(Key.Newline) } else { out.push(Key.Enter) }
+        return
+    }
+    if code == 9 {
+        if (mods & 1) != 0 { out.push(Key.BackTab) } else { out.push(Key.Tab) }
+        return
+    }
+    if code == 127 || code == 8 {
+        if (mods & 6) != 0 { out.push(Key.DeleteWord) } else { out.push(Key.Backspace) }
+        return
+    }
+    if code == 57349 || code == 57426 { out.push(Key.Delete); return }
+    if code == 57350 || code == 57417 {
+        if (mods & 6) != 0 { out.push(Key.WordLeft) } else { out.push(Key.Left) }
+        return
+    }
+    if code == 57351 || code == 57418 {
+        if (mods & 6) != 0 { out.push(Key.WordRight) } else { out.push(Key.Right) }
+        return
+    }
+    if code == 57352 || code == 57419 { out.push(Key.Up); return }
+    if code == 57353 || code == 57420 { out.push(Key.Down); return }
+    if code == 57354 || code == 57421 { out.push(Key.PageUp); return }
+    if code == 57355 || code == 57422 { out.push(Key.PageDown); return }
+    if code == 57356 || code == 57423 { out.push(Key.Home); return }
+    if code == 57357 || code == 57424 { out.push(Key.End); return }
+    if code == 57414 {
+        if (mods & 3) != 0 { out.push(Key.Newline) } else { out.push(Key.Enter) }
+        return
+    }
+    if (mods & 4) != 0 {
+        let c: u64 = 0
+        if code >= 97 && code <= 122 { c = code }
+        else if code >= 65 && code <= 90 { c = code + 32 }
+        else { return }
+        if c == 119 { out.push(Key.DeleteWord) } else { out.push(Key.Ctrl(c.to_u8())) }
+        return
+    }
+    if (mods & 2) != 0 {
+        if code == 98 || code == 66 { out.push(Key.WordLeft) }
+        else if code == 102 || code == 70 { out.push(Key.WordRight) }
+        return
+    }
+    if (mods & 0x3c) != 0 { return }
+    if code == 32 { out.push(Key.Text(" ")); return }
+    if code >= 33 && code <= 126 {
+        let cp = code
+        if (mods & 1) != 0 && code >= 97 && code <= 122 { cp = code - 32 }
+        out.push(Key.Text(std.text.from_scalar(cp.to_u32())))
+        return
+    }
+    if code >= 160 && code < 0x110000 && !(code >= 0xd800 && code <= 0xdfff) {
+        out.push(Key.Text(std.text.from_scalar(code.to_u32())))
+    }
+}

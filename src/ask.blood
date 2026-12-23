@@ -1,0 +1,178 @@
+/// `ask`: one request without the TUI. Answer on stdout, progress on stderr.
+namespace app.ask
+
+priv const DEFAULT_BASE: str = "https://ai-gateway.vercel.sh/v1"
+
+pub fn run(args: app.cli.Args, move cfg: app.config.Config, cwd: str) -> u8
+needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    if !args.model.is_empty() { cfg.model = args.model.clone() }
+    if !args.effort.is_empty() { cfg.effort = args.effort.clone() }
+    match args.mode {
+        .Some(m) => { cfg.mode = m }
+        .None => {}
+    }
+    if cfg.key.is_empty() && cfg.base == DEFAULT_BASE {
+        std.sys.Stdio.eprintln("no key. Run `login` or set AI_GATEWAY_API_KEY")
+        return 1
+    }
+    let prompt = collect_prompt(args.prompt)
+    let resuming = args.last || !args.resume.is_empty()
+    let sid = resolve_session(args, cwd)
+    if resuming && sid.is_empty() {
+        std.sys.Stdio.eprintln("no saved conversations in this folder")
+        return 1
+    }
+    let start_ms = app.sys.C.now_ms()
+    let agent = app.agent.Agent.new(move cfg, cwd, sid)
+    if resuming {
+        match app.session.load(sid) {
+            .Some(loaded) => { agent.msgs = loaded }
+            .None => {
+                std.sys.Stdio.eprintln("no such conversation: $sid")
+                return 1
+            }
+        }
+    }
+    let warm = std.text.concat(agent.cfg.base, "/models")
+    app.sys.C.net_warm(warm)
+    agent.submit(prompt)
+    let events: Vec<app.agent.Event> = []
+    let out = std.bytes.Bytes.new()
+    let steps: u64 = 0
+    let ok = false
+    let finished = false
+    let stderr_tty = std.sys.Stdio.is_tty(2)
+    while !finished {
+        let ev = app.sys.C.wait(app.agent.Agent.timeout_ms(agent))
+        if (ev & app.sys.EV_QUIT) != 0 {
+            agent.cancel()
+            return 130
+        }
+        agent.poll(mut events)
+        for e in events {
+            match e {
+                .Text(t) => {
+                    if args.json { out.push_str(t) } else { write_out(t) }
+                }
+                .CallDone(r) => { call_line(r, stderr_tty) }
+                .StepEnd => { steps += 1 }
+                .NeedApproval(call) => {
+                    agent.answer(2)
+                    decline_line(call)
+                }
+                .TurnEnd => {
+                    ok = true
+                    finished = true
+                }
+                .Failed(why) => {
+                    if !why.is_empty() { std.sys.Stdio.eprintln("error: $why") }
+                    finished = true
+                }
+                .Reasoning(_) => {}
+                .TextEnd => {}
+                .CallBegan(_) => {}
+                .Compacted => {}
+            }
+        }
+        events.clear()
+    }
+    let now = app.sys.C.now_ms()
+    let duration = if now >= start_ms { now - start_ms } else { 0 }
+    if args.json {
+        let final_text = std.text.from_utf8_lossy(out.view_of())
+        let obj = json_result(sid, final_text, ok, steps, agent.used, agent.results, duration)
+        write_out(obj)
+        write_out("\n")
+    }
+    if ok { 0 } else { 1 }
+}
+
+priv fn collect_prompt(arg: str) -> str needs { std.sys.Stdio } {
+    if !arg.is_empty() && arg != "-" && std.sys.Stdio.is_tty(0) { return arg.clone() }
+    let stdin_text = read_stdin()
+    if arg.is_empty() || arg == "-" { return stdin_text }
+    if stdin_text.is_empty() { return arg.clone() }
+    let text = arg.clone()
+    text.push("\n")
+    text.push(stdin_text)
+    text
+}
+
+priv fn read_stdin() -> str needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.new()
+    while (std.sys.Stdio.read_in(mut buf) ?? 0) > 0 {}
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+priv fn resolve_session(args: app.cli.Args, cwd: str) -> str
+needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    if !args.resume.is_empty() { return args.resume.clone() }
+    if args.last {
+        let recent = app.session.recent(cwd, 1)
+        if recent.get_view(0) is .Some(info) { return info.id.clone() }
+        return ""
+    }
+    app.session.new_id(app.sys.C.unix_ms())
+}
+
+priv fn write_out(text: str) needs { app.sys.C } {
+    if !text.is_empty() {
+        let _ = app.sys.C.stdout_write(text)
+    }
+}
+
+priv fn call_line(r: app.types.ToolResult, styled: bool) needs { std.sys.Stdio } {
+    if styled {
+        let style = if r.ok { app.style.DIM } else { app.style.RED }
+        std.sys.Stdio.eprintln(app.style.paint(style, r.label))
+    } else {
+        std.sys.Stdio.eprintln(r.label)
+    }
+}
+
+priv fn decline_line(call: app.types.ToolCall) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("declined ${call.name}; use --mode full to allow tool calls")
+}
+
+priv fn json_result(
+    sid: str,
+    final_text: str,
+    ok: bool,
+    steps: u64,
+    used: app.types.Usage,
+    results: Vec<app.types.ToolResult>,
+    duration: u64,
+) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"session_id\":")
+    app.json.quote(mut out, sid)
+    out.push_str(",\"final_output\":")
+    app.json.quote(mut out, final_text)
+    out.push_str(",\"ok\":")
+    if ok { out.push_str("true") } else { out.push_str("false") }
+    out.push_str(",\"steps\":")
+    out.push_u64(steps)
+    out.push_str(",\"usage\":{\"input\":")
+    out.push_u64(used.input)
+    out.push_str(",\"output\":")
+    out.push_u64(used.output)
+    out.push_str(",\"cached\":")
+    out.push_u64(used.cached)
+    out.push_str(",\"cost\":")
+    out.push_u64(used.cost)
+    out.push_str("},\"files_changed\":[")
+    let paths: Vec<str> = []
+    for r in results {
+        if !r.path.is_empty() && !paths.contains(r.path) {
+            paths.push(r.path.clone())
+        }
+    }
+    for i in 0..paths.len() {
+        if i > 0 { out.push_str(",") }
+        app.json.quote(mut out, paths[i])
+    }
+    out.push_str("],\"duration_ms\":")
+    out.push_u64(duration)
+    out.push_str("}")
+    std.text.from_utf8_lossy(out.view_of())
+}

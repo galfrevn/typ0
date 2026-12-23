@@ -1,0 +1,243 @@
+/// Keeps the conversation inside the model's context.
+namespace app.compact
+
+priv const UNKNOWN_CONTEXT: u64 = 128_000
+priv const KEEP_TOKENS: u64 = 30_000
+priv const MSG_COST: u64 = 4
+priv const CALL_COST: u64 = 8
+priv const TOOL_SIDE: u64 = 1_000
+priv const SUMMARY_NOTE: str = "The earlier conversation was compacted. This summary replaces it:\n\n"
+priv const CUT_MARK: str = "\n...[output cut]...\n"
+
+priv fn text_tokens(bytes: u64) -> u64 {
+    bytes / 36 * 10 + bytes % 36 * 10 / 36
+}
+
+priv fn msg_cost(m: app.types.Msg) -> u64 {
+    let bytes = m.text.len() + m.reasoning.len() + m.call_id.len()
+    for c in m.calls {
+        bytes += c.id.len() + c.name.len() + c.args.len()
+    }
+    text_tokens(bytes) + MSG_COST + m.calls.len() * CALL_COST
+}
+
+/// A cheap token estimate of the whole conversation.
+pub fn estimate(msgs: Vec<app.types.Msg>) -> u64 {
+    let total: u64 = 0
+    for m in msgs {
+        total += msg_cost(m)
+    }
+    total
+}
+
+pub fn needed(msgs: Vec<app.types.Msg>, context: u64) -> bool {
+    let window = if context == 0 { UNKNOWN_CONTEXT } else { context }
+    // 80 percent of the window; the remaining fifth leaves room for the reply.
+    let threshold = window / 5 * 4 + window % 5 * 4 / 5
+    estimate(msgs) >= threshold
+}
+
+/// The instruction that asks the model for a summary of the conversation.
+pub fn request() -> str {
+    """
+Summarize this conversation as a dense hand-over for another assistant that will continue the work.
+Cover, in order: the goal; the user's constraints in their own words; decisions made and why; files changed and why; the current state of the work; commands that matter; and the next steps.
+Keep it specific and compact, at most 1200 words. Reply with the summary only.
+"""
+}
+
+priv fn cut_tool(s: str) -> str {
+    let head_end = s.floor_char_boundary(TOOL_SIDE)
+    let tail_start = s.len() - TOOL_SIDE
+    while tail_start < s.len() && !s.is_char_boundary(tail_start) {
+        tail_start += 1
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_str_range(s, 0, head_end)
+    b.push_str(CUT_MARK)
+    b.push_str_range(s, tail_start, s.len() - tail_start)
+    b.to_str() ?? ""
+}
+
+priv fn has_tool(msgs: Vec<app.types.Msg>, base: u64, from: u64, to: u64, id: str) -> bool {
+    let i = from
+    while i < to {
+        let m = msgs[base + i]
+        if m.role == .Tool && m.call_id == id {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn has_call(msgs: Vec<app.types.Msg>, base: u64, from: u64, to: u64, id: str) -> bool {
+    let i = from
+    while i < to {
+        let m = msgs[base + i]
+        if m.role == .Assistant {
+            for c in m.calls {
+                if c.id == id {
+                    return true
+                }
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn assistant_complete(msgs: Vec<app.types.Msg>, base: u64, at: u64, end: u64) -> bool {
+    let m = msgs[base + at]
+    for c in m.calls {
+        if !has_tool(msgs, base, at + 1, end, c.id) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn trim_end(msgs: Vec<app.types.Msg>, base: u64, body_len: u64) -> u64 {
+    let end = body_len
+    loop {
+        if end == 0 {
+            return end
+        }
+        let ai = end
+        let scan = end
+        while scan > 0 {
+            scan -= 1
+            let m = msgs[base + scan]
+            if m.role == .Assistant && m.calls.len() > 0 {
+                ai = scan
+                break
+            }
+        }
+        if ai < end {
+            if !assistant_complete(msgs, base, ai, end) {
+                end = ai
+                continue
+            }
+        }
+        // Drop trailing orphan tool results that belong to no call.
+        let trimmed = false
+        while end > 0 {
+            let last = msgs[base + end - 1]
+            if last.role != .Tool {
+                break
+            }
+            if has_call(msgs, base, 0, end - 1, last.call_id) {
+                break
+            }
+            end -= 1
+            trimmed = true
+        }
+        if trimmed {
+            continue
+        }
+        return end
+    }
+}
+
+priv fn tail_start(msgs: Vec<app.types.Msg>, base: u64, end: u64) -> u64 {
+    let total: u64 = 0
+    let start = end
+    while start > 0 {
+        let cost = msg_cost(msgs[base + start - 1])
+        if total + cost > KEEP_TOKENS {
+            break
+        }
+        total += cost
+        start -= 1
+    }
+    // The cut must land on a user message or a complete assistant turn.
+    loop {
+        if start >= end {
+            return end
+        }
+        let m = msgs[base + start]
+        if m.role == .User {
+            return start
+        }
+        if m.role == .Assistant {
+            if m.calls.len() == 0 || assistant_complete(msgs, base, start, end) {
+                return start
+            }
+            start += 1
+        } else if m.role == .Tool {
+            // Extend back over the call that produced this result when its turn is complete.
+            let id = m.call_id
+            let owner = start
+            let found = false
+            let scan = start
+            while scan > 0 {
+                scan -= 1
+                let a = msgs[base + scan]
+                if a.role == .Assistant {
+                    for c in a.calls {
+                        if c.id == id {
+                            owner = scan
+                            found = true
+                            break
+                        }
+                    }
+                    if found {
+                        break
+                    }
+                }
+            }
+            if found && assistant_complete(msgs, base, owner, end) {
+                start = owner
+            } else {
+                start += 1
+            }
+        } else {
+            start += 1
+        }
+    }
+}
+
+/// The conversation after a summary: system message, summary, and the latest messages that still fit.
+/// Never separates a tool result from its call.
+pub fn apply(move msgs: Vec<app.types.Msg>, summary: str) -> Vec<app.types.Msg> {
+    let total = msgs.len()
+    let base: u64 = 0
+    while base < total && msgs[base].role == .System {
+        base += 1
+    }
+    let body_len = total - base
+    let end = trim_end(msgs, base, body_len)
+    let start = tail_start(msgs, base, end)
+
+    let systems: Vec<app.types.Msg> = []
+    let tail: Vec<app.types.Msg> = []
+    let idx: u64 = 0
+    for m in move msgs {
+        if idx < base {
+            systems.push(m)
+        } else {
+            let bi = idx - base
+            if bi >= start && bi < end {
+                if m.role == .Tool && m.text.len() > TOOL_SIDE * 2 {
+                    let cut = cut_tool(m.text)
+                    tail.push(app.types.Msg { text: cut, ..m })
+                } else {
+                    tail.push(m)
+                }
+            }
+        }
+        idx += 1
+    }
+
+    let note = "${SUMMARY_NOTE}${summary}"
+    let summary_msg = app.types.Msg { role: .User, text: note }
+    let out = Vec.with_capacity(systems.len() + tail.len() + 1)
+    for s in move systems {
+        out.push(s)
+    }
+    out.push(summary_msg)
+    for t in move tail {
+        out.push(t)
+    }
+    out
+}

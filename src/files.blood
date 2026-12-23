@@ -1,0 +1,946 @@
+/// The file tools: read, write, edit and undo.
+namespace app.files
+
+const MAX_UNDO: u64 = 50
+const READ_MAX_LINES: u64 = 2000
+const READ_MAX_BYTES: u64 = 60 * 1024
+const PREVIEW_MAX_ROWS: u64 = 200
+
+priv struct Edit { old: str, fresh: str, all: bool }
+
+priv enum Loaded {
+    Text(str)
+    Missing
+    Dir
+    Other
+    Binary
+    Failed(str)
+}
+
+priv enum Changed {
+    Done(str)
+    Fail(str)
+}
+
+/// Resolves a tool path against `cwd`; "~" is the home folder.
+pub fn resolve(path: str, cwd: str) -> str needs { std.sys.Env } {
+    let p: str = path.clone()
+    if p == "~" {
+        let home: str = std.sys.Env.var("HOME") ?? cwd
+        return std.path.normalize(home)
+    }
+    if p.starts_with("~/") {
+        let home: str = std.sys.Env.var("HOME") ?? cwd
+        p = std.path.join(home, p[2..].clone())
+    } else if !p.starts_with("/") {
+        p = std.path.join(cwd, p)
+    }
+    std.path.normalize(p)
+}
+
+priv fn display_path(path: str, cwd: str) -> str {
+    let base: str = std.path.normalize(cwd)
+    let rel: str = std.path.relative(base, path)
+    if rel.len() == 0 { path.clone() } else { rel }
+}
+
+priv fn failure(act: app.types.Act, label: str, msg: str) -> app.types.ToolResult {
+    app.types.ToolResult { ok: false, output: msg.clone(), act: act, label: label.clone() }
+}
+
+priv fn io_text(e: std.sys.IoError) -> str {
+    std.sys.IoKind.message(e.kind)
+}
+
+priv fn has_bom(s: str) -> bool {
+    s.len() >= 3 && s.byte(0) == 0xEFu8 && s.byte(1) == 0xBBu8 && s.byte(2) == 0xBFu8
+}
+
+priv fn has_nul(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) == 0u8 { return true }
+    }
+    false
+}
+
+priv fn has_crlf(s: str) -> bool {
+    if s.len() < 2 { return false }
+    for i in 0..(s.len() - 1) {
+        if s.byte(i) == '\r' && s.byte(i + 1) == '\n' { return true }
+    }
+    false
+}
+
+priv fn fold_crlf(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b == '\r' && i + 1 < s.len() && s.byte(i + 1) == '\n' {
+            i += 1
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn to_crlf(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len() + 16)
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if b == '\n' { out.push_byte('\r') }
+        out.push_byte(b)
+    }
+    out.to_str() ?? ""
+}
+
+/// Follows a symlink in the final path component so saves update the target.
+priv fn follow_target(path: str) -> str needs { std.sys.Fs } {
+    let cur: str = path.clone()
+    for _ in 0..40 {
+        let kind: Option<std.sys.FileKind> = try {
+            let st: std.sys.Stat = std.sys.Fs.stat(cur)?
+            Option.Some(st.kind)
+        } catch {
+            std.sys.IoError { .. } => Option.None,
+        }
+        let .Some(k) = kind else { return cur }
+        if !(k is .Symlink) { return cur }
+        let link: Option<str> = try {
+            Option.Some(std.sys.Fs.read_link(cur)?)
+        } catch {
+            std.sys.IoError { .. } => Option.None,
+        }
+        let .Some(raw) = link else { return cur }
+        if raw.starts_with("/") {
+            cur = std.path.normalize(raw)
+        } else {
+            let parent: str = std.path.parent(cur) ?? "."
+            cur = std.path.normalize(std.path.join(parent, raw))
+        }
+    }
+    cur
+}
+
+priv fn load_text(path: str) -> Loaded needs { std.sys.Fs } {
+    let st: std.sys.Stat = try {
+        std.sys.Fs.stat(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { return .Missing }
+            return .Failed(std.sys.IoKind.message(kind))
+        },
+    }
+    if st.kind is .Dir { return .Dir }
+    if !(st.kind is .File) { return .Other }
+    if st.len > 64 * 1024 * 1024 { return .Failed("file is too large") }
+    let text: str = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Failed(std.sys.IoKind.message(kind)),
+        std.Malformed { .. } => return .Binary,
+    }
+    if has_nul(text) { return .Binary }
+    .Text(text)
+}
+
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+priv fn edit_distance(a: str, b: str) -> u64 {
+    let n: u64 = a.len()
+    let m: u64 = b.len()
+    if n == 0 { return m }
+    if m == 0 { return n }
+    let prev: Vec<u64> = Vec.with_capacity(m + 1)
+    for j in 0..=m { prev.push(j) }
+    for i in 1..=n {
+        let cur: Vec<u64> = Vec.with_capacity(m + 1)
+        cur.push(i)
+        for j in 1..=m {
+            let cost: u64 = if ascii_lower(a.byte(i - 1)) == ascii_lower(b.byte(j - 1)) { 0 } else { 1 }
+            let del: u64 = prev[j] + 1
+            let ins: u64 = cur[j - 1] + 1
+            let sub: u64 = prev[j - 1] + cost
+            let best: u64 = if del < ins { del } else { ins }
+            let best2: u64 = if best < sub { best } else { sub }
+            cur.push(best2)
+        }
+        prev = cur
+    }
+    prev[m]
+}
+
+priv fn similar_names(parent: str, leaf: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(parent)?
+    } catch {
+        std.sys.IoError { .. } => return out,
+    }
+    let cands: Vec<(u64, str)> = []
+    let need: u64 = leaf.len()
+    let max_dist: u64 = if need < 4 { 1 } else if need < 10 { 3 } else { need / 3 }
+    for e in entries {
+        let name: str = e.name.clone()
+        if name.len() == 0 { continue }
+        let d: u64 = edit_distance(leaf, name)
+        let near: bool = d <= max_dist
+            || (need >= 2 && name.contains(leaf))
+            || (name.len() >= 2 && leaf.contains(name))
+        if near { cands.push((d, name.clone())) }
+    }
+    cands.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } }
+    let cap: u64 = if cands.len() < 3 { cands.len() } else { 3 }
+    for i in 0..cap {
+        out.push(cands[i].1.clone())
+    }
+    out
+}
+
+priv fn missing_message(rel: str, path: str) -> str needs { std.sys.Fs } {
+    let parent: str = std.path.parent(path) ?? "."
+    let leaf: str = std.path.file_name(path) ?? path
+    let names: Vec<str> = similar_names(parent, leaf)
+    let msg: str = "File not found: $rel"
+    if names.len() == 0 { return msg }
+    msg.push(" (did you mean: ")
+    for i in 0..names.len() {
+        if i > 0 { msg.push(", ") }
+        msg.push(names[i])
+    }
+    msg.push("?)")
+    msg
+}
+
+priv fn count_lines(s: str) -> u64 {
+    if s.len() == 0 { return 0 }
+    let n: u64 = 0
+    for i in 0..s.len() {
+        if s.byte(i) == '\n' { n += 1 }
+    }
+    if s.byte(s.len() - 1) != '\n' { n += 1 }
+    n
+}
+
+priv fn line_end_from(s: str, from: u64) -> Option<u64> {
+    if from >= s.len() { return .None }
+    let pos: u64 = from
+    while pos < s.len() {
+        if s.byte(pos) == '\n' { return .Some(pos) }
+        pos += 1
+    }
+    .None
+}
+
+pub fn read(args: str, cwd: str) -> app.types.ToolResult needs { std.sys.Fs, std.sys.Env } {
+    let .Some(raw_path) = app.json.text_at(args, "path") else {
+        return failure(.Read, "Read", "read requires a string path")
+    }
+    if raw_path.len() == 0 {
+        return failure(.Read, "Read", "read requires a non-empty path")
+    }
+    let path: str = resolve(raw_path, cwd)
+    let rel: str = display_path(path, cwd)
+    let label: str = "Read $rel"
+    let offset_raw: u64 = app.json.num_at(args, "offset") ?? 1
+    let offset: u64 = if offset_raw == 0 { 1 } else { offset_raw }
+    let limit_raw: u64 = app.json.num_at(args, "limit") ?? READ_MAX_LINES
+    let limit: u64 = if limit_raw == 0 {
+        READ_MAX_LINES
+    } else if limit_raw > READ_MAX_LINES {
+        READ_MAX_LINES
+    } else {
+        limit_raw
+    }
+
+    let target: str = follow_target(path)
+    let text: str = match load_text(target) {
+        .Text(t) => t,
+        .Missing => return failure(.Read, label, missing_message(rel, path)),
+        .Dir => return failure(.Read, label, "Cannot read $rel: it is a folder"),
+        .Other => return failure(.Read, label, "Cannot read $rel: it is not a regular file"),
+        .Binary => return failure(.Read, label, "Cannot read $rel: it is a binary file"),
+        .Failed(why) => return failure(.Read, label, "Cannot read $rel: $why"),
+    }
+
+    let body: str = if has_bom(text) { text[3..].clone() } else { text.clone() }
+    let total: u64 = count_lines(body)
+    if total == 0 {
+        if offset > 1 {
+            return failure(.Read, label, "offset $offset is past the end of $rel (0 lines)")
+        }
+        return app.types.ToolResult { ok: true, output: "(empty file)", act: .Read, label: label }
+    }
+    if offset > total {
+        return failure(.Read, label, "offset $offset is past the end of $rel ($total lines)")
+    }
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096)
+    let pos: u64 = 0
+    let line_no: u64 = 1
+    let shown: u64 = 0
+    let first_shown: u64 = 0
+    let last_shown: u64 = 0
+    let more: bool = false
+    while pos < body.len() {
+        let nl_opt: Option<u64> = line_end_from(body, pos)
+        let raw_end: u64 = nl_opt ?? body.len()
+        let content_end: u64 = raw_end
+        if nl_opt is .Some(_) && content_end > pos && body.byte(content_end - 1) == '\r' {
+            content_end -= 1
+        }
+        if line_no >= offset && !more {
+            if shown >= limit {
+                more = true
+            } else {
+                let line_len: u64 = content_end - pos
+                let approx: u64 = 24 + line_len
+                if shown > 0 && out.len() + approx > READ_MAX_BYTES {
+                    more = true
+                } else {
+                    out.push_u64(line_no)
+                    out.push_byte('\t')
+                    let room: u64 = if READ_MAX_BYTES > out.len() + 16 { READ_MAX_BYTES - out.len() - 16 } else { 0 }
+                    if line_len > room {
+                        let cut_abs: u64 = pos + room
+                        let cut: u64 = body.floor_char_boundary(cut_abs)
+                        let c: u64 = if cut < pos { pos } else { cut }
+                        out.push_str(body[pos..c])
+                        out.push_str(" [line truncated]")
+                        more = true
+                    } else {
+                        out.push_str(body[pos..content_end])
+                    }
+                    out.push_byte('\n')
+                    shown += 1
+                    if first_shown == 0 { first_shown = line_no }
+                    last_shown = line_no
+                }
+            }
+        }
+        if nl_opt is .Some(x) {
+            pos = x + 1
+        } else {
+            break
+        }
+        line_no += 1
+    }
+
+    if last_shown < total {
+        out.push_byte('[')
+        out.push_u64(total)
+        out.push_str(" lines total; showing ")
+        out.push_u64(first_shown)
+        out.push_byte('-')
+        out.push_u64(last_shown)
+        out.push_str(". Read on with offset=")
+        out.push_u64(last_shown + 1)
+        out.push_str(".]\n")
+    }
+    let output: str = out.to_str() ?? ""
+    let final_label: str = if first_shown == 1 && last_shown == total {
+        label
+    } else {
+        let l: str = "Read "
+        l.push(rel)
+        l.push(":")
+        l.push_u64(first_shown)
+        l.push("-")
+        l.push_u64(last_shown)
+        l
+    }
+    app.types.ToolResult { ok: true, output: output, act: .Read, label: final_label }
+}
+
+priv fn trim_range(s: str, a: u64, b: u64) -> (u64, u64) {
+    let lo: u64 = a
+    let hi: u64 = b
+    while lo < hi && (s.byte(lo) == ' ' || s.byte(lo) == '\t') { lo += 1 }
+    while hi > lo && (s.byte(hi - 1) == ' ' || s.byte(hi - 1) == '\t') { hi -= 1 }
+    (lo, hi)
+}
+
+priv fn norm_eq(a: str, a0: u64, a1: u64, b: str, b0: u64, b1: u64) -> bool {
+    let (x0, x1): (u64, u64) = trim_range(a, a0, a1)
+    let (y0, y1): (u64, u64) = trim_range(b, b0, b1)
+    if x1 - x0 != y1 - y0 { return false }
+    for k in 0..(x1 - x0) {
+        if a.byte(x0 + k) != b.byte(y0 + k) { return false }
+    }
+    true
+}
+
+priv fn indent_bounds(s: str, a: u64, b: u64) -> (u64, u64) {
+    let i: u64 = a
+    while i < b && (s.byte(i) == ' ' || s.byte(i) == '\t') { i += 1 }
+    (a, i)
+}
+
+priv fn split_line_spans(s: str) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let pos: u64 = 0
+    while pos < s.len() {
+        let nl: Option<u64> = line_end_from(s, pos)
+        let e: u64 = nl ?? s.len()
+        out.push((pos, e))
+        if nl is .Some(x) { pos = x + 1 } else { break }
+    }
+    out
+}
+
+priv fn old_line_spans(s: str) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let ends_nl: bool = s.len() > 0 && s.byte(s.len() - 1) == '\n'
+    let end: u64 = if ends_nl { s.len() - 1 } else { s.len() }
+    if end == 0u64 {
+        if ends_nl { out.push((0, 0)) }
+        return out
+    }
+    let pos: u64 = 0
+    while pos < end {
+        let nl: Option<u64> = line_end_from(s, pos)
+        let raw_e: u64 = nl ?? s.len()
+        let e: u64 = if raw_e > end { end } else { raw_e }
+        out.push((pos, e))
+        if nl is .Some(x) && x < end { pos = x + 1 } else { break }
+    }
+    out
+}
+
+priv fn line_number_at(s: str, off: u64) -> u64 {
+    let n: u64 = 1
+    let lim: u64 = if off < s.len() { off } else { s.len() }
+    for i in 0..lim {
+        if s.byte(i) == '\n' { n += 1 }
+    }
+    n
+}
+
+priv fn indent_string(s: str, a: u64, b: u64) -> str {
+    let (x, y): (u64, u64) = indent_bounds(s, a, b)
+    if y <= x { return "" }
+    s[x..y].clone()
+}
+
+priv fn file_line_indent(s: str, start: u64) -> str {
+    let nl: Option<u64> = line_end_from(s, start)
+    let e: u64 = nl ?? s.len()
+    indent_string(s, start, e)
+}
+
+priv fn reindent(text: str, old_base: str, file_base: str) -> str {
+    if old_base == file_base { return text.clone() }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len() + file_base.len() + 8)
+    let pos: u64 = 0
+    loop {
+        let nl: Option<u64> = line_end_from(text, pos)
+        let e: u64 = nl ?? text.len()
+        let (x, y): (u64, u64) = trim_range(text, pos, e)
+        if x < y {
+            let rest: u64 = if old_base.len() > 0 && text[pos..e].starts_with(old_base) {
+                pos + old_base.len()
+            } else {
+                pos
+            }
+            out.push_str(file_base)
+            out.push_str(text[rest..e])
+        }
+        if nl is .Some(x2) {
+            out.push_byte('\n')
+            pos = x2 + 1
+            if pos >= text.len() { break }
+        } else {
+            break
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn apply_reps(content: str, reps: Vec<(u64, u64, str)>) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(content.len() + 32)
+    let last: u64 = 0
+    for i in 0..reps.len() {
+        let start: u64 = reps[i].0
+        let end: u64 = reps[i].1
+        if start < last || start > content.len() || end > content.len() || end < start { continue }
+        out.push_str(content[last..start])
+        out.push_str(reps[i].2)
+        last = end
+    }
+    out.push_str(content[last..])
+    out.to_str() ?? ""
+}
+
+priv fn exact_spans(content: str, old: str) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    if old.len() == 0 || content.len() < old.len() { return out }
+    let pos: u64 = 0
+    while pos + old.len() <= content.len() {
+        let found: Option<u64> = try {
+            Option.Some(content.find_from(old, pos)?)
+        } catch {
+            std.NotFound { .. } => Option.None,
+        }
+        let .Some(at) = found else { break }
+        out.push((at, at + old.len()))
+        pos = at + old.len()
+    }
+    out
+}
+
+priv fn duplicate_msg(rel: str, content: str, spans: Vec<(u64, u64)>) -> str {
+    let msg: str = "old_text appears "
+    msg.push_u64(spans.len())
+    msg.push(" times in $rel at lines ")
+    let cap: u64 = if spans.len() < 8 { spans.len() } else { 8 }
+    for i in 0..cap {
+        if i > 0 { msg.push(", ") }
+        msg.push_u64(line_number_at(content, spans[i].0))
+    }
+    if spans.len() > cap { msg.push(", ...") }
+    msg.push(". Add surrounding lines or pass all=true.")
+    msg
+}
+
+priv fn closest_msg(content: str, rel: str, old: str, old_spans: Vec<(u64, u64)>, file_lines: Vec<(u64, u64)>) -> str {
+    let msg: str = "old_text not found in $rel (tried exact and whitespace-insensitive matching).\n"
+    if file_lines.len() == 0 || old_spans.len() == 0 {
+        msg.push("The file has no lines to compare.")
+        return msg
+    }
+    let (o0, o1): (u64, u64) = trim_range(old, old_spans[0].0, old_spans[0].1)
+    let needle: view str = old[o0..o1]
+    let best_idx: u64 = 0
+    let best_d: u64 = 1_000_000_000
+    for i in 0..file_lines.len() {
+        let (f0, f1): (u64, u64) = trim_range(content, file_lines[i].0, file_lines[i].1)
+        let cand: view str = content[f0..f1]
+        let d: u64 = edit_distance(needle, cand)
+        if d < best_d {
+            best_d = d
+            best_idx = i
+        }
+    }
+    let from: u64 = if best_idx > 1 { best_idx - 1 } else { 0 }
+    let want: u64 = old_spans.len() + 3
+    let mut_to: u64 = best_idx + want
+    if mut_to > file_lines.len() { mut_to = file_lines.len() }
+    if mut_to > from + 8 { mut_to = from + 8 }
+    if mut_to <= from { mut_to = if from < file_lines.len() { from + 1 } else { from } }
+    msg.push("Closest lines:\n")
+    for i in from..mut_to {
+        let a: u64 = file_lines[i].0
+        let b: u64 = file_lines[i].1
+        msg.push_u64(i + 1)
+        msg.push("\t")
+        let end: u64 = b
+        if end > a && content.byte(end - 1) == '\r' { end -= 1 }
+        msg.push(content[a..end].clone())
+        msg.push("\n")
+    }
+    msg
+}
+
+priv fn apply_fuzzy(content: str, old: str, repl: str, all: bool, rel: str) -> Changed {
+    let old_spans: Vec<(u64, u64)> = old_line_spans(old)
+    let file_lines: Vec<(u64, u64)> = split_line_spans(content)
+    if old_spans.len() == 0 || old_spans.len() > file_lines.len() {
+        return .Fail(closest_msg(content, rel, old, old_spans, file_lines))
+    }
+    let ends_nl: bool = old.len() > 0 && old.byte(old.len() - 1) == '\n'
+    let n: u64 = old_spans.len()
+    let matches: Vec<(u64, u64)> = []
+    let limit_start: u64 = file_lines.len() - n + 1
+    for start in 0..limit_start {
+        let matched: bool = for j in 0..n {
+            let fl: (u64, u64) = file_lines[start + j]
+            let ol: (u64, u64) = old_spans[j]
+            if !norm_eq(content, fl.0, fl.1, old, ol.0, ol.1) { break false }
+        } else {
+            true
+        }
+        if matched {
+            let s: u64 = file_lines[start].0
+            let last_line: (u64, u64) = file_lines[start + n - 1]
+            let e: u64 = if ends_nl && last_line.1 < content.len() && content.byte(last_line.1) == '\n' {
+                last_line.1 + 1
+            } else {
+                last_line.1
+            }
+            matches.push((s, e))
+        }
+    }
+    if matches.len() == 0 {
+        return .Fail(closest_msg(content, rel, old, old_spans, file_lines))
+    }
+    if matches.len() > 1 && !all {
+        return .Fail(duplicate_msg(rel, content, matches))
+    }
+    let old_base: str = indent_string(old, old_spans[0].0, old_spans[0].1)
+    let reps: Vec<(u64, u64, str)> = []
+    for i in 0..matches.len() {
+        let start: u64 = matches[i].0
+        let end: u64 = matches[i].1
+        let file_base: str = file_line_indent(content, start)
+        let rep: str = reindent(repl, old_base, file_base)
+        if ends_nl && !rep.ends_with("\n") { rep.push("\n") }
+        reps.push((start, end, rep))
+    }
+    .Done(apply_reps(content, reps))
+}
+
+priv fn apply_one(content: str, e: Edit, rel: str) -> Changed {
+    if e.old.len() == 0 { return .Fail("old_text must not be empty") }
+    let old: str = fold_crlf(e.old)
+    let repl: str = fold_crlf(e.fresh)
+    if old.len() == 0 { return .Fail("old_text must not be empty") }
+    let spans: Vec<(u64, u64)> = exact_spans(content, old)
+    if spans.len() > 0 {
+        if spans.len() > 1 && !e.all {
+            return .Fail(duplicate_msg(rel, content, spans))
+        }
+        let reps: Vec<(u64, u64, str)> = []
+        for i in 0..spans.len() {
+            reps.push((spans[i].0, spans[i].1, repl.clone()))
+        }
+        return .Done(apply_reps(content, reps))
+    }
+    apply_fuzzy(content, old, repl, e.all, rel)
+}
+
+priv fn apply_edits(body: str, edits: Vec<Edit>, rel: str) -> Changed {
+    let cur: str = body.clone()
+    for i in 0..edits.len() {
+        match apply_one(cur, edits[i], rel) {
+            .Done(next) => { cur = next },
+            .Fail(msg) => return .Fail(msg),
+        }
+    }
+    .Done(cur)
+}
+
+priv fn single_edit(args: str) -> Option<Edit> {
+    let .Some(old) = app.json.text_at(args, "old_text") else { return .None }
+    let .Some(fresh) = app.json.text_at(args, "new_text") else { return .None }
+    let all: bool = app.json.bool_at(args, "all") ?? false
+    .Some(Edit { old: old, fresh: fresh, all: all })
+}
+
+priv fn array_edits(args: str) -> Option<Vec<Edit>> {
+    let root: std.json.Cursor = std.json.Cursor.new(args)
+    let arr_opt: Option<std.json.Cursor> = try {
+        root.get_field("edits")?
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    let .Some(arr) = arr_opt else { return .None }
+    let out: Vec<Edit> = []
+    loop {
+        let next_opt: Option<std.json.Cursor> = try {
+            arr.next_elem()?
+        } catch {
+            std.json.Bad { .. } => return .None,
+        }
+        let .Some(el) = next_opt else { break }
+        let old_opt: Option<str> = try {
+            el.opt_str("old_text")?
+        } catch {
+            std.json.Bad { .. } => return .None,
+        }
+        let new_opt: Option<str> = try {
+            el.opt_str("new_text")?
+        } catch {
+            std.json.Bad { .. } => return .None,
+        }
+        let all_opt: Option<bool> = try {
+            el.opt_bool("all")?
+        } catch {
+            std.json.Bad { .. } => return .None,
+        }
+        let .Some(old) = old_opt else { return .None }
+        let .Some(fresh) = new_opt else { return .None }
+        out.push(Edit { old: old, fresh: fresh, all: all_opt ?? false })
+    }
+    if out.len() == 0 { return .None }
+    .Some(out)
+}
+
+priv fn edits_from_args(args: str) -> Option<Vec<Edit>> {
+    if app.json.text_at(args, "old_text") is .Some(_) || app.json.text_at(args, "new_text") is .Some(_) {
+        let .Some(e) = single_edit(args) else { return .None }
+        let out: Vec<Edit> = []
+        out.push(e)
+        return .Some(out)
+    }
+    array_edits(args)
+}
+
+priv fn with_bom(s: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len() + 3)
+    b.push_byte(0xEFu8)
+    b.push_byte(0xBBu8)
+    b.push_byte(0xBFu8)
+    b.push_str(s)
+    b.to_str() ?? ""
+}
+
+priv struct EditOutcome {
+    target: str
+    original: str
+    updated: str
+}
+
+priv fn make_edit(path: str, rel: str, edits: Vec<Edit>) -> Result<EditOutcome, str> needs { std.sys.Fs } {
+    let target: str = follow_target(path)
+    let original: str = match load_text(target) {
+        .Text(t) => t,
+        .Missing => return .Err(missing_message(rel, path)),
+        .Dir => return .Err("Cannot edit $rel: it is a folder"),
+        .Other => return .Err("Cannot edit $rel: it is not a regular file"),
+        .Binary => return .Err("Cannot edit $rel: it is a binary file"),
+        .Failed(why) => return .Err("Cannot edit $rel: $why"),
+    }
+    let bom: bool = has_bom(original)
+    let body: str = if bom { original[3..].clone() } else { original.clone() }
+    let crlf: bool = has_crlf(body)
+    let folded: str = fold_crlf(body)
+    let next: str = match apply_edits(folded, edits, rel) {
+        .Done(s) => s,
+        .Fail(msg) => return .Err(msg),
+    }
+    let new_body: str = if crlf { to_crlf(next) } else { next }
+    let updated: str = if bom { with_bom(new_body) } else { new_body }
+    if updated == original {
+        return .Err("No change: the edit leaves $rel the same")
+    }
+    .Ok(EditOutcome { target: target, original: original, updated: updated })
+}
+
+priv fn store_text(path: str, content: str, existed: bool) -> Option<str> needs { std.sys.Fs } {
+    try {
+        if existed {
+            std.sys.Fs.write(path, std.bytes.of_str(content))?
+        } else {
+            std.sys.Fs.write_atomic(path, content)?
+        }
+        .None
+    } catch {
+        std.sys.IoError { kind, .. } => .Some(std.sys.IoKind.message(kind)),
+    }
+}
+
+priv fn file_exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn push_undo(mut u: Undo, path: str, old: Option<str>) {
+    u.paths.push(path.clone())
+    let stored_old: Option<str> = match old { .Some(s) => .Some(s.clone()), .None => .None }
+    u.olds.push(stored_old)
+    if u.paths.len() > MAX_UNDO {
+        u.paths.drop_front(1)
+        u.olds.drop_front(1)
+    }
+}
+
+priv fn write_label(rel: str, added: u64, removed: u64, existed: bool) -> str {
+    let l: str = "Wrote "
+    l.push(rel)
+    l.push(" +")
+    l.push_u64(added)
+    if existed {
+        l.push("/-")
+        l.push_u64(removed)
+    }
+    l
+}
+
+priv fn edit_label(rel: str, added: u64, removed: u64) -> str {
+    let l: str = "Edited "
+    l.push(rel)
+    l.push(" +")
+    l.push_u64(added)
+    l.push("/-")
+    l.push_u64(removed)
+    l
+}
+
+pub fn write(args: str, cwd: str, mut u: Undo) -> app.types.ToolResult needs { std.sys.Fs, std.sys.Env } {
+    let .Some(raw_path) = app.json.text_at(args, "path") else {
+        return failure(.Write, "Write", "write requires a string path")
+    }
+    let .Some(content) = app.json.text_at(args, "content") else {
+        return failure(.Write, "Write", "write requires a string content")
+    }
+    if raw_path.len() == 0 {
+        return failure(.Write, "Write", "write requires a non-empty path")
+    }
+    let path: str = resolve(raw_path, cwd)
+    let rel: str = display_path(path, cwd)
+    let label: str = "Write $rel"
+    let target: str = follow_target(path)
+
+    let old_opt: Option<str> = match load_text(target) {
+        .Missing => .None,
+        .Text(t) => .Some(t),
+        .Dir => return failure(.Write, label, "Cannot write $rel: it is a folder"),
+        .Other => return failure(.Write, label, "Cannot write $rel: it is not a regular file"),
+        .Binary => return failure(.Write, label, "Cannot write $rel: it is a binary file"),
+        .Failed(why) => return failure(.Write, label, "Cannot write $rel: $why"),
+    }
+    let existed: bool = old_opt is .Some(_)
+    if !existed {
+        let parent: str = std.path.parent(target) ?? "."
+        if parent != "." {
+            try {
+                std.sys.Fs.make_dir_all(parent)?
+            } catch {
+                std.sys.IoError { kind, .. } => {
+                    let msg: str = "Cannot create folder for $rel: ${std.sys.IoKind.message(kind)}"
+                    return failure(.Write, label, msg)
+                },
+            }
+        }
+    }
+    let old_for_diff: str = match old_opt {
+        .Some(t) => t.clone(),
+        .None => "",
+    }
+    let stat: app.diff.Stat = app.diff.stat(old_for_diff, content)
+    let diff: str = app.diff.unified(old_for_diff, content, rel)
+    match store_text(target, content, existed) {
+        .Some(why) => return failure(.Write, label, "Cannot write $rel: $why"),
+        .None => {},
+    }
+    push_undo(mut u, target, old_opt)
+    let final_label: str = write_label(rel, stat.added, stat.removed, existed)
+    let out: str = "Wrote $rel\n"
+    out.push(diff)
+    app.types.ToolResult {
+        ok: true,
+        output: out,
+        act: .Write,
+        label: final_label,
+        added: stat.added,
+        removed: stat.removed,
+        path: target,
+    }
+}
+
+pub fn edit(args: str, cwd: str, mut u: Undo) -> app.types.ToolResult needs { std.sys.Fs, std.sys.Env } {
+    let .Some(raw_path) = app.json.text_at(args, "path") else {
+        return failure(.Edit, "Edit", "edit requires a string path")
+    }
+    if raw_path.len() == 0 {
+        return failure(.Edit, "Edit", "edit requires a non-empty path")
+    }
+    let path: str = resolve(raw_path, cwd)
+    let rel: str = display_path(path, cwd)
+    let label: str = "Edit $rel"
+    let edits: Vec<Edit> = match edits_from_args(args) {
+        .Some(v) => v,
+        .None => return failure(.Edit, label, "edit requires old_text and new_text, or an edits array of {old_text, new_text}"),
+    }
+    let outcome: EditOutcome = match make_edit(path, rel, edits) {
+        .Ok(o) => o,
+        .Err(msg) => return failure(.Edit, label, msg),
+    }
+    let stat: app.diff.Stat = app.diff.stat(outcome.original, outcome.updated)
+    let diff: str = app.diff.unified(outcome.original, outcome.updated, rel)
+    match store_text(outcome.target, outcome.updated, true) {
+        .Some(why) => return failure(.Edit, label, "Cannot write $rel: $why"),
+        .None => {},
+    }
+    push_undo(mut u, outcome.target, .Some(outcome.original))
+    let final_label: str = edit_label(rel, stat.added, stat.removed)
+    let out: str = "Edited $rel\n"
+    out.push(diff)
+    app.types.ToolResult {
+        ok: true,
+        output: out,
+        act: .Edit,
+        label: final_label,
+        added: stat.added,
+        removed: stat.removed,
+        path: outcome.target,
+    }
+}
+
+/// What `write` or `edit` would do, as diff rows for the approval panel.
+pub fn preview(name: str, args: str, cwd: str, cols: u64) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let is_write: bool = name == "write" || name == "Write"
+    let is_edit: bool = name == "edit" || name == "Edit"
+    if !is_write && !is_edit { return [] }
+    let .Some(raw_path) = app.json.text_at(args, "path") else { return [] }
+    if raw_path.len() == 0 { return [] }
+    let path: str = resolve(raw_path, cwd)
+    let rel: str = display_path(path, cwd)
+    if is_write {
+        let .Some(content) = app.json.text_at(args, "content") else { return [] }
+        let target: str = follow_target(path)
+        let old: str = match load_text(target) {
+            .Text(t) => t,
+            .Missing => "",
+            _ => return [],
+        }
+        return app.diff.rows(old, content, cols, PREVIEW_MAX_ROWS)
+    }
+    let edits: Vec<Edit> = match edits_from_args(args) {
+        .Some(v) => v,
+        .None => return [],
+    }
+    match make_edit(path, rel, edits) {
+        .Ok(o) => app.diff.rows(o.original, o.updated, cols, PREVIEW_MAX_ROWS),
+        .Err(_) => [],
+    }
+}
+
+/// Contents before each change, newest last. `None` means the file did not exist.
+pub struct Undo { pub paths: Vec<str> = [], pub olds: Vec<Option<str>> = [] }
+
+/// Restores the latest change and returns a line about it, or None when there is nothing to undo.
+pub fn Undo.pop(mut u: Undo) -> Option<str> needs { std.sys.Fs } {
+    if u.paths.len() == 0 || u.olds.len() != u.paths.len() { return .None }
+    let idx: u64 = u.paths.len() - 1
+    let path: str = u.paths[idx].clone()
+    let old_opt: Option<str> = u.olds[idx].clone()
+    let _p: Option<str> = try { Option.Some(u.paths.pop()?) } catch { std.NotFound { .. } => Option.None }
+    let _o: Option<Option<str>> = try { Option.Some(u.olds.pop()?) } catch { std.NotFound { .. } => Option.None }
+    match old_opt {
+        .Some(old) => {
+            let existed: bool = file_exists(path)
+            match store_text(path, old, existed) {
+                .Some(why) => {
+                    let msg: str = "Could not undo $path: $why"
+                    .Some(msg)
+                },
+                .None => {
+                    let msg: str = "Undid $path"
+                    .Some(msg)
+                },
+            }
+        },
+        .None => {
+            try {
+                std.sys.Fs.remove(path)?
+            } catch {
+                std.sys.IoError { kind, .. } => {
+                    if !(kind is .NotFound) {
+                        let msg: str = "Could not undo $path: ${std.sys.IoKind.message(kind)}"
+                        return .Some(msg)
+                    }
+                },
+            }
+            let msg: str = "Undid $path"
+            .Some(msg)
+        },
+    }
+}

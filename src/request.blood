@@ -1,0 +1,233 @@
+/// Builds the body of POST {base}/chat/completions for Vercel AI Gateway (OpenAI-compatible).
+namespace app.request
+
+pub struct Options {
+    pub model: str
+    /// "", "low", "medium" or "high".
+    pub effort: str = ""
+    pub max_output: u64 = 0
+    /// JSON array text from `app.tools.schemas()`, or "" for none.
+    pub tools: str = ""
+}
+
+priv const CONTENT_PARTS_OPEN: str = "[{\"type\":\"text\",\"text\":"
+priv const CACHE_CONTROL: str = ",\"cache_control\":{\"type\":\"ephemeral\"}"
+
+pub fn body(msgs: Vec<app.types.Msg>, o: Options) -> std.bytes.Bytes {
+    let anthropic: bool = o.model.starts_with("anthropic/")
+    let last: Option<u64> = last_break(msgs)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cap_body(msgs, o, anthropic, last))
+    out.push_str("{\"model\":")
+    app.json.quote(mut out, o.model)
+    out.push_str(",\"messages\":[")
+    for i in 0..msgs.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        write_msg(mut out, msgs[i], anthropic, is_at(last, i))
+    }
+    out.push_str("],\"stream\":true,\"stream_options\":{\"include_usage\":true}")
+    if !o.tools.is_empty() {
+        out.push_str(",\"tools\":")
+        out.push_str(o.tools)
+        out.push_str(",\"tool_choice\":\"auto\"")
+    }
+    if !o.effort.is_empty() {
+        out.push_str(",\"reasoning\":{\"effort\":")
+        app.json.quote(mut out, o.effort)
+        out.push_byte('}')
+    }
+    if o.max_output > 0 {
+        out.push_str(",\"max_tokens\":")
+        out.push_u64(o.max_output)
+    }
+    out.push_str(",\"providerOptions\":{\"gateway\":{\"caching\":\"auto\"}}}")
+    out
+}
+
+/// "Name: value\n" lines: content type, accept, authorization and app attribution.
+pub fn headers(key: str) -> str {
+    let cap: u64 = std.u64.saturating_add(180, key.len())
+    let out: str = std.text.with_capacity(cap)
+    out.push("Content-Type: application/json\n")
+    out.push("Accept: text/event-stream\n")
+    if !key.is_empty() && !has_line_break(key) {
+        out.push("Authorization: Bearer ")
+        out.push(key)
+        out.push_byte('\n')
+    }
+    out.push("X-Title: ${app.NAME}\n")
+    out
+}
+
+priv fn has_line_break(s: str) -> bool {
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if b == '\n' || b == '\r' {
+            return true
+        }
+    }
+    false
+}
+
+priv fn last_break(msgs: Vec<app.types.Msg>) -> Option<u64> {
+    let at: Option<u64> = .None
+    for i in 0..msgs.len() {
+        if msgs[i].role is .User | .Tool {
+            at = .Some(i)
+        }
+    }
+    at
+}
+
+priv fn is_at(last: Option<u64>, i: u64) -> bool {
+    match last {
+        .Some(j) => j == i,
+        .None => false,
+    }
+}
+
+priv fn write_msg(mut out: std.bytes.Bytes, m: app.types.Msg, anthropic: bool, mark_last: bool) {
+    match m.role {
+        .System => {
+            out.push_str("{\"role\":\"system\",\"content\":")
+            write_content(mut out, m.text, anthropic, anthropic)
+            out.push_byte('}')
+        }
+        .User => {
+            out.push_str("{\"role\":\"user\",\"content\":")
+            write_content(mut out, m.text, anthropic, anthropic && mark_last)
+            out.push_byte('}')
+        }
+        .Tool => {
+            out.push_str("{\"role\":\"tool\",\"tool_call_id\":")
+            app.json.quote(mut out, m.call_id)
+            out.push_str(",\"content\":")
+            write_content(mut out, m.text, anthropic, anthropic && mark_last)
+            out.push_byte('}')
+        }
+        .Assistant => {
+            out.push_str("{\"role\":\"assistant\",\"content\":")
+            if m.text.is_empty() && !m.calls.is_empty() {
+                out.push_str("null")
+            } else {
+                app.json.quote(mut out, m.text)
+            }
+            if !m.calls.is_empty() {
+                out.push_str(",\"tool_calls\":[")
+                for j in 0..m.calls.len() {
+                    if j > 0 {
+                        out.push_byte(',')
+                    }
+                    write_call(mut out, m.calls[j])
+                }
+                out.push_byte(']')
+            }
+            out.push_byte('}')
+        }
+    }
+}
+
+priv fn write_call(mut out: std.bytes.Bytes, c: app.types.ToolCall) {
+    out.push_str("{\"id\":")
+    app.json.quote(mut out, c.id)
+    out.push_str(",\"type\":\"function\",\"function\":{\"name\":")
+    app.json.quote(mut out, c.name)
+    out.push_str(",\"arguments\":")
+    if app.json.is_object(c.args) {
+        app.json.quote(mut out, c.args)
+    } else {
+        app.json.quote(mut out, "{}")
+    }
+    out.push_str("}}")
+}
+
+priv fn write_content(mut out: std.bytes.Bytes, text: str, parts: bool, mark: bool) {
+    if parts {
+        out.push_str(CONTENT_PARTS_OPEN)
+        app.json.quote(mut out, text)
+        if mark {
+            out.push_str(CACHE_CONTROL)
+        }
+        out.push_str("}]")
+    } else {
+        app.json.quote(mut out, text)
+    }
+}
+
+priv fn cap_body(
+    msgs: Vec<app.types.Msg>,
+    o: Options,
+    anthropic: bool,
+    last: Option<u64>,
+) -> u64 {
+    let n: u64 = 180
+    n = std.u64.saturating_add(n, cap_quoted(o.model))
+    for i in 0..msgs.len() {
+        n = std.u64.saturating_add(n, cap_msg(msgs[i], anthropic, is_at(last, i)))
+    }
+    if !o.tools.is_empty() {
+        n = std.u64.saturating_add(n, o.tools.len())
+    }
+    if !o.effort.is_empty() {
+        n = std.u64.saturating_add(n, cap_quoted(o.effort))
+    }
+    n
+}
+
+priv fn cap_msg(m: app.types.Msg, anthropic: bool, mark_last: bool) -> u64 {
+    let n: u64 = 96
+    match m.role {
+        .System => {
+            n = std.u64.saturating_add(n, cap_content(m.text, anthropic, anthropic))
+        }
+        .User => {
+            n = std.u64.saturating_add(n, cap_content(m.text, anthropic, anthropic && mark_last))
+        }
+        .Tool => {
+            n = std.u64.saturating_add(n, cap_quoted(m.call_id))
+            n = std.u64.saturating_add(n, cap_content(m.text, anthropic, anthropic && mark_last))
+        }
+        .Assistant => {
+            n = std.u64.saturating_add(n, cap_quoted(m.text))
+            for j in 0..m.calls.len() {
+                let c = m.calls[j]
+                n = std.u64.saturating_add(n, 64)
+                n = std.u64.saturating_add(n, cap_quoted(c.id))
+                n = std.u64.saturating_add(n, cap_quoted(c.name))
+                if app.json.is_object(c.args) {
+                    n = std.u64.saturating_add(n, cap_quoted(c.args))
+                } else {
+                    n = std.u64.saturating_add(n, 4)
+                }
+            }
+        }
+    }
+    n
+}
+
+priv fn cap_content(text: str, parts: bool, mark: bool) -> u64 {
+    let n: u64 = cap_quoted(text)
+    if parts {
+        n = std.u64.saturating_add(n, 32)
+        if mark {
+            n = std.u64.saturating_add(n, CACHE_CONTROL.len())
+        }
+    }
+    n
+}
+
+priv fn cap_quoted(s: str) -> u64 {
+    let n: u64 = 2
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if b == '"' || b == '\\' {
+            n = std.u64.saturating_add(n, 2)
+        } else if b < 0x20 {
+            n = std.u64.saturating_add(n, 6)
+        } else {
+            n = std.u64.saturating_add(n, 1)
+        }
+    }
+    n
+}

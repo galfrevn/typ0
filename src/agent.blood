@@ -1,0 +1,57 @@
+/// The agent loop as a state machine: no blocking calls, driven by `poll` after each `app.sys.C.wait`.
+namespace app.agent
+
+@derive(Copy, Eq) pub enum Phase { Idle, Waiting, Streaming, Tools, Approval, Compacting }
+
+/// What changed since the last poll, for the TUI and for `ask`.
+pub enum Event {
+    /// More reply text arrived.
+    Text(str)
+    Reasoning(str)
+    /// The reply's text is complete.
+    TextEnd
+    CallBegan(app.types.ToolCall)
+    CallDone(app.types.ToolResult)
+    /// Every call of one step is done.
+    StepEnd
+    /// Answer with `answer`.
+    NeedApproval(app.types.ToolCall)
+    TurnEnd
+    Compacted
+    Failed(str)
+}
+
+pub struct Agent {
+    pub cfg: app.config.Config
+    pub cwd: str
+    pub session: str
+    pub phase: Phase = .Idle
+    pub msgs: Vec<app.types.Msg> = []
+    pub undo: app.files.Undo = app.files.Undo {}
+    /// Totals of the running turn.
+    pub used: app.types.Usage = app.types.Usage {}
+    pub results: Vec<app.types.ToolResult> = []
+    pub started_ms: u64 = 0
+    /// Context window of the current model, 0 when unknown.
+    pub context: u64 = 0
+}
+
+pub fn Agent.new(move cfg: app.config.Config, cwd: str, session: str) -> Agent {
+    Agent { cfg: move cfg, cwd: cwd.clone(), session: session.clone() }
+}
+
+/// Starts a turn. While a turn runs, the prompt is queued and joins at the next step.
+pub fn Agent.submit(mut a: Agent, prompt: str) needs { app.sys.C, std.sys.Fs, std.sys.Env } { }
+
+pub fn Agent.poll(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, std.sys.Fs, std.sys.Env } { }
+
+/// 0 yes, 1 yes for this session, 2 no.
+pub fn Agent.answer(mut a: Agent, choice: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } { }
+
+/// Stops the stream or the command. The conversation stays valid.
+pub fn Agent.cancel(mut a: Agent) needs { app.sys.C, std.sys.Fs, std.sys.Env } { }
+
+pub fn Agent.compact(mut a: Agent) needs { app.sys.C, std.sys.Fs, std.sys.Env } { }
+
+/// How long `wait` may sleep: -1 when only an event can change anything.
+pub fn Agent.timeout_ms(a: Agent) -> i32 needs { app.sys.C } { -1 }

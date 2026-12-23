@@ -1,0 +1,928 @@
+/// Which tool calls run at once and which ask first.
+namespace app.permit
+
+@derive(Copy, Eq) pub enum Verdict { Run, Ask }
+
+/// `workspace` is the absolute root folder.
+pub fn check(mode: app.types.Mode, call: app.types.ToolCall, workspace: str) -> Verdict {
+    match mode {
+        .Full => .Run,
+        .Ask => check_ask(call, workspace),
+        .Auto => check_auto(call, workspace),
+    }
+}
+
+priv fn check_ask(call: app.types.ToolCall, workspace: str) -> Verdict {
+    if is_read_tool(call.name) {
+        if path_tool_secret(call) { return .Ask }
+        return .Run
+    }
+    if call.name == "bash" {
+        let cmd = text_arg(call.args, "command")
+        if cmd == "" { return .Ask }
+        if command_names_secret(cmd) { return .Ask }
+        if app.shell.read_only(cmd) { return .Run }
+        return .Ask
+    }
+    if call.name == "write" || call.name == "edit" || call.name == "fetch" {
+        return .Ask
+    }
+    .Ask
+}
+
+priv fn check_auto(call: app.types.ToolCall, workspace: str) -> Verdict {
+    if is_read_tool(call.name) {
+        if path_tool_secret(call) { return .Ask }
+        return .Run
+    }
+    if call.name == "write" || call.name == "edit" {
+        let raw = text_arg(call.args, "path")
+        if raw == "" { return .Ask }
+        if path_secret(raw) { return .Ask }
+        if under_workspace(raw, workspace) { return .Run }
+        return .Ask
+    }
+    if call.name == "bash" {
+        let cmd = text_arg(call.args, "command")
+        if cmd == "" { return .Ask }
+        if command_risky(cmd, workspace, 0) { return .Ask }
+        return .Run
+    }
+    if call.name == "fetch" { return .Run }
+    .Ask
+}
+
+priv fn is_read_tool(name: str) -> bool {
+    name == "read" || name == "grep" || name == "glob" || name == "list"
+}
+
+priv fn text_arg(args: str, key: str) -> str {
+    let c = std.json.Cursor.new(args)
+    let o = c.opt_str(key) catch { std.json.Bad { .. } => .None }
+    match o {
+        .Some(v) => v,
+        .None => {
+            let empty: str = ""
+            empty
+        }
+    }
+}
+
+priv fn path_tool_secret(call: app.types.ToolCall) -> bool {
+    if call.name == "glob" {
+        let pat = text_arg(call.args, "pattern")
+        if pat != "" && path_secret(pat) { return true }
+    }
+    let raw = text_arg(call.args, "path")
+    if raw != "" && path_secret(raw) { return true }
+    false
+}
+
+priv fn path_secret(raw: str) -> bool {
+    let p = std.path.normalize(raw)
+    if path_components_secret(ascii_lower(p)) { return true }
+    if path_components_secret(ascii_lower(raw)) { return true }
+    false
+}
+
+priv fn path_components_secret(p: str) -> bool {
+    loop (i: u64 = 0, start: u64 = 0) {
+        if i > p.len() { break false }
+        if i == p.len() || p.byte(i) == '/' {
+            if i > start && component_secret(p[start..i]) { break true }
+            if i == p.len() { break false }
+            continue(i + 1, i + 1)
+        }
+        continue(i + 1, start)
+    }
+}
+
+priv fn component_secret(c: str) -> bool {
+    if c == ".ssh" || c == ".aws" || c == ".gnupg" || c == ".typ0" { return true }
+    if c == ".env" || c.starts_with(".env.") || c.ends_with(".env") { return true }
+    if c.ends_with(".pem") || c.ends_with(".key") || c.ends_with(".p12") { return true }
+    if c.ends_with(".pfx") || c.ends_with(".ppk") { return true }
+    if c.starts_with("id_rsa") || c.starts_with("id_ed25519") || c.starts_with("id_ecdsa") { return true }
+    if c.starts_with("id_dsa") { return true }
+    c.contains("private_key")
+}
+
+priv fn resolve_path(raw: str, workspace: str) -> str {
+    if raw.starts_with("~") { return std.path.normalize(raw) }
+    if raw.starts_with("/") { return std.path.normalize(raw) }
+    let base = std.path.normalize(workspace)
+    if base == "/" { return std.path.normalize(std.path.join("/", raw)) }
+    std.path.normalize(std.path.join(base, raw))
+}
+
+priv fn under_workspace(raw: str, workspace: str) -> bool {
+    if raw.contains("$") || raw.contains("`") { return false }
+    let p = resolve_path(raw, workspace)
+    let w = std.path.normalize(workspace)
+    if w == "/" { return p.starts_with("/") }
+    if p == w { return true }
+    if p.starts_with(w) && p.len() > w.len() && p.byte(w.len()) == '/' { return true }
+    false
+}
+
+pub fn panel(call: app.types.ToolCall, preview: Vec<str>, at: u64, cols: u64) -> Vec<str> {
+    let rows: Vec<str> = []
+    rows.push(rule_row(cols))
+    rows.push(fit_row(title_row(call), cols))
+    if call.name == "bash" {
+        let cmd = text_arg(call.args, "command")
+        let lines = cmd.lines()
+        for line in lines {
+            rows.push(fit_row(body_row("$ ", line), cols))
+        }
+    } else if preview.len() > 0 {
+        for line in preview {
+            rows.push(line.clone())
+        }
+    } else {
+        let target = panel_target(call)
+        if target != "" { rows.push(fit_row(body_row("  ", target), cols)) }
+    }
+    rows.push(fit_row(choice_row("Yes", at == 0), cols))
+    rows.push(fit_row(choice_row("Yes, and don't ask again this session", at == 1), cols))
+    rows.push(fit_row(choice_row("No, and say what to do differently", at == 2), cols))
+    rows.push(rule_row(cols))
+    rows.push(fit_row(hint_row(), cols))
+    rows
+}
+
+priv fn rule_row(cols: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str(app.style.RULE)
+    // Cap rule width against bad terminal sizes.
+    let n = if cols > 400 { 400 } else { cols }
+    for i in 0..n { b.push_str("─") }
+    b.push_str(app.style.RESET)
+    b.to_str() ?? (app.style.RULE.clone())
+}
+
+priv fn title_row(call: app.types.ToolCall) -> str {
+    let title = panel_title(call)
+    "$(app.style.BOLD)  $title$(app.style.RESET)".clone()
+}
+
+priv fn panel_title(call: app.types.ToolCall) -> str {
+    if call.name == "bash" { return "Run this command?" }
+    let raw = text_arg(call.args, "path")
+    let path = if raw == "" { panel_target(call) } else { raw }
+    if call.name == "edit" { return "Edit $path?" }
+    if call.name == "write" {
+        if raw == "" { return "Write a file?" }
+        return "Write $path?"
+    }
+    if call.name == "fetch" {
+        let url = text_arg(call.args, "url")
+        if url == "" { return "Fetch this URL?" }
+        return "Fetch $url?"
+    }
+    if call.name == "read" {
+        if path == "" { return "Read this file?" }
+        return "Read $path?"
+    }
+    if call.name == "grep" { return "Run this search?" }
+    if call.name == "glob" { return "List matching files?" }
+    if call.name == "list" {
+        if path == "" { return "List files?" }
+        return "List $path?"
+    }
+    "Allow this tool?"
+}
+
+priv fn panel_target(call: app.types.ToolCall) -> str {
+    if call.name == "bash" { return text_arg(call.args, "command") }
+    if call.name == "fetch" { return text_arg(call.args, "url") }
+    let p = text_arg(call.args, "path")
+    if p != "" { return p }
+    let pat = text_arg(call.args, "pattern")
+    if pat != "" { return pat }
+    ""
+}
+
+priv fn body_row(prefix: str, text: str) -> str {
+    "  $prefix$text".clone()
+}
+
+priv fn fit_row(row: str, cols: u64) -> str {
+    app.width.fit(row, cols)
+}
+
+priv fn choice_row(label: str, selected: bool) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("  ")
+    if selected {
+        b.push_str("❯ ")
+        b.push_str(app.style.BRIGHT)
+        b.push_str(app.style.BOLD)
+    } else {
+        b.push_str("  ")
+    }
+    b.push_str(label)
+    if selected { b.push_str(app.style.RESET) }
+    b.to_str() ?? label.clone()
+}
+
+priv fn hint_row() -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("  ")
+    b.push_str(app.style.DIM)
+    b.push_str("↑↓ navigate     enter choose     esc cancel")
+    b.push_str(app.style.RESET)
+    b.to_str() ?? ""
+}
+
+// Risky-command analysis lives below.
+@derive(Copy, Eq) priv enum TokKind { Word, Sep, Pipe, Redir }
+priv struct Tok { kind: TokKind, text: str }
+
+priv fn command_names_secret(cmd: str) -> bool {
+    let lower = ascii_lower(cmd)
+    if lower.contains(".ssh") || lower.contains(".aws") { return true }
+    if lower.contains(".typ0/config.json") { return true }
+    if lower.contains(".env") { return true }
+    if lower.contains(".pem") || lower.contains(".key") || lower.contains(".p12") { return true }
+    if lower.contains("id_rsa") || lower.contains("id_ed25519") { return true }
+    if lower.contains("id_ecdsa") || lower.contains("id_dsa") { return true }
+    lower.contains("private_key")
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 'A' && c <= 'Z' { b.push_byte(c + 32) } else { b.push_byte(c) }
+    }
+    let empty: str = ""
+    b.to_str() ?? empty
+}
+
+priv fn command_risky(cmd: str, workspace: str, depth: u64) -> bool {
+    if depth > 8 { return true }
+    if command_names_secret(cmd) { return true }
+    if nested_risky(cmd, workspace, depth) { return true }
+    let toks = tokenize(cmd)
+    let words: Vec<str> = []
+    let have_redir = false
+    let redir_text: str = ""
+    let downloading = false
+    for t in move toks {
+        match t.kind {
+            .Word => {
+                if have_redir {
+                    if is_write_redir(redir_text) && !write_target_safe(t.text, workspace) { return true }
+                    have_redir = false
+                } else {
+                    words.push(move t.text)
+                }
+            }
+            .Redir => {
+                have_redir = true
+                redir_text = t.text
+            }
+            .Pipe => {
+                if words.len() > 0 {
+                    if analyze_argv(words, workspace, depth) { return true }
+                    let prog = effective_prog(words)
+                    if prog == "curl" || prog == "wget" { downloading = true }
+                    if downloading && is_shell(prog) { return true }
+                    words.clear()
+                }
+            }
+            .Sep => {
+                if words.len() > 0 {
+                    if analyze_argv(words, workspace, depth) { return true }
+                    let prog = effective_prog(words)
+                    if downloading && is_shell(prog) { return true }
+                    words.clear()
+                }
+                downloading = false
+            }
+        }
+    }
+    if words.len() > 0 {
+        if analyze_argv(words, workspace, depth) { return true }
+        let prog = effective_prog(words)
+        if downloading && is_shell(prog) { return true }
+    }
+    false
+}
+
+priv fn is_write_redir(text: str) -> bool {
+    if !text.contains(">") { return false }
+    if text == ">&" || text == "<>" { return false }
+    true
+}
+
+priv fn write_target_safe(target: str, workspace: str) -> bool {
+    if target == "/dev/null" || target == "/dev/stdout" || target == "/dev/stderr" { return true }
+    if target == "/dev/tty" || target == "&1" || target == "&2" { return true }
+    if target == "" || target == "-" { return true }
+    under_workspace(target, workspace)
+}
+
+priv fn effective_prog(argv: [str]) -> str {
+    let idx = skip_wrappers(argv, 0, 0)
+    if idx >= argv.len() { return "" }
+    base_name(argv[idx])
+}
+
+priv fn base_name(word: str) -> str {
+    let n = word.len()
+    let i: u64 = 0
+    let last: u64 = 0
+    while i < n {
+        if word.byte(i) == '/' { last = i + 1 }
+        i += 1
+    }
+    if last >= n {
+        let empty: str = ""
+        return empty
+    }
+    word[last..n].clone()
+}
+
+priv fn is_shell(name: str) -> bool {
+    name == "sh" || name == "bash" || name == "zsh" || name == "dash" || name == "ksh" || name == "fish"
+}
+
+priv fn nested_risky(cmd: str, workspace: str, depth: u64) -> bool {
+    let n = cmd.len()
+    let i: u64 = 0
+    while i < n {
+        let c = cmd.byte(i)
+        if c == '\'' {
+            i += 1
+            while i < n && cmd.byte(i) != '\'' { i += 1 }
+            if i < n { i += 1 }
+            continue
+        }
+        if c == '\\' {
+            i += 2
+            continue
+        }
+        if c == '`' {
+            let start = i + 1
+            let j = start
+            let found = false
+            while j < n {
+                let ch = cmd.byte(j)
+                if ch == '\\' { j += 2; continue }
+                if ch == '`' { found = true; break }
+                j += 1
+            }
+            if !found { return true }
+            if j > start && command_risky(cmd[start..j], workspace, depth + 1) { return true }
+            i = j + 1
+            continue
+        }
+        if c == '$' && i + 1 < n && cmd.byte(i + 1) == '(' {
+            let start = i + 2
+            let j = start
+            let level: u64 = 1
+            while j < n && level > 0 {
+                let ch = cmd.byte(j)
+                if ch == '\\' { j += 2; continue }
+                if ch == '\'' {
+                    j += 1
+                    while j < n && cmd.byte(j) != '\'' { j += 1 }
+                    if j < n { j += 1 }
+                    continue
+                }
+                if ch == '(' { level += 1 }
+                if ch == ')' { level -= 1 }
+                if level > 0 { j += 1 }
+            }
+            if level > 0 { return true }
+            if j > start && command_risky(cmd[start..j], workspace, depth + 1) { return true }
+            i = j + 1
+            continue
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn tokenize(cmd: str) -> Vec<Tok> {
+    let out: Vec<Tok> = []
+    let n = cmd.len()
+    let i: u64 = 0
+    while i < n {
+        let c = cmd.byte(i)
+        if c == ' ' || c == '\t' || c == '\r' { i += 1; continue }
+        if c == '\n' || c == ';' || c == '(' || c == ')' {
+            out.push(Tok { kind: .Sep, text: "" })
+            i += 1
+            continue
+        }
+        if c == '#' {
+            while i < n && cmd.byte(i) != '\n' { i += 1 }
+            continue
+        }
+        if c == '&' {
+            if i + 1 < n && cmd.byte(i + 1) == '&' {
+                out.push(Tok { kind: .Sep, text: "" })
+                i += 2
+                continue
+            }
+            if i + 1 < n && cmd.byte(i + 1) == '>' {
+                i += 2
+                if i < n && cmd.byte(i) == '>' { i += 1 }
+                out.push(Tok { kind: .Redir, text: "&>".clone() })
+                continue
+            }
+            out.push(Tok { kind: .Sep, text: "" })
+            i += 1
+            continue
+        }
+        if c == '|' {
+            if i + 1 < n && cmd.byte(i + 1) == '|' {
+                out.push(Tok { kind: .Sep, text: "" })
+                i += 2
+            } else {
+                out.push(Tok { kind: .Pipe, text: "" })
+                i += 1
+            }
+            continue
+        }
+        if c == '>' || c == '<' {
+            let start = i
+            i += 1
+            if i < n {
+                let nx = cmd.byte(i)
+                if nx == '>' || nx == '|' || nx == '&' || (c == '<' && nx == '<') {
+                    i += 1
+                    if c == '<' && i < n && cmd.byte(i) == '<' { i += 1 }
+                }
+            }
+            let text: str = cmd[start..i].clone()
+            out.push(Tok { kind: .Redir, text: text })
+            continue
+        }
+        if c >= '0' && c <= '9' && i + 1 < n && (cmd.byte(i + 1) == '>' || cmd.byte(i + 1) == '<') {
+            let start = i
+            i += 2
+            if i < n {
+                let nx = cmd.byte(i)
+                if nx == '>' || nx == '|' || nx == '&' { i += 1 }
+            }
+            let text: str = cmd[start..i].clone()
+            out.push(Tok { kind: .Redir, text: text })
+            continue
+        }
+        let b = std.bytes.Bytes.new()
+        let had = false
+        while i < n {
+            let ch = cmd.byte(i)
+            if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == ';' || ch == '|' || ch == '&' || ch == '(' || ch == ')' || ch == '<' || ch == '>' { break }
+            if ch == '\'' {
+                had = true
+                i += 1
+                while i < n && cmd.byte(i) != '\'' {
+                    b.push_byte(cmd.byte(i))
+                    i += 1
+                }
+                if i < n { i += 1 }
+                continue
+            }
+            if ch == '"' {
+                had = true
+                i += 1
+                while i < n && cmd.byte(i) != '"' {
+                    if cmd.byte(i) == '\\' && i + 1 < n {
+                        let nx = cmd.byte(i + 1)
+                        if nx == '"' || nx == '\\' || nx == '$' || nx == '`' || nx == '\n' { i += 1 }
+                    }
+                    b.push_byte(cmd.byte(i))
+                    i += 1
+                }
+                if i < n { i += 1 }
+                continue
+            }
+            if ch == '\\' {
+                had = true
+                if i + 1 < n { b.push_byte(cmd.byte(i + 1)); i += 2 } else { i += 1 }
+                continue
+            }
+            had = true
+            b.push_byte(ch)
+            i += 1
+        }
+        if had || b.len() > 0 {
+            let empty: str = ""
+            let text = b.to_str() ?? empty
+            out.push(Tok { kind: .Word, text: text })
+        }
+    }
+    out
+}
+
+
+priv fn assignment_eq(w: str) -> u64 {
+    let i: u64 = 0
+    while i < w.len() {
+        let c = w.byte(i)
+        if c == '=' { return i }
+        if c == '/' { return w.len() }
+        i += 1
+    }
+    w.len()
+}
+
+priv fn is_assignment(w: str) -> bool {
+    let eq = assignment_eq(w)
+    if eq == 0 || eq >= w.len() { return false }
+    let c = w.byte(0)
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+
+priv fn env_takes_value(w: str) -> bool {
+    w == "-u" || w == "--unset" || w == "-C" || w == "--chdir" || w == "-S" || w == "--split-string"
+}
+
+priv fn skip_wrappers(argv: [str], start: u64, depth: u64) -> u64 {
+    if depth > 8 { return argv.len() }
+    let n = argv.len()
+    let i = start
+    while i < n {
+        if is_assignment(argv[i]) { i += 1; continue }
+        let prog = base_name(argv[i])
+        if prog == "if" || prog == "then" || prog == "elif" || prog == "else" || prog == "do" || prog == "while" || prog == "until" || prog == "!" {
+            i += 1
+            continue
+        }
+        if prog == "env" {
+            i += 1
+            while i < n {
+                let w = argv[i]
+                if w == "--" { i += 1; break }
+                if w.starts_with("-") {
+                    let takes = env_takes_value(w)
+                    i += 1
+                    if takes && i < n { i += 1 }
+                    continue
+                }
+                if is_assignment(w) { i += 1; continue }
+                break
+            }
+            continue
+        }
+        if prog == "command" || prog == "nohup" || prog == "time" || prog == "exec" || prog == "builtin" {
+            i += 1
+            while i < n && argv[i].starts_with("-") { i += 1 }
+            continue
+        }
+        return i
+    }
+    i
+}
+
+priv fn analyze_argv(argv: [str], workspace: str, depth: u64) -> bool {
+    analyze_at(argv, 0, workspace, depth)
+}
+
+priv fn analyze_at(argv: [str], start: u64, workspace: str, depth: u64) -> bool {
+    if depth > 8 { return true }
+    let n = argv.len()
+    let i = start
+    while i < n && is_assignment(argv[i]) { i += 1 }
+    if i >= n { return false }
+    let prog = base_name(argv[i])
+    if prog == "if" || prog == "then" || prog == "elif" || prog == "else" || prog == "do" || prog == "while" || prog == "until" || prog == "!" {
+        if i + 1 < n { return analyze_at(argv, i + 1, workspace, depth + 1) }
+        return false
+    }
+    if prog == "sudo" { return true }
+    if prog == "env" {
+        let j = i + 1
+        while j < n {
+            let w = argv[j]
+            if w == "--" { j += 1; break }
+            if w.starts_with("-") {
+                if (w == "-S" || w == "--split-string") && j + 1 < n {
+                    if command_risky(argv[j + 1], workspace, depth + 1) { return true }
+                }
+                let takes = env_takes_value(w)
+                j += 1
+                if takes && j < n { j += 1 }
+                continue
+            }
+            if is_assignment(w) { j += 1; continue }
+            break
+        }
+        if j >= n { return false }
+        return analyze_at(argv, j, workspace, depth + 1)
+    }
+    if prog == "command" || prog == "nohup" || prog == "time" || prog == "exec" || prog == "builtin" {
+        let j = i + 1
+        while j < n && argv[j].starts_with("-") { j += 1 }
+        if j >= n { return false }
+        return analyze_at(argv, j, workspace, depth + 1)
+    }
+    if prog == "xargs" {
+        let j = xargs_start(argv, i + 1)
+        if j >= n { return false }
+        return analyze_at(argv, j, workspace, depth + 1)
+    }
+    if is_shell(prog) {
+        if shell_scripts_risky(argv, i + 1, workspace, depth) { return true }
+    }
+    if prog == "rm" {
+        if rm_risky(argv, i + 1) { return true }
+    }
+    if prog != "rm" && argv_has_force(argv, i + 1) { return true }
+    if prog == "git" && git_risky(argv, i + 1) { return true }
+    if prog == "chmod" && chmod_recursive(argv, i + 1) { return true }
+    if prog == "chown" { return true }
+    if prog == "dd" { return true }
+    if prog == "mkfs" || prog.starts_with("mkfs.") { return true }
+    if prog == "shutdown" || prog == "reboot" || prog == "halt" || prog == "poweroff" { return true }
+    if prog == "kill" && kill_one_risky(argv, i + 1) { return true }
+    if publish_risky(prog, argv, i + 1) { return true }
+    if prog == "gh" && gh_risky(argv, i + 1) { return true }
+    false
+}
+
+priv fn xargs_start(argv: [str], from: u64) -> u64 {
+    let n = argv.len()
+    let j = from
+    while j < n {
+        let w = argv[j]
+        if w == "--" { j += 1; break }
+        if w.starts_with("-") {
+            let takes = w == "-I" || w == "-n" || w == "-P" || w == "-L" || w == "-s" || w == "-d" || w == "-E" || w == "-a"
+            j += 1
+            if takes && j < n { j += 1 }
+            continue
+        }
+        break
+    }
+    j
+}
+
+priv fn shell_scripts_risky(argv: [str], from: u64, workspace: str, depth: u64) -> bool {
+    let n = argv.len()
+    let j = from
+    while j < n {
+        let w = argv[j]
+        if w == "-c" || (w.starts_with("-") && !w.starts_with("--") && w.contains("c")) {
+            if j + 1 < n {
+                let script = argv[j + 1]
+                let trimmed = script.trim()
+                if (trimmed.starts_with("$(") || trimmed.starts_with("`")) && (trimmed.contains("curl") || trimmed.contains("wget")) {
+                    return true
+                }
+                if command_risky(script, workspace, depth + 1) { return true }
+            }
+        }
+        j += 1
+    }
+    false
+}
+
+priv fn argv_has_force(argv: [str], from: u64) -> bool {
+    let n = argv.len()
+    let j = from
+    while j < n {
+        let w = argv[j]
+        if w == "--force" || w.starts_with("--force-") { return true }
+        if w.starts_with("-") && !w.starts_with("--") && w.len() > 1 {
+            let k: u64 = 1
+            while k < w.len() {
+                if w.byte(k) == 'f' { return true }
+                k += 1
+            }
+        }
+        j += 1
+    }
+    false
+}
+
+priv fn has_dotdot(p: str) -> bool {
+    let n = p.len()
+    let i: u64 = 0
+    let start: u64 = 0
+    while i <= n {
+        if i == n || p.byte(i) == '/' {
+            if i > start && p[start..i] == ".." { return true }
+            start = i + 1
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn rm_risky(argv: [str], from: u64) -> bool {
+    let n = argv.len()
+    let j = from
+    let recursive = false
+    let force = false
+    let flags_done = false
+    while j < n {
+        let w = argv[j]
+        if !flags_done && w == "--" {
+            flags_done = true
+            j += 1
+            continue
+        }
+        if !flags_done && w.starts_with("-") && w.len() > 1 {
+            if w == "--recursive" { recursive = true }
+            if w == "--force" { force = true }
+            if !w.starts_with("--") {
+                let k: u64 = 1
+                while k < w.len() {
+                    let c = w.byte(k)
+                    if c == 'r' || c == 'R' { recursive = true }
+                    if c == 'f' { force = true }
+                    k += 1
+                }
+            }
+            j += 1
+            continue
+        }
+        if (recursive || force) && dangerous_rm_target(w) { return true }
+        j += 1
+    }
+    false
+}
+
+priv fn dangerous_rm_target(t: str) -> bool {
+    if t == "" { return false }
+    if t == "." || t == "./" { return true }
+    if t.starts_with("/") || t.starts_with("~") { return true }
+    if has_dotdot(t) { return true }
+    if t.contains("*") || t.contains("?") { return true }
+    if t.starts_with("$") { return true }
+    false
+}
+
+priv fn git_risky(argv: [str], from: u64) -> bool {
+    let n = argv.len()
+    let j = from
+    while j < n {
+        let w = argv[j]
+        if w == "--" {
+            j += 1
+            break
+        }
+        if w.starts_with("-") {
+            let takes = w == "-C" || w == "-c" || w == "--git-dir" || w == "--work-tree" || w == "--namespace" || w == "--config-env"
+            j += 1
+            if takes && j < n { j += 1 }
+            continue
+        }
+        break
+    }
+    if j >= n { return false }
+    let sub = argv[j]
+    if sub == "push" || sub == "clean" { return true }
+    if sub == "reset" {
+        let k = j + 1
+        while k < n {
+            if argv[k] == "--hard" { return true }
+            k += 1
+        }
+    }
+    false
+}
+
+priv fn chmod_recursive(argv: [str], from: u64) -> bool {
+    let n = argv.len()
+    let j = from
+    while j < n {
+        let w = argv[j]
+        if w == "--recursive" { return true }
+        if w.starts_with("-") && !w.starts_with("--") && w.contains("R") { return true }
+        j += 1
+    }
+    false
+}
+
+priv fn kill_one_risky(argv: [str], from: u64) -> bool {
+    let n = argv.len()
+    let j = from
+    let sig9 = false
+    let target1 = false
+    while j < n {
+        let w = argv[j]
+        if w == "-9" || w == "-KILL" || w == "-SIGKILL" { sig9 = true }
+        if w == "-s" && j + 1 < n {
+            let s = argv[j + 1]
+            if s == "9" || s == "KILL" || s == "SIGKILL" { sig9 = true }
+        }
+        if w == "1" { target1 = true }
+        j += 1
+    }
+    sig9 && target1
+}
+
+
+priv fn has_word_from(argv: [str], from: u64, want: str) -> bool {
+    let n = argv.len()
+    let j = from
+    while j < n {
+        if argv[j] == want { return true }
+        j += 1
+    }
+    false
+}
+
+priv fn publish_risky(prog: str, argv: [str], from: u64) -> bool {
+    if prog == "npm" || prog == "yarn" || prog == "pnpm" || prog == "bun" {
+        return has_word_from(argv, from, "publish")
+    }
+    if prog == "cargo" || prog == "poetry" || prog == "uv" || prog == "flit" || prog == "hatch" || prog == "deno" {
+        return has_word_from(argv, from, "publish")
+    }
+    if prog == "twine" {
+        return has_word_from(argv, from, "upload")
+    }
+    if prog == "gem" {
+        return has_word_from(argv, from, "push")
+    }
+    if prog == "docker" || prog == "podman" {
+        return has_word_from(argv, from, "push")
+    }
+    if prog == "gradle" || prog == "mvn" {
+        return has_word_from(argv, from, "publish") || has_word_from(argv, from, "deploy")
+    }
+    false
+}
+
+priv fn gh_changes_sub(top: str, sub: str) -> bool {
+    if top == "auth" {
+        return sub != "status"
+    }
+    if top == "config" || top == "alias" {
+        return !(sub == "list" || sub == "get")
+    }
+    if top == "gist" || top == "cache" || top == "extension" || top == "ext" || top == "org" || top == "team" || top == "user" {
+        return !(sub == "view" || sub == "list" || sub == "search" || sub == "checkout")
+    }
+    if top == "project" {
+        return !(sub == "view" || sub == "list" || sub == "field-list" || sub == "item-list")
+    }
+    if top == "pr" {
+        return !(sub == "view" || sub == "list" || sub == "status" || sub == "diff" || sub == "checks")
+    }
+    if top == "issue" {
+        return !(sub == "view" || sub == "list" || sub == "status")
+    }
+    if top == "repo" {
+        return !(sub == "view" || sub == "list")
+    }
+    if top == "run" {
+        return !(sub == "view" || sub == "list")
+    }
+    if top == "release" || top == "workflow" || top == "label" || top == "variable" || top == "secret" {
+        return sub != "view" && sub != "list"
+    }
+    if top == "search" { return false }
+    if top == "browse" { return false }
+    if top == "status" || top == "version" || top == "help" { return false }
+    true
+}
+
+priv fn gh_risky(argv: [str], from: u64) -> bool {
+    let n = argv.len()
+    let j = from
+    while j < n {
+        let w = argv[j]
+        if w.starts_with("-") {
+            let takes = w == "-R" || w == "--repo" || w == "-H" || w == "--hostname"
+            j += 1
+            if takes && j < n { j += 1 }
+            continue
+        }
+        break
+    }
+    if j >= n { return false }
+    let top = argv[j]
+    if top == "api" {
+        let k = j + 1
+        while k < n {
+            let w = argv[k]
+            if w == "-X" || w == "--method" {
+                if k + 1 < n {
+                    let m = argv[k + 1]
+                    if m != "GET" { return true }
+                }
+            }
+            if w.starts_with("-X") && w.len() > 2 { return true }
+            if w.starts_with("--method=") {
+                if !w.ends_with("=GET") { return true }
+            }
+            if w == "-f" || w == "-F" || w == "--field" || w == "--raw-field" || w == "--input" || w.starts_with("--field=") || w.starts_with("--raw-field=") || w.starts_with("--input=") {
+                return true
+            }
+            k += 1
+        }
+        return false
+    }
+    if j + 1 >= n { return true }
+    let sub = argv[j + 1]
+    gh_changes_sub(top, sub)
+}

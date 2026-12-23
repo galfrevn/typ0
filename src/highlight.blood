@@ -1,0 +1,323 @@
+/// Syntax colors for fenced code.
+namespace app.highlight
+
+priv const L_CODE: u8 = 1
+priv const L_PY: u8 = 2
+priv const L_RUBY: u8 = 3
+priv const L_SH: u8 = 4
+priv const L_JSON: u8 = 5
+priv const L_YAML: u8 = 6
+priv const L_TOML: u8 = 7
+priv const L_SQL: u8 = 8
+priv const L_HTML: u8 = 9
+priv const L_CSS: u8 = 10
+priv const L_DIFF: u8 = 11
+
+// One keyword set per language family keeps the data small.
+priv const KW_CODE: str = "fn func function fun let mut const var pub public private protected static struct enum union class interface trait impl type typedef using namespace package import mod use from export extends implements return if else elif match switch case default for while loop break continue in range try catch throw throws finally defer errdefer async await yield new delete this self super nil null true false void int char bool float double long short unsigned signed string anytype comptime where as is and or not sizeof extern volatile inline template typename virtual override record data sealed suspend object companion guard protocol extension go select chan map auto do goto register restrict noexcept decltype constexpr crate val when"
+priv const KW_PY: str = "def class return if elif else for while in import from as try except finally with lambda async await pass raise yield match case and or not is self global nonlocal assert del break continue True False None"
+priv const KW_RUBY: str = "def class module end return if elsif else unless case when do while for in begin rescue ensure require attr_reader attr_accessor attr_writer true false nil self and or not yield super then include extend"
+priv const KW_SH: str = "if then elif else fi for while until do done case esac in function return select time export local readonly declare typeset unset set source true false break continue"
+priv const KW_SQL: str = "select from where join left right inner outer on insert into values update set delete create alter drop table index view group by order having limit offset as and or not distinct union all case when then else end null true false primary key foreign references default unique check constraint with returning exists like in is between asc desc database schema trigger procedure begin commit rollback grant revoke"
+priv const KW_HTML: str = "html head body main header footer section article div span a p script style link meta title button input form img ul li table tr td th class id href src alt type value name action method option select label h1 h2 h3 canvas svg nav aside strong em code pre br hr"
+priv const KW_CSS: str = "color background display position margin padding border font width height flex grid align justify transition transform animation media content top right bottom left opacity overflow cursor gap none auto inherit important at keyframes import"
+priv const KW_DATA: str = "true false null yes no on off none"
+
+priv fn language(lang: str) -> u8 {
+    if lang == "rust" || lang == "rs" || lang == "blood" || lang == "zig" || lang == "c" || lang == "h" || lang == "cpp" || lang == "c++" || lang == "cc" || lang == "cxx" || lang == "hpp" || lang == "go" || lang == "js" || lang == "jsx" || lang == "javascript" || lang == "ts" || lang == "tsx" || lang == "typescript" || lang == "java" || lang == "kotlin" || lang == "kt" || lang == "kts" || lang == "swift" {
+        return L_CODE
+    }
+    if lang == "python" || lang == "py" {
+        return L_PY
+    }
+    if lang == "ruby" || lang == "rb" {
+        return L_RUBY
+    }
+    if lang == "sh" || lang == "bash" || lang == "zsh" || lang == "shell" {
+        return L_SH
+    }
+    if lang == "json" {
+        return L_JSON
+    }
+    if lang == "yaml" || lang == "yml" {
+        return L_YAML
+    }
+    if lang == "toml" {
+        return L_TOML
+    }
+    if lang == "sql" {
+        return L_SQL
+    }
+    if lang == "html" || lang == "htm" {
+        return L_HTML
+    }
+    if lang == "css" {
+        return L_CSS
+    }
+    if lang == "diff" || lang == "patch" {
+        return L_DIFF
+    }
+    0
+}
+
+priv fn keyword_set(code: u8) -> str {
+    if code == L_CODE { return KW_CODE }
+    if code == L_PY { return KW_PY }
+    if code == L_RUBY { return KW_RUBY }
+    if code == L_SH { return KW_SH }
+    if code == L_SQL { return KW_SQL }
+    if code == L_HTML { return KW_HTML }
+    if code == L_CSS { return KW_CSS }
+    if code == L_JSON || code == L_YAML || code == L_TOML { return KW_DATA }
+    ""
+}
+
+priv fn lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+priv fn word_eq(a: str, a_start: u64, b: str, b_start: u64, n: u64, fold: bool) -> bool {
+    for k in 0..n {
+        let x = a.byte(a_start + k)
+        let y = b.byte(b_start + k)
+        if fold {
+            if lower(x) != lower(y) { return false }
+        } else if x != y {
+            return false
+        }
+    }
+    true
+}
+
+priv fn word_in(token: str, start: u64, end: u64, words: str, fold: bool) -> bool {
+    if end <= start || words.len() == 0 { return false }
+    let n: u64 = end - start
+    let total: u64 = words.len()
+    let i: u64 = 0
+    while i < total {
+        while i < total && words.byte(i) == ' ' { i += 1 }
+        let ws: u64 = i
+        while i < total && words.byte(i) != ' ' { i += 1 }
+        let wn: u64 = i - ws
+        if wn == n && word_eq(token, start, words, ws, n, fold) { return true }
+    }
+    false
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b == '$'
+}
+
+priv fn is_ident_continue(b: u8) -> bool {
+    is_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+priv fn find_plain(text: str, start: u64, needle: str) -> u64 {
+    let n: u64 = text.len()
+    let m: u64 = needle.len()
+    if m == 0 || start >= n { return n }
+    let j: u64 = start
+    while j < n {
+        if m <= n - j && text.matches_at(j, needle) { return j }
+        j += 1
+    }
+    n
+}
+
+priv fn find_unescaped(text: str, start: u64, needle: str) -> u64 {
+    let n: u64 = text.len()
+    let m: u64 = needle.len()
+    if m == 0 || start >= n { return n }
+    let j: u64 = start
+    while j < n {
+        if text.byte(j) == '\\' {
+            if j + 1 < n { j += 2 } else { return n }
+        } else if m <= n - j && text.matches_at(j, needle) {
+            return j
+        } else {
+            j += 1
+        }
+    }
+    n
+}
+
+priv fn line_comment(text: str, i: u64, code: u8) -> bool {
+    if code == L_CODE { return text.matches_at(i, "//") }
+    if code == L_PY || code == L_RUBY { return text.byte(i) == '#' }
+    if code == L_SH || code == L_YAML || code == L_TOML {
+        if text.byte(i) != '#' { return false }
+        if i == 0 { return true }
+        let p = text.byte(i - 1)
+        return p == ' ' || p == '\t' || p == '\r' || p == '\n'
+    }
+    if code == L_SQL { return text.matches_at(i, "--") }
+    false
+}
+
+priv fn push_styled(mut out: std.text.Builder, paint: str, text: str, start: u64, end: u64) {
+    if end <= start { return }
+    out.push_str(paint)
+    out.push_str_range(text, start, end - start)
+    out.push_str(app.style.RESET)
+}
+
+priv fn needs_ticks(lang: str) -> bool {
+    lang == "go" || lang == "js" || lang == "jsx" || lang == "javascript" || lang == "ts" || lang == "tsx" || lang == "typescript"
+}
+
+priv fn diff_line(text: str) -> str {
+    if text.starts_with("+++") || text.starts_with("---") || text.starts_with("@@") || text.starts_with("diff ") || text.starts_with("index ") || text.starts_with("new file") || text.starts_with("deleted file") || text.starts_with("similarity") || text.starts_with("rename ") {
+        return app.style.paint(app.style.DIM, text)
+    }
+    if text.starts_with("+") { return app.style.paint(app.style.GREEN, text) }
+    if text.starts_with("-") { return app.style.paint(app.style.RED, text) }
+    text.clone()
+}
+
+/// Colors one line. `state` carries an open block comment or string between lines; start with 0.
+pub fn line(text: str, lang: str, mut state: u64) -> str {
+    let code: u8 = language(lang)
+    if code == 0 { return text.clone() }
+    if code == L_DIFF {
+        state = 0
+        return diff_line(text)
+    }
+    if state > 5 { state = 0 }
+    let n: u64 = text.len()
+    let ticks: bool = needs_ticks(lang)
+    let triple: bool = code == L_PY || code == L_TOML
+    let single: bool = code != L_JSON
+    let fold: bool = code == L_SQL
+    let words: str = keyword_set(code)
+    let out = std.text.Builder.with_capacity(n + 32)
+    let i: u64 = 0
+    let run: u64 = 0
+
+    while i < n {
+        if state != 0 {
+            if i > run { out.push_str_range(text, run, i - run) }
+            let close: u64 = if state == 1 {
+                find_plain(text, i, "*/")
+            } else if state == 2 {
+                find_plain(text, i, "-->")
+            } else if state == 3 {
+                find_unescaped(text, i, "'''")
+            } else if state == 4 {
+                find_unescaped(text, i, "\"\"\"")
+            } else {
+                find_unescaped(text, i, "`")
+            }
+            if close < n {
+                let step: u64 = if state == 2 { 3 } else if state == 1 { 2 } else if state <= 4 { 3 } else { 1 }
+                if state <= 2 {
+                    push_styled(mut out, app.style.DIM, text, i, close + step)
+                } else {
+                    push_styled(mut out, app.style.STRING, text, i, close + step)
+                }
+                i = close + step
+                state = 0
+                run = i
+                continue
+            }
+            if state <= 2 { push_styled(mut out, app.style.DIM, text, i, n) } else { push_styled(mut out, app.style.STRING, text, i, n) }
+            i = n
+            run = n
+            break
+        }
+
+        let b: u8 = text.byte(i)
+        if code == L_HTML && text.matches_at(i, "<!--") {
+            if i > run { out.push_str_range(text, run, i - run) }
+            let close = find_plain(text, i + 4, "-->")
+            if close < n {
+                push_styled(mut out, app.style.DIM, text, i, close + 3)
+                i = close + 3
+            } else {
+                push_styled(mut out, app.style.DIM, text, i, n)
+                state = 2
+                i = n
+            }
+            run = i
+            continue
+        }
+        if (code == L_CODE || code == L_SQL || code == L_CSS) && text.matches_at(i, "/*") {
+            if i > run { out.push_str_range(text, run, i - run) }
+            let close = find_plain(text, i + 2, "*/")
+            if close < n {
+                push_styled(mut out, app.style.DIM, text, i, close + 2)
+                i = close + 2
+            } else {
+                push_styled(mut out, app.style.DIM, text, i, n)
+                state = 1
+                i = n
+            }
+            run = i
+            continue
+        }
+        if line_comment(text, i, code) {
+            if i > run { out.push_str_range(text, run, i - run) }
+            push_styled(mut out, app.style.DIM, text, i, n)
+            i = n
+            run = n
+            break
+        }
+        if triple && (text.matches_at(i, "'''") || text.matches_at(i, "\"\"\"")) {
+            if i > run { out.push_str_range(text, run, i - run) }
+            let close_q: str = if b == '\'' { "'''" } else { "\"\"\"" }
+            let close = find_unescaped(text, i + 3, close_q)
+            if close < n {
+                push_styled(mut out, app.style.STRING, text, i, close + 3)
+                i = close + 3
+            } else {
+                push_styled(mut out, app.style.STRING, text, i, n)
+                state = if b == '\'' { 3 } else { 4 }
+                i = n
+            }
+            run = i
+            continue
+        }
+        if ticks && b == '`' {
+            if i > run { out.push_str_range(text, run, i - run) }
+            let close = find_unescaped(text, i + 1, "`")
+            if close < n {
+                push_styled(mut out, app.style.STRING, text, i, close + 1)
+                i = close + 1
+            } else {
+                push_styled(mut out, app.style.STRING, text, i, n)
+                state = 5
+                i = n
+            }
+            run = i
+            continue
+        }
+        if b == '"' || (single && b == '\'') {
+            if i > run { out.push_str_range(text, run, i - run) }
+            let q: str = if b == '"' { "\"" } else { "'" }
+            let close = find_unescaped(text, i + 1, q)
+            if close < n {
+                push_styled(mut out, app.style.STRING, text, i, close + 1)
+                i = close + 1
+            } else {
+                push_styled(mut out, app.style.STRING, text, i, n)
+                i = n
+            }
+            run = i
+            continue
+        }
+        if is_ident_start(b) {
+            let end: u64 = i + 1
+            while end < n && is_ident_continue(text.byte(end)) { end += 1 }
+            if end > i && word_in(text, i, end, words, fold) {
+                if i > run { out.push_str_range(text, run, i - run) }
+                push_styled(mut out, app.style.SOFT, text, i, end)
+                run = end
+            }
+            i = end
+            continue
+        }
+        i += 1
+    }
+
+    if run < n { out.push_str_range(text, run, n - run) }
+    out.finish()
+}

@@ -1,0 +1,584 @@
+/// Everything about the bash tool except the process itself.
+namespace app.shell
+
+priv const DEFAULT_TIMEOUT_MS: u64 = 120000
+priv const MAX_TIMEOUT_MS: u64 = 600000
+priv const HEAD_CAP: u64 = 12288
+priv const TAIL_CAP: u64 = 28672
+
+pub struct Spec { pub command: str, pub timeout_ms: u64 }
+
+/// None when `command` is missing.
+pub fn parse(args: str) -> Option<Spec> {
+    let cur = std.json.Cursor.new(args)
+    let doc_opt = cur.next_doc() catch { std.json.Bad { .. } => .None }
+    let .Some(doc) = doc_opt else { return .None }
+    let k = doc.kind() catch { std.json.Bad { .. } => return .None }
+    if k != .Object { return .None }
+    let command = doc.opt_str("command") catch { std.json.Bad { .. } => .None }
+    let .Some(cmd) = command else { return .None }
+    let timeout = doc.opt_u64("timeout_ms") catch { std.json.Bad { .. } => .None }
+    if !cur.at_end() { return .None }
+    let ms = timeout ?? DEFAULT_TIMEOUT_MS
+    if ms > MAX_TIMEOUT_MS { ms = MAX_TIMEOUT_MS }
+    .Some(Spec { command: cmd, timeout_ms: ms })
+}
+
+/// Collects output with bounded memory: keeps the start and the end and counts what it dropped.
+pub struct Output {
+    pub head: std.bytes.Bytes
+    pub tail: std.bytes.Bytes
+    pub dropped: u64 = 0
+    priv lh: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv lt: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv lmid: u64 = 0
+    priv total: u64 = 0
+    priv esc: u8 = 0
+    priv cr: bool = false
+    priv last_nl: bool = true
+    priv tail_boundary: bool = false
+}
+
+pub fn Output.new() -> Output { Output { head: std.bytes.Bytes.new(), tail: std.bytes.Bytes.new() } }
+
+priv fn trailing_utf8(xs: [u8]) -> u64 {
+    let len = xs.len()
+    if len == 0 { return 0 }
+    let cont: u64 = 0
+    while cont < 3 && cont < len {
+        let c = xs[len - 1 - cont]
+        if (c & 0xC0) == 0x80 { cont += 1 } else { break }
+    }
+    let li = len - 1 - cont
+    let lead = xs[li]
+    let need: u64 = if lead >= 0xF0 { 4 } else if lead >= 0xE0 { 3 } else if lead >= 0xC0 { 2 } else { 1 }
+    let have = cont + 1
+    if need > have { have } else { 0 }
+}
+
+priv fn emit_bytes(mut o: Output, xs: [u8]) {
+    if xs.is_empty() { return }
+    let from: u64 = 0
+    if o.head.len() < HEAD_CAP {
+        let room = HEAD_CAP - o.head.len()
+        let take = if xs.len() < room { xs.len() } else { room }
+        o.head.push_bytes(xs[0..take])
+        o.last_nl = xs[take - 1] == '\n'
+        from = take
+    }
+    if from < xs.len() {
+        if o.tail.is_empty() { o.tail_boundary = o.last_nl }
+        o.tail.push_bytes(xs[from..])
+        if o.tail.len() > TAIL_CAP + 4096 {
+            let cut = o.tail.len() - TAIL_CAP
+            o.tail_boundary = o.tail.byte(cut - 1) == '\n'
+            o.tail.consume(cut)
+        }
+        o.last_nl = xs[xs.len() - 1] == '\n'
+    }
+    o.total += xs.len()
+    o.dropped = o.total - o.head.len() - o.tail.len()
+}
+
+priv fn emit_skip(mut o: Output, n: u64) {
+    if n == 0 { return }
+    o.total += n
+    o.dropped = o.total - o.head.len() - o.tail.len()
+}
+
+priv fn line_push_byte(mut o: Output, b: u8) {
+    if o.lh.len() < HEAD_CAP {
+        o.lh.push_byte(b)
+        return
+    }
+    if o.lt.is_empty() && o.lmid == 0 {
+        let n = trailing_utf8(o.lh.view_of())
+        if n > 0 {
+            let len = o.lh.len()
+            for j in 0..n { o.lt.push_byte(o.lh.byte(len - n + j)) }
+            o.lh.truncate(len - n)
+        }
+    }
+    o.lt.push_byte(b)
+    if o.lt.len() > TAIL_CAP + 4096 {
+        let over = o.lt.len() - TAIL_CAP
+        o.lt.consume(over)
+        o.lmid += over
+    }
+}
+
+priv fn line_clear(mut o: Output) {
+    o.lh.clear()
+    o.lt.clear()
+    o.lmid = 0
+}
+
+priv fn line_emit(mut o: Output, newline: bool) {
+    if o.lt.len() > TAIL_CAP {
+        let over = o.lt.len() - TAIL_CAP
+        o.lt.consume(over)
+        o.lmid += over
+    }
+    if o.lh.len() > 0 || o.lt.len() > 0 {
+        let a = std.text.from_utf8_lossy(o.lh.view_of())
+        emit_bytes(mut o, a)
+        if o.lmid > 0 { emit_skip(mut o, o.lmid) }
+        if o.lt.len() > 0 {
+            let b = std.text.from_utf8_lossy(o.lt.view_of())
+            emit_bytes(mut o, b)
+        }
+    }
+    if newline { emit_bytes(mut o, b"\n") }
+    line_clear(mut o)
+}
+
+priv fn push_text_byte(mut o: Output, b: u8) {
+    if o.cr { o.cr = false; line_clear(mut o) }
+    line_push_byte(mut o, b)
+}
+
+pub fn Output.push(mut o: Output, data: [u8]) {
+    for i in 0..data.len() {
+        let b = data[i]
+        if o.esc != 0 {
+            match o.esc {
+                1 => {
+                    if b == '[' { o.esc = 2 }
+                    else if b == ']' || b == 'P' || b == 'X' || b == '^' || b == '_' { o.esc = 3 }
+                    else if b >= 0x20 && b <= 0x2F { o.esc = 5 }
+                    else { o.esc = 0 }
+                }
+                2 => {
+                    if b >= 0x40 && b <= 0x7E { o.esc = 0 }
+                    else if b == 0x1b { o.esc = 1 }
+                    else if b < 0x20 || b == 0x7F { o.esc = 0 }
+                }
+                3 => {
+                    if b == 0x07 { o.esc = 0 }
+                    else if b == 0x1b { o.esc = 4 }
+                }
+                4 => {
+                    if b == '\\' { o.esc = 0 }
+                    else if b != 0x1b { o.esc = 3 }
+                }
+                _ => {
+                    if b < 0x20 || b > 0x2F { o.esc = 0 }
+                }
+            }
+            continue
+        }
+        if b == 0x1b { o.esc = 1 }
+        else if b == '\r' { o.cr = true }
+        else if b == '\n' { o.cr = false; line_emit(mut o, true) }
+        else { push_text_byte(mut o, b) }
+    }
+}
+
+priv fn trim_bounds(mut o: Output) {
+    if o.total <= HEAD_CAP + TAIL_CAP { return }
+    if o.tail.len() > TAIL_CAP {
+        let cut = o.tail.len() - TAIL_CAP
+        o.tail_boundary = o.tail.byte(cut - 1) == '\n'
+        o.tail.consume(cut)
+    }
+    let hv = o.head.view_of()
+    let keep: u64 = 0
+    let has_nl = false
+    for i in 0..hv.len() {
+        if hv[i] == '\n' { keep = i + 1; has_nl = true }
+    }
+    if has_nl { o.head.truncate(keep) } else { o.head.clear() }
+    if !o.tail_boundary {
+        let tv = o.tail.view_of()
+        let cut: u64 = 0
+        let found = false
+        for i in 0..tv.len() {
+            if tv[i] == '\n' { cut = i + 1; found = true; break }
+        }
+        if found { o.tail.consume(cut) } else { o.tail.clear() }
+    }
+    o.dropped = o.total - o.head.len() - o.tail.len()
+}
+
+/// The result for the model and the transcript. `code` is the exit code; `why` is "" or "timed out" or "interrupted".
+pub fn finish(move o: Output, command: str, code: i32, why: str) -> app.types.ToolResult {
+    let ob = o
+    ob.esc = 0
+    line_emit(mut ob, false)
+    trim_bounds(mut ob)
+    let body = std.bytes.Bytes.with_capacity(ob.head.len() + ob.tail.len() + 64)
+    if ob.dropped > 0 {
+        if ob.head.len() > 0 { body.push_bytes(ob.head.view_of()) }
+        body.push_str("[… ")
+        body.push_u64(ob.dropped)
+        body.push_str(" bytes left out …]")
+        if ob.tail.len() > 0 {
+            body.push_byte('\n')
+            body.push_bytes(ob.tail.view_of())
+        }
+    } else {
+        if ob.head.len() > 0 { body.push_bytes(ob.head.view_of()) }
+        if ob.tail.len() > 0 { body.push_bytes(ob.tail.view_of()) }
+    }
+    if body.is_empty() { body.push_str("(no output)") }
+    let suffix = ""
+    if why == "timed out" { suffix = "[timed out after 120 s]" }
+    else if why == "interrupted" { suffix = "[interrupted]" }
+    else if code != 0 {
+        let s = std.bytes.Bytes.new()
+        s.push_str("[exit code ")
+        s.push_i64(code.to_i64())
+        s.push_byte(']')
+        suffix = s.into_str_lossy()
+    }
+    if suffix.len() > 0 {
+        if body.byte(body.len() - 1) != '\n' { body.push_byte('\n') }
+        body.push_str(suffix)
+    }
+    let label = result_label(command, code, why)
+    app.types.ToolResult { ok: code == 0, output: body.into_str_lossy(), act: .Run, label: label }
+}
+
+priv fn result_label(command: str, code: i32, why: str) -> str {
+    let out = std.bytes.Bytes.new()
+    if why == "timed out" { out.push_str("Timed out") }
+    else if why == "interrupted" { out.push_str("Cancelled") }
+    else if code != 0 {
+        out.push_str("Exited ")
+        out.push_i64(code.to_i64())
+    } else { out.push_str("Ran") }
+    append_programs(mut out, command)
+    out.into_str_lossy()
+}
+
+priv fn append_programs(mut out: std.bytes.Bytes, command: str) {
+    let ps = programs(command)
+    let n = ps.len()
+    if n == 0 { return }
+    out.push_byte(' ')
+    let lim = if n < 4 { n } else { 4 }
+    for i in 0..lim {
+        if i > 0 { out.push_str(", ") }
+        out.push_str(app.style.SOFT)
+        out.push_str(ps[i])
+        out.push_str(app.style.RESET)
+    }
+    if n > 4 { out.push_str(", …") }
+}
+
+priv fn var_prefix(w: str) -> bool {
+    let n = w.len()
+    if n == 0 { return false }
+    let c0 = w.byte(0)
+    if !((c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z') || c0 == '_') { return false }
+    for i in 1..n {
+        let c = w.byte(i)
+        if c == '=' { return true }
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') { return false }
+    }
+    false
+}
+
+priv fn wrapper_word(w: str) -> bool {
+    w == "env" || w == "time" || w == "nohup"
+}
+
+priv fn next_word(s: str, mut pos: u64, mut out: std.bytes.Bytes) -> bool {
+    out.clear()
+    let n = s.len()
+    while pos < n {
+        let c = s.byte(pos)
+        if c == ' ' || c == '\t' || c == '\r' { pos += 1 } else { break }
+    }
+    if pos >= n { return false }
+    let quote: u8 = 0
+    while pos < n {
+        let c = s.byte(pos)
+        if quote == 0 {
+            if c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == ';' || c == '|' || c == '&' { break }
+            if c == '\'' || c == '"' { quote = c; pos += 1; continue }
+            if c == '\\' && pos + 1 < n { pos += 1; out.push_byte(s.byte(pos)); pos += 1; continue }
+            out.push_byte(c)
+            pos += 1
+        } else if quote == '\'' {
+            if c == '\'' { quote = 0 }
+            else { out.push_byte(c) }
+            pos += 1
+        } else {
+            if c == '"' { quote = 0 }
+            else if c == '\\' && pos + 1 < n { pos += 1; out.push_byte(s.byte(pos)) }
+            else { out.push_byte(c) }
+            pos += 1
+        }
+    }
+    true
+}
+
+priv fn base_name(w: str) -> str {
+    let last: u64 = 0
+    let found = false
+    for i in 0..w.len() {
+        if w.byte(i) == '/' { last = i + 1; found = true }
+    }
+    if found { w[last..w.len()].clone() } else { w.clone() }
+}
+
+priv fn program_of(seg: str) -> Option<str> {
+    let pos: u64 = 0
+    let buf = std.bytes.Bytes.new()
+    while next_word(seg, mut pos, mut buf) {
+        let w = std.text.from_utf8_lossy(buf.view_of())
+        if var_prefix(w) || wrapper_word(w) { continue }
+        if w == "cd" { return .None }
+        if w.len() == 0 { continue }
+        return .Some(base_name(w))
+    }
+    .None
+}
+
+/// Program names in a command line: "ls -la && echo hi" -> ["ls", "echo"].
+pub fn programs(command: str) -> Vec<str> {
+    let res: Vec<str> = []
+    let n = command.len()
+    let seg_start: u64 = 0
+    let i: u64 = 0
+    let quote: u8 = 0
+    while i < n {
+        let b = command.byte(i)
+        if quote != 0 {
+            if quote == '"' && b == '\\' && i + 1 < n { i += 2; continue }
+            if b == quote { quote = 0 }
+            i += 1
+            continue
+        }
+        if b == '\'' || b == '"' { quote = b; i += 1; continue }
+        if b == '\\' && i + 1 < n { i += 2; continue }
+        let sl: u64 = 0
+        if b == '&' && i + 1 < n && command.byte(i + 1) == '&' { sl = 2 }
+        else if b == '|' && i + 1 < n && command.byte(i + 1) == '|' { sl = 2 }
+        else if b == ';' || b == '|' || b == '\n' { sl = 1 }
+        if sl > 0 {
+            if i > seg_start {
+                let p = program_of(command[seg_start..i]) ?? ""
+                if p.len() > 0 { res.push(p) }
+            }
+            i += sl
+            seg_start = i
+        } else { i += 1 }
+    }
+    if n > seg_start {
+        let p = program_of(command[seg_start..n]) ?? ""
+        if p.len() > 0 { res.push(p) }
+    }
+    res
+}
+
+priv fn cmd_segments(command: str) -> Vec<str> {
+    let res: Vec<str> = []
+    let n = command.len()
+    let seg_start: u64 = 0
+    let i: u64 = 0
+    let quote: u8 = 0
+    while i < n {
+        let b = command.byte(i)
+        if quote != 0 {
+            if quote == '"' && b == '\\' && i + 1 < n { i += 2; continue }
+            if b == quote { quote = 0 }
+            i += 1
+            continue
+        }
+        if b == '\'' || b == '"' { quote = b; i += 1; continue }
+        if b == '\\' && i + 1 < n { i += 2; continue }
+        let sl: u64 = 0
+        if b == '&' && i + 1 < n && command.byte(i + 1) == '&' { sl = 2 }
+        else if b == '|' && i + 1 < n && command.byte(i + 1) == '|' { sl = 2 }
+        else if b == ';' || b == '|' || b == '\n' { sl = 1 }
+        if sl > 0 {
+            if i > seg_start { res.push(command[seg_start..i].clone()) }
+            i += sl
+            seg_start = i
+        } else { i += 1 }
+    }
+    if n > seg_start { res.push(command[seg_start..n].clone()) }
+    res
+}
+
+priv fn seg_words(seg: str) -> Vec<str> {
+    let ws: Vec<str> = []
+    let pos: u64 = 0
+    let buf = std.bytes.Bytes.new()
+    while next_word(seg, mut pos, mut buf) {
+        ws.push(std.text.from_utf8_lossy(buf.view_of()))
+    }
+    ws
+}
+
+priv fn unsafe_syntax(command: str) -> bool {
+    let n = command.len()
+    let i: u64 = 0
+    let quote: u8 = 0
+    while i < n {
+        let b = command.byte(i)
+        if quote == '\'' {
+            if b == '\'' { quote = 0 }
+            i += 1
+            continue
+        }
+        if b == '\\' && i + 1 < n { i += 2; continue }
+        if quote == '"' {
+            if b == '"' { quote = 0; i += 1; continue }
+            if b == '`' { return true }
+            if b == '$' && i + 1 < n && command.byte(i + 1) == '(' { return true }
+            i += 1
+            continue
+        }
+        if b == '\'' || b == '"' { quote = b; i += 1; continue }
+        if b == '`' { return true }
+        if b == '&' {
+            if i + 1 < n && command.byte(i + 1) == '&' { i += 2; continue }
+            if i + 1 < n && command.byte(i + 1) == '>' { i += 1; continue }
+            if i > 0 && command.byte(i - 1) == '>' {
+                i += 1
+                continue
+            }
+            return true
+        }
+        if b == '$' && i + 1 < n && command.byte(i + 1) == '(' { return true }
+        if b == '<' && i + 1 < n && command.byte(i + 1) == '(' { return true }
+        if b == '>' {
+            let j = i + 1
+            if j < n && command.byte(j) == '&' {
+                if j + 1 < n && command.byte(j + 1) >= '0' && command.byte(j + 1) <= '9' {
+                    i = j + 2
+                    continue
+                }
+                return true
+            }
+            while j < n && (command.byte(j) == '>' || command.byte(j) == '|') { j += 1 }
+            while j < n && (command.byte(j) == ' ' || command.byte(j) == '\t') { j += 1 }
+            let start = j
+            while j < n {
+                let c = command.byte(j)
+                if c == ' ' || c == '\t' || c == ';' || c == '|' || c == '&' || c == '<' || c == '>' { break }
+                j += 1
+            }
+            let target = command[start..j]
+            if target != "/dev/null" { return true }
+            i = j
+            continue
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn known_reader(p: str) -> bool {
+    p == "ls" || p == "cat" || p == "head" || p == "tail" || p == "wc" || p == "rg" || p == "grep" ||
+    p == "find" || p == "git" || p == "pwd" || p == "echo" || p == "which" || p == "file" ||
+    p == "stat" || p == "du" || p == "df" || p == "tree" || p == "sort" || p == "uniq" ||
+    p == "cut" || p == "jq" || p == "date" || p == "uname"
+}
+
+priv fn git_read_only(ws: Vec<str>, start: u64) -> bool {
+    let i = start
+    let sub = ""
+    while i < ws.len() {
+        let w = ws[i]
+        if w.starts_with("-") {
+            if w == "-C" || w == "-c" { i += 2 } else { i += 1 }
+            continue
+        }
+        sub = w
+        i += 1
+        break
+    }
+    if sub == "" { return false }
+    if !(sub == "status" || sub == "log" || sub == "diff" || sub == "show" || sub == "branch") { return false }
+    if sub == "branch" {
+        for j in i..ws.len() {
+            let w = ws[j]
+            if !(w == "-a" || w == "-r" || w == "-v" || w == "-vv" || w == "--list" ||
+                 w == "--show-current" || w == "--all" || w == "--no-color" || w == "--color" ||
+                 w == "--no-column") { return false }
+        }
+        return true
+    }
+    for j in i..ws.len() {
+        let w = ws[j]
+        if w == "--output" || w.starts_with("--output=") || w == "-o" || w == "--ext-diff" { return false }
+    }
+    true
+}
+
+priv fn segment_read_only(seg: str) -> bool {
+    let ws = seg_words(seg)
+    let idx: u64 = 0
+    while idx < ws.len() {
+        if var_prefix(ws[idx]) || wrapper_word(ws[idx]) { idx += 1 } else { break }
+    }
+    if idx >= ws.len() { return false }
+    let prog = base_name(ws[idx])
+    if !known_reader(prog) { return false }
+    if prog == "find" {
+        for i in idx + 1..ws.len() {
+            let w = ws[i]
+            if w == "-delete" || w.starts_with("-exec") || w.starts_with("-ok") ||
+               w.starts_with("-fprint") || w.starts_with("-fls") { return false }
+        }
+        return true
+    }
+    if prog == "git" { return git_read_only(ws, idx + 1) }
+    if prog == "sort" {
+        for i in idx + 1..ws.len() {
+            let w = ws[i]
+            if w == "-o" || w.starts_with("-o") || w.starts_with("--output") ||
+               w == "-T" || w.starts_with("-T") || w.starts_with("--compress-program") { return false }
+        }
+        return true
+    }
+    if prog == "tree" {
+        for i in idx + 1..ws.len() {
+            let w = ws[i]
+            if w == "-o" || w.starts_with("-o") || w.starts_with("--output") { return false }
+        }
+        return true
+    }
+    if prog == "uniq" {
+        let positional: u64 = 0
+        let i = idx + 1
+        while i < ws.len() {
+            let w = ws[i]
+            if w == "-f" || w == "-s" || w == "-w" { i += 2; continue }
+            if !w.starts_with("-") { positional += 1 }
+            i += 1
+        }
+        return positional <= 1
+    }
+    if prog == "date" {
+        for i in idx + 1..ws.len() {
+            let w = ws[i]
+            if w == "-s" || w.starts_with("--set") { return false }
+            if !w.starts_with("-") && !w.starts_with("+") { return false }
+        }
+        return true
+    }
+    if prog == "rg" {
+        for i in idx + 1..ws.len() {
+            let w = ws[i]
+            if w == "--pre" || w.starts_with("--pre=") || w == "--hostname-bin" ||
+               w.starts_with("--hostname-bin=") { return false }
+        }
+    }
+    true
+}
+
+/// True when every program in the line only reads.
+pub fn read_only(command: str) -> bool {
+    if unsafe_syntax(command) { return false }
+    let segs = cmd_segments(command)
+    if segs.len() == 0 { return false }
+    for seg in segs {
+        if !segment_read_only(seg) { return false }
+    }
+    true
+}
