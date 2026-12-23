@@ -4,13 +4,13 @@ namespace app.activity
 priv fn activity_act_index(a: app.types.Act) -> u64 {
     match a {
         .Edit => 0
-        .Write => 1
-        .Run => 2
-        .Read => 3
-        .Search => 4
-        .List => 5
-        .Fetch => 6
-        .Other => 7
+        .Write => 0
+        .Run => 1
+        .Read => 2
+        .Search => 3
+        .List => 4
+        .Fetch => 5
+        .Other => 6
     }
 }
 
@@ -102,68 +102,57 @@ pub fn tool_group(results: Vec<app.types.ToolResult>, running: bool, cols: u64) 
     if n == 0 || cols == 0 {
         return rows
     }
-    let counts: [u64; 8] = [0; 8]
+    let counts: [u64; 7] = [0; 7]
+    let present: u64 = 0
     let failed = false
+    let has_edit = false
     for r in results {
         if !r.ok { failed = true }
+        if r.act == .Edit { has_edit = true }
         let k = activity_act_index(r.act)
         counts[k] = std.u64.saturating_add(counts[k], 1)
+        present = present | (1u64 << k)
     }
-    let order: [u64; 3] = [0; 3]
-    let norder: u64 = 0
+    let summary = ""
+    let idx: u64 = 0
     let mask: u64 = 0
-    if counts[0] + counts[1] > 0 {
-        order[0] = 0
-        norder = 1
+    if counts[0] > 0 {
+        summary.push(if has_edit { "Edited" } else { "Wrote" })
+        if counts[0] != 1 {
+            summary.push(" ")
+            std.text.push_u64(mut summary, counts[0])
+            summary.push(WORK_MANY[0])
+        } else {
+            summary.push(WORK_ONE[0])
+        }
         mask = 1
+        idx = 1
     }
-    while norder < 3u64 {
+    while idx < 3u64 {
         let best: u64 = 7
         let best_n: u64 = 0
         let k: u64 = 1
         while k < 7u64 {
-            if ((mask >> k) & 1u64) == 0 && counts[k + 1] > best_n {
+            if ((mask >> k) & 1u64) == 0 && counts[k] > best_n {
                 best = k
-                best_n = counts[k + 1]
+                best_n = counts[k]
             }
             k += 1
         }
         if best == 7 { break }
-        order[norder] = best
-        norder += 1
-        mask = mask | (1u64 << best)
-    }
-    let summary = ""
-    let idx: u64 = 0
-    while idx < norder {
-        let k = order[idx]
         if idx > 0 { summary.push(", ") }
-        let cnt = if k == 0 { counts[0] + counts[1] } else { counts[k + 1] }
-        if k == 0 {
-            if idx == 0 {
-                summary.push(if counts[0] == 0 { "Wrote" } else { "Edited" })
-            } else {
-                summary.push(if counts[0] == 0 { "wrote" } else { "edited" })
-            }
-        } else {
-            summary.push(WORK_HEAD[if idx == 0 { k + 7 } else { k }])
-        }
-        if cnt != 1 {
+        summary.push(WORK_HEAD[if idx == 0 { best + 7 } else { best }])
+        if best_n != 1 {
             summary.push(" ")
-            std.text.push_u64(mut summary, cnt)
-            summary.push(WORK_MANY[k])
+            std.text.push_u64(mut summary, best_n)
+            summary.push(WORK_MANY[best])
         } else {
-            summary.push(WORK_ONE[k])
+            summary.push(WORK_ONE[best])
         }
+        mask = mask | (1u64 << best)
         idx += 1
     }
-    let more = false
-    let k: u64 = 1
-    while k < 7u64 {
-        if ((mask >> k) & 1u64) == 0 && counts[k + 1] > 0 { more = true }
-        k += 1
-    }
-    if more { summary.push(", and more") }
+    if mask != present { summary.push(", and more") }
     if !running {
         summary.push(if failed { " ✗" } else { " ✓" })
     }
