@@ -1,0 +1,1256 @@
+namespace app.outline
+
+priv const L_NONE: u8 = 0
+priv const L_RUST: u8 = 1
+priv const L_ZIG: u8 = 2
+priv const L_C: u8 = 3
+priv const L_GO: u8 = 4
+priv const L_JS: u8 = 5
+priv const L_JAVA: u8 = 6
+priv const L_KT: u8 = 7
+priv const L_SWIFT: u8 = 8
+priv const L_PY: u8 = 9
+priv const L_RUBY: u8 = 10
+priv const L_PHP: u8 = 11
+priv const L_CS: u8 = 12
+priv const L_SH: u8 = 13
+priv const L_MD: u8 = 14
+priv const L_CSS: u8 = 15
+priv const L_SQL: u8 = 16
+
+@derive(Copy)
+priv struct Row { start: u64 = 0, end: u64 = 0, ts: u64 = 0, te: u64 = 0, indent: u64 = 0 }
+
+@derive(Copy)
+priv struct Act { row: u64 = 0, base: u64 = 0, kind: u8 = 0 }
+
+priv const EXT: str = "rs 1 blood 1 zig 2 c 3 h 3 cc 3 cpp 3 cxx 3 hpp 3 hh 3 hxx 3 go 4 js 5 mjs 5 cjs 5 jsx 5 ts 5 mts 5 cts 5 tsx 5 java 6 kt 7 kts 7 swift 8 py 9 pyi 9 rb 10 rake 10 php 11 cs 12 sh 13 bash 13 zsh 13 ksh 13 md 14 markdown 14 mdx 14 css 15 scss 15 sql 16"
+priv const EV: [u8; 16] = b"\x00\x00\x00\x00\x9c\xa0\x00\x00\x00\x00\x00\x10\x01\x00\x00\x00"
+
+priv const RUST_MODS: str = "async auto default extern linear priv pub unsafe"
+priv const RUST_DEFS: str = "class const enum fn impl interface layer macro_rules mod namespace service static struct test trait type typedef union"
+priv const ZIG_MODS: str = "comptime export extern inline noinline pub threadlocal"
+priv const ZIG_DEFS: str = "const fn test var"
+priv const C_MODS: str = "auto const consteval constexpr explicit extern friend inline mutable noexcept register restrict signed static thread_local unsigned virtual volatile"
+priv const C_DEFS: str = "class enum namespace struct typedef union using"
+priv const JS_MODS: str = "abstract accessor async declare default export override private protected public readonly static"
+priv const JS_DEFS: str = "class const enum function interface let module namespace type var"
+priv const JS_TYPES: str = "class enum interface module namespace"
+priv const JAVA_MODS: str = "abstract default final native non private protected public sealed static strictfp synchronized transient volatile"
+priv const JAVA_DEFS: str = "class enum interface record"
+priv const CS_MODS: str = "abstract async const extern file internal new override partial private protected public readonly ref required sealed static unsafe virtual volatile"
+priv const CS_DEFS: str = "class delegate enum interface namespace record struct"
+priv const PHP_MODS: str = "abstract final private protected public readonly static var"
+priv const PHP_DEFS: str = "class enum function interface namespace trait"
+priv const KT_MODS: str = "abstract annotation companion const data enum external final infix inline inner internal lateinit open operator override private protected public sealed suspend tailrec vararg value"
+priv const KT_DEFS: str = "class fun interface object typealias"
+priv const SWIFT_MODS: str = "convenience dynamic fileprivate final indirect infix internal lazy mutating nonmutating open optional override postfix prefix private public required static unowned weak"
+priv const SWIFT_DEFS: str = "actor class deinit enum extension func init protocol struct subscript typealias"
+priv const SWIFT_TYPES: str = "actor class enum extension protocol struct"
+priv const RUBY_MODS: str = "module_function private private_class_method protected public public_class_method"
+priv const BAD_NAME: str = "as assert await catch delete do else for function if in is new operator out return sizeof switch throw try typeof using when while with yield"
+
+@overflow(wrap)
+priv fn lower(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32u8 } else { c } }
+
+@overflow(wrap)
+priv fn is_ws(c: u8) -> bool { c == ' ' || c == '\t' || c == '\r' || c == 0x0cu8 }
+
+@overflow(wrap)
+priv fn is_id0(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$' || c >= 0x80u8 }
+
+@overflow(wrap)
+priv fn is_idc(c: u8) -> bool { is_id0(c) || (c >= '0' && c <= '9') }
+
+priv fn at(b: [u8], i: u64) -> u8 { if i < b.len() { b[i] } else { 0u8 } }
+
+priv fn put(mut b: [u8], i: u64, v: u8) { if i < b.len() { b[i] = v } }
+
+@overflow(wrap)
+priv fn skip_ws(b: [u8], i: u64, n: u64) -> u64 {
+    let p: u64 = i
+    while p < n && is_ws(at(b, p)) { p += 1 }
+    p
+}
+
+@overflow(wrap)
+priv fn rtrim(b: [u8], i: u64, n: u64) -> u64 {
+    let p: u64 = n
+    while p > i && is_ws(at(b, p - 1)) { p -= 1 }
+    p
+}
+
+priv fn eq(b: [u8], s: u64, e: u64, w: str, fold: bool) -> bool {
+    if e <= s || e > b.len() || e - s != w.len() { return false }
+    if !fold { return std.bytes.eq(b[s..e], w) }
+    let k: u64 = 0
+    while k < e - s {
+        if lower(at(b, s + k)) != lower(w.byte(k)) { return false }
+        k += 1
+    }
+    true
+}
+
+priv fn word(b: [u8], p: u64, w: str) -> bool {
+    let n: u64 = b.len()
+    let m: u64 = w.len()
+    if p >= n || n - p < m || !std.bytes.eq(b[p..p + m], w) { return false }
+    let e: u64 = p + m
+    e >= n || !is_idc(at(b, e))
+}
+
+priv fn in_words(b: [u8], s: u64, e: u64, words: str, fold: bool) -> bool {
+    if e <= s || words.len() == 0 { return false }
+    let n: u64 = words.len()
+    let f: u8 = if fold { lower(at(b, s)) } else { at(b, s) }
+    let i: u64 = 0
+    while i < n {
+        let wf: u8 = if fold { lower(words.byte(i)) } else { words.byte(i) }
+        if wf > f { return false }
+        let ws: u64 = i
+        while i < n && words.byte(i) != ' ' { i += 1 }
+        if wf == f && eq(b, s, e, words[ws..i], fold) { return true }
+        i += 1
+    }
+    false
+}
+
+@overflow(wrap)
+priv fn tok_end(b: [u8], i: u64, n: u64) -> u64 {
+    let p: u64 = i + 1
+    while p < n && is_idc(at(b, p)) { p += 1 }
+    p
+}
+
+priv fn has_byte(s: str, c: u8) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == c { return true }
+        i += 1
+    }
+    false
+}
+
+@overflow(wrap)
+priv fn has_seq(b: [u8], needle: str) -> bool {
+    let n: u64 = b.len()
+    let m: u64 = needle.len()
+    if m == 0 || m > n { return false }
+    let i: u64 = 0
+    while i + m <= n {
+        let k: u64 = 0
+        while k < m && at(b, i + k) == needle.byte(k) { k += 1 }
+        if k == m { return true }
+        i += 1
+    }
+    false
+}
+
+@overflow(wrap)
+priv fn lang_of(path: str) -> u8 {
+    let n: u64 = path.len()
+    if n == 0 { return L_NONE }
+    let dot: u64 = n
+    let i: u64 = n
+    while i > 0 {
+        i -= 1
+        let c: u8 = path.byte(i)
+        if c == '/' || c == '\\' { return L_NONE }
+        if c == '.' { dot = i; break }
+    }
+    if dot + 1 >= n { return L_NONE }
+    let es: u64 = dot + 1
+    let el: u64 = n - es
+    let m: u64 = EXT.len()
+    let p: u64 = 0
+    while p < m {
+        let ts: u64 = p
+        while p < m && EXT.byte(p) != ' ' { p += 1 }
+        let te: u64 = p
+        p += 1
+        let q: u64 = p
+        let lang: u8 = 0
+        while q < m && EXT.byte(q) != ' ' {
+            lang = lang * 10u8 + (EXT.byte(q) - '0')
+            q += 1
+        }
+        p = q + 1
+        if te > ts && te - ts == el {
+            let ok: bool = true
+            let k: u64 = 0
+            while k < el {
+                if lower(path.byte(es + k)) != EXT.byte(ts + k) { ok = false; break }
+                k += 1
+            }
+            if ok { return lang }
+        }
+    }
+    L_NONE
+}
+
+@overflow(wrap)
+pub fn worth(path: str, text: str) -> bool {
+    if lang_of(path) == L_NONE { return false }
+    let n: u64 = text.len()
+    let i: u64 = 0
+    let cnt: u64 = 0
+    while cnt <= 400 {
+        let j: u64 = std.text.find_byte_in(text, i, n, '\n')
+        if j >= n { break }
+        cnt += 1
+        i = j + 1
+    }
+    if cnt > 400 { return true }
+    cnt == 400 && n > 0 && text.byte(n - 1) != '\n'
+}
+
+priv fn is_ev(c: u8) -> bool {
+    if c >= 128u8 { return false }
+    let k: u64 = (c >> 3u8).to_u64()
+    k < 16 && (EV[k] & (1u8 << (c & 7u8))) != 0
+}
+
+@overflow(wrap)
+priv fn blank_nl(mut ob: [u8], from: u64, to: u64) {
+    let lim: u64 = ob.len()
+    let e: u64 = if to < lim { to } else { lim }
+    let z: u64 = if from < e { from } else { e }
+    while z < e {
+        if at(ob, z) != '\n' { put(mut ob, z, ' ') }
+        z += 1
+    }
+}
+
+@overflow(wrap)
+priv fn blank_fast(mut ob: [u8], from: u64, to: u64) {
+    let lim: u64 = ob.len()
+    let e: u64 = if to < lim { to } else { lim }
+    let z: u64 = if from < e { from } else { e }
+    while z + 8 <= e {
+        std.bytes.store_u64_le_slice(mut ob, z, 0x2020202020202020u64)
+        z += 8
+    }
+    while z < e {
+        put(mut ob, z, ' ')
+        z += 1
+    }
+}
+
+@overflow(wrap)
+priv fn sanitize(text: str, lang: u8, mut ob: [u8]) {
+    if lang == L_MD || lang == L_NONE { return }
+    let src: [u8] = text
+    let n: u64 = src.len()
+    let slash: bool = lang != L_CSS && lang != L_SQL && lang != L_PY && lang != L_RUBY && lang != L_SH
+    let block: bool = lang != L_PY && lang != L_RUBY && lang != L_SH
+    let hash: bool = lang == L_PY || lang == L_RUBY || lang == L_PHP || lang == L_SH
+    let backtick: bool = lang == L_JS || lang == L_GO || lang == L_SH || lang == L_RUBY || lang == L_SQL || lang == L_PHP
+    let tri: bool = lang == L_PY || lang == L_KT || lang == L_SWIFT || lang == L_JAVA || lang == L_CS
+    let raw: bool = lang == L_RUST
+    let i: u64 = 0
+    let st: u8 = 0
+    let qc: u8 = 0
+    let m: u64 = 0
+    let a: u64 = 0
+    let bl: u64 = 0
+    while i < n {
+        let c: u8 = at(src, i)
+        if st != 0 {
+            if st == 1 {
+                while i < n {
+                    if at(src, i) == '*' && i + 1 < n && at(src, i + 1) == '/' { i += 2; break }
+                    i += 1
+                }
+            } else if st == 2 {
+                while i < n {
+                    if at(src, i) == qc && i + 2 < n && at(src, i + 1) == qc && at(src, i + 2) == qc { i += 3; break }
+                    i += 1
+                }
+            } else if st == 3 {
+                while i < n {
+                    let x: u8 = at(src, i)
+                    if x == '\\' && lang != L_GO && i + 1 < n { i += 2; continue }
+                    i += 1
+                    if x == '`' { break }
+                }
+            } else if st == 4 {
+                while i < n {
+                    if at(src, i) == '"' {
+                        let h: u64 = 0
+                        while h < a && i + 1 + h < n && at(src, i + 1 + h) == '#' { h += 1 }
+                        if h == a { i += 1 + a; break }
+                    }
+                    i += 1
+                }
+            } else if st == 5 {
+                while i < n {
+                    let x: u8 = at(src, i)
+                    if x == '"' {
+                        if i + 1 < n && at(src, i + 1) == '"' { i += 2; continue }
+                        i += 1
+                        break
+                    }
+                    i += 1
+                }
+            } else if st == 6 {
+                while i < n {
+                    if at(src, i) == '$' && i + bl <= n {
+                        let h: u64 = 0
+                        while h < bl {
+                            if at(src, i + h) != at(src, a + h) { break }
+                            h += 1
+                        }
+                        if h == bl { i += bl; break }
+                    }
+                    i += 1
+                }
+            } else {
+                while i < n {
+                    let x: u8 = at(src, i)
+                    if x == '\n' { break }
+                    if x == '\\' && i + 1 < n {
+                        if at(src, i + 1) == '\n' { i += 1; break }
+                        i += 2
+                        continue
+                    }
+                    if x == qc {
+                        if lang == L_SQL && i + 1 < n && at(src, i + 1) == qc { i += 2; continue }
+                        i += 1
+                        break
+                    }
+                    i += 1
+                }
+            }
+            if st == 7 { blank_fast(mut ob, m, i) } else { blank_nl(mut ob, m, i) }
+            st = 0
+            continue
+        }
+        if !is_ev(c) { i += 1; continue }
+        if c == '"' {
+            if tri && i + 2 < n && at(src, i + 1) == '"' && at(src, i + 2) == '"' {
+                m = i; qc = '"'; st = 2; i += 3; continue
+            }
+            if raw {
+                let p: u64 = i
+                let h: u64 = 0
+                while p > 0 && at(src, p - 1) == '#' { p -= 1; h += 1 }
+                let rs: u64 = n + 1
+                if p > 0 {
+                    let pc: u8 = at(src, p - 1)
+                    if pc == 'r' { rs = p - 1 } else if (pc == 'b' || pc == 'c') && p >= 2 && at(src, p - 2) == 'r' { rs = p - 2 }
+                }
+                if rs <= i && (rs == 0 || !is_idc(at(src, rs - 1))) { m = rs; a = h; st = 4; i += 1; continue }
+            }
+            if lang == L_CS {
+                let vs: u64 = n + 1
+                if i > 0 && at(src, i - 1) == '@' { vs = i - 1 }
+                else if i > 1 && at(src, i - 1) == '$' && at(src, i - 2) == '@' { vs = i - 2 }
+                else if i > 1 && at(src, i - 1) == '@' && at(src, i - 2) == '$' { vs = i - 2 }
+                if vs <= i { m = vs; st = 5; i += 1; continue }
+            }
+            m = i; qc = '"'; st = 7; i += 1; continue
+        }
+        if c == '\'' {
+            if lang == L_PY && i + 2 < n && at(src, i + 1) == '\'' && at(src, i + 2) == '\'' {
+                m = i; qc = '\''; st = 2; i += 3; continue
+            }
+            let go: bool = true
+            if raw {
+                go = false
+                if i + 2 < n && at(src, i + 2) == '\'' { go = true }
+                else if i + 1 < n && at(src, i + 1) == '\\' {
+                    let p: u64 = i + 2
+                    while p < n && p - i < 14 && at(src, p) != '\'' && at(src, p) != '\n' { p += 1 }
+                    if p < n && at(src, p) == '\'' { go = true }
+                }
+            }
+            if go { m = i; qc = '\''; st = 7; i += 1 } else { i += 1 }
+            continue
+        }
+        if c == '`' && backtick { m = i; st = 3; i += 1; continue }
+        if c == '/' {
+            if slash && i + 1 < n && at(src, i + 1) == '/' {
+                let e: u64 = std.text.find_byte_in(text, i, n, '\n')
+                blank_fast(mut ob, i, e)
+                i = e
+                continue
+            }
+            if block && i + 1 < n && at(src, i + 1) == '*' { m = i; st = 1; i += 2; continue }
+            if lang == L_JS {
+                let p: u64 = i
+                while p > 0 && at(src, p - 1) != '\n' && is_ws(at(src, p - 1)) { p -= 1 }
+                let pc: u8 = if p > 0 { at(src, p - 1) } else { '\n' }
+                let ok: bool = has_byte("()=,:![&|?{};>+-*%~^\n", pc)
+                if !ok && p > 0 && is_idc(pc) {
+                    let we: u64 = p
+                    let w: u64 = p
+                    while w > 0 && at(src, w - 1) != '\n' && is_idc(at(src, w - 1)) { w -= 1 }
+                    while w < we && is_ws(at(src, w)) { w += 1 }
+                    ok = in_words(src, w, we, "await case delete do else in instanceof new of return throw typeof void yield", false)
+                }
+                if ok {
+                    let j: u64 = i + 1
+                    let in_cls: bool = false
+                    while j < n && at(src, j) != '\n' {
+                        let ch: u8 = at(src, j)
+                        if ch == '\\' && j + 1 < n && at(src, j + 1) != '\n' { j += 2; continue }
+                        if ch == '[' { in_cls = true }
+                        else if ch == ']' { in_cls = false }
+                        else if ch == '/' && !in_cls { j += 1; break }
+                        j += 1
+                    }
+                    blank_fast(mut ob, i, j)
+                    i = j
+                    continue
+                }
+            }
+            i += 1
+            continue
+        }
+        if c == '#' && hash {
+            if lang == L_PHP && i + 1 < n && at(src, i + 1) == '[' { i += 1; continue }
+            let cmt: bool = if lang == L_SH && i > 0 && at(src, i - 1) != '\n' {
+                let p: u8 = at(src, i - 1)
+                is_ws(p) || p == ';' || p == '&' || p == '|' || p == '('
+            } else {
+                true
+            }
+            if cmt {
+                let e: u64 = std.text.find_byte_in(text, i, n, '\n')
+                blank_fast(mut ob, i, e)
+                i = e
+                continue
+            }
+            i += 1
+            continue
+        }
+        if c == '-' && lang == L_SQL && i + 1 < n && at(src, i + 1) == '-' {
+            let e: u64 = std.text.find_byte_in(text, i, n, '\n')
+            blank_fast(mut ob, i, e)
+            i = e
+            continue
+        }
+        if c == '\\' && lang == L_ZIG && i + 1 < n && at(src, i + 1) == '\\' {
+            let e: u64 = std.text.find_byte_in(text, i, n, '\n')
+            blank_fast(mut ob, i, e)
+            i = e
+            continue
+        }
+        if c == '$' && lang == L_SQL {
+            let p: u64 = i + 1
+            while p < n && p - i < 64 {
+                let x: u8 = at(src, p)
+                if !((x >= 'a' && x <= 'z') || (x >= 'A' && x <= 'Z') || (x >= '0' && x <= '9') || x == '_') { break }
+                p += 1
+            }
+            if p < n && at(src, p) == '$' { m = i; a = i; bl = p - i + 1; st = 6; i = p + 1; continue }
+        }
+        i += 1
+    }
+}
+
+@overflow(wrap)
+priv fn trim_line(b: [u8], ls: u64, le: u64) -> (u64, u64) {
+    let n: u64 = b.len()
+    let hi: u64 = if le < n { le } else { n }
+    let lo: u64 = if ls < hi { ls } else { hi }
+    while lo < hi && (at(b, lo) == ' ' || at(b, lo) == '\t') { lo += 1 }
+    (lo, rtrim(b, lo, hi))
+}
+
+@overflow(wrap)
+priv fn skip_group(b: [u8], start: u64, n: u64, open: u8, close: u8) -> u64 {
+    let p: u64 = start
+    let d: u64 = 0
+    while p < n {
+        let c: u8 = at(b, p)
+        if c == open { d += 1 }
+        else if c == close {
+            d = std.u64.saturating_sub(d, 1)
+            p += 1
+            if d == 0 { return p }
+            continue
+        }
+        p += 1
+    }
+    n
+}
+
+@overflow(wrap)
+priv fn kw_head(b: [u8], start: u64, n: u64, mods: str, defs: str, funcs: str, types: str) -> u8 {
+    let p: u64 = start
+    while p < n {
+        p = skip_ws(b, p, n)
+        if p >= n || !is_id0(at(b, p)) { return 0 }
+        let te: u64 = tok_end(b, p, n)
+        if te - p > 16 { return 0 }
+        if in_words(b, p, te, defs, false) {
+            let f: u8 = 1
+            if in_words(b, p, te, funcs, false) { f = f | 2 }
+            if in_words(b, p, te, types, false) { f = f | 4 }
+            return f
+        }
+        if in_words(b, p, te, mods, false) {
+            p = skip_ws(b, te, n)
+            if p < n && at(b, p) == '(' { p = skip_group(b, p, n, '(', ')') }
+            if p < n && at(b, p) == '-' { p += 1 }
+            continue
+        }
+        return 0
+    }
+    0
+}
+
+@overflow(wrap)
+priv fn skip_attrs(lang: u8, b: [u8], start: u64, n: u64) -> u64 {
+    let p: u64 = start
+    while p < n {
+        let c: u8 = at(b, p)
+        if lang == L_RUST && c == '#' {
+            let q: u64 = p + 1
+            if q < n && at(b, q) == '!' { q += 1 }
+            if q < n && at(b, q) == '[' { p = skip_ws(b, skip_group(b, q, n, '[', ']'), n); continue }
+            break
+        }
+        if (lang == L_JAVA || lang == L_KT || lang == L_SWIFT || lang == L_PY || lang == L_JS) && c == '@' {
+            let q: u64 = p + 1
+            let te: u64 = tok_end(b, p + 1, n)
+            if lang == L_JAVA && eq(b, p + 1, te, "interface", false) { break }
+            while q < n && (is_idc(at(b, q)) || at(b, q) == '.' || at(b, q) == ':') { q += 1 }
+            if q == p + 1 { break }
+            q = skip_ws(b, q, n)
+            if q < n && at(b, q) == '(' { q = skip_ws(b, skip_group(b, q, n, '(', ')'), n) }
+            p = q
+            continue
+        }
+        if (lang == L_CS && c == '[') || (lang == L_PHP && c == '#' && p + 1 < n && at(b, p + 1) == '[') {
+            let q: u64 = if c == '#' { p + 1 } else { p }
+            p = skip_ws(b, skip_group(b, q, n, '[', ']'), n)
+            continue
+        }
+        break
+    }
+    p
+}
+
+@overflow(wrap)
+priv fn implicit_func(b: [u8], start: u64, n: u64, min_ids: u64) -> bool {
+    let p: u64 = start
+    if p >= n { return false }
+    let c0: u8 = at(b, p)
+    if c0 == '@' || c0 == '#' { return false }
+    let ps: u64 = 0
+    let pe: u64 = 0
+    let found: bool = false
+    let eqs: bool = false
+    let op: bool = false
+    let ids: u64 = 0
+    while p < n {
+        p = skip_ws(b, p, n)
+        if p >= n { return false }
+        let c: u8 = at(b, p)
+        if is_id0(c) {
+            ps = p
+            pe = tok_end(b, p, n)
+            p = pe
+            found = true
+            ids += 1
+            if eq(b, ps, pe, "operator", false) { op = true }
+            continue
+        }
+        if op && c != '(' { p += 1; continue }
+        if c == '<' && found {
+            let gd: u64 = 1
+            let z: u64 = p + 1
+            while z < n && gd > 0 {
+                let x: u8 = at(b, z)
+                if x == '<' { gd += 1 } else if x == '>' { gd -= 1 }
+                z += 1
+            }
+            if gd != 0 { return false }
+            p = z
+            continue
+        }
+        if c == '(' {
+            if eqs || (!found && !op) || ids < min_ids { return false }
+            if !op && in_words(b, ps, pe, BAD_NAME, false) { return false }
+            let q: u64 = skip_ws(b, p + 1, n)
+            if q < n && at(b, q) == '*' { return false }
+            let d: u64 = 1
+            let z: u64 = p + 1
+            while z < n && d > 0 {
+                let x: u8 = at(b, z)
+                if x == '(' { d += 1 } else if x == ')' { d -= 1 }
+                z += 1
+            }
+            if d > 0 || z >= n { return true }
+            let a: u64 = skip_ws(b, z, n)
+            if a >= n { return true }
+            let nx: u8 = at(b, a)
+            if nx == ',' || nx == ')' || nx == '}' { return false }
+            return is_id0(nx) || nx == '{' || nx == ';' || nx == ':' || nx == '-' || nx == '=' || nx == '['
+        }
+        found = false
+        if c == '=' { eqs = true }
+        if c == ';' || c == '{' || c == '}' { return false }
+        p += 1
+    }
+    false
+}
+
+@overflow(wrap)
+priv fn hit_c(b: [u8], imp_level: u8, hp: bool) -> u8 {
+    let n: u64 = b.len()
+    let p0: u64 = skip_ws(b, 0, n)
+    if p0 >= n { return 0 }
+    let p1: u64 = if at(b, p0) == '[' { skip_ws(b, skip_group(b, p0, n, '[', ']'), n) } else { p0 }
+    if p1 >= n || at(b, p1) == '#' { return 0 }
+    let min_ids: u64 = if imp_level >= 2 { 2 } else { 1 }
+    let p: u64 = p1
+    if word(b, p, "template") {
+        let q: u64 = tok_end(b, p, n)
+        while q < n && at(b, q) != '>' { q += 1 }
+        if q >= n { return 0 }
+        p = skip_ws(b, q + 1, n)
+        if p >= n { return 0 }
+    }
+    let te: u64 = tok_end(b, p, n)
+    if in_words(b, p, te, "class enum struct union", false) {
+        let q: u64 = skip_ws(b, te, n)
+        if q < n && in_words(b, q, tok_end(b, q, n), "class struct", false) {
+            q = skip_ws(b, tok_end(b, q, n), n)
+        }
+        if q < n && is_id0(at(b, q)) {
+            q = skip_ws(b, tok_end(b, q, n), n)
+            let is_type: bool = q >= n || at(b, q) == '{' || at(b, q) == ';' || at(b, q) == ':' || in_words(b, q, tok_end(b, q, n), "final sealed", false)
+            if !is_type { return if hp && implicit_func(b, p0, n, min_ids) { 3 } else { 0 } }
+        }
+    }
+    let f: u8 = kw_head(b, p, n, C_MODS, C_DEFS, "", "class enum namespace struct union")
+    if f != 0 { return f }
+    if imp_level != 0 && hp && implicit_func(b, p0, n, min_ids) { return 3 }
+    0
+}
+
+@overflow(wrap)
+priv fn classify(lang: u8, b: [u8], top_kind: u8, imp_ok: u8, hp: bool) -> u8 {
+    let n: u64 = b.len()
+    let raw: u64 = skip_ws(b, 0, n)
+    if raw >= n { return 0 }
+    let s: u64 = skip_attrs(lang, b, raw, n)
+    if s >= n { return 0 }
+    if lang == L_JAVA {
+        let q: u64 = s
+        while q < n && is_id0(at(b, q)) {
+            let qe: u64 = tok_end(b, q, n)
+            if !in_words(b, q, qe, JAVA_MODS, false) { break }
+            q = skip_ws(b, qe, n)
+        }
+        if q < n && at(b, q) == '@' && eq(b, q + 1, tok_end(b, q + 1, n), "interface", false) { return 5 }
+    }
+    if lang == L_C { return hit_c(b, imp_ok, hp) }
+    if lang == L_SH {
+        let te: u64 = tok_end(b, s, n)
+        if in_words(b, s, te, "function", false) { return 3 }
+        let q: u64 = te
+        while q < n && (is_idc(at(b, q)) || at(b, q) == '-') { q += 1 }
+        q = skip_ws(b, q, n)
+        if q < n && at(b, q) == '(' {
+            q = skip_ws(b, q + 1, n)
+            if q < n && at(b, q) == ')' { return 3 }
+        }
+        return 0
+    }
+    if lang == L_CSS {
+        let r: u64 = rtrim(b, s, n)
+        if r <= s || at(b, s) == '}' || at(b, s) == ';' { return 0 }
+        let j: u64 = s
+        while j < r {
+            let c: u8 = at(b, j)
+            if c == '{' { return 5 }
+            if c == ';' { return 0 }
+            j += 1
+        }
+        return if at(b, r - 1) == ',' { 5 } else { 0 }
+    }
+    if lang == L_GO && top_kind == 1 { return 0 }
+    if lang == L_GO {
+        let te0: u64 = tok_end(b, s, n)
+        if in_words(b, s, te0, "const type var", false) {
+            let q: u64 = skip_ws(b, te0, n)
+            if q < n && at(b, q) == '(' { return 0 }
+        }
+    }
+    let mods: str = ""
+    let defs: str = ""
+    let funcs: str = ""
+    let types: str = ""
+    if lang == L_RUST {
+        mods = RUST_MODS; defs = RUST_DEFS; funcs = "fn test"; types = "class enum interface struct trait"
+    } else if lang == L_ZIG {
+        mods = ZIG_MODS; defs = ZIG_DEFS; funcs = "fn test"
+    } else if lang == L_GO {
+        defs = "const func type var"; funcs = "func"; types = "type"
+    } else if lang == L_JS {
+        mods = JS_MODS; defs = JS_DEFS; funcs = "function"; types = JS_TYPES
+    } else if lang == L_JAVA {
+        mods = JAVA_MODS; defs = JAVA_DEFS; types = JAVA_DEFS
+    } else if lang == L_CS {
+        mods = CS_MODS; defs = CS_DEFS; types = CS_DEFS
+    } else if lang == L_PHP {
+        mods = PHP_MODS; defs = PHP_DEFS; funcs = "function"; types = "class enum interface namespace trait"
+    } else if lang == L_KT {
+        mods = KT_MODS; defs = KT_DEFS; funcs = "fun"; types = "class interface object"
+    } else if lang == L_SWIFT {
+        mods = SWIFT_MODS; defs = SWIFT_DEFS; funcs = "deinit func init subscript"; types = SWIFT_TYPES
+    } else if lang == L_PY {
+        mods = "async"; defs = "class def"; funcs = "def"; types = "class"
+    }
+    let f: u8 = kw_head(b, s, n, mods, defs, funcs, types)
+    if f == 0 {
+        let fs: u64 = if lang == L_JS && at(b, s) == '#' { s + 1 } else { s }
+        if (lang == L_JS || lang == L_JAVA || lang == L_CS) && imp_ok != 0 && hp && implicit_func(b, fs, n, 1) { return 3 }
+        return 0
+    }
+    if lang == L_ZIG && f == 1 && top_kind == 1 { return 0 }
+    if lang == L_JS && (f & 6) == 0 {
+        if top_kind == 1 { return 0 }
+        if has_seq(b, "=>") || has_seq(b, "function") { return f | 2 }
+    }
+    f
+}
+
+@overflow(wrap)
+priv fn is_import(lang: u8, b: [u8]) -> bool {
+    let n: u64 = b.len()
+    let s: u64 = skip_ws(b, 0, n)
+    if s >= n { return false }
+    let c: u8 = at(b, s)
+    if lang == L_C {
+        if c != '#' { return false }
+        let p: u64 = skip_ws(b, s + 1, n)
+        return in_words(b, p, tok_end(b, p, n), "import include", false)
+    }
+    if lang == L_CSS {
+        return c == '@' && in_words(b, s + 1, tok_end(b, s + 1, n), "forward import use", false)
+    }
+    if lang == L_ZIG {
+        if s != 0 { return false }
+        let p: u64 = if word(b, s, "pub") { skip_ws(b, s + 3, n) } else { s }
+        return word(b, p, "const") && has_seq(b, "@import")
+    }
+    if lang == L_SH {
+        return word(b, s, "source") || (c == '.' && s + 1 < n && is_ws(at(b, s + 1)))
+    }
+    if lang == L_CS {
+        if !word(b, s, "using") { return false }
+        let q: u64 = skip_ws(b, s + 5, n)
+        return q < n && at(b, q) != '(' && !word(b, q, "var")
+    }
+    if lang == L_RUST {
+        let p: u64 = s
+        if word(b, p, "pub") {
+            p = skip_ws(b, p + 3, n)
+            if p < n && at(b, p) == '(' { p = skip_ws(b, skip_group(b, p, n, '(', ')'), n) }
+        }
+        if word(b, p, "use") { return true }
+        return word(b, p, "extern") && word(b, skip_ws(b, p + 6, n), "crate")
+    }
+    let w: str = if lang == L_PY { "from import" }
+        else if lang == L_RUBY { "load require require_relative" }
+        else if lang == L_PHP { "include include_once require require_once use" }
+        else if lang == L_GO || lang == L_JS || lang == L_JAVA || lang == L_KT || lang == L_SWIFT { "import" }
+        else { "" }
+    in_words(b, s, tok_end(b, s, n), w, false)
+}
+
+@overflow(wrap)
+priv fn ruby_endless(b: [u8], start: u64, n: u64) -> bool {
+    let p: u64 = start
+    let depth: u64 = 0
+    while p < n {
+        let c: u8 = at(b, p)
+        if c == '(' || c == '[' || c == '{' { depth += 1 }
+        else if c == ')' || c == ']' || c == '}' { depth = std.u64.saturating_sub(depth, 1) }
+        else if c == '=' {
+            let nx: u8 = if p + 1 < n { at(b, p + 1) } else { 0u8 }
+            let pv: u8 = if p > 0 { at(b, p - 1) } else { 0u8 }
+            let bad: bool = has_byte("=~>!<+-*/%&|", nx) || nx == '(' || has_byte("=!<>+-*/%&|", pv)
+            if depth == 0 && !bad { return true }
+        }
+        p += 1
+    }
+    false
+}
+
+priv fn act_last(act: Vec<Act>) -> Act {
+    let k: u64 = act.len()
+    if k > 0 { act[k - 1] } else { Act {} }
+}
+
+priv fn add_sub(base: u64, add: u64, sub: u64) -> u64 {
+    std.u64.saturating_sub(std.u64.saturating_add(base, add), sub)
+}
+
+priv fn finish_row(mut rows: Vec<Row>, i: u64, e: u64) {
+    if i < rows.len() && rows[i].end == 0 {
+        let st: u64 = rows[i].start
+        rows[i].end = if e >= st { e } else { st }
+    }
+}
+
+priv fn push_row(mut rows: Vec<Row>, max_rows: u64, start: u64, end: u64, ts: u64, te: u64, indent: u64) -> u64 {
+    if start == 0 || te <= ts || rows.len() >= max_rows { return 0 }
+    rows.push(Row { start: start, end: end, ts: ts, te: te, indent: indent })
+    rows.len()
+}
+
+priv fn settle(mut rows: Vec<Row>, mut act: Vec<Act>, row: u64, base: u64, kind: u8, body: bool, line: u64) {
+    if body {
+        act.push(Act { row: row - 1, base: base, kind: kind })
+    } else {
+        finish_row(mut rows, row - 1, line)
+    }
+}
+
+priv fn render(rows: Vec<Row>, text: str) -> str {
+    let cap: u64 = if text.len() < 4096 { text.len() } else { 4096 }
+    let out: std.text.Builder = std.text.Builder.with_capacity(cap)
+    let k: u64 = 0
+    while k < rows.len() {
+        let r: Row = rows[k]
+        out.push_u64(r.start)
+        out.push_byte('-')
+        out.push_u64(r.end)
+        out.push_byte('\t')
+        let z: u64 = 0
+        while z < r.indent {
+            out.push_byte(' ')
+            out.push_byte(' ')
+            z += 1
+        }
+        if r.te > r.ts { out.push_str_range(text, r.ts, r.te - r.ts) }
+        out.push_byte('\n')
+        k += 1
+    }
+    out.finish()
+}
+
+@overflow(wrap)
+priv fn scan(lang: u8, text: str, max_rows: u64) -> str {
+    let cap: u64 = if max_rows < 64 { max_rows } else { 64 }
+    let rows: Vec<Row> = Vec.with_capacity<Row>(cap)
+    let act: Vec<Act> = Vec.with_capacity<Act>(16)
+    let src: [u8] = text
+    let n: u64 = src.len()
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    buf.push_str_range(text, 0, n)
+    let sb: [u8] = buf.slice_mut(0, n)
+    sanitize(text, lang, mut sb)
+    let i: u64 = 0
+    let line: u64 = 1
+    let last: u64 = 0
+    let imp_r: u64 = 0
+    let imp_depth: u64 = 0
+    let depth: u64 = 0
+    let paren: u64 = 0
+    let cont: bool = false
+    let fence: u8 = 0
+    let fence_len: u64 = 0
+    let sql_on: bool = false
+    let sql_r: u64 = 0
+    let sql_blk: u64 = 0
+    let def_depth: u64 = 0
+    let pend_r: u64 = 0
+    let pend_base: u64 = 0
+    let pend_pp: u64 = 0
+    let pend_kind: u8 = 0
+    let pend_ind: u64 = 0
+    let pend_cont: bool = false
+    while i < n {
+        let ls: u64 = i
+        let j: u64 = std.text.find_byte_in(text, i, n, '\n')
+        let le: u64 = j
+        let b: [u8] = sb[ls..le]
+        let blen: u64 = le - ls
+        let s: u64 = skip_ws(b, 0, blen)
+        let ne: bool = s < blen
+        if lang == L_MD {
+            let p: u64 = s
+            let is_fence: bool = false
+            if p < blen && (at(b, p) == '`' || at(b, p) == '~') {
+                let fc: u8 = at(b, p)
+                let q: u64 = p
+                while q < blen && at(b, q) == fc { q += 1 }
+                let fl: u64 = q - p
+                if fence != 0 {
+                    if fc == fence && fl >= fence_len { fence = 0; fence_len = 0 }
+                    is_fence = true
+                } else if fl >= 3 && p < 4 {
+                    fence = fc; fence_len = fl; is_fence = true
+                }
+            }
+            if !is_fence && fence == 0 && p < blen && at(b, p) == '#' && p < 4 {
+                let q: u64 = p
+                while q < blen && at(b, q) == '#' { q += 1 }
+                let lvl: u64 = q - p
+                if lvl <= 6 && (q == blen || at(b, q) == ' ' || at(b, q) == '\t') {
+                    let prev: u64 = last
+                    while act.len() > 0 {
+                        let a: Act = act_last(act)
+                        if a.base < lvl { break }
+                        let _ = act.pop() ?? Act {}
+                        finish_row(mut rows, a.row, prev)
+                    }
+                    let (ts, te): (u64, u64) = trim_line(src, ls, le)
+                    let nr: u64 = push_row(mut rows, max_rows, line, 0, ts, te, act.len())
+                    if nr != 0 { act.push(Act { row: nr - 1, base: lvl, kind: 0 }) }
+                }
+            }
+            if ne { last = line }
+        } else if lang == L_PY {
+            if ne {
+                if paren == 0 && !cont {
+                    let ind: u64 = 0
+                    let p: u64 = 0
+                    while p < s {
+                        if at(b, p) == '\t' { ind += 4 } else { ind += 1 }
+                        p += 1
+                    }
+                    let prev: u64 = last
+                    while act.len() > 0 {
+                        let a: Act = act_last(act)
+                        if a.base < ind { break }
+                        let _ = act.pop() ?? Act {}
+                        finish_row(mut rows, a.row, prev)
+                    }
+                    if is_import(L_PY, b) {
+                        if imp_r == 0 {
+                            if rows.len() < max_rows {
+                                let (ts, te): (u64, u64) = trim_line(src, ls, le)
+                                if te > ts {
+                                    let nr: u64 = push_row(mut rows, max_rows, line, line, ts, te, act.len())
+                                    if nr != 0 { imp_r = nr }
+                                }
+                            }
+                        } else if imp_r <= rows.len() {
+                            rows[imp_r - 1].end = line
+                        }
+                    } else {
+                        imp_r = 0
+                        let flags: u8 = classify(L_PY, b, 3, 0, false)
+                        if (flags & 1) != 0 {
+                            let (ts, te): (u64, u64) = trim_line(src, ls, le)
+                            let kind: u8 = if (flags & 2) != 0 { 1 } else { 0 }
+                            let nr: u64 = push_row(mut rows, max_rows, line, 0, ts, te, act.len())
+                            if nr != 0 { act.push(Act { row: nr - 1, base: ind, kind: kind }) }
+                        }
+                    }
+                } else if imp_r != 0 && imp_r <= rows.len() {
+                    rows[imp_r - 1].end = line
+                }
+            }
+            let opens: u64 = 0
+            let closes: u64 = 0
+            let lastc: u8 = 0
+            let q: u64 = 0
+            while q < blen {
+                let c: u8 = at(b, q)
+                if c == '(' || c == '[' || c == '{' { opens += 1 }
+                else if c == ')' || c == ']' || c == '}' { closes += 1 }
+                if !is_ws(c) { lastc = c }
+                q += 1
+            }
+            paren = add_sub(paren, opens, closes)
+            cont = lastc == '\\'
+            if ne { last = line }
+        } else if lang == L_RUBY {
+            if ne {
+                if is_import(L_RUBY, b) {
+                    if imp_r == 0 {
+                        if rows.len() < max_rows {
+                            let (ts, te): (u64, u64) = trim_line(src, ls, le)
+                            if te > ts {
+                                let nr: u64 = push_row(mut rows, max_rows, line, line, ts, te, 0)
+                                if nr != 0 { imp_r = nr }
+                            }
+                        }
+                    } else if imp_r <= rows.len() {
+                        rows[imp_r - 1].end = line
+                    }
+                } else {
+                    imp_r = 0
+                    let q: u64 = s
+                    let stmt: bool = true
+                    let looped: bool = false
+                    while q < blen {
+                        q = skip_ws(b, q, blen)
+                        if q >= blen { break }
+                        let c: u8 = at(b, q)
+                        if is_id0(c) && c != '$' {
+                            let ts: u64 = q
+                            let te: u64 = tok_end(b, q, blen)
+                            let prev_ok: bool = ts == 0 || (at(b, ts - 1) != ':' && at(b, ts - 1) != '.' && at(b, ts - 1) != '@' && at(b, ts - 1) != '$')
+                            let next_ok: bool = te >= blen || (at(b, te) != ':' && at(b, te) != '?' && at(b, te) != '!')
+                            let kw_ok: bool = prev_ok && next_ok
+                            if kw_ok && stmt && in_words(b, ts, te, RUBY_MODS, false) { q = te; continue }
+                            if kw_ok && stmt && in_words(b, ts, te, "class def module", false) {
+                                let (txt_s, txt_e): (u64, u64) = trim_line(src, ls, le)
+                                let endless: bool = eq(b, ts, te, "def", false) && ruby_endless(b, te, blen)
+                                let nr: u64 = push_row(mut rows, max_rows, line, if endless { line } else { 0 }, txt_s, txt_e, def_depth)
+                                if !endless {
+                                    if nr != 0 {
+                                        act.push(Act { row: nr - 1, base: 0, kind: 1 })
+                                        def_depth += 1
+                                    } else { act.push(Act { row: 0, base: 0, kind: 0 }) }
+                                }
+                                stmt = false; q = te; continue
+                            }
+                            if kw_ok && stmt && in_words(b, ts, te, "begin case for if unless until while", false) {
+                                act.push(Act { row: 0, base: 0, kind: 0 })
+                                if in_words(b, ts, te, "for until while", false) { looped = true }
+                                stmt = false; q = te; continue
+                            }
+                            if kw_ok && eq(b, ts, te, "do", false) {
+                                if !looped { act.push(Act { row: 0, base: 0, kind: 0 }) }
+                                stmt = false; q = te; continue
+                            }
+                            if kw_ok && eq(b, ts, te, "end", false) {
+                                if act.len() > 0 {
+                                    let blk: Act = act.pop() ?? Act {}
+                                    if blk.kind != 0 {
+                                        finish_row(mut rows, blk.row, line)
+                                        def_depth = std.u64.saturating_sub(def_depth, 1)
+                                    }
+                                }
+                                stmt = false; q = te; continue
+                            }
+                            if kw_ok && in_words(b, ts, te, "else ensure then", false) { stmt = true; q = te; continue }
+                            stmt = false; q = te; continue
+                        }
+                        if c == ';' { q += 1; stmt = true; looped = false; continue }
+                        if c == '=' {
+                            let nx: u8 = if q + 1 < blen { at(b, q + 1) } else { 0u8 }
+                            let pv: u8 = if q > 0 { at(b, q - 1) } else { 0u8 }
+                            stmt = !(has_byte("=~>(!", nx) || has_byte("=!<>+-*/%&|", pv))
+                            q += 1; continue
+                        }
+                        stmt = c == '(' || c == ','
+                        q += 1
+                    }
+                }
+            }
+            if ne { last = line }
+        } else if lang == L_SQL {
+            if ne {
+                if !sql_on && rows.len() < max_rows && eq(b, s, tok_end(b, s, blen), "create", true) {
+                    let q: u64 = tok_end(b, s, blen)
+                    while q < blen {
+                        if !is_id0(at(b, q)) { q += 1; continue }
+                        let qe: u64 = tok_end(b, q, blen)
+                        if in_words(b, q, qe, "database function index procedure schema sequence table trigger type view", true) {
+                            let (ts, te): (u64, u64) = trim_line(src, ls, le)
+                            let nr: u64 = push_row(mut rows, max_rows, line, 0, ts, te, 0)
+                            if nr != 0 { sql_on = true; sql_r = nr; sql_blk = 0 }
+                            break
+                        }
+                        q = qe
+                    }
+                }
+                if sql_on {
+                    let p: u64 = 0
+                    while p < blen {
+                        let c: u8 = at(b, p)
+                        if is_id0(c) {
+                            let te: u64 = tok_end(b, p, blen)
+                            if in_words(b, p, te, "begin case", true) { sql_blk += 1 }
+                            else if sql_blk > 0 && in_words(b, p, te, "for if loop repeat while", true) { sql_blk += 1 }
+                            else if eq(b, p, te, "end", true) {
+                                sql_blk = std.u64.saturating_sub(sql_blk, 1)
+                                let q: u64 = skip_ws(b, te, blen)
+                                if q < blen && is_id0(at(b, q)) {
+                                    let qe: u64 = tok_end(b, q, blen)
+                                    if in_words(b, q, qe, "for if loop repeat while", true) { p = qe; continue }
+                                }
+                            }
+                            p = te
+                            continue
+                        }
+                        if c == ';' && sql_blk == 0 {
+                            finish_row(mut rows, sql_r - 1, line)
+                            sql_on = false
+                        }
+                        p += 1
+                    }
+                }
+            }
+            if ne { last = line }
+        } else if ne {
+            let d0: u64 = depth
+            let ho: bool = false
+            let hs: bool = false
+            let hp: bool = false
+            let io: u64 = 0
+            let ic: u64 = 0
+            let po: u64 = 0
+            let pc: u64 = 0
+            let qdep: u64 = 0
+            let peq: bool = false
+            let d = d0
+            let q: u64 = 0
+            while q < blen {
+                let c: u8 = at(b, q)
+                if c == '{' { ho = true; d += 1; io += 1 }
+                else if c == '}' { d = std.u64.saturating_sub(d, 1); ic += 1 }
+                else if c == ';' { hs = true }
+                else if c == '(' { hp = true; po += 1; io += 1; qdep += 1 }
+                else if c == '[' { po += 1; io += 1; qdep += 1 }
+                else if c == ')' || c == ']' { pc += 1; ic += 1; qdep = std.u64.saturating_sub(qdep, 1) }
+                else if c == '=' && qdep == 0 {
+                    let nx: u8 = if q + 1 < blen { at(b, q + 1) } else { 0u8 }
+                    let pv: u8 = if q > 0 { at(b, q - 1) } else { 0u8 }
+                    if !has_byte("=!<>+-*/%&|", pv) && !has_byte("=>", nx) { peq = true }
+                }
+                q += 1
+            }
+            depth = d
+            let r: u64 = rtrim(b, 0, blen)
+            let lc: u8 = if r > 0 { at(b, r - 1) } else { 0u8 }
+            let eop: bool = lc != 0 && has_byte("=,+-*/&|?:<([{>", lc)
+            let top_kind: u8 = if act.len() > 0 { act_last(act).kind } else { 3 }
+            let imp_ok: u8 = if lang == L_C && act.len() == 0 { 2 }
+                else if act.len() > 0 {
+                    let top: Act = act_last(act)
+                    if top.kind == 0 && d0 > top.base && d0 - top.base == 1 { 1 } else { 0 }
+                } else { 0 }
+            let flags: u8 = if pend_r != 0 || rows.len() < max_rows { classify(lang, b, top_kind, imp_ok, hp) } else { 0 }
+            let handled: bool = false
+            if pend_r != 0 {
+                if pend_pp > 0 {
+                    pend_pp = add_sub(pend_pp, po, pc)
+                    if pend_pp == 0 {
+                        if ho || hs {
+                            let body: bool = ho && d > pend_base
+                            settle(mut rows, mut act, pend_r, pend_base, pend_kind, body, line)
+                            pend_r = 0
+                        } else {
+                            pend_cont = false
+                        }
+                    }
+                    last = line
+                    handled = true
+                } else if lang == L_CSS {
+                    if ho || hs || at(b, s) == '}' {
+                        let body: bool = ho && d > pend_base
+                        settle(mut rows, mut act, pend_r, pend_base, pend_kind, body, if ho || hs { line } else { last })
+                        pend_r = 0
+                    }
+                    last = line
+                    handled = true
+                } else {
+                    let go: bool = pend_cont || (pend_kind == 2 && (s > pend_ind || word(b, s, "else")))
+                    if flags != 0 || at(b, s) == '}' || at(b, s) == '#' || (at(b, s) == '@' && !go) {
+                        finish_row(mut rows, pend_r - 1, last)
+                        pend_r = 0
+                    } else if at(b, s) == '{' {
+                        let body: bool = ho && d > pend_base
+                        settle(mut rows, mut act, pend_r, pend_base, pend_kind, body, line)
+                        pend_r = 0
+                        last = line
+                        handled = true
+                    } else if go && ho {
+                        let body: bool = ho && d > pend_base
+                        settle(mut rows, mut act, pend_r, pend_base, pend_kind, body, line)
+                        pend_r = 0
+                        last = line
+                        handled = true
+                    } else if go && hs {
+                        finish_row(mut rows, pend_r - 1, line)
+                        pend_r = 0
+                        last = line
+                        handled = true
+                    } else if go {
+                        if pend_kind == 2 && !eop { pend_cont = false }
+                        handled = true
+                        last = line
+                    } else {
+                        finish_row(mut rows, pend_r - 1, last)
+                        pend_r = 0
+                    }
+                }
+            }
+            if !handled {
+                if imp_depth > 0 || is_import(lang, b) {
+                    depth = d0
+                    if imp_r == 0 {
+                        if rows.len() < max_rows {
+                            let (ts, te): (u64, u64) = trim_line(src, ls, le)
+                            if te > ts {
+                                let nr: u64 = push_row(mut rows, max_rows, line, line, ts, te, act.len())
+                                if nr != 0 { imp_r = nr }
+                            }
+                        }
+                    } else if imp_r <= rows.len() {
+                        rows[imp_r - 1].end = line
+                    }
+                    imp_depth = add_sub(imp_depth, io, ic)
+                    while act.len() > 0 {
+                        let a: Act = act_last(act)
+                        if d0 <= a.base {
+                            let _ = act.pop() ?? Act {}
+                            finish_row(mut rows, a.row, line)
+                        } else { break }
+                    }
+                    last = line
+                } else {
+                    imp_r = 0
+                    while act.len() > 0 {
+                        let a: Act = act_last(act)
+                        if d <= a.base {
+                            let _ = act.pop() ?? Act {}
+                            finish_row(mut rows, a.row, line)
+                        } else { break }
+                    }
+                    if (flags & 1) != 0 && rows.len() < max_rows {
+                        let (ts, te): (u64, u64) = trim_line(src, ls, le)
+                        let kind: u8 = if (flags & 2) != 0 { 1 } else if (flags & 4) != 0 { 0 } else { 2 }
+                        let pnet: u64 = if po > pc { po - pc } else { 0 }
+                        let body: bool = ho && d > d0
+                        if body {
+                            let nr: u64 = push_row(mut rows, max_rows, line, 0, ts, te, act.len())
+                            if nr != 0 { act.push(Act { row: nr - 1, base: d0, kind: kind }) }
+                        } else if pnet == 0 && (ho || hs) {
+                            let _ = push_row(mut rows, max_rows, line, line, ts, te, act.len())
+                        } else {
+                            let nr: u64 = push_row(mut rows, max_rows, line, 0, ts, te, act.len())
+                            if nr != 0 {
+                                pend_r = nr
+                                pend_base = d0
+                                pend_pp = pnet
+                                pend_kind = kind
+                                pend_ind = s
+                                pend_cont = kind == 0 || eop || (kind == 1 && !peq)
+                            }
+                        }
+                    }
+                    last = line
+                }
+            }
+        }
+        i = if j < n { j + 1 } else { n }
+        line += 1
+    }
+    let k: u64 = 0
+    while k < rows.len() {
+        finish_row(mut rows, k, last)
+        k += 1
+    }
+    render(rows, text)
+}
+
+pub fn of(path: str, text: str, max_rows: u64) -> str {
+    if max_rows == 0 { return "" }
+    let lang: u8 = lang_of(path)
+    if lang == L_NONE { return "" }
+    scan(lang, text, max_rows)
+}
