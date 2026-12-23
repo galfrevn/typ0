@@ -19,9 +19,11 @@ else
     trap 'rm -rf "$work"' EXIT
     blood build --emit ir -o "$work/ir" >/dev/null
     "$llvm/llvm-link" "$work"/ir/*.ll -S -o "$work/all.ll" 2>/dev/null
-    python3 tools/shrink.py "$work/all.ll" "$work/small.ll"
+    python3 tools/shrink.py early "$work/all.ll" "$work/early.ll"
     "$llvm/opt" -internalize-public-api-list=main -enable-gvn-hoist -enable-gvn-sink -disable-licm-promotion \
-        -passes='internalize,default<O2>,lto<O2>,mergefunc,globaldce' "$work/small.ll" -o "$work/small.bc"
+        -passes='internalize,default<O2>,lto<O2>,mergefunc,globaldce' "$work/early.ll" -S -o "$work/opt.ll"
+    python3 tools/shrink.py late "$work/opt.ll" "$work/late.ll"
+    "$llvm/opt" -passes='function(simplifycfg,dce,adce,simplifycfg),mergefunc,globaldce' "$work/late.ll" -o "$work/small.bc"
     outline=(-mllvm -enable-machine-outliner=always -mllvm -machine-outliner-reruns=6)
     [ "$tiny" = --tiny ] && outline=(-mllvm -enable-machine-outliner=never)
     if [ "$(uname -s)" = Darwin ]; then
