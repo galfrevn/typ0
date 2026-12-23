@@ -58,6 +58,10 @@ static FnSlistAppend p_slist_append; static FnSlistFreeAll p_slist_free_all;
 static FnMultiInit p_multi_init; static FnMultiAdd p_multi_add; static FnMultiRemove p_multi_remove;
 static FnMultiPerform p_multi_perform; static FnMultiPoll p_multi_poll; static FnMultiWakeup p_multi_wakeup;
 static FnMultiInfoRead p_multi_info_read;
+#if defined(__APPLE__)
+typedef CURLsslset (*FnGlobalSslset)(curl_sslbackend, const char *, const curl_ssl_backend ***);
+static FnGlobalSslset p_global_sslset;
+#endif
 
 #define OPT(e, o, v) p_easy_setopt((e), CURLOPT_##o, (v))
 static void wake_pipe(void) {
@@ -209,6 +213,7 @@ static int start_transfer_locked(Slot *s) {
     OPT(e, WRITEDATA, s); OPT(e, HEADERFUNCTION, header_cb); OPT(e, HEADERDATA, s);
     OPT(e, XFERINFOFUNCTION, progress_cb); OPT(e, XFERINFODATA, s); OPT(e, NOPROGRESS, 0L);
     OPT(e, TIMEOUT, 0L); OPT(e, LOW_SPEED_LIMIT, 1L); OPT(e, LOW_SPEED_TIME, 300L);
+    OPT(e, UPLOAD_BUFFERSIZE, 16384L);
     set_common(e);
     if (s->is_get) {
         OPT(e, HTTPGET, 1L); OPT(e, FOLLOWLOCATION, 1L); OPT(e, MAXREDIRS, 5L); OPT(e, ACCEPT_ENCODING, "gzip");
@@ -288,7 +293,7 @@ static int load_curl(void) {
     void *lib = NULL;
     const char *last = "unknown error";
     for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]) && !lib; i++) {
-        lib = dlopen(paths[i], RTLD_NOW | RTLD_LOCAL);
+        lib = dlopen(paths[i], RTLD_LAZY | RTLD_LOCAL);
         if (!lib) { const char *e = dlerror(); if (e) last = e; }
     }
     if (!lib) { snprintf(g_load_error, sizeof(g_load_error), "libcurl could not be loaded: %s", last); return 0; }
@@ -301,7 +306,13 @@ static int load_curl(void) {
     LOAD(multi_poll, "multi_poll"); LOAD(multi_info_read, "multi_info_read");
 #undef LOAD
     { void *sym_ = dlsym(lib, "curl_multi_wakeup"); memcpy(&p_multi_wakeup, &sym_, sizeof(sym_)); }
+#if defined(__APPLE__)
+    { void *sym_ = dlsym(lib, "curl_global_sslset"); memcpy(&p_global_sslset, &sym_, sizeof(sym_)); }
+#endif
     if (!ok) { snprintf(g_load_error, sizeof(g_load_error), "libcurl could not be loaded: missing symbols"); return 0; }
+#if defined(__APPLE__)
+    if (p_global_sslset) p_global_sslset(CURLSSLBACKEND_SECURETRANSPORT, NULL, NULL);
+#endif
     if (p_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) {
         snprintf(g_load_error, sizeof(g_load_error), "libcurl could not be initialized"); return 0; }
     CURLM *m = p_multi_init();
@@ -353,7 +364,12 @@ static int ensure_thread(void) {
     }
     atomic_store(&g_wake_rfd, fds[0]); atomic_store(&g_wake_wfd, fds[1]);
     pthread_t tid;
-    if (pthread_create(&tid, NULL, net_thread, NULL) != 0) {
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 128 * 1024);
+    int trc = pthread_create(&tid, &attr, net_thread, NULL);
+    pthread_attr_destroy(&attr);
+    if (trc != 0) {
         close(fds[0]); close(fds[1]);
         atomic_store(&g_wake_rfd, -1); atomic_store(&g_wake_wfd, -1);
         pthread_mutex_unlock(&g_mu); return 0;
