@@ -624,11 +624,35 @@ priv fn agent_handle_transport_error(mut a: Agent, mut out: Vec<Event>, msg: str
     agent_fail_turn(mut a, mut out, msg)
 }
 
+priv fn agent_merge_assistant(mut a: Agent, calls: Vec<app.types.ToolCall>) -> bool {
+    let n: u64 = a.msgs.len()
+    if n == 0u64 { return false }
+    let prev = a.msgs[n - 1u64]
+    if prev.role != .Assistant { return false }
+    let text = std.text.concat(prev.text, a.stream_text.to_str() ?? "")
+    let reasoning = std.text.concat(prev.reasoning, a.stream_reason.to_str() ?? "")
+    let merged: Vec<app.types.ToolCall> = []
+    for i in 0..prev.calls.len() {
+        merged.push(prev.calls[i].clone())
+    }
+    for c in calls {
+        merged.push(c.clone())
+    }
+    let msg = app.types.Msg { role: .Assistant, text: text, reasoning: reasoning, calls: merged }
+    try {
+        std.Vec.set(mut a.msgs, n - 1u64, move msg)?
+    } catch {
+        std.NotFound { .. } => return false,
+    }
+    true
+}
+
 priv fn agent_commit_assistant(mut a: Agent) {
     let calls: Vec<app.types.ToolCall> = []
     for i in 0..a.calls.len() {
         calls.push(agent_call_of(a.calls[i]))
     }
+    if a.cut_retry_used && agent_merge_assistant(mut a, calls) { return }
     a.msgs.push(app.types.Msg {
         role: .Assistant,
         text: a.stream_text.to_str() ?? "",
@@ -646,12 +670,14 @@ priv fn agent_commit_stream_partial(mut a: Agent) -> bool {
     }
     let has_msg = a.stream_text.len() > 0 || calls.len() > 0
     if !has_msg { return false }
-    a.msgs.push(app.types.Msg {
-        role: .Assistant,
-        text: a.stream_text.to_str() ?? "",
-        reasoning: a.stream_reason.to_str() ?? "",
-        calls: calls,
-    })
+    if !(a.cut_retry_used && agent_merge_assistant(mut a, calls)) {
+        a.msgs.push(app.types.Msg {
+            role: .Assistant,
+            text: a.stream_text.to_str() ?? "",
+            reasoning: a.stream_reason.to_str() ?? "",
+            calls: calls,
+        })
+    }
     for i in 0..a.calls.len() {
         if a.calls[i].done {
             let output = if a.calls[i].result is .Some(r) {
@@ -703,12 +729,14 @@ priv fn agent_interrupt_open_stream(mut a: Agent) needs { std.sys.Fs, std.sys.En
     for i in 0..a.calls.len() {
         calls.push(agent_call_of(a.calls[i]))
     }
-    a.msgs.push(app.types.Msg {
-        role: .Assistant,
-        text: a.stream_text.to_str() ?? "",
-        reasoning: a.stream_reason.to_str() ?? "",
-        calls: calls,
-    })
+    if !(a.cut_retry_used && agent_merge_assistant(mut a, calls)) {
+        a.msgs.push(app.types.Msg {
+            role: .Assistant,
+            text: a.stream_text.to_str() ?? "",
+            reasoning: a.stream_reason.to_str() ?? "",
+            calls: calls,
+        })
+    }
     agent_append_tool_results(mut a)
     agent_save_new(mut a)
 }
@@ -1095,7 +1123,6 @@ priv fn agent_handle_chat_eof(mut a: Agent, mut out: Vec<Event>) needs { app.sys
                 out.push(.TextEnd)
             }
             agent_commit_stream_partial(mut a)
-            agent_save_new(mut a)
             agent_reopen_job(mut a, mut out, .Chat)
             return
         }
@@ -1115,7 +1142,7 @@ priv fn agent_handle_chat_eof(mut a: Agent, mut out: Vec<Event>) needs { app.sys
         agent_commit_assistant(mut a)
     }
     if a.calls.len() == 0 {
-        if a.stream_text.len() > 0 {
+        if a.stream_text.len() > 0 || a.cut_retry_used {
             agent_save_new(mut a)
         } else {
             a.msgs.push(app.types.Msg { role: .Assistant, text: "Empty response" })
