@@ -39,7 +39,8 @@ fi
 if [ "$tiny" = --tiny ]; then
     pack=(linux --arch "$(uname -m | sed 's/aarch64/arm64/')")
     [ "$(uname -s)" = Darwin ] && pack=(macos --algo lzma)
-    python3 tools/pack/pack.py "${pack[@]}" --in "$out" --out build/typ0-tiny >/dev/null
+    [ -x "$llvm/ld.lld" ] && export LD_LLD="$llvm/ld.lld"
+    CC="$llvm/clang" python3 tools/pack/pack.py "${pack[@]}" --in "$out" --out build/typ0-tiny >/dev/null
     out=build/typ0-tiny
 fi
 printf '%s bytes\n' "$(wc -c < "$out" | tr -d '[:space:]')"
