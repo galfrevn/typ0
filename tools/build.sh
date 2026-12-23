@@ -34,12 +34,12 @@ else
         link=(-Wl,--gc-sections -Wl,-s -Wl,-z,norelro -Wl,--build-id=none -lm -ldl -pthread)
     fi
     "$llvm/clang" "${target[@]+"${target[@]}"}" -Oz -Wno-override-module -mllvm -disable-lsr "${outline[@]}" -c "$work/small.bc" -o "$work/small.o"
-    for file in term net proc mcp; do cc "${target[@]+"${target[@]}"}" -std=c11 -Oz -Icsrc -c "csrc/$file.c" -o "$work/$file.o"; done
+    for file in term net proc mcp search; do cc "${target[@]+"${target[@]}"}" -std=c11 -Oz -Icsrc -c "csrc/$file.c" -o "$work/$file.o"; done
     if [ "$tiny" = --tiny ] && [ "$(uname -s)" = Darwin ]; then
         python3 tools/order.py "$work/small.o" "$work/order.txt"
         link+=("-Wl,-order_file,$work/order.txt")
     fi
-    cc "${target[@]+"${target[@]}"}" -o "$out" "$work"/small.o "$work"/{term,net,proc,mcp}.o "${link[@]}"
+    cc "${target[@]+"${target[@]}"}" -o "$out" "$work"/small.o "$work"/{term,net,proc,mcp,search}.o "${link[@]}"
     if [ "$(uname -s)" = Darwin ]; then strip "$out" 2>/dev/null; fi
 fi
 if [ "$tiny" = --tiny ]; then

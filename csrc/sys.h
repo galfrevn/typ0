@@ -46,4 +46,10 @@ void sys_proc_wake_drain(void);
 void sys_proc_tick(void);            // reaps, escalates kills, finalizes grace
 int32_t sys_proc_timeout_ms(void);   // ms until next proc timer, -1 when none
 void sys_mcp_watch(int32_t delta);   // number of MCP calls waiting on server fds
+
+// ---- search.c: parallel literal prefilter for the grep tool
+// rels is NUL-separated paths relative to root; hits is filled with 1 per rel. 0 ok, -1 fallback.
+int32_t sys_grep_scan(const uint8_t *root, size_t root_len, const uint8_t *rels, size_t rels_len,
+                      const uint8_t *needle, size_t needle_len, int32_t icase,
+                      uint8_t *hits, size_t hits_len);
 #endif
