@@ -16,7 +16,7 @@ priv const CACHE_CONTROL: str = ",\"cache_control\":{\"type\":\"ephemeral\"}"
 pub fn body(msgs: Vec<app.types.Msg>, o: Options) -> std.bytes.Bytes {
     let anthropic: bool = o.model.starts_with("anthropic/")
     let last: Option<u64> = last_break(msgs)
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cap_body(msgs, o, anthropic, last))
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cap_body(msgs, o))
     out.push_str("{\"model\":")
     app.json.quote(mut out, o.model)
     out.push_str(",\"messages\":[")
@@ -56,7 +56,9 @@ pub fn headers(key: str) -> str {
         out.push(key)
         out.push_byte('\n')
     }
-    out.push("X-Title: ${app.NAME}\n")
+    out.push("X-Title: ")
+    out.push(app.NAME)
+    out.push_byte('\n')
     out
 }
 
@@ -155,78 +157,13 @@ priv fn write_content(mut out: std.bytes.Bytes, text: str, parts: bool, mark: bo
     }
 }
 
-priv fn cap_body(
-    msgs: Vec<app.types.Msg>,
-    o: Options,
-    anthropic: bool,
-    last: Option<u64>,
-) -> u64 {
-    let n: u64 = 180
-    n = std.u64.saturating_add(n, cap_quoted(o.model))
-    for i in 0..msgs.len() {
-        n = std.u64.saturating_add(n, cap_msg(msgs[i], anthropic, is_at(last, i)))
-    }
-    if !o.tools.is_empty() {
-        n = std.u64.saturating_add(n, o.tools.len())
-    }
-    if !o.effort.is_empty() {
-        n = std.u64.saturating_add(n, cap_quoted(o.effort))
-    }
-    n
-}
-
-priv fn cap_msg(m: app.types.Msg, anthropic: bool, mark_last: bool) -> u64 {
-    let n: u64 = 96
-    match m.role {
-        .System => {
-            n = std.u64.saturating_add(n, cap_content(m.text, anthropic, anthropic))
-        }
-        .User => {
-            n = std.u64.saturating_add(n, cap_content(m.text, anthropic, anthropic && mark_last))
-        }
-        .Tool => {
-            n = std.u64.saturating_add(n, cap_quoted(m.call_id))
-            n = std.u64.saturating_add(n, cap_content(m.text, anthropic, anthropic && mark_last))
-        }
-        .Assistant => {
-            n = std.u64.saturating_add(n, cap_quoted(m.text))
-            for j in 0..m.calls.len() {
-                let c = m.calls[j]
-                n = std.u64.saturating_add(n, 64)
-                n = std.u64.saturating_add(n, cap_quoted(c.id))
-                n = std.u64.saturating_add(n, cap_quoted(c.name))
-                if app.json.is_object(c.args) {
-                    n = std.u64.saturating_add(n, cap_quoted(c.args))
-                } else {
-                    n = std.u64.saturating_add(n, 4)
-                }
-            }
-        }
-    }
-    n
-}
-
-priv fn cap_content(text: str, parts: bool, mark: bool) -> u64 {
-    let n: u64 = cap_quoted(text)
-    if parts {
-        n = std.u64.saturating_add(n, 32)
-        if mark {
-            n = std.u64.saturating_add(n, CACHE_CONTROL.len())
-        }
-    }
-    n
-}
-
-priv fn cap_quoted(s: str) -> u64 {
-    let n: u64 = 2
-    for i in 0..s.len() {
-        let b: u8 = s.byte(i)
-        if b == '"' || b == '\\' {
-            n = std.u64.saturating_add(n, 2)
-        } else if b < 0x20 {
-            n = std.u64.saturating_add(n, 6)
-        } else {
-            n = std.u64.saturating_add(n, 1)
+@overflow(wrap)
+priv fn cap_body(msgs: Vec<app.types.Msg>, o: Options) -> u64 {
+    let n: u64 = 256 + o.model.len() + o.tools.len() + o.effort.len()
+    for m in msgs {
+        n += 96 + m.text.len() + m.call_id.len()
+        for c in m.calls {
+            n += 64 + c.id.len() + c.name.len() + c.args.len()
         }
     }
     n

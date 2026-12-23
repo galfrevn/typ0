@@ -12,6 +12,7 @@ pub struct Composer {
     pub pastes: Vec<str> = []
     priv kill: str = ""
     priv draft_cursor: u64 = 0
+    priv placeholders: Vec<str> = []
 }
 
 pub fn Composer.new() -> Composer { Composer {} }
@@ -23,46 +24,43 @@ pub struct View { pub rows: Vec<str>, pub row: u64, pub col: u64 }
 priv const RAIL: str = "┃"
 
 priv fn clamp_at(s: str, at: u64) -> u64 {
-    if at > s.len() { s.len() } else { at }
+    std.text.floor_char_boundary(s, at)
 }
 
 priv fn char_len(s: str, at: u64) -> u64 {
     if at >= s.len() { return 0 }
-    let b = s.byte(at)
-    let n = if b < 0x80 { 1 } else if (b & 0xE0) == 0xC0 { 2 } else if (b & 0xF0) == 0xE0 { 3 } else if (b & 0xF8) == 0xF0 { 4 } else { 1 }
+    let n = std.text.scalar_len(s.byte(at))
     if at + n > s.len() { s.len() - at } else { n }
 }
 
 priv fn next_char(s: str, at: u64) -> u64 {
     let i = clamp_at(s, at)
     if i >= s.len() { return s.len() }
-    let n = char_len(s, i)
-    if n == 0 { i } else { i + n }
+    i + char_len(s, i)
 }
 
 priv fn prev_char(s: str, at: u64) -> u64 {
-    let target = clamp_at(s, at)
-    if target == 0 { return 0 }
-    let i = target - 1
-    loop (j: u64 = i) {
-        if j == 0 || (s.byte(j) & 0xC0) != 0x80 { break j }
-        continue(j - 1)
-    }
-}
-
-priv fn is_word_byte(b: u8) -> bool {
-    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+    let i = clamp_at(s, at)
+    if i == 0 { return 0 }
+    let j = i - 1
+    while j > 0 && (s.byte(j) & 0xC0) == 0x80 { j -= 1 }
+    j
 }
 
 priv fn is_word_at(s: str, at: u64) -> bool {
     if at >= s.len() { return false }
     let b = s.byte(at)
     if b >= 0x80 { return true }
-    is_word_byte(b)
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
 }
 
-priv fn word_left(s: str, at: u64) -> u64 {
+priv fn word_edge(s: str, at: u64, right: bool) -> u64 {
     let i = clamp_at(s, at)
+    if right {
+        while i < s.len() && !is_word_at(s, i) { i = next_char(s, i) }
+        while i < s.len() && is_word_at(s, i) { i = next_char(s, i) }
+        return i
+    }
     while i > 0 {
         let p = prev_char(s, i)
         if is_word_at(s, p) { break }
@@ -76,120 +74,76 @@ priv fn word_left(s: str, at: u64) -> u64 {
     i
 }
 
-priv fn word_right(s: str, at: u64) -> u64 {
+priv fn line_edge(s: str, at: u64, end: bool) -> u64 {
     let i = clamp_at(s, at)
-    while i < s.len() && !is_word_at(s, i) {
-        i = next_char(s, i)
+    if end {
+        while i < s.len() && s.byte(i) != '\n' { i += 1 }
+        return i
     }
-    while i < s.len() && is_word_at(s, i) {
-        i = next_char(s, i)
-    }
+    while i > 0 && s.byte(i - 1) != '\n' { i -= 1 }
     i
 }
 
-priv fn line_start(s: str, at: u64) -> u64 {
-    let i = clamp_at(s, at)
-    while i > 0 && s.byte(i - 1) != '\n' {
-        i -= 1
-    }
-    i
+priv fn edit(mut c: Composer, start: u64, cut: u64, t: str) -> Done {
+    if start > cut || cut > c.text.len() { return .Ignored }
+    c.text = "${c.text[0..start]}${t}${c.text[cut..]}"
+    c.cursor = start + t.len()
+    c.hist_at = 0
+    c.draft = ""
+    .Edited
 }
 
-priv fn line_end(s: str, at: u64) -> u64 {
-    let i = clamp_at(s, at)
-    while i < s.len() && s.byte(i) != '\n' {
-        i += 1
-    }
-    i
-}
-
-priv fn insert_at(mut c: Composer, at: u64, t: str) {
-    let pos = clamp_at(c.text, at)
-    let out: str = ""
-    out.push(c.text[0..pos])
-    out.push(t)
-    out.push(c.text[pos..])
-    c.text = out
-    c.cursor = pos + t.len()
-}
-
-priv fn delete_range(mut c: Composer, start: u64, end: u64) -> bool {
-    if start >= end || end > c.text.len() { return false }
-    let out: str = ""
-    out.push(c.text[0..start])
-    out.push(c.text[end..])
-    c.text = out
-    c.cursor = start
-    true
-}
-
-priv fn digits_at(s: str, at: u64) -> (u64, u64) {
+priv fn digits_at(s: str, at: u64) -> u64 {
     let i = at
     let v: u64 = 0
     while i < s.len() {
         let b = s.byte(i)
         if b < '0' || b > '9' { break }
-        v = v * 10 + (b - '0').to_u64()
+        if v <= 1_000_000_000_000_000 { v = v * 10 + (b - '0').to_u64() }
         i += 1
     }
-    (v, i)
+    v
 }
 
-priv fn line_count(s: str) -> u64 {
-    if s.len() == 0 { return 0 }
-    let n: u64 = 1
+priv fn paste_stats(s: str) -> (u64, bool) {
+    if s.len() == 0 { return (0, false) }
+    let lines: u64 = 1
+    let chars: u64 = 0
     let i: u64 = 0
     while i < s.len() {
-        if s.byte(i) == '\n' { n += 1 }
+        let b = s.byte(i)
+        if b == '\n' { lines += 1 }
+        if (b & 0xC0) != 0x80 { chars += 1 }
         i += 1
     }
-    if n > 1 && s.byte(s.len() - 1) == '\n' { n -= 1 }
-    n
-}
-
-priv fn char_count(s: str) -> u64 {
-    let i: u64 = 0
-    let n: u64 = 0
-    while i < s.len() {
-        i = next_char(s, i)
-        n += 1
-    }
-    n
+    if lines > 1 && s.byte(s.len() - 1) == '\n' { lines -= 1 }
+    (lines, chars > 600)
 }
 
 priv fn placeholder_for(id: u64, lines: u64) -> str {
-    let s: str = "[Pasted text #"
-    s.push_u64(id)
-    s.push(" +")
-    s.push_u64(lines)
-    if lines == 1 { s.push(" line]") } else { s.push(" lines]") }
+    let tail = if lines == 1 { " line]" } else { " lines]" }
+    let s: str = "[Pasted text #${id} +${lines}${tail}"
     s
 }
 
-priv fn placeholder_len_at(c: Composer, pos: u64) -> u64 {
+priv fn placeholder_at(c: Composer, pos: u64) -> (u64, u64) {
     let s = c.text
-    let prefix = "[Pasted text #"
-    if pos + prefix.len() > s.len() { return 0 }
-    if s[pos..pos + prefix.len()] != prefix { return 0 }
-    let start_digits = pos + prefix.len()
-    let (id, after_id) = digits_at(s, start_digits)
-    if after_id == start_digits || id == 0 || id > c.pastes.len() { return 0 }
-    let ph = placeholder_for(id, line_count(c.pastes[id - 1]))
-    if pos + ph.len() > s.len() { return 0 }
-    if s[pos..pos + ph.len()] != ph { return 0 }
-    ph.len()
+    if !std.text.matches_at(s, pos, "[Pasted text #") { return (0, 0) }
+    let id = digits_at(s, pos + 14)
+    if id == 0 || id > c.pastes.len() { return (0, 0) }
+    let ph = if id <= c.placeholders.len() { c.placeholders[id - 1].clone() } else { placeholder_for(id, paste_stats(c.pastes[id - 1]).0) }
+    if std.text.matches_at(s, pos, ph) { (id, ph.len()) } else { (0, 0) }
 }
 
 priv fn placeholder_ending_at(c: Composer, end: u64) -> u64 {
     let min_start = if end > 96 { end - 96 } else { 0 }
     let i = end
     while i > min_start {
-        let p = prev_char(c.text, i)
-        if c.text.byte(p) == '[' {
-            let n = placeholder_len_at(c, p)
-            if n > 0 && p + n == end { return p }
+        i -= 1
+        if c.text.byte(i) == '[' {
+            let n = placeholder_at(c, i).1
+            if n > 0 && n == end - i { return i }
         }
-        i = p
     }
     end
 }
@@ -202,26 +156,17 @@ priv struct Layout {
     col: u64
 }
 
-priv fn codepoint_at(s: str, at: u64) -> u32 {
-    let b0 = s.byte(at).to_u32()
-    if b0 < 0x80 { return b0 }
-    let n = char_len(s, at)
-    if n == 2 && (b0 & 0xE0) == 0xC0 {
-        let b1 = s.byte(at + 1).to_u32()
-        return ((b0 & 0x1F) << 6) | (b1 & 0x3F)
+priv fn cell_scan(s: str, from: u64, to: u64, want: u64, offset: bool) -> u64 {
+    let lim = if to < s.len() { to } else { s.len() }
+    let i = from
+    let n: u64 = 0
+    while i < lim {
+        let w = app.width.char_cells(std.text.scalar_at(s, i))
+        if offset && n + w > want { return i }
+        n += w
+        i += char_len(s, i)
     }
-    if n == 3 && (b0 & 0xF0) == 0xE0 {
-        let b1 = s.byte(at + 1).to_u32()
-        let b2 = s.byte(at + 2).to_u32()
-        return ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F)
-    }
-    if n == 4 && (b0 & 0xF8) == 0xF0 {
-        let b1 = s.byte(at + 1).to_u32()
-        let b2 = s.byte(at + 2).to_u32()
-        let b3 = s.byte(at + 3).to_u32()
-        return ((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F)
-    }
-    b0
+    if offset { i } else { n }
 }
 
 priv fn make_layout(c: Composer, cols: u64) -> Layout {
@@ -233,8 +178,8 @@ priv fn make_layout(c: Composer, cols: u64) -> Layout {
         let row_start = i
         let used: u64 = 0
         while i < s.len() && s.byte(i) != '\n' {
-            let w = app.width.char_cells(codepoint_at(s, i))
             let n = char_len(s, i)
+            let w = app.width.char_cells(std.text.scalar_at(s, i))
             if width > 0 && used > 0 && used + w > width {
                 spans.push(Span { start: row_start, end: i })
                 row_start = i
@@ -252,120 +197,58 @@ priv fn make_layout(c: Composer, cols: u64) -> Layout {
     }
     let target = clamp_at(s, c.cursor)
     let total = spans.len()
-    let cr: u64 = 0
-    let found: bool = false
+    let cr = total - 1
     for idx in 0..total {
         let sp = spans[idx]
-        let is_last = idx + 1 == total
-        if target >= sp.start && target < sp.end {
+        let at_end = target == sp.end && (idx + 1 == total || spans[idx + 1].start != sp.end)
+        if (target >= sp.start && target < sp.end) || at_end {
             cr = idx
-            found = true
             break
         }
-        if target == sp.end {
-            let same_next = !is_last && spans[idx + 1].start == sp.end
-            if !same_next {
-                cr = idx
-                found = true
-                break
-            }
-        }
     }
-    if !found && total > 0 { cr = total - 1 }
-    if total > 0 {
-        let sp = spans[cr]
-        let x = sp.start
-        let cc: u64 = 0
-        while x < target && x < sp.end {
-            let n = char_len(s, x)
-            if x + n > sp.end { break }
-            cc += app.width.char_cells(codepoint_at(s, x))
-            x += n
-        }
-        return Layout { spans, row: cr, col: cc }
-    }
-    Layout { spans, row: 0, col: 0 }
+    let sp = spans[cr]
+    Layout { spans, row: cr, col: cell_scan(s, sp.start, target, 0, false) }
 }
 
-priv fn mark_dirty(mut c: Composer) {
-    c.hist_at = 0
-    c.draft = ""
+priv fn moved(mut c: Composer, to: u64) -> Done {
+    if to == c.cursor { return .Ignored }
+    c.cursor = to
+    .Edited
 }
 
-priv fn backspace(mut c: Composer) -> bool {
-    if c.cursor == 0 { return false }
+priv fn backspace(mut c: Composer) -> Done {
+    if c.cursor == 0 { return .Ignored }
     let p = placeholder_ending_at(c, c.cursor)
-    if p < c.cursor { return delete_range(mut c, p, c.cursor) }
-    let prev = prev_char(c.text, c.cursor)
-    delete_range(mut c, prev, c.cursor)
+    let start = if p < c.cursor { p } else { prev_char(c.text, c.cursor) }
+    edit(mut c, start, c.cursor, "")
 }
 
-priv fn delete_forward(mut c: Composer) -> bool {
-    if c.cursor >= c.text.len() { return false }
-    let n = placeholder_len_at(c, c.cursor)
-    if n > 0 { return delete_range(mut c, c.cursor, c.cursor + n) }
-    let nx = next_char(c.text, c.cursor)
-    delete_range(mut c, c.cursor, nx)
-}
-
-priv fn kill_range(mut c: Composer, start: u64, end: u64) -> bool {
-    if start >= end || end > c.text.len() { return false }
-    c.kill = c.text[start..end].clone()
-    delete_range(mut c, start, end)
-}
-
-priv fn cells_between(s: str, from: u64, to: u64) -> u64 {
-    let i = from
-    let n: u64 = 0
-    while i < to && i < s.len() {
-        let cl = char_len(s, i)
-        if i + cl > to { break }
-        n += app.width.char_cells(codepoint_at(s, i))
-        i += cl
-    }
-    n
-}
-
-priv fn line_offset_at(s: str, start: u64, end: u64, want: u64) -> u64 {
-    let i = start
-    let cells: u64 = 0
-    let best = start
-    while i < end {
-        let cl = char_len(s, i)
-        if i + cl > end { break }
-        let w = app.width.char_cells(codepoint_at(s, i))
-        if cells + w > want { break }
-        cells += w
-        i += cl
-        best = i
-    }
-    best
+priv fn delete_forward(mut c: Composer) -> Done {
+    if c.cursor >= c.text.len() { return .Ignored }
+    let n = placeholder_at(c, c.cursor).1
+    let end = if n > 0 { c.cursor + n } else { next_char(c.text, c.cursor) }
+    edit(mut c, c.cursor, end, "")
 }
 
 priv fn move_line(mut c: Composer, up: bool) -> bool {
     let s = c.text
+    let ls = line_edge(s, c.cursor, false)
+    let col = cell_scan(s, ls, c.cursor, 0, false)
     if up {
-        let ls = line_start(s, c.cursor)
         if ls == 0 { return false }
         let prev_end = ls - 1
-        let prev_start = line_start(s, prev_end)
-        let want = cells_between(s, line_start(s, c.cursor), c.cursor)
-        c.cursor = line_offset_at(s, prev_start, prev_end, want)
+        c.cursor = cell_scan(s, line_edge(s, prev_end, false), prev_end, col, true)
         return true
     }
-    let le = line_end(s, c.cursor)
+    let le = line_edge(s, c.cursor, true)
     if le >= s.len() { return false }
     let next_start = le + 1
-    let next_end = line_end(s, next_start)
-    let want = cells_between(s, line_start(s, c.cursor), c.cursor)
-    c.cursor = line_offset_at(s, next_start, next_end, want)
+    c.cursor = cell_scan(s, next_start, line_edge(s, next_start, true), col, true)
     true
 }
 
 priv fn history_up(mut c: Composer) -> Done {
-    if move_line(mut c, true) {
-        return .Edited
-    }
+    if move_line(mut c, true) { return .Edited }
     if c.history.len() == 0 { return .Ignored }
     if c.hist_at == 0 {
         c.draft = c.text.clone()
@@ -383,9 +266,7 @@ priv fn history_up(mut c: Composer) -> Done {
 }
 
 priv fn history_down(mut c: Composer) -> Done {
-    if move_line(mut c, false) {
-        return .Edited
-    }
+    if move_line(mut c, false) { return .Edited }
     if c.hist_at == 0 { return .Ignored }
     if c.hist_at > 1 {
         c.hist_at -= 1
@@ -400,140 +281,85 @@ priv fn history_down(mut c: Composer) -> Done {
     .Edited
 }
 
-priv fn insert_key(mut c: Composer, t: str, is_paste: bool) -> Done {
+priv fn insert_paste(mut c: Composer, t: str) -> Done {
     if t.len() == 0 { return .Ignored }
-    if is_paste {
-        let lines = line_count(t)
-        if lines > 8 || char_count(t) > 600 {
-            c.pastes.push(t.clone())
-            let id = c.pastes.len()
-            let ph = placeholder_for(id, lines)
-            insert_at(mut c, c.cursor, ph)
-            mark_dirty(mut c)
-            return .Edited
-        }
+    let st = paste_stats(t)
+    if st.0 > 8 || st.1 {
+        c.pastes.push(t.clone())
+        let ph = placeholder_for(c.pastes.len(), st.0)
+        c.placeholders.push(ph.clone())
+        return edit(mut c, c.cursor, c.cursor, ph)
     }
-    insert_at(mut c, c.cursor, t)
-    mark_dirty(mut c)
-    .Edited
+    edit(mut c, c.cursor, c.cursor, t)
 }
 
 priv fn do_word_delete(mut c: Composer) -> Done {
     if c.cursor == 0 { return .Ignored }
     let p = placeholder_ending_at(c, c.cursor)
-    if p < c.cursor {
-        let _ = delete_range(mut c, p, c.cursor)
-        mark_dirty(mut c)
-        return .Edited
-    }
-    let start = word_left(c.text, c.cursor)
+    let start = if p < c.cursor { p } else { word_edge(c.text, c.cursor, false) }
     if start >= c.cursor { return .Ignored }
-    let _ = delete_range(mut c, start, c.cursor)
-    mark_dirty(mut c)
-    .Edited
+    edit(mut c, start, c.cursor, "")
 }
 
 /// Applies one key. Submit leaves the text in place; the caller then calls `take`.
 pub fn Composer.key(mut c: Composer, k: app.keys.Key) -> Done {
+    c.cursor = clamp_at(c.text, c.cursor)
+    let to = c.cursor
     match k {
-        .Text(t) => return insert_key(mut c, t, false),
-        .Paste(t) => return insert_key(mut c, t, true),
-        .Newline => {
-            insert_at(mut c, c.cursor, "\n")
-            mark_dirty(mut c)
-            return .Edited
-        }
+        .Text(t) => {
+            if t.len() == 0 { return .Ignored }
+            return edit(mut c, c.cursor, c.cursor, t)
+        },
+        .Paste(t) => return insert_paste(mut c, t),
+        .Newline => return edit(mut c, c.cursor, c.cursor, "\n"),
         .Enter => {
             if c.cursor > 0 && c.text.byte(c.cursor - 1) == '\\' {
-                let _ = delete_range(mut c, c.cursor - 1, c.cursor)
-                insert_at(mut c, c.cursor, "\n")
-                mark_dirty(mut c)
-                return .Edited
+                return edit(mut c, c.cursor - 1, c.cursor, "\n")
             }
-            if c.text.trim().len() > 0 { return .Submit }
+            for i in 0..c.text.len() {
+                let b = c.text.byte(i)
+                if b != ' ' && b != '\t' && b != '\n' && b != '\r' && b != 12 { return .Submit }
+            }
             return .Ignored
         }
-        .Backspace => {
-            if backspace(mut c) { mark_dirty(mut c); return .Edited }
-            return .Ignored
-        }
-        .Delete => {
-            if delete_forward(mut c) { mark_dirty(mut c); return .Edited }
-            return .Ignored
-        }
-        .Left => {
-            if c.cursor == 0 { return .Ignored }
-            c.cursor = prev_char(c.text, c.cursor)
-            return .Edited
-        }
-        .Right => {
-            if c.cursor >= c.text.len() { return .Ignored }
-            c.cursor = next_char(c.text, c.cursor)
-            return .Edited
-        }
+        .Backspace => return backspace(mut c),
+        .Delete => return delete_forward(mut c),
+        .Left => to = prev_char(c.text, c.cursor),
+        .Right => to = next_char(c.text, c.cursor),
         .WordLeft => {
             let p = placeholder_ending_at(c, c.cursor)
-            let target = if p < c.cursor { p } else { word_left(c.text, c.cursor) }
-            if target == c.cursor { return .Ignored }
-            c.cursor = target
-            return .Edited
+            to = if p < c.cursor { p } else { word_edge(c.text, c.cursor, false) }
         }
         .WordRight => {
-            let n = placeholder_len_at(c, c.cursor)
-            let target = if n > 0 { c.cursor + n } else { word_right(c.text, c.cursor) }
-            if target == c.cursor { return .Ignored }
-            c.cursor = target
-            return .Edited
+            let n = placeholder_at(c, c.cursor).1
+            to = if n > 0 { c.cursor + n } else { word_edge(c.text, c.cursor, true) }
         }
         .DeleteWord => return do_word_delete(mut c),
-        .Home => {
-            let p = line_start(c.text, c.cursor)
-            if p == c.cursor { return .Ignored }
-            c.cursor = p
-            return .Edited
-        }
-        .End => {
-            let p = line_end(c.text, c.cursor)
-            if p == c.cursor { return .Ignored }
-            c.cursor = p
-            return .Edited
-        }
+        .Home => to = line_edge(c.text, c.cursor, false),
+        .End => to = line_edge(c.text, c.cursor, true),
         .Up => return history_up(mut c),
         .Down => return history_down(mut c),
         .Ctrl(ch) => {
-            if ch == 'a' {
-                let p = line_start(c.text, c.cursor)
-                if p == c.cursor { return .Ignored }
-                c.cursor = p
-                return .Edited
+            if ch == 'a' { to = line_edge(c.text, c.cursor, false) }
+            else if ch == 'e' { to = line_edge(c.text, c.cursor, true) }
+            else if ch == 'k' || ch == 'u' {
+                let a = if ch == 'k' { c.cursor } else { line_edge(c.text, c.cursor, false) }
+                let b = if ch == 'k' { line_edge(c.text, c.cursor, true) } else { c.cursor }
+                if a >= b { return .Ignored }
+                c.kill = ""
+                c.kill.push(c.text[a..b])
+                return edit(mut c, a, b, "")
             }
-            if ch == 'e' {
-                let p = line_end(c.text, c.cursor)
-                if p == c.cursor { return .Ignored }
-                c.cursor = p
-                return .Edited
-            }
-            if ch == 'k' {
-                let end = line_end(c.text, c.cursor)
-                if kill_range(mut c, c.cursor, end) { mark_dirty(mut c); return .Edited }
-                return .Ignored
-            }
-            if ch == 'u' {
-                let start = line_start(c.text, c.cursor)
-                if kill_range(mut c, start, c.cursor) { mark_dirty(mut c); return .Edited }
-                return .Ignored
-            }
-            if ch == 'y' {
+            else if ch == 'y' {
                 if c.kill.len() == 0 { return .Ignored }
-                let k = c.kill.clone()
-                insert_at(mut c, c.cursor, k)
-                mark_dirty(mut c)
-                return .Edited
+                let y = c.kill.clone()
+                return edit(mut c, c.cursor, c.cursor, y)
             }
-            return .Ignored
+            else { return .Ignored }
         }
         _ => return .Ignored,
     }
+    moved(mut c, to)
 }
 
 /// Returns the text with pastes expanded, clears the box and adds it to the history.
@@ -542,13 +368,10 @@ pub fn Composer.take(mut c: Composer) -> str {
     let out: str = ""
     let i: u64 = 0
     while i < s.len() {
-        let n = placeholder_len_at(c, i)
-        if n > 0 {
-            let prefix = "[Pasted text #"
-            let res = digits_at(s, i + prefix.len())
-            let id = res.0
-            out.push(c.pastes[id - 1])
-            i += n
+        let ph = placeholder_at(c, i)
+        if ph.1 > 0 {
+            out.push(c.pastes[ph.0 - 1])
+            i += ph.1
         } else {
             let nx = next_char(s, i)
             out.push(s[i..nx])
@@ -558,6 +381,7 @@ pub fn Composer.take(mut c: Composer) -> str {
     c.text = ""
     c.cursor = 0
     c.pastes.clear()
+    c.placeholders.clear()
     c.hist_at = 0
     c.draft = ""
     c.draft_cursor = 0
@@ -574,6 +398,7 @@ pub fn Composer.set(mut c: Composer, text: str) {
     c.hist_at = 0
     c.draft = ""
     c.pastes.clear()
+    c.placeholders.clear()
 }
 
 /// Rows with the rail "┃ " and the cursor position inside them. At most `max_rows` rows, scrolled to the cursor.
@@ -582,18 +407,21 @@ pub fn Composer.view(c: Composer, cols: u64, max_rows: u64) -> View {
     let total = lay.spans.len()
     let raw_col = 2 + lay.col
     let col = if raw_col > cols { cols } else { raw_col }
-    if max_rows == 0 || total == 0 {
+    if max_rows == 0 {
         return View { rows: [], row: 0, col }
     }
     let first = if lay.row + 1 > max_rows { lay.row + 1 - max_rows } else { 0 }
-    let last = if first + max_rows < total { first + max_rows } else { total }
+    let last = if max_rows < total - first { first + max_rows } else { total }
+    let rail: str = app.style.paint(app.style.BRIGHT, RAIL)
+    rail.push(" ")
     let rows: Vec<str> = []
-    for idx in first..last {
+    let idx = first
+    while idx < last {
         let sp = lay.spans[idx]
-        let row: str = app.style.paint(app.style.BRIGHT, RAIL)
-        row.push(" ")
+        let row = rail.clone()
         if sp.end > sp.start { row.push(c.text[sp.start..sp.end]) }
         rows.push(row)
+        idx += 1
     }
     View { rows, row: lay.row - first, col }
 }

@@ -1,4 +1,4 @@
-/// Small JSON helpers over std.json: reading tool arguments and writing request text.
+/// Small JSON helpers: reading tool arguments and writing request text.
 namespace app.json
 
 priv const HEX: [u8; 16] = [
@@ -8,14 +8,27 @@ priv const HEX: [u8; 16] = [
 
 priv const MAX_DEPTH: u64 = 128;
 
+@overflow(wrap)
+priv fn scan_escape(bytes: [u8], from: u64) -> u64 {
+    let n: u64 = bytes.len
+    let i: u64 = from
+    while i < n {
+        let c: u8 = bytes[i]
+        if c < 0x20 || c == '"' || c == '\\' { return i }
+        i += 1
+    }
+    n
+}
+
 /// Appends `s` as a quoted JSON string.
+@overflow(wrap)
 pub fn quote(mut out: std.bytes.Bytes, s: str) {
     out.push_byte('"')
     let bytes: [u8] = s
     let n: u64 = bytes.len
     let from: u64 = 0
     while from < n {
-        let esc: u64 = std.json.find_escape(bytes, from)
+        let esc: u64 = scan_escape(bytes, from)
         if esc > from { out.push_bytes(bytes[from..esc]) }
         if esc >= n { break }
         let c: u8 = bytes[esc]
@@ -42,6 +55,7 @@ pub fn quote(mut out: std.bytes.Bytes, s: str) {
     out.push_byte('"')
 }
 
+@overflow(wrap)
 priv fn skip_ws(bytes: [u8], from: u64) -> u64 {
     let n: u64 = bytes.len
     let i: u64 = from
@@ -53,6 +67,7 @@ priv fn skip_ws(bytes: [u8], from: u64) -> u64 {
     i
 }
 
+@overflow(wrap)
 priv fn hex4(bytes: [u8], at: u64) -> Option<u32> {
     let n: u64 = bytes.len
     if at > n || n - at < 4 { return .None }
@@ -75,6 +90,7 @@ priv fn hex4(bytes: [u8], at: u64) -> Option<u32> {
     .Some(v)
 }
 
+@overflow(wrap)
 priv fn decode_escape(bytes: [u8], i: u64) -> Option<(u32, u64)> {
     let n: u64 = bytes.len
     if i >= n || n - i < 2 || bytes[i] != '\\' { return .None }
@@ -106,6 +122,7 @@ priv fn decode_escape(bytes: [u8], i: u64) -> Option<(u32, u64)> {
     .Some((hi, next))
 }
 
+@overflow(wrap)
 priv fn utf8_encode(cp: u32, mut out: [u8; 4]) -> u64 {
     if cp < 0x80 {
         out[0] = cp.to_u8()
@@ -129,19 +146,21 @@ priv fn utf8_encode(cp: u32, mut out: [u8; 4]) -> u64 {
     4
 }
 
+@overflow(wrap)
 priv fn append_utf8(mut out: std.bytes.Bytes, cp: u32) {
     let buf: [u8; 4] = [0; 4]
     let m: u64 = utf8_encode(cp, mut buf)
     out.push_bytes(buf[0..m])
 }
 
+@overflow(wrap)
 priv fn skip_string(bytes: [u8], from: u64) -> Option<u64> {
     let n: u64 = bytes.len
     let i: u64 = from
     if i >= n || bytes[i] != '"' { return .None }
     i += 1
     while i < n {
-        let esc: u64 = std.json.find_escape(bytes, i)
+        let esc: u64 = scan_escape(bytes, i)
         if esc >= n { return .None }
         let c: u8 = bytes[esc]
         if c == '"' { return .Some(esc + 1u64) }
@@ -153,6 +172,7 @@ priv fn skip_string(bytes: [u8], from: u64) -> Option<u64> {
     .None
 }
 
+@overflow(wrap)
 priv fn skip_number(bytes: [u8], from: u64) -> Option<u64> {
     let n: u64 = bytes.len
     let i: u64 = from
@@ -186,6 +206,7 @@ priv fn skip_number(bytes: [u8], from: u64) -> Option<u64> {
     .Some(i)
 }
 
+@overflow(wrap)
 priv fn skip_value(bytes: [u8], from: u64, depth: u64) -> Option<u64> {
     let n: u64 = bytes.len
     let i: u64 = skip_ws(bytes, from)
@@ -222,6 +243,7 @@ priv fn skip_value(bytes: [u8], from: u64, depth: u64) -> Option<u64> {
     .None
 }
 
+@overflow(wrap)
 priv fn skip_object(bytes: [u8], start: u64, depth: u64) -> Option<u64> {
     let n: u64 = bytes.len
     let i: u64 = skip_ws(bytes, start + 1)
@@ -249,6 +271,7 @@ priv fn skip_object(bytes: [u8], start: u64, depth: u64) -> Option<u64> {
     .None
 }
 
+@overflow(wrap)
 priv fn skip_array(bytes: [u8], start: u64, depth: u64) -> Option<u64> {
     let n: u64 = bytes.len
     let i: u64 = skip_ws(bytes, start + 1)
@@ -271,6 +294,7 @@ priv fn skip_array(bytes: [u8], start: u64, depth: u64) -> Option<u64> {
     .None
 }
 
+@overflow(wrap)
 priv fn key_eq(bytes: [u8], start: u64, end: u64, want: str) -> bool {
     let wb: [u8] = want
     let wn: u64 = wb.len
@@ -302,6 +326,7 @@ priv fn key_eq(bytes: [u8], start: u64, end: u64, want: str) -> bool {
     j == wn
 }
 
+@overflow(wrap)
 priv fn find_field(text: str, key: str) -> Option<(u64, u64)> {
     let bytes: [u8] = text
     let n: u64 = bytes.len
@@ -352,6 +377,7 @@ priv fn find_field(text: str, key: str) -> Option<(u64, u64)> {
     .None
 }
 
+@overflow(wrap)
 priv fn parse_digits(bytes: [u8], from: u64, to: u64) -> Option<u64> {
     if from >= to || to > bytes.len { return .None }
     let v: u64 = 0
@@ -367,12 +393,13 @@ priv fn parse_digits(bytes: [u8], from: u64, to: u64) -> Option<u64> {
     .Some(v)
 }
 
+@overflow(wrap)
 priv fn decode_string(bytes: [u8], start: u64, end: u64) -> Option<str> {
     let n: u64 = bytes.len
     if end < start + 2u64 || end > n { return .None }
     let from: u64 = start + 1u64
     let limit: u64 = end - 1u64
-    let first_esc: u64 = std.json.find_escape(bytes, from)
+    let first_esc: u64 = scan_escape(bytes, from)
     if first_esc >= limit {
         let plain: Option<str> = try {
             .Some(std.text.from_utf8_slice(bytes[from..limit])?)
@@ -384,7 +411,7 @@ priv fn decode_string(bytes: [u8], start: u64, end: u64) -> Option<str> {
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(limit - from)
     let i: u64 = from
     while i < limit {
-        let esc: u64 = std.json.find_escape(bytes, i)
+        let esc: u64 = scan_escape(bytes, i)
         if esc >= limit {
             out.push_bytes(bytes[i..limit])
             break
@@ -405,6 +432,7 @@ priv fn decode_string(bytes: [u8], start: u64, end: u64) -> Option<str> {
 }
 
 /// The string at top-level key `key` of the object `text`, or None when absent, null or not a string.
+@overflow(wrap)
 pub fn text_at(text: str, key: str) -> Option<str> {
     let span_opt: Option<(u64, u64)> = find_field(text, key)
     let .Some(span) = span_opt else { return .None }
@@ -416,6 +444,7 @@ pub fn text_at(text: str, key: str) -> Option<str> {
 }
 
 /// The non-negative integer at `start..end`, also accepting a numeric string.
+@overflow(wrap)
 pub fn number_span(bytes: [u8], start: u64, end: u64) -> Option<u64> {
     if start >= bytes.len || end < start || end > bytes.len { return .None }
     if bytes[start] == '"' {
@@ -429,6 +458,7 @@ pub fn number_span(bytes: [u8], start: u64, end: u64) -> Option<u64> {
 }
 
 /// The non-negative integer at `key`; also accepts a numeric string.
+@overflow(wrap)
 pub fn num_at(text: str, key: str) -> Option<u64> {
     let span_opt: Option<(u64, u64)> = find_field(text, key)
     let .Some(span) = span_opt else { return .None }
@@ -436,6 +466,7 @@ pub fn num_at(text: str, key: str) -> Option<u64> {
     number_span(bytes, span.0, span.1)
 }
 
+@overflow(wrap)
 pub fn bool_at(text: str, key: str) -> Option<bool> {
     let span_opt: Option<(u64, u64)> = find_field(text, key)
     let .Some(span) = span_opt else { return .None }
@@ -450,6 +481,7 @@ pub fn bool_at(text: str, key: str) -> Option<bool> {
 }
 
 /// True when `text` is one complete, valid JSON object.
+@overflow(wrap)
 pub fn is_object(text: str) -> bool {
     let bytes: [u8] = text
     let n: u64 = bytes.len
@@ -469,6 +501,7 @@ pub struct Field {
 
 /// Next field of a complete JSON object; from 0 starts it, later calls continue after a value.
 /// Returns (None, len) at the end of a valid object and None on malformed input.
+@overflow(wrap)
 pub fn next_field(bytes: [u8], from: u64) -> Option<(Option<Field>, u64)> {
     let n: u64 = bytes.len
     let i: u64 = 0u64
@@ -507,11 +540,13 @@ pub fn next_field(bytes: [u8], from: u64) -> Option<(Option<Field>, u64)> {
 }
 
 /// True when the quoted JSON string at `start..end` decodes to `want`.
+@overflow(wrap)
 pub fn key_is(bytes: [u8], start: u64, end: u64, want: str) -> bool {
     key_eq(bytes, start, end, want)
 }
 
 /// The decoded string value at `start..end`, or None when it is not a JSON string.
+@overflow(wrap)
 pub fn string_span(bytes: [u8], start: u64, end: u64) -> Option<str> {
     let n: u64 = bytes.len
     if start >= n || end > n || end <= start || bytes[start] != '"' { return .None }
@@ -519,6 +554,7 @@ pub fn string_span(bytes: [u8], start: u64, end: u64) -> Option<str> {
 }
 
 /// Raw spans of the elements of the JSON array value at `start..end`.
+@overflow(wrap)
 pub fn array_items(bytes: [u8], start: u64, end: u64) -> Option<Vec<(u64, u64)>> {
     let n: u64 = bytes.len
     if end > n || start >= end || bytes[start] != '[' || bytes[end - 1u64] != ']' { return .None }

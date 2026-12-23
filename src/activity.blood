@@ -45,59 +45,37 @@ priv fn Work.amount(w: Work, k: u64) -> u64 {
     }
 }
 
+priv const WORK_HEAD: [str; 14] = [
+    "wrote", "ran", "read", "searched", "listed", "fetched", "used",
+    "Wrote", "Ran", "Read", "Searched", "Listed", "Fetched", "Used",
+]
+priv const WORK_ONE: [str; 7] = [
+    " a file", " a command", " a file", "", " a directory", " a page", " a tool",
+]
+priv const WORK_MANY: [str; 7] = [
+    " files", " commands", " files", " times", " directories", " pages", " tools",
+]
+
 priv fn activity_work_phrase(w: Work, k: u64, cap: bool) -> str {
+    let n = w.amount(k)
+    let out: str = ""
     if k == 0 {
-        let changes = std.u64.saturating_add(w.edits, w.writes)
-        if w.edits == 0 {
-            if changes == 1 {
-                if cap { "Wrote a file" } else { "wrote a file" }
-            } else {
-                if cap { "Wrote $changes files" } else { "wrote $changes files" }
-            }
+        if cap {
+            out.push(if w.edits == 0 { "Wrote" } else { "Edited" })
         } else {
-            if changes == 1 {
-                if cap { "Edited a file" } else { "edited a file" }
-            } else {
-                if cap { "Edited $changes files" } else { "edited $changes files" }
-            }
-        }
-    } else if k == 1 {
-        if w.runs == 1 {
-            if cap { "Ran a command" } else { "ran a command" }
-        } else {
-            if cap { "Ran ${w.runs} commands" } else { "ran ${w.runs} commands" }
-        }
-    } else if k == 2 {
-        if w.reads == 1 {
-            if cap { "Read a file" } else { "read a file" }
-        } else {
-            if cap { "Read ${w.reads} files" } else { "read ${w.reads} files" }
-        }
-    } else if k == 3 {
-        if w.searches == 1 {
-            if cap { "Searched" } else { "searched" }
-        } else {
-            if cap { "Searched ${w.searches} times" } else { "searched ${w.searches} times" }
-        }
-    } else if k == 4 {
-        if w.lists == 1 {
-            if cap { "Listed a directory" } else { "listed a directory" }
-        } else {
-            if cap { "Listed ${w.lists} directories" } else { "listed ${w.lists} directories" }
-        }
-    } else if k == 5 {
-        if w.fetches == 1 {
-            if cap { "Fetched a page" } else { "fetched a page" }
-        } else {
-            if cap { "Fetched ${w.fetches} pages" } else { "fetched ${w.fetches} pages" }
+            out.push(if w.edits == 0 { "wrote" } else { "edited" })
         }
     } else {
-        if w.others == 1 {
-            if cap { "Used a tool" } else { "used a tool" }
-        } else {
-            if cap { "Used ${w.others} tools" } else { "used ${w.others} tools" }
-        }
+        out.push(WORK_HEAD[if cap { k + 7 } else { k }])
     }
+    if n != 1 {
+        out.push(" ")
+        std.text.push_u64(mut out, n)
+        out.push(WORK_MANY[k])
+    } else {
+        out.push(WORK_ONE[k])
+    }
+    out
 }
 
 priv fn activity_work_order(w: Work) -> Vec<u64> {
@@ -327,14 +305,14 @@ pub fn turn_summary(results: Vec<app.types.ToolResult>, elapsed_ms: u64, u: app.
     let added: u64 = 0
     let removed: u64 = 0
     let commands: u64 = 0
-    let seen: Map<str, bool> = Map.new()
+    let seen: Vec<str> = []
     let n = results.len()
     for i in 0..n {
         if results.get_view(i) is .Some(r) {
             let path = r.path.clone()
             if !path.is_empty() {
                 if !seen.contains(path) {
-                    seen.insert(path.clone(), true)
+                    seen.push(path.clone())
                     files = std.u64.saturating_add(files, 1)
                 }
             }
@@ -345,36 +323,30 @@ pub fn turn_summary(results: Vec<app.types.ToolResult>, elapsed_ms: u64, u: app.
             }
         }
     }
-    let parts: Vec<str> = []
+    let line = "  "
+    let any = false
     if files > 0 {
-        let part = "$files "
-        if files == 1 {
-            part.push("file changed")
-        } else {
-            part.push("files changed")
-        }
+        line.push(" ")
+        std.text.push_u64(mut line, files)
+        line.push(if files == 1 { " file changed" } else { " files changed" })
         if added > 0 {
-            part.push(" +$added")
+            line.push(" +")
+            std.text.push_u64(mut line, added)
         }
         if removed > 0 {
-            part.push(" -$removed")
+            line.push(" -")
+            std.text.push_u64(mut line, removed)
         }
-        parts.push(part)
+        any = true
     }
     if commands > 0 {
-        let part = "ran $commands "
-        if commands == 1 {
-            part.push("command")
-        } else {
-            part.push("commands")
-        }
-        parts.push(part)
+        if any { line.push(" · ") }
+        line.push("ran ")
+        std.text.push_u64(mut line, commands)
+        line.push(if commands == 1 { " command" } else { " commands" })
+        any = true
     }
-    let line = "  "
-    line.push(std.text.join(parts, " · "))
-    if parts.len() > 0 {
-        line.push(" · ")
-    }
+    if any { line.push(" · ") }
     line.push(activity_time_text(elapsed_ms))
     if u.input > 0 || u.output > 0 {
         line.push(" (↑${activity_count_text(u.input)} ↓${activity_count_text(u.output)})")
