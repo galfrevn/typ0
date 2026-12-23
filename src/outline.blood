@@ -234,6 +234,57 @@ priv fn blank_fast(mut ob: [u8], from: u64, to: u64) {
     }
 }
 
+priv fn str_end(src: [u8], start: u64, n: u64, qc: u8, lang: u8) -> u64 {
+    let p: u64 = start
+    while p < n {
+        let c: u8 = at(src, p)
+        if c == '\n' { return p }
+        if c == '\\' && p + 1 < n {
+            if at(src, p + 1) == '\n' { return p + 1 }
+            p += 2
+        } else if c == qc {
+            if lang == L_SQL && p + 1 < n && at(src, p + 1) == qc { p += 2 }
+            else { return p + 1 }
+        } else { p += 1 }
+    }
+    p
+}
+
+priv fn raw_end(text: str, src: [u8], start: u64, n: u64, a: u64) -> u64 {
+    let p: u64 = start
+    while p < n {
+        let q: u64 = std.text.find_byte_in(text, p, n, '"')
+        if q >= n { return n }
+        let h: u64 = 0
+        while h < a && q + 1 + h < n && at(src, q + 1 + h) == '#' { h += 1 }
+        if h == a { return q + 1 + a }
+        p = q + 1
+    }
+    n
+}
+
+priv fn verb_end(text: str, src: [u8], start: u64, n: u64) -> u64 {
+    let p: u64 = start
+    while p < n {
+        let q: u64 = std.text.find_byte_in(text, p, n, '"')
+        if q >= n { return n }
+        if q + 1 < n && at(src, q + 1) == '"' { p = q + 2 }
+        else { return q + 1 }
+    }
+    n
+}
+
+priv fn bt_end(src: [u8], start: u64, n: u64, lang: u8) -> u64 {
+    let p: u64 = start
+    while p < n {
+        let c: u8 = at(src, p)
+        if c == '\\' && lang != L_GO && p + 1 < n { p += 2; continue }
+        p += 1
+        if c == '`' { return p }
+    }
+    n
+}
+
 @overflow(wrap)
 @inline(never)
 priv fn sanitize(text: str, lang: u8, mut ob: [u8]) {
@@ -242,56 +293,15 @@ priv fn sanitize(text: str, lang: u8, mut ob: [u8]) {
     let n: u64 = src.len()
     let sf: u8 = if lang < 17u8 { SF[lang.to_u64()] } else { 0 }
     let i: u64 = 0
-    let st: u8 = 0
-    let qc: u8 = 0
-    let m: u64 = 0
-    let a: u64 = 0
-    let bl: u64 = 0
     while i < n {
         let c: u8 = at(src, i)
-        if st != 0 {
-            let done: bool = false
-            if st == 1 {
-                let p: u64 = std.bytes.find(src, i, n, "*/")
-                if p < n { i = p + 2; done = true } else { i = n }
-            } else if st == 2 {
-                let p: u64 = std.bytes.find(src, i, n, src[m..m + 3])
-                if p < n { i = p + 3; done = true } else { i = n }
-            } else if st == 3 {
-                if c == '\\' && lang != L_GO && i + 1 < n { i += 2 } else { i += 1; if c == '`' { done = true } }
-            } else if st == 4 {
-                if c == '"' {
-                    let h: u64 = 0
-                    while h < a && i + 1 + h < n && at(src, i + 1 + h) == '#' { h += 1 }
-                    if h == a { i += 1 + a; done = true }
-                }
-                if !done { i += 1 }
-            } else if st == 5 {
-                if c == '"' {
-                    if i + 1 < n && at(src, i + 1) == '"' { i += 2 } else { i += 1; done = true }
-                } else { i += 1 }
-            } else if st == 6 {
-                let p: u64 = std.bytes.find(src, i, n, src[a..a + bl])
-                if p < n { i = p + bl; done = true } else { i = n }
-            } else {
-                if c == '\n' { done = true }
-                else if c == '\\' && i + 1 < n {
-                    if at(src, i + 1) == '\n' { i += 1; done = true } else { i += 2 }
-                } else if c == qc {
-                    if lang == L_SQL && i + 1 < n && at(src, i + 1) == qc { i += 2 }
-                    else { i += 1; done = true }
-                } else { i += 1 }
-            }
-            if done {
-                if st == 7 { blank_fast(mut ob, m, i) } else { blank_nl(mut ob, m, i) }
-                st = 0
-            }
-            continue
-        }
-        if !is_ev(c) { i += 1; continue }
         if c == '"' {
             if (sf & 16) != 0 && i + 2 < n && at(src, i + 1) == '"' && at(src, i + 2) == '"' {
-                m = i; qc = '"'; st = 2; i += 3; continue
+                let m: u64 = i
+                let p: u64 = std.bytes.find(src, i + 3, n, src[i..i + 3])
+                i = if p < n { p + 3 } else { n }
+                blank_nl(mut ob, m, i)
+                continue
             }
             if (sf & 32) != 0 {
                 let p: u64 = i
@@ -300,22 +310,40 @@ priv fn sanitize(text: str, lang: u8, mut ob: [u8]) {
                 let rs: u64 = n + 1
                 if p > 0 {
                     let pc: u8 = at(src, p - 1)
-                    if pc == 'r' { rs = p - 1 } else if (pc == 'b' || pc == 'c') && p >= 2 && at(src, p - 2) == 'r' { rs = p - 2 }
+                    if pc == 'r' { rs = p - 1 }
+                    else if (pc == 'b' || pc == 'c') && p >= 2 && at(src, p - 2) == 'r' { rs = p - 2 }
                 }
-                if rs <= i && (rs == 0 || !is_idc(at(src, rs - 1))) { m = rs; a = h; st = 4; i += 1; continue }
+                if rs != n + 1 && (rs == 0 || !is_idc(at(src, rs - 1))) {
+                    let m: u64 = rs
+                    i = raw_end(text, src, i + 1, n, h)
+                    blank_nl(mut ob, m, i)
+                    continue
+                }
             }
             if lang == L_CS {
                 let vs: u64 = n + 1
                 if i > 0 && at(src, i - 1) == '@' { vs = i - 1 }
                 else if i > 1 && at(src, i - 1) == '$' && at(src, i - 2) == '@' { vs = i - 2 }
                 else if i > 1 && at(src, i - 1) == '@' && at(src, i - 2) == '$' { vs = i - 2 }
-                if vs <= i { m = vs; st = 5; i += 1; continue }
+                if vs != n + 1 {
+                    let m: u64 = vs
+                    i = verb_end(text, src, i + 1, n)
+                    blank_nl(mut ob, m, i)
+                    continue
+                }
             }
-            m = i; qc = '"'; st = 7; i += 1; continue
+            let m: u64 = i
+            i = str_end(src, i + 1, n, '"', lang)
+            blank_fast(mut ob, m, i)
+            continue
         }
         if c == '\'' {
             if lang == L_PY && i + 2 < n && at(src, i + 1) == '\'' && at(src, i + 2) == '\'' {
-                m = i; qc = '\''; st = 2; i += 3; continue
+                let m: u64 = i
+                let p: u64 = std.bytes.find(src, i + 3, n, src[i..i + 3])
+                i = if p < n { p + 3 } else { n }
+                blank_nl(mut ob, m, i)
+                continue
             }
             let go: bool = true
             if (sf & 32) != 0 {
@@ -327,10 +355,19 @@ priv fn sanitize(text: str, lang: u8, mut ob: [u8]) {
                     if p < n && at(src, p) == '\'' { go = true }
                 }
             }
-            if go { m = i; qc = '\''; st = 7; i += 1 } else { i += 1 }
+            if go {
+                let m: u64 = i
+                i = str_end(src, i + 1, n, '\'', lang)
+                blank_fast(mut ob, m, i)
+            } else { i += 1 }
             continue
         }
-        if c == '`' && (sf & 8) != 0 { m = i; st = 3; i += 1; continue }
+        if c == '`' && (sf & 8) != 0 {
+            let m: u64 = i
+            i = bt_end(src, i + 1, n, lang)
+            blank_nl(mut ob, m, i)
+            continue
+        }
         if c == '/' {
             if (sf & 1) != 0 && i + 1 < n && at(src, i + 1) == '/' {
                 let e: u64 = std.text.find_byte_in(text, i, n, '\n')
@@ -338,7 +375,13 @@ priv fn sanitize(text: str, lang: u8, mut ob: [u8]) {
                 i = e
                 continue
             }
-            if (sf & 2) != 0 && i + 1 < n && at(src, i + 1) == '*' { m = i; st = 1; i += 2; continue }
+            if (sf & 2) != 0 && i + 1 < n && at(src, i + 1) == '*' {
+                let m: u64 = i
+                let p: u64 = std.bytes.find(src, i + 2, n, "*/")
+                i = if p < n { p + 2 } else { n }
+                blank_nl(mut ob, m, i)
+                continue
+            }
             if lang == L_JS {
                 let p: u64 = i
                 while p > 0 && at(src, p - 1) != '\n' && is_ws(at(src, p - 1)) { p -= 1 }
@@ -406,11 +449,17 @@ priv fn sanitize(text: str, lang: u8, mut ob: [u8]) {
                 if !((x >= 'a' && x <= 'z') || (x >= 'A' && x <= 'Z') || (x >= '0' && x <= '9') || x == '_') { break }
                 p += 1
             }
-            if p < n && at(src, p) == '$' { m = i; a = i; bl = p - i + 1; st = 6; i = p + 1; continue }
+            if p < n && at(src, p) == '$' {
+                let m: u64 = i
+                let bl: u64 = p - i + 1
+                let q: u64 = std.bytes.find(src, p + 1, n, src[i..i + bl])
+                i = if q < n { q + bl } else { n }
+                blank_nl(mut ob, m, i)
+                continue
+            }
         }
         i += 1
     }
-    if st != 0 { blank_nl(mut ob, m, i) }
 }
 
 @overflow(wrap)
