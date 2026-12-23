@@ -241,12 +241,6 @@ priv fn sanitize(text: str, lang: u8, mut ob: [u8]) {
     let src: [u8] = text
     let n: u64 = src.len()
     let sf: u8 = if lang < 17u8 { SF[lang.to_u64()] } else { 0 }
-    let slash: bool = (sf & 1) != 0
-    let block: bool = (sf & 2) != 0
-    let hash: bool = (sf & 4) != 0
-    let backtick: bool = (sf & 8) != 0
-    let tri: bool = (sf & 16) != 0
-    let raw: bool = (sf & 32) != 0
     let i: u64 = 0
     let st: u8 = 0
     let qc: u8 = 0
@@ -296,10 +290,10 @@ priv fn sanitize(text: str, lang: u8, mut ob: [u8]) {
         }
         if !is_ev(c) { i += 1; continue }
         if c == '"' {
-            if tri && i + 2 < n && at(src, i + 1) == '"' && at(src, i + 2) == '"' {
+            if (sf & 16) != 0 && i + 2 < n && at(src, i + 1) == '"' && at(src, i + 2) == '"' {
                 m = i; qc = '"'; st = 2; i += 3; continue
             }
-            if raw {
+            if (sf & 32) != 0 {
                 let p: u64 = i
                 let h: u64 = 0
                 while p > 0 && at(src, p - 1) == '#' { p -= 1; h += 1 }
@@ -324,7 +318,7 @@ priv fn sanitize(text: str, lang: u8, mut ob: [u8]) {
                 m = i; qc = '\''; st = 2; i += 3; continue
             }
             let go: bool = true
-            if raw {
+            if (sf & 32) != 0 {
                 go = false
                 if i + 2 < n && at(src, i + 2) == '\'' { go = true }
                 else if i + 1 < n && at(src, i + 1) == '\\' {
@@ -336,15 +330,15 @@ priv fn sanitize(text: str, lang: u8, mut ob: [u8]) {
             if go { m = i; qc = '\''; st = 7; i += 1 } else { i += 1 }
             continue
         }
-        if c == '`' && backtick { m = i; st = 3; i += 1; continue }
+        if c == '`' && (sf & 8) != 0 { m = i; st = 3; i += 1; continue }
         if c == '/' {
-            if slash && i + 1 < n && at(src, i + 1) == '/' {
+            if (sf & 1) != 0 && i + 1 < n && at(src, i + 1) == '/' {
                 let e: u64 = std.text.find_byte_in(text, i, n, '\n')
                 blank_fast(mut ob, i, e)
                 i = e
                 continue
             }
-            if block && i + 1 < n && at(src, i + 1) == '*' { m = i; st = 1; i += 2; continue }
+            if (sf & 2) != 0 && i + 1 < n && at(src, i + 1) == '*' { m = i; st = 1; i += 2; continue }
             if lang == L_JS {
                 let p: u64 = i
                 while p > 0 && at(src, p - 1) != '\n' && is_ws(at(src, p - 1)) { p -= 1 }
@@ -376,7 +370,7 @@ priv fn sanitize(text: str, lang: u8, mut ob: [u8]) {
             i += 1
             continue
         }
-        if c == '#' && hash {
+        if c == '#' && (sf & 4) != 0 {
             if lang == L_PHP && i + 1 < n && at(src, i + 1) == '[' { i += 1; continue }
             let cmt: bool = if lang == L_SH && i > 0 && at(src, i - 1) != '\n' {
                 let p: u8 = at(src, i - 1)
@@ -837,6 +831,38 @@ priv fn scan(lang: u8, text: str, max_rows: u64) -> str {
         let blen: u64 = le - ls
         let s: u64 = skip_ws(b, 0, blen)
         let ne: bool = s < blen
+        let d0: u64 = depth
+        let ho: bool = false
+        let hs: bool = false
+        let hp: bool = false
+        let io: u64 = 0
+        let ic: u64 = 0
+        let po: u64 = 0
+        let pc: u64 = 0
+        let qdep: u64 = 0
+        let peq: bool = false
+        let d = d0
+        let lc: u8 = 0
+        if lang != L_MD && lang != L_RUBY && lang != L_SQL && ne {
+            let q: u64 = 0
+            while q < blen {
+                let c: u8 = at(b, q)
+                if c == '{' { ho = true; d += 1; io += 1 }
+                else if c == '}' { d = std.u64.saturating_sub(d, 1); ic += 1 }
+                else if c == ';' { hs = true }
+                else if c == '(' { hp = true; po += 1; io += 1; qdep += 1 }
+                else if c == '[' { po += 1; io += 1; qdep += 1 }
+                else if c == ')' || c == ']' { pc += 1; ic += 1; qdep = std.u64.saturating_sub(qdep, 1) }
+                else if c == '=' && qdep == 0 {
+                    let nx: u8 = if q + 1 < blen { at(b, q + 1) } else { 0u8 }
+                    let pv: u8 = if q > 0 { at(b, q - 1) } else { 0u8 }
+                    if (FS[pv.to_u64()] & 1u8) == 0 && nx != '=' && nx != '>' { peq = true }
+                }
+                q += 1
+            }
+            let r: u64 = rtrim(b, 0, blen)
+            lc = if r > 0 { at(b, r - 1) } else { 0u8 }
+        }
         if lang == L_MD {
             let p: u64 = s
             let is_fence: bool = false
@@ -888,19 +914,8 @@ priv fn scan(lang: u8, text: str, max_rows: u64) -> str {
                     rows[imp_r - 1].end = line
                 }
             }
-            let opens: u64 = 0
-            let closes: u64 = 0
-            let lastc: u8 = 0
-            let q: u64 = 0
-            while q < blen {
-                let c: u8 = at(b, q)
-                if c == '(' || c == '[' || c == '{' { opens += 1 }
-                else if c == ')' || c == ']' || c == '}' { closes += 1 }
-                if !is_ws(c) { lastc = c }
-                q += 1
-            }
-            paren = add_sub(paren, opens, closes)
-            cont = lastc == '\\'
+            paren = add_sub(paren, io, ic)
+            cont = lc == '\\'
             if ne { last = line }
         } else if lang == L_RUBY {
             if ne {
@@ -1017,36 +1032,7 @@ priv fn scan(lang: u8, text: str, max_rows: u64) -> str {
             }
             if ne { last = line }
         } else if ne {
-            let d0: u64 = depth
-            let ho: bool = false
-            let hs: bool = false
-            let hp: bool = false
-            let io: u64 = 0
-            let ic: u64 = 0
-            let po: u64 = 0
-            let pc: u64 = 0
-            let qdep: u64 = 0
-            let peq: bool = false
-            let d = d0
-            let q: u64 = 0
-            while q < blen {
-                let c: u8 = at(b, q)
-                if c == '{' { ho = true; d += 1; io += 1 }
-                else if c == '}' { d = std.u64.saturating_sub(d, 1); ic += 1 }
-                else if c == ';' { hs = true }
-                else if c == '(' { hp = true; po += 1; io += 1; qdep += 1 }
-                else if c == '[' { po += 1; io += 1; qdep += 1 }
-                else if c == ')' || c == ']' { pc += 1; ic += 1; qdep = std.u64.saturating_sub(qdep, 1) }
-                else if c == '=' && qdep == 0 {
-                    let nx: u8 = if q + 1 < blen { at(b, q + 1) } else { 0u8 }
-                    let pv: u8 = if q > 0 { at(b, q - 1) } else { 0u8 }
-                    if (FS[pv.to_u64()] & 1u8) == 0 && nx != '=' && nx != '>' { peq = true }
-                }
-                q += 1
-            }
             depth = d
-            let r: u64 = rtrim(b, 0, blen)
-            let lc: u8 = if r > 0 { at(b, r - 1) } else { 0u8 }
             let eop: bool = lc != 0 && (FS[lc.to_u64()] & 2u8) != 0
             let has_act: bool = act.len() > 0
             let top: Act = if has_act { act_last(act) } else { Act {} }
