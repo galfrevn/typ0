@@ -229,10 +229,14 @@ static char **proc_env_build(void) {
     return out;
 }
 
-static int proc_spawn_child(const char *shell, char *cmd, char *cwd, char **envp,
+static int g_devnull = -1;
+
+static int proc_spawn_child(char **argv, char *cwd, char **envp,
                             int rfd, int wfd, pid_t *pid_out) {
-    char *argv[4] = {(char *)shell, (char *)"-c", cmd, NULL};
 #if defined(__APPLE__)
+    (void)rfd;
+    if (g_devnull < 0) g_devnull = open("/dev/null", O_RDONLY | O_CLOEXEC);
+    if (g_devnull < 0) return -1;
     posix_spawn_file_actions_t fa;
     posix_spawnattr_t attr;
     if (posix_spawn_file_actions_init(&fa) != 0) return -1;
@@ -245,12 +249,10 @@ static int proc_spawn_child(const char *shell, char *cmd, char *cwd, char **envp
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
     if (cwd && cwd[0] && posix_spawn_file_actions_addchdir_np(&fa, cwd) != 0) bad = 1;
 #pragma clang diagnostic pop
-    if (!bad && posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", O_RDONLY, 0) != 0) bad = 1;
+    if (!bad && posix_spawn_file_actions_adddup2(&fa, g_devnull, 0) != 0) bad = 1;
     if (!bad && posix_spawn_file_actions_adddup2(&fa, wfd, 1) != 0) bad = 1;
     if (!bad && posix_spawn_file_actions_adddup2(&fa, wfd, 2) != 0) bad = 1;
-    if (!bad && posix_spawn_file_actions_addclose(&fa, rfd) != 0) bad = 1;
-    if (!bad && posix_spawn_file_actions_addclose(&fa, wfd) != 0) bad = 1;
-    short flags = POSIX_SPAWN_SETSID;
+    short flags = POSIX_SPAWN_SETSID | POSIX_SPAWN_CLOEXEC_DEFAULT;
     sigset_t defs;
     sigemptyset(&defs);
     sigaddset(&defs, SIGPIPE);
@@ -263,7 +265,7 @@ static int proc_spawn_child(const char *shell, char *cmd, char *cwd, char **envp
     if (!bad) flags |= POSIX_SPAWN_SETSIGDEF;
     if (!bad && posix_spawnattr_setflags(&attr, flags) != 0) bad = 1;
     pid_t pid = -1;
-    int rc = bad ? -1 : posix_spawn(&pid, shell, &fa, &attr, argv, envp);
+    int rc = bad ? -1 : posix_spawn(&pid, argv[0], &fa, &attr, argv, envp);
     posix_spawn_file_actions_destroy(&fa);
     posix_spawnattr_destroy(&attr);
     if (bad || rc != 0) return -1;
@@ -290,7 +292,7 @@ static int proc_spawn_child(const char *shell, char *cmd, char *cwd, char **envp
         sigset_t none;
         sigemptyset(&none);
         sigprocmask(SIG_SETMASK, &none, NULL);
-        execve(shell, argv, envp);
+        execve(argv[0], argv, envp);
         _exit(127);
     }
     *pid_out = pid;
@@ -328,7 +330,8 @@ int32_t sys_proc_spawn(const uint8_t *cmd, size_t cmd_len, const uint8_t *cwd, s
     if (wfd < 0) goto fail;
     int fl = fcntl(rfd, F_GETFL, 0);
     if (fl < 0 || fcntl(rfd, F_SETFL, fl | O_NONBLOCK) < 0) goto fail;
-    int rc = proc_spawn_child(proc_shell(), cmdz, cwdz, envp, rfd, wfd, &pid);
+    char *argv[4] = {(char *)proc_shell(), (char *)"-c", cmdz, NULL};
+    int rc = proc_spawn_child(argv, cwdz, envp, rfd, wfd, &pid);
     close(wfd);
     wfd = -1;
     free(cmdz); free(cwdz); free(envp);
