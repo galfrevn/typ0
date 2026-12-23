@@ -513,39 +513,27 @@ priv fn extract_attr(page: [u8], from: u64, to: u64, key: str, mut out: std.byte
         let ne = at
         at = skip_ws_fwd(page, at, to)
         let has_eq = at < to && page[at] == '='
-        if has_eq {
-            at += 1
-            at = skip_ws_fwd(page, at, to)
+        if !has_eq {
+            if eq_ci_range(page, ns, ne, key) { return true }
+            continue
         }
-        if eq_ci_range(page, ns, ne, key) {
-            if !has_eq || at >= to {
+        at = skip_ws_fwd(page, at + 1, to)
+        let vs = at
+        let ve = at
+        let q = if at < to { page[at] } else { 0 }
+        if q == '"' || q == '\'' {
+            let s = at + 1
+            let e = find_byte(page, s, to, q)
+            at = if e < to { e + 1 } else { to }
+            if eq_ci_range(page, ns, ne, key) {
+                decode_attr(page, s, e, mut out)
                 return true
             }
-            let q = page[at]
-            let vs = at
-            let ve = at
-            if q == '"' || q == '\'' {
-                vs = at + 1
-                ve = find_byte(page, vs, to, q)
-                at = if ve < to { ve + 1 } else { to }
-            } else {
-                vs = at
-                ve = at
-                while ve < to && !is_ws(page[ve]) && page[ve] != '>' {
-                    ve += 1
-                }
-                at = ve
-            }
-            decode_attr(page, vs, ve, mut out)
-            return true
-        }
-        if has_eq && at < to && (page[at] == '"' || page[at] == '\'') {
-            let q = page[at]
-            let ve = find_byte(page, at + 1, to, q)
-            at = if ve < to { ve + 1 } else { to }
-        } else if has_eq {
-            while at < to && !is_ws(page[at]) && page[at] != '>' {
-                at += 1
+        } else {
+            while at < to && !is_ws(page[at]) && page[at] != '>' { at += 1 }
+            if eq_ci_range(page, ns, ne, key) {
+                decode_attr(page, vs, at, mut out)
+                return true
             }
         }
     }
@@ -578,36 +566,28 @@ priv fn parse_entity(page: [u8], at: u64, to: u64) -> (u32, u64) {
         if k >= to {
             return (0, 0)
         }
+        let p = k
+        let hex = page[p] == 'x' || page[p] == 'X'
+        if hex { p += 1 }
+        let base: u32 = if hex { 16 } else { 10 }
+        let lim: u64 = if hex { 7 } else { 8 }
         let cp: u32 = 0
         let digits: u64 = 0
-        let p = k
-        if page[p] == 'x' || page[p] == 'X' {
+        while p < to && page[p] != ';' && digits < lim {
+            let d = page[p]
+            let v: u32 = 0
+            if d >= '0' && d <= '9' {
+                v = (d - '0').to_u32()
+            } else if hex && d >= 'a' && d <= 'f' {
+                v = (d - 'a' + 10).to_u32()
+            } else if hex && d >= 'A' && d <= 'F' {
+                v = (d - 'A' + 10).to_u32()
+            } else {
+                return (0, 0)
+            }
+            cp = cp * base + v
+            digits += 1
             p += 1
-            while p < to && page[p] != ';' && digits < 7 {
-                let d = page[p]
-                let v: u32 = if d >= '0' && d <= '9' {
-                    (d - '0').to_u32()
-                } else if d >= 'a' && d <= 'f' {
-                    (d - 'a' + 10).to_u32()
-                } else if d >= 'A' && d <= 'F' {
-                    (d - 'A' + 10).to_u32()
-                } else {
-                    return (0, 0)
-                }
-                cp = cp * 16 + v
-                digits += 1
-                p += 1
-            }
-        } else {
-            while p < to && page[p] != ';' && digits < 8 {
-                let d = page[p]
-                if d < '0' || d > '9' {
-                    return (0, 0)
-                }
-                cp = cp * 10 + (d - '0').to_u32()
-                digits += 1
-                p += 1
-            }
         }
         if digits == 0 || p >= to || page[p] != ';' {
             return (0, 0)
@@ -638,13 +618,13 @@ priv fn parse_entity(page: [u8], at: u64, to: u64) -> (u32, u64) {
 }
 
 priv fn named_entity(page: [u8], from: u64, to: u64) -> u32 {
-    let names = ENT_NAMES
+    let names: [u8] = ENT_NAMES
     let i: u64 = 0
     let n = names.len()
     let k: u64 = 0
     while i < n {
         let start = i
-        while i < n && names.byte(i) != ' ' { i += 1 }
+        while i < n && names[i] != ' ' { i += 1 }
         if eq_ci_range(page, from, to, names[start..i]) { return ENT_CP[k] }
         k += 1
         i += 1
