@@ -1,0 +1,1009 @@
+/// Fast in-process syntax checks for edited files.
+namespace app.syntax
+
+priv fn low(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+
+priv fn ext(path: str, want: str) -> bool {
+    let p: [u8] = path
+    let w: [u8] = want
+    let n = p.len
+    let m = w.len
+    if n <= m || m == 0 { return false }
+    let off = n - m
+    if p[off - 1] != '.' { return false }
+    for i in 0..m {
+        if low(p[off + i]) != low(w[i]) { return false }
+    }
+    true
+}
+
+priv fn line_of(b: [u8], off: u64) -> u64 {
+    let n = if off < b.len { off } else { b.len }
+    let l: u64 = 1
+    for i in 0..n { if b[i] == '\n' { l += 1 } }
+    l
+}
+
+priv fn open_code(c: u8) -> u64 {
+    if c == '(' { 0 } else if c == '[' { 1 } else { 2 }
+}
+
+priv fn open_msg(code: u64) -> str {
+    if code == 0 { "unclosed (" } else if code == 1 { "unclosed [" } else if code == 2 { "unclosed {" } else if code == 3 || code == 7 { "unclosed $${" } else { "unclosed string" }
+}
+
+priv fn left_open(b: [u8], st: Vec<u64>) -> Option<(u64, str)> {
+    if st.len() == 0 { return .None }
+    let top = st[st.len() - 1]
+    .Some((line_of(b, top >> 3), open_msg(top & 7)))
+}
+
+priv fn close_ok(mut st: Vec<u64>, code: u64) -> bool {
+    if st.len() == 0 { return false }
+    if (st[st.len() - 1] & 7) != code { return false }
+    let _ = st.pop() ?? 0
+    true
+}
+
+priv fn close_msg(c: u8) -> str {
+    if c == ')' { "unexpected )" } else if c == ']' { "unexpected ]" } else { "unexpected }" }
+}
+
+priv fn skip_quote(b: [u8], i: u64, q: u8, nl: bool) -> Option<u64> {
+    let n = b.len
+    let j = i + 1
+    while j < n {
+        let c = b[j]
+        if c == q { return .Some(j + 1) }
+        if c == '\\' {
+            j += 1
+            if j < n {
+                if b[j] == '\r' && j + 1 < n && b[j + 1] == '\n' { j += 2 } else { j += 1 }
+            }
+            continue
+        }
+        if !nl && (c == '\n' || c == '\r') { return .None }
+        j += 1
+    }
+    .None
+}
+
+priv fn skip_plain(b: [u8], i: u64, q: u8) -> Option<u64> {
+    let n = b.len
+    let j = i + 1
+    while j < n {
+        let c = b[j]
+        if c == q { return .Some(j + 1) }
+        if c == '\n' || c == '\r' { return .None }
+        j += 1
+    }
+    .None
+}
+
+priv fn skip_triple(b: [u8], i: u64, q: u8, esc: bool) -> Option<u64> {
+    let n = b.len
+    let first: u64 = if esc {
+        3
+    } else {
+        let k = i
+        while k < n && b[k] == q { k += 1 }
+        k - i
+    }
+    if i + 3 > n || first < 3 { return .None }
+    let j = i + first
+    while j < n {
+        if esc && b[j] == '\\' { j += 2; continue }
+        if b[j] == q {
+            let run: u64 = 0
+            while j + run < n && b[j + run] == q { run += 1 }
+            if run >= first { return .Some(j + run) }
+            j += run
+            continue
+        }
+        j += 1
+    }
+    .None
+}
+
+priv fn skip_raw(b: [u8], from: u64, hashes: u64) -> Option<u64> {
+    let n = b.len
+    let j = from
+    while j < n {
+        if b[j] == '"' {
+            let m: u64 = 0
+            let ok = true
+            while m < hashes {
+                if j + 1 + m >= n || b[j + 1 + m] != '#' { ok = false; break }
+                m += 1
+            }
+            if ok { return .Some(j + 1 + hashes) }
+        }
+        j += 1
+    }
+    .None
+}
+
+priv fn is_hex(c: u8) -> bool {
+    (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+priv fn cpp_sep(b: [u8], i: u64) -> bool {
+    if i == 0 { return false }
+    let p = b[i - 1]
+    if p >= '0' && p <= '9' {
+        if p == '8' && i >= 2 && b[i - 2] == 'u' { return false }
+        return true
+    }
+    if is_hex(p) {
+        let k = i - 1
+        while k > 0 && is_hex(b[k - 1]) { k -= 1 }
+        if k >= 2 && b[k - 1] == 'x' && b[k - 2] == '0' { return true }
+    }
+    false
+}
+
+priv fn utf8_len(c: u8) -> u64 {
+    if c < 0x80 { 1 } else if (c & 0xE0) == 0xC0 { 2 } else if (c & 0xF0) == 0xE0 { 3 } else if (c & 0xF8) == 0xF0 { 4 } else { 1 }
+}
+
+priv fn rust_char(b: [u8], i: u64) -> Option<u64> {
+    let n = b.len
+    let j = i + 1
+    if j >= n { return .None }
+    if b[j] == '\\' {
+        j += 2
+        while j < n && b[j] != '\'' && b[j] != '\n' { j += 1 }
+        if j < n && b[j] == '\'' { return .Some(j + 1) }
+        return .None
+    }
+    let l = utf8_len(b[j])
+    if j + l < n && b[j + l] == '\'' { return .Some(j + l + 1) }
+    .None
+}
+
+priv fn id_char(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '$' || c >= 0x80
+}
+
+priv fn js_kw(b: [u8], s: u64, e: u64) -> bool {
+    let w = b[s..e]
+    std.slice.eq(w, b"return") || std.slice.eq(w, b"typeof") || std.slice.eq(w, b"instanceof") ||
+        std.slice.eq(w, b"case") || std.slice.eq(w, b"in") || std.slice.eq(w, b"of") ||
+        std.slice.eq(w, b"new") || std.slice.eq(w, b"delete") || std.slice.eq(w, b"void") ||
+        std.slice.eq(w, b"throw") || std.slice.eq(w, b"yield") || std.slice.eq(w, b"await") ||
+        std.slice.eq(w, b"else") || std.slice.eq(w, b"do")
+}
+
+priv fn js_re(b: [u8], i: u64) -> Option<u64> {
+    let n = b.len
+    let j = i + 1
+    let cls = false
+    while j < n {
+        let c = b[j]
+        if c == '\n' || c == '\r' { return .None }
+        if c == '\\' { j += 2; continue }
+        if c == '[' { cls = true; j += 1; continue }
+        if c == ']' && cls { cls = false; j += 1; continue }
+        if c == '/' && !cls {
+            j += 1
+            while j < n && ((b[j] >= 'a' && b[j] <= 'z') || (b[j] >= 'A' && b[j] <= 'Z')) { j += 1 }
+            return .Some(j)
+        }
+        j += 1
+    }
+    .None
+}
+
+priv fn brace(b: [u8], kind: u8) -> Option<(u64, str)> {
+    let n = b.len
+    let st: Vec<u64> = Vec.with_capacity(16)
+    let i: u64 = 0
+    let ctx = true
+    let smode: u8 = 0
+    while i < n {
+        let c = b[i]
+        if smode != 0 {
+            if c == '\\' { i += 2; continue }
+            if smode == 1 {
+                if c == '`' {
+                    let _ = st.pop() ?? 0
+                    smode = 0
+                    ctx = false
+                    i += 1
+                    continue
+                }
+                if c == '$' && i + 1 < n && b[i + 1] == '{' {
+                    st.push((i << 3) | 3)
+                    smode = 0
+                    ctx = true
+                    i += 2
+                    continue
+                }
+                i += 1
+                continue
+            }
+            if (smode == 2 || smode == 3) && c == '$' {
+                if i + 1 < n && b[i + 1] == '$' {
+                    i += 2
+                    continue
+                }
+                if i + 1 < n && b[i + 1] == '{' {
+                    st.push((i << 3) | 7)
+                    smode = 0
+                    ctx = true
+                    i += 2
+                    continue
+                }
+            }
+            if c == '"' {
+                if smode == 3 || smode == 5 {
+                    let run: u64 = 0
+                    while i + run < n && b[i + run] == '"' { run += 1 }
+                    if run >= 3 {
+                        let _ = st.pop() ?? 0
+                        smode = 0
+                        ctx = false
+                    }
+                    i += run
+                    continue
+                }
+                let _ = st.pop() ?? 0
+                smode = 0
+                ctx = false
+                i += 1
+                continue
+            }
+            i += 1
+            continue
+        }
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' { i += 1; continue }
+        if c == '/' && i + 1 < n {
+            let d = b[i + 1]
+            if d == '/' {
+                i += 2
+                while i < n && b[i] != '\n' { i += 1 }
+                continue
+            }
+            if d == '*' && kind != 3 && kind != 4 {
+                let start = i
+                i += 2
+                let depth: u64 = 1
+                while i < n && depth > 0 {
+                    if b[i] == '*' && i + 1 < n && b[i + 1] == '/' {
+                        depth -= 1
+                        i += 2
+                    } else if kind == 2 && b[i] == '/' && i + 1 < n && b[i + 1] == '*' {
+                        depth += 1
+                        i += 2
+                    } else {
+                        i += 1
+                    }
+                }
+                if depth > 0 { return .Some((line_of(b, start), "unclosed comment")) }
+                continue
+            }
+        }
+        if kind == 1 && c == '/' && ctx {
+            if js_re(b, i) is .Some(e) {
+                i = e
+                ctx = false
+                continue
+            }
+        }
+        if kind == 1 && (id_char(c)) {
+            let j = i
+            while j < n && id_char(b[j]) { j += 1 }
+            ctx = js_kw(b, i, j)
+            i = j
+            continue
+        }
+        if kind == 1 {
+            if (c == '+' || c == '-') && i + 1 < n && b[i + 1] == c {
+                i += 2
+                ctx = false
+                continue
+            }
+        }
+        if kind == 3 && c == '\\' && i + 1 < n && b[i + 1] == '\\' {
+            i += 2
+            while i < n && b[i] != '\n' { i += 1 }
+            continue
+        }
+        if (kind == 2 || kind == 4) && c == 'r' {
+            let j = i + 1
+            while j < n && b[j] == '#' { j += 1 }
+            if j < n && b[j] == '"' {
+                let hashes = j - i - 1
+                let end = skip_raw(b, j + 1, hashes)
+                if end is .None { return .Some((line_of(b, i), "unclosed string")) }
+                i = end ?? j + 1
+                ctx = false
+                continue
+            }
+        }
+        if kind == 0 && c == 'R' && i + 1 < n && b[i + 1] == '"' {
+            let j = i + 2
+            let lim = if n - i < 20 { n } else { i + 20 }
+            let op: u64 = lim
+            while j < lim {
+                if b[j] == '(' { op = j; break }
+                if b[j] == '\\' || b[j] == ' ' || b[j] == '\n' || b[j] == '\r' { break }
+                j += 1
+            }
+            if op < lim {
+                let dlen = op - (i + 2)
+                let k = op + 1
+                let found = false
+                while k + dlen + 2 <= n {
+                    if b[k] == ')' {
+                        let m: u64 = 0
+                        let ok = true
+                        while m < dlen {
+                            if b[k + 1 + m] != b[i + 2 + m] { ok = false; break }
+                            m += 1
+                        }
+                        if ok && b[k + 1 + dlen] == '"' {
+                            i = k + dlen + 2
+                            found = true
+                            break
+                        }
+                    }
+                    k += 1
+                }
+                if !found { return .Some((line_of(b, i), "unclosed string")) }
+                ctx = false
+                continue
+            }
+        }
+        if kind == 7 && c == '@' {
+            let j = i + 1
+            if j < n && b[j] == '$' { j += 1 }
+            if j < n && b[j] == '"' {
+                let k = j + 1
+                let done = false
+                while k < n {
+                    if b[k] == '"' {
+                        if k + 1 < n && b[k + 1] == '"' { k += 2; continue }
+                        i = k + 1
+                        done = true
+                        break
+                    }
+                    k += 1
+                }
+                if !done { return .Some((line_of(b, i), "unclosed string")) }
+                ctx = false
+                continue
+            }
+        }
+        if c == '`' {
+            if kind == 1 {
+                st.push((i << 3) | 4)
+                smode = 1
+                ctx = true
+                i += 1
+                continue
+            }
+            if kind == 0 {
+                let j = i + 1
+                while j < n && b[j] != '`' { j += 1 }
+                if j >= n { return .Some((line_of(b, i), "unclosed string")) }
+                i = j + 1
+                ctx = false
+                continue
+            }
+        }
+        if kind == 4 && c == 'b' && i + 1 < n && b[i + 1] == '"' {
+            if i + 3 < n && b[i + 2] == '"' && b[i + 3] == '"' {
+                st.push(((i + 1) << 3) | 6)
+                smode = 5
+                i += 4
+            } else {
+                st.push(((i + 1) << 3) | 5)
+                smode = 4
+                i += 2
+            }
+            ctx = true
+            continue
+        }
+        if kind == 4 && c == '"' {
+            if i + 2 < n && b[i + 1] == '"' && b[i + 2] == '"' {
+                st.push((i << 3) | 6)
+                smode = 3
+                i += 3
+            } else {
+                st.push((i << 3) | 5)
+                smode = 2
+                i += 1
+            }
+            ctx = true
+            continue
+        }
+        if c == '"' || (kind == 6 && c == '\'' && i + 2 < n && b[i + 1] == '\'' && b[i + 2] == '\'') {
+            let q = c
+            if (kind == 6 || kind == 7) && i + 2 < n && b[i + 1] == q && b[i + 2] == q {
+                let end = skip_triple(b, i, q, kind != 7)
+                if end is .None { return .Some((line_of(b, i), "unclosed string")) }
+                i = end ?? i + 3
+                ctx = false
+                continue
+            }
+        }
+        if c == '"' || c == '\'' {
+            if kind == 0 && c == '\'' && cpp_sep(b, i) { i += 1; continue }
+            if kind == 2 && c == '\'' {
+                let ch = rust_char(b, i)
+                if ch is .Some(end) {
+                    i = end
+                    ctx = false
+                    continue
+                }
+                i += 1
+                ctx = false
+                continue
+            }
+            let nl = kind == 2
+            let end = skip_quote(b, i, c, nl)
+            if end is .None { return .Some((line_of(b, i), "unclosed string")) }
+            i = end ?? i + 1
+            ctx = false
+            continue
+        }
+        if c == '(' || c == '[' || c == '{' {
+            st.push((i << 3) | open_code(c))
+            i += 1
+            ctx = true
+            continue
+        }
+        if c == ')' || c == ']' || c == '}' {
+            if c == '}' && st.len() > 0 {
+                let t = st[st.len() - 1] & 7
+                if t == 3 || t == 7 {
+                    let _ = st.pop() ?? 0
+                    let nt = if st.len() > 0 { st[st.len() - 1] & 7 } else { 0 }
+                    if nt == 4 {
+                        smode = 1
+                    } else if nt == 5 {
+                        smode = 2
+                    } else if nt == 6 {
+                        smode = 3
+                    } else {
+                        smode = 0
+                    }
+                    i += 1
+                    continue
+                }
+            }
+            if !close_ok(mut st, open_code(if c == ')' { '(' } else if c == ']' { '[' } else { '{' })) {
+                return .Some((line_of(b, i), close_msg(c)))
+            }
+            i += 1
+            ctx = false
+            continue
+        }
+        if kind == 1 {
+            if c == '.' || (c >= '0' && c <= '9') { ctx = false } else { ctx = true }
+        }
+        i += 1
+    }
+    left_open(b, st)
+}
+
+priv struct JErr { at: u64, msg: str }
+
+priv fn jws(b: [u8], from: u64) -> u64 {
+    let i = from
+    let n = b.len
+    while i < n && (b[i] == ' ' || b[i] == '\t' || b[i] == '\n' || b[i] == '\r') { i += 1 }
+    i
+}
+
+priv fn jstr(b: [u8], i: u64) -> u64 fails { JErr } {
+    let n = b.len
+    let j = i + 1
+    while j < n {
+        let c = b[j]
+        if c == '"' { return j + 1 }
+        if c == '\\' {
+            if n - j < 2 { fail JErr { at: j, msg: "unterminated string" } }
+            let e = b[j + 1]
+            if e == '"' || e == '\\' || e == '/' || e == 'b' || e == 'f' || e == 'n' || e == 'r' || e == 't' {
+                j += 2
+            } else if e == 'u' {
+                if n - j < 6 { fail JErr { at: j, msg: "bad escape" } }
+                for k in 0..4 {
+                    if !is_hex(b[j + 2 + k]) { fail JErr { at: j, msg: "bad escape" } }
+                }
+                j += 6
+            } else {
+                fail JErr { at: j, msg: "bad escape" }
+            }
+            continue
+        }
+        if c < 0x20 { fail JErr { at: j, msg: "control character in string" } }
+        j += 1
+    }
+    fail JErr { at: i, msg: "unterminated string" }
+}
+
+priv fn jnum(b: [u8], i: u64) -> u64 fails { JErr } {
+    let n = b.len
+    let j = i
+    if b[j] == '-' {
+        j += 1
+        if j >= n { fail JErr { at: i, msg: "bad number" } }
+    }
+    if b[j] == '0' {
+        j += 1
+    } else if b[j] >= '1' && b[j] <= '9' {
+        j += 1
+        while j < n && b[j] >= '0' && b[j] <= '9' { j += 1 }
+    } else {
+        fail JErr { at: i, msg: "bad number" }
+    }
+    if j < n && b[j] == '.' {
+        j += 1
+        if j >= n || b[j] < '0' || b[j] > '9' { fail JErr { at: j, msg: "bad number" } }
+        while j < n && b[j] >= '0' && b[j] <= '9' { j += 1 }
+    }
+    if j < n && (b[j] == 'e' || b[j] == 'E') {
+        j += 1
+        if j < n && (b[j] == '+' || b[j] == '-') { j += 1 }
+        if j >= n || b[j] < '0' || b[j] > '9' { fail JErr { at: j, msg: "bad number" } }
+        while j < n && b[j] >= '0' && b[j] <= '9' { j += 1 }
+    }
+    j
+}
+
+priv fn jval(b: [u8], from: u64, d: u64) -> u64 fails { JErr } {
+    let i = jws(b, from)
+    let n = b.len
+    if i >= n { fail JErr { at: i, msg: "expected a value" } }
+    let c = b[i]
+    if c == '"' { return jstr(b, i)? }
+    if c == '{' {
+        if d >= 200 { fail JErr { at: i, msg: "too deeply nested" } }
+        let k = jws(b, i + 1)
+        if k >= n { fail JErr { at: k, msg: "expected }" } }
+        if b[k] == '}' { return k + 1 }
+        let going = true
+        while going {
+            if k >= n || b[k] != '"' { fail JErr { at: k, msg: "expected a key" } }
+            k = jws(b, jstr(b, k)?)
+            if k >= n || b[k] != ':' { fail JErr { at: k, msg: "expected a colon" } }
+            k = jws(b, jval(b, k + 1, d + 1)?)
+            if k >= n { fail JErr { at: k, msg: "expected }" } }
+            if b[k] == '}' { return k + 1 }
+            if b[k] != ',' { fail JErr { at: k, msg: "expected a comma" } }
+            k = jws(b, k + 1)
+        }
+    }
+    if c == '[' {
+        if d >= 200 { fail JErr { at: i, msg: "too deeply nested" } }
+        let k = jws(b, i + 1)
+        if k >= n { fail JErr { at: k, msg: "expected ]" } }
+        if b[k] == ']' { return k + 1 }
+        let going = true
+        while going {
+            k = jws(b, jval(b, k, d + 1)?)
+            if k >= n { fail JErr { at: k, msg: "expected ]" } }
+            if b[k] == ']' { return k + 1 }
+            if b[k] != ',' { fail JErr { at: k, msg: "expected a comma" } }
+            k = jws(b, k + 1)
+        }
+    }
+    if c == 't' {
+        if n - i >= 4 && b[i + 1] == 'r' && b[i + 2] == 'u' && b[i + 3] == 'e' { return i + 4 }
+        fail JErr { at: i, msg: "expected a value" }
+    }
+    if c == 'f' {
+        if n - i >= 5 && b[i + 1] == 'a' && b[i + 2] == 'l' && b[i + 3] == 's' && b[i + 4] == 'e' { return i + 5 }
+        fail JErr { at: i, msg: "expected a value" }
+    }
+    if c == 'n' {
+        if n - i >= 4 && b[i + 1] == 'u' && b[i + 2] == 'l' && b[i + 3] == 'l' { return i + 4 }
+        fail JErr { at: i, msg: "expected a value" }
+    }
+    if c == '-' || (c >= '0' && c <= '9') { return jnum(b, i)? }
+    fail JErr { at: i, msg: "expected a value" }
+}
+
+priv fn json(b: [u8]) -> Option<(u64, str)> {
+    let n = b.len
+    let start: u64 = if n >= 3 && b[0] == 0xEF && b[1] == 0xBB && b[2] == 0xBF { 3 } else { 0 }
+    let end: u64 = try { jval(b, start, 0)? } catch {
+        JErr { at, msg } => return .Some((line_of(b, at), msg)),
+    }
+    let t = jws(b, end)
+    if t != n { return .Some((line_of(b, t), "trailing text")) }
+    .None
+}
+
+priv fn py(b: [u8]) -> Option<(u64, str)> {
+    let n = b.len
+    let st: Vec<u64> = Vec.with_capacity(8)
+    let i: u64 = 0
+    while i < n {
+        let c = b[i]
+        if (i == 0 || b[i - 1] == '\n') && (c == ' ' || c == '\t') {
+            let j = i
+            let sp = false
+            let tb = false
+            while j < n && (b[j] == ' ' || b[j] == '\t') {
+                if b[j] == ' ' { sp = true } else { tb = true }
+                j += 1
+            }
+            if sp && tb && j < n && b[j] != '\n' && b[j] != '\r' && b[j] != '#' {
+                return .Some((line_of(b, i), "mixed tabs and spaces"))
+            }
+        }
+        if c == '#' {
+            while i < n && b[i] != '\n' { i += 1 }
+            continue
+        }
+        if c == '\'' || c == '"' {
+            let triple = i + 2 < n && b[i + 1] == c && b[i + 2] == c
+            let end: Option<u64> = if triple { skip_triple(b, i, c, true) } else { skip_quote(b, i, c, false) }
+            if end is .None { return .Some((line_of(b, i), "unclosed string")) }
+            i = end ?? i + 1
+            continue
+        }
+        if c == '(' || c == '[' || c == '{' {
+            st.push((i << 3) | open_code(c))
+            i += 1
+            continue
+        }
+        if c == ')' || c == ']' || c == '}' {
+            let code = open_code(if c == ')' { '(' } else if c == ']' { '[' } else { '{' })
+            if !close_ok(mut st, code) { return .Some((line_of(b, i), close_msg(c))) }
+            i += 1
+            continue
+        }
+        i += 1
+    }
+    left_open(b, st)
+}
+
+priv fn yaml_qstart(b: [u8], pos: u64, ls: u64) -> bool {
+    let k = pos
+    while k > ls && (b[k - 1] == ' ' || b[k - 1] == '\t') { k -= 1 }
+    if k == ls { return true }
+    let p = b[k - 1]
+    if p == ':' || p == '-' || p == '[' || p == '{' || p == ',' || p == '?' { return true }
+    let t = k
+    while t > ls && b[t - 1] != ' ' && b[t - 1] != '\t' { t -= 1 }
+    t < k && (b[t] == '!' || b[t] == '&')
+}
+
+priv fn yaml_block(b: [u8], pos: u64, le: u64, ls: u64) -> bool {
+    let k = pos
+    while k > ls && b[k - 1] == ' ' { k -= 1 }
+    if k > ls {
+        let p = b[k - 1]
+        if p != ':' && p != '-' && p != '?' { return false }
+    }
+    let j = pos + 1
+    while j < le {
+        let c = b[j]
+        if c == ' ' || c == '\t' || c == '\r' { j += 1; continue }
+        if c == '+' || c == '-' || (c >= '0' && c <= '9') { j += 1; continue }
+        if c == '#' { return true }
+        return false
+    }
+    true
+}
+
+priv fn yaml(b: [u8]) -> Option<(u64, str)> {
+    let n = b.len
+    let st: Vec<u64> = Vec.with_capacity(8)
+    let i: u64 = 0
+    let ln: u64 = 1
+    let q: u8 = 0
+    let qoff: u64 = 0
+    let bsin = false
+    let bsind: u64 = 0
+    while i < n {
+        let ls = i
+        let le = i
+        while le < n && b[le] != '\n' { le += 1 }
+        let ind = ls
+        let has_tab = false
+        while ind < le && (b[ind] == ' ' || b[ind] == '\t') {
+            if b[ind] == '\t' { has_tab = true }
+            ind += 1
+        }
+        let blank = ind >= le || b[ind] == '\r'
+        if bsin {
+            if blank { i = if le < n { le + 1 } else { le }; ln += 1; continue }
+            if ind - ls > bsind { i = if le < n { le + 1 } else { le }; ln += 1; continue }
+            bsin = false
+        }
+        if !blank && has_tab { return .Some((ln, "tab in indentation")) }
+        let block = false
+        let pos = ls
+        while pos < le {
+            let c = b[pos]
+            if q != 0 {
+                if q == '"' {
+                    if c == '\\' { pos += 2; continue }
+                    if c == '"' { q = 0 }
+                } else if c == '\'' {
+                    if pos + 1 < le && b[pos + 1] == '\'' { pos += 2; continue }
+                    q = 0
+                }
+                pos += 1
+                continue
+            }
+            if c == '#' && (pos == ind || b[pos - 1] == ' ' || b[pos - 1] == '\t') { break }
+            if c == '"' || c == '\'' {
+                if yaml_qstart(b, pos, ls) {
+                    q = c
+                    qoff = pos
+                }
+                pos += 1
+                continue
+            }
+            if c == '[' || c == '{' {
+                st.push(((ls + pos) << 3) | open_code(c))
+                pos += 1
+                continue
+            }
+            if c == ']' || c == '}' {
+                let code = open_code(if c == ']' { '[' } else { '{' })
+                if !close_ok(mut st, code) { return .Some((ln, close_msg(c))) }
+                pos += 1
+                continue
+            }
+            if (c == '|' || c == '>') && yaml_block(b, pos, le, ls) { block = true }
+            pos += 1
+        }
+        if block {
+            bsin = true
+            bsind = ind - ls
+        }
+        if le < n {
+            i = le + 1
+            ln += 1
+        } else {
+            i = le
+        }
+    }
+    if q != 0 { return .Some((line_of(b, qoff), "unclosed string")) }
+    left_open(b, st)
+}
+
+priv fn toml(b: [u8]) -> Option<(u64, str)> {
+    let n = b.len
+    let st: Vec<u64> = Vec.with_capacity(8)
+    let i: u64 = 0
+    let ln: u64 = 1
+    let mq: u8 = 0
+    let mqoff: u64 = 0
+    let line_skip = false
+    let seen = false
+    let has_eq = false
+    let tail = false
+    let header = false
+    let started = false
+    let lastc: u8 = 0
+    while i <= n {
+        if i == n {
+            if mq != 0 { return .Some((line_of(b, mqoff), "unclosed string")) }
+            if st.len() > 0 { return left_open(b, st) }
+            if !line_skip {
+                if header {
+                    if lastc != ']' { return .Some((ln, "expected ]")) }
+                } else if seen {
+                    if !has_eq { return .Some((ln, "expected =")) }
+                    if !tail { return .Some((ln, "expected a value")) }
+                }
+            }
+            break
+        }
+        let c = b[i]
+        if mq != 0 {
+            if c == '\n' {
+                ln += 1
+                line_skip = true
+                i += 1
+                continue
+            }
+            if c == '\\' && mq == '"' {
+                if i + 1 < n && b[i + 1] == '\n' {
+                    ln += 1
+                    line_skip = true
+                    i += 2
+                } else if i + 2 < n && b[i + 1] == '\r' && b[i + 2] == '\n' {
+                    ln += 1
+                    line_skip = true
+                    i += 3
+                } else {
+                    i += 1
+                    if i < n { i += 1 }
+                }
+                continue
+            }
+            if c == mq {
+                let run: u64 = 0
+                while i + run < n && b[i + run] == mq { run += 1 }
+                if run >= 3 { mq = 0 }
+                i += run
+                continue
+            }
+            i += 1
+            continue
+        }
+        if c == '\n' {
+            if !line_skip {
+                if header {
+                    if st.len() > 0 { return left_open(b, st) }
+                    if lastc != ']' { return .Some((ln, "expected ]")) }
+                } else if seen {
+                    if !has_eq { return .Some((ln, "expected =")) }
+                    if !tail { return .Some((ln, "expected a value")) }
+                }
+            }
+            seen = false
+            has_eq = false
+            tail = false
+            header = false
+            started = false
+            lastc = 0
+            line_skip = st.len() > 0
+            ln += 1
+            i += 1
+            continue
+        }
+        if c == ' ' || c == '\t' || c == '\r' { i += 1; continue }
+        if c == '#' {
+            while i < n && b[i] != '\n' { i += 1 }
+            continue
+        }
+        if !started {
+            started = true
+            if c == '[' && !line_skip { header = true }
+        }
+        if c == '[' || c == '{' {
+            st.push((i << 3) | open_code(c))
+            seen = true
+            if has_eq { tail = true }
+            lastc = c
+            i += 1
+            continue
+        }
+        if c == ']' || c == '}' {
+            let code = open_code(if c == ']' { '[' } else { '{' })
+            if !close_ok(mut st, code) { return .Some((line_of(b, i), close_msg(c))) }
+            if has_eq { tail = true }
+            lastc = c
+            i += 1
+            continue
+        }
+        if c == '"' || c == '\'' {
+            let triple = i + 2 < n && b[i + 1] == c && b[i + 2] == c
+            if triple {
+                mq = c
+                mqoff = i
+                i += 3
+            } else {
+                let end: Option<u64> = if c == '"' { skip_quote(b, i, c, false) } else { skip_plain(b, i, c) }
+                if end is .None { return .Some((line_of(b, i), "unclosed string")) }
+                i = end ?? i + 1
+            }
+            seen = true
+            if has_eq { tail = true }
+            lastc = c
+            continue
+        }
+        if c == '=' && !has_eq && st.len() == 0 {
+            if !seen { return .Some((ln, "expected a key")) }
+            has_eq = true
+            lastc = c
+            i += 1
+            continue
+        }
+        seen = true
+        if has_eq { tail = true }
+        lastc = c
+        i += 1
+    }
+    .None
+}
+
+priv fn conflict(b: [u8]) -> Option<u64> {
+    let n = b.len
+    let i: u64 = 0
+    let ln: u64 = 1
+    while i < n {
+        let c = b[i]
+        if (c == '<' || c == '>' || c == '|') && n - i >= 7 {
+            let ok = for k in 0..7 {
+                if b[i + k] != c { break false }
+            } else {
+                true
+            }
+            if ok {
+                let j = i + 7
+                if j >= n || b[j] == ' ' || b[j] == '\t' || b[j] == '\r' || b[j] == '\n' { return .Some(ln) }
+            }
+        }
+        while i < n && b[i] != '\n' { i += 1 }
+        if i < n { i += 1 }
+        ln += 1
+    }
+    .None
+}
+
+priv fn check(path: str, text: str) -> Option<(u64, str)> {
+    let b: [u8] = text
+    if b.len == 0 { return .None }
+    if conflict(b) is .Some(l) { return .Some((l, "conflict marker")) }
+    if ext(path, "json") { return json(b) }
+    if ext(path, "py") || ext(path, "pyw") || ext(path, "pyi") { return py(b) }
+    if ext(path, "yaml") || ext(path, "yml") { return yaml(b) }
+    if ext(path, "toml") { return toml(b) }
+    if ext(path, "js") || ext(path, "mjs") || ext(path, "cjs") || ext(path, "ts") || ext(path, "mts") || ext(path, "cts") || ext(path, "jsx") || ext(path, "tsx") {
+        return brace(b, 1)
+    }
+    if ext(path, "rs") { return brace(b, 2) }
+    if ext(path, "zig") { return brace(b, 3) }
+    if ext(path, "blood") { return brace(b, 4) }
+    if ext(path, "java") || ext(path, "kt") || ext(path, "kts") || ext(path, "scala") || ext(path, "swift") || ext(path, "dart") {
+        return brace(b, 6)
+    }
+    if ext(path, "cs") { return brace(b, 7) }
+    if ext(path, "c") || ext(path, "h") || ext(path, "cc") || ext(path, "cpp") || ext(path, "cxx") || ext(path, "hh") ||
+        ext(path, "hpp") || ext(path, "hxx") || ext(path, "m") || ext(path, "mm") || ext(path, "go") || ext(path, "php") ||
+        ext(path, "proto") || ext(path, "vert") || ext(path, "frag") || ext(path, "hlsl") || ext(path, "metal") ||
+        ext(path, "cu") || ext(path, "cuh") || ext(path, "css") || ext(path, "scss") || ext(path, "less") {
+        return brace(b, 0)
+    }
+    .None
+}
+
+/// "" when the edit left nothing new wrong, else one row: path:line: message.
+pub fn quick(path: str, old: str, new: str) -> str {
+    let .Some(err) = check(path, new) else { return "" }
+    if old.len() > 0 {
+        if check(path, old) is .Some(pre) && pre.1 == err.1 { return "" }
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(path.len() + err.1.len() + 24)
+    out.push_str(path)
+    out.push_byte(':')
+    out.push_u64(err.0)
+    out.push_bytes(b": ")
+    out.push_str(err.1)
+    out.to_str() ?? ""
+}
+
+priv fn cmd(head: str, path: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(head.len() + path.len() + 8)
+    out.push_str(head)
+    out.push_byte('\'')
+    for i in 0..path.len() {
+        let c = path.byte(i)
+        if c == '\'' { out.push_bytes(b"'\\''") } else { out.push_byte(c) }
+    }
+    out.push_byte('\'')
+    out.to_str() ?? ""
+}
+
+/// Shell command of a fast real checker for this file, or "".
+pub fn command(path: str) -> str {
+    if ext(path, "py") || ext(path, "pyw") || ext(path, "pyi") {
+        return cmd("python3 -c 'import sys;compile(open(sys.argv[1],\"rb\").read(),sys.argv[1],\"exec\")' ", path)
+    }
+    let head: str = if ext(path, "js") || ext(path, "mjs") || ext(path, "cjs") {
+        "node --check "
+    } else if ext(path, "sh") || ext(path, "bash") {
+        "bash -n "
+    } else if ext(path, "rb") {
+        "ruby -c "
+    } else if ext(path, "php") {
+        "php -l "
+    } else if ext(path, "go") {
+        "gofmt -e -l "
+    } else {
+        return ""
+    }
+    cmd(head, path)
+}
