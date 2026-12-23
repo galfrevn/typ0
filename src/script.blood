@@ -54,41 +54,37 @@ priv fn script_known(t: view str) -> bool {
 }
 
 @overflow(wrap)
+priv fn script_step_err(code: u8) -> str {
+    if code == 1 {
+        "script steps must be objects like {tool, args}"
+    } else if code == 2 {
+        "script step: tool must be read, write, edit, bash, grep, glob, list or fetch"
+    } else if code == 3 {
+        "script step: args must be a JSON object"
+    } else if code == 4 {
+        "script step: as, each and when must be strings"
+    } else {
+        "script step: keep must be true or false"
+    }
+}
+
+@overflow(wrap)
 priv fn script_step(b: [u8]) -> Result<Step, str> {
     let st = Step {}
     let pos: u64 = 0
-    let has_tool = false
-    let has_args = false
+    let err: u8 = 0
     loop {
         let f_opt = app.json.next_field(b, pos)
-        let .Some(f) = f_opt else { return .Err("script steps must be objects like {tool, args}") }
+        let .Some(f) = f_opt else { err = 1; break }
         let .Some(fld) = f.0 else { break }
         pos = f.1
         let ks = fld.key_start
         let ke = fld.key_end
         let vs = fld.val_start
         let ve = fld.val_end
-        if app.json.key_is(b, ks, ke, "tool") {
-            let s_opt = app.json.string_span(b, vs, ve)
-            let .Some(s) = s_opt else { return .Err("script step: tool must be read, write, edit, bash, grep, glob, list or fetch") }
-            st.tool = s.trim()
-            has_tool = true
-        } else if app.json.key_is(b, ks, ke, "args") {
-            if vs >= ve || b[vs] != '{' { return .Err("script step: args must be a JSON object") }
+        if app.json.key_is(b, ks, ke, "args") {
+            if vs >= ve || b[vs] != '{' { err = 3; break }
             st.args = std.text.from_utf8_lossy(b[vs..ve])
-            has_args = true
-        } else if app.json.key_is(b, ks, ke, "as") {
-            let s_opt = app.json.string_span(b, vs, ve)
-            let .Some(s) = s_opt else { return .Err("script step: as, each and when must be strings") }
-            st.name = s.trim()
-        } else if app.json.key_is(b, ks, ke, "each") {
-            let s_opt = app.json.string_span(b, vs, ve)
-            let .Some(s) = s_opt else { return .Err("script step: as, each and when must be strings") }
-            st.each = s.trim()
-        } else if app.json.key_is(b, ks, ke, "when") {
-            let s_opt = app.json.string_span(b, vs, ve)
-            let .Some(s) = s_opt else { return .Err("script step: as, each and when must be strings") }
-            st.when = s.trim()
         } else if app.json.key_is(b, ks, ke, "keep") {
             let vl = ve - vs
             if vl == 4 && b[vs] == 't' && b[vs + 1] == 'r' && b[vs + 2] == 'u' && b[vs + 3] == 'e' {
@@ -96,14 +92,39 @@ priv fn script_step(b: [u8]) -> Result<Step, str> {
             } else if vl == 5 && b[vs] == 'f' && b[vs + 1] == 'a' && b[vs + 2] == 'l' && b[vs + 3] == 's' && b[vs + 4] == 'e' {
                 st.keep = 2
             } else {
-                return .Err("script step: keep must be true or false")
+                err = 5
+                break
+            }
+        } else {
+            let what: u8 = if app.json.key_is(b, ks, ke, "tool") {
+                1
+            } else if app.json.key_is(b, ks, ke, "as") {
+                2
+            } else if app.json.key_is(b, ks, ke, "each") {
+                3
+            } else if app.json.key_is(b, ks, ke, "when") {
+                4
+            } else {
+                0
+            }
+            if what == 0 { continue }
+            let s_opt = app.json.string_span(b, vs, ve)
+            let .Some(s) = s_opt else { err = if what == 1 { 2 } else { 4 }; break }
+            let val = s.trim()
+            if what == 1 {
+                st.tool = val
+            } else if what == 2 {
+                st.name = val
+            } else if what == 3 {
+                st.each = val
+            } else {
+                st.when = val
             }
         }
     }
-    if !has_tool || !script_known(st.tool) {
-        return .Err("script step: tool must be read, write, edit, bash, grep, glob, list or fetch")
-    }
-    if !has_args { return .Err("script step: args must be a JSON object") }
+    if err == 0 && !script_known(st.tool) { err = 2 }
+    if err == 0 && st.args.len() == 0 { err = 3 }
+    if err > 0 { return .Err(script_step_err(err)) }
     .Ok(st)
 }
 
@@ -261,16 +282,16 @@ priv fn script_bound(s: view str) -> Option<u64> {
 priv fn script_lines_range(text: view str, start: u64, end: u64) -> str {
     let out = std.bytes.Bytes.with_capacity(64)
     if end <= start { return out.into_str_lossy() }
-    let n = text.len()
+    let b: [u8] = text
+    let n = b.len
     let i: u64 = 0
     let idx: u64 = 0
     let first = true
     while i < n && idx < end {
-        let j = i
-        while j < n && text.byte(j) != '\n' { j += 1 }
+        let j = std.bytes.find_byte(b, i, n, '\n')
         if idx >= start {
             if !first { out.push_byte('\n') }
-            out.push_str(script_sub(text, i, j))
+            out.push_bytes(b[i..j])
             first = false
         }
         i = if j < n { j + 1 } else { n }
@@ -283,26 +304,27 @@ priv fn script_lines_range(text: view str, start: u64, end: u64) -> str {
 priv fn script_paths(tool: view str, output: view str, limit: u64) -> Vec<str> {
     let out: Vec<str> = []
     if tool != "grep" && tool != "glob" && tool != "list" { return out }
-    let n = output.len()
+    let ob: [u8] = output
+    let n = ob.len()
     let i: u64 = 0
     while i < n {
         if limit > 0 && out.len() >= limit { break }
-        let j = i
-        while j < n && output.byte(j) != '\n' { j += 1 }
+        let j = std.bytes.find_byte(ob, i, n, '\n')
         let line = script_sub(output, i, j)
         let p: view str = ""
         if tool == "grep" {
             if !line.starts_with("... ") {
                 let ln = line.len()
+                let lb: [u8] = line
                 let k: u64 = 0
                 while k + 2 < ln {
-                    let sep = line.byte(k)
+                    let sep = lb[k]
                     if sep == ':' || sep == '-' {
                         let d = k + 1
-                        if line.byte(d) >= '0' && line.byte(d) <= '9' {
+                        if lb[d] >= '0' && lb[d] <= '9' {
                             let z = d
-                            while z < ln && line.byte(z) >= '0' && line.byte(z) <= '9' { z += 1 }
-                            if z < ln && line.byte(z) == sep {
+                            while z < ln && lb[z] >= '0' && lb[z] <= '9' { z += 1 }
+                            if z < ln && lb[z] == sep {
                                 p = script_sub(line, 0, k)
                                 break
                             }
@@ -317,15 +339,16 @@ priv fn script_paths(tool: view str, output: view str, limit: u64) -> Vec<str> {
             if tool == "glob" {
                 if tl > 0 && !t.starts_with("... ") && !t.starts_with("No files") { p = t }
             } else if tl > 0 && t != "(empty)" && !t.starts_with("... ") {
+                let tb: [u8] = t
                 let sp: u64 = tl
                 let k: u64 = 0
                 while k + 1 < tl {
-                    if t.byte(k) == ' ' && t.byte(k + 1) == ' ' { sp = k; break }
+                    if tb[k] == ' ' && tb[k + 1] == ' ' { sp = k; break }
                     k += 1
                 }
                 if sp < tl {
                     p = script_sub(t, 0, sp).trim_view()
-                } else if tl > 1 && (t.byte(tl - 1) == '/' || t.byte(tl - 1) == '@') {
+                } else if tl > 1 && (tb[tl - 1] == '/' || tb[tl - 1] == '@') {
                     p = script_sub(t, 0, tl - 1)
                 } else {
                     p = t
@@ -352,21 +375,18 @@ priv fn script_paths_text(tool: view str, output: view str, limit: u64) -> str {
 @overflow(wrap)
 priv fn script_count_lines(text: view str) -> u64 {
     if text.len() == 0 { return 0 }
-    let c: u64 = 1
-    for i in 0..text.len() {
-        if text.byte(i) == '\n' { c += 1 }
-    }
-    c
+    let b: [u8] = text
+    1 + std.bytes.count_byte(b, '\n')
 }
 
 @overflow(wrap)
 priv fn script_nth(text: view str, index: u64) -> view str {
-    let n = text.len()
+    let b: [u8] = text
+    let n = b.len()
     let i: u64 = 0
     let k: u64 = 0
     while i < n {
-        let j = i
-        while j < n && text.byte(j) != '\n' { j += 1 }
+        let j = std.bytes.find_byte(b, i, n, '\n')
         if k == index { return script_sub(text, i, j) }
         k += 1
         i = if j < n { j + 1 } else { n }
@@ -790,15 +810,17 @@ pub fn Script.result(move s: Script) -> app.types.ToolResult {
         let ol = d.output.len()
         if ol > 0 && d.output.byte(ol - 1) != '\n' { out.push_byte('\n') }
     }
-    let full = out.into_str_lossy()
-    let txt = if full.len() > MAX_OUTPUT {
-        let cut = full.floor_char_boundary(MAX_OUTPUT - TRUNC_MARK.len())
-        let t: str = full[0..cut].clone()
-        t.push(TRUNC_MARK)
-        t
-    } else {
-        full
+    if out.len() > MAX_OUTPUT {
+        let ob: [u8] = out.view_of()
+        let cut = MAX_OUTPUT - TRUNC_MARK.len()
+        if cut < ob.len {
+            let k: u64 = cut
+            while k > 0 && (ob[k] & 0xc0) == 0x80 { k -= 1 }
+            out.truncate(k)
+        }
+        out.push_str(TRUNC_MARK)
     }
+    let txt = out.into_str_lossy()
     let label: str = "Ran "
     label.push_u64(s.ran)
     label.push(" steps")
