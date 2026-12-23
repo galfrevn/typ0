@@ -295,49 +295,73 @@ priv fn append_programs(mut out: std.bytes.Bytes, command: str) {
 }
 
 @overflow(wrap)
-priv fn var_prefix(w: str) -> bool {
-    let n = w.len()
-    if n == 0 { return false }
-    let c0 = w.byte(0)
-    if !((c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z') || c0 == '_') { return false }
-    for i in 1..n {
-        let c = w.byte(i)
-        if c == '=' { return true }
-        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') { return false }
+priv fn listed(w: [u8], table: str, prefix: bool) -> bool {
+    let t: [u8] = table
+    let tn = t.len
+    let wn = w.len
+    let i: u64 = 0
+    while i < tn {
+        let s = i
+        while i < tn && t[i] != 0 { i += 1 }
+        let m = i - s
+        if (!prefix && wn == m) || (prefix && wn >= m) {
+            let k: u64 = 0
+            while k < m && w[k] == t[s + k] { k += 1 }
+            if k == m { return true }
+        }
+        i += 1
     }
     false
 }
 
-@overflow(wrap)
-priv fn wrapper_word(w: str) -> bool {
-    w == "env" || w == "time" || w == "nohup"
+priv fn var_prefix(w: [u8]) -> bool {
+    let n = w.len
+    if n == 0 { return false }
+    let c0 = w[0]
+    if !((c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z') || c0 == '_') { return false }
+    let i: u64 = 1
+    while i < n {
+        let c = w[i]
+        if c == '=' { return true }
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') { return false }
+        i += 1
+    }
+    false
 }
 
-@overflow(wrap)
-priv fn next_word(s: str, mut pos: u64, mut out: std.bytes.Bytes) -> bool {
+priv fn wrapper_word(w: [u8]) -> bool {
+    listed(w, "env\x00time\x00nohup", false)
+}
+
+priv fn next_word(s: [u8], mut pos: u64, mut out: std.bytes.Bytes) -> bool {
     out.clear()
-    let n = s.len()
+    let n = s.len
     while pos < n {
-        let c = s.byte(pos)
+        let c = s[pos]
         if c == ' ' || c == '\t' || c == '\r' { pos += 1 } else { break }
     }
     if pos >= n { return false }
     let quote: u8 = 0
+    let started = false
     while pos < n {
-        let c = s.byte(pos)
+        let c = s[pos]
         if quote == 0 {
-            if c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == ';' || c == '|' || c == '&' { break }
-            if c == '\'' || c == '"' { quote = c; pos += 1; continue }
-            if c == '\\' && pos + 1 < n { pos += 1; out.push_byte(s.byte(pos)); pos += 1; continue }
+            if c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == ';' || c == '|' || c == '&' {
+                if started { break }
+                pos += 1
+                continue
+            }
+            if c == '\'' || c == '"' { quote = c; started = true; pos += 1; continue }
+            if c == '\\' && pos + 1 < n { started = true; pos += 1; out.push_byte(s[pos]); pos += 1; continue }
+            started = true
             out.push_byte(c)
             pos += 1
         } else if quote == '\'' {
-            if c == '\'' { quote = 0 }
-            else { out.push_byte(c) }
+            if c == '\'' { quote = 0 } else { out.push_byte(c) }
             pos += 1
         } else {
             if c == '"' { quote = 0 }
-            else if c == '\\' && pos + 1 < n { pos += 1; out.push_byte(s.byte(pos)) }
+            else if c == '\\' && pos + 1 < n { pos += 1; out.push_byte(s[pos]) }
             else { out.push_byte(c) }
             pos += 1
         }
@@ -345,26 +369,26 @@ priv fn next_word(s: str, mut pos: u64, mut out: std.bytes.Bytes) -> bool {
     true
 }
 
-@overflow(wrap)
-priv fn base_name(w: str) -> str {
+priv fn base_start(w: [u8]) -> u64 {
     let last: u64 = 0
-    let found = false
-    for i in 0..w.len() {
-        if w.byte(i) == '/' { last = i + 1; found = true }
+    let i: u64 = 0
+    while i < w.len {
+        if w[i] == '/' { last = i + 1 }
+        i += 1
     }
-    if found { w[last..w.len()].clone() } else { w.clone() }
+    last
 }
 
-@overflow(wrap)
-priv fn program_of(seg: str) -> Option<str> {
+priv fn program_of(seg: [u8]) -> Option<str> {
     let pos: u64 = 0
     let buf = std.bytes.Bytes.new()
     while next_word(seg, mut pos, mut buf) {
-        let w = std.text.from_utf8_lossy(buf.view_of())
+        let w = buf.view_of()
         if var_prefix(w) || wrapper_word(w) { continue }
-        if w == "cd" { return .None }
-        if w.len() == 0 { continue }
-        return .Some(base_name(w))
+        if listed(w, "cd", false) { return .None }
+        if w.len == 0 { continue }
+        let b = base_start(w)
+        return .Some(std.text.from_utf8_lossy(w[b..]))
     }
     .None
 }
@@ -373,134 +397,92 @@ priv fn program_of(seg: str) -> Option<str> {
 @overflow(wrap)
 pub fn programs(command: str) -> Vec<str> {
     let res: Vec<str> = []
-    let n = command.len()
-    let seg_start: u64 = 0
-    let i: u64 = 0
-    let quote: u8 = 0
-    while i < n {
-        let b = command.byte(i)
-        if quote != 0 {
-            if quote == '"' && b == '\\' && i + 1 < n { i += 2; continue }
-            if b == quote { quote = 0 }
-            i += 1
-            continue
-        }
-        if b == '\'' || b == '"' { quote = b; i += 1; continue }
-        if b == '\\' && i + 1 < n { i += 2; continue }
-        let sl: u64 = 0
-        if b == '&' && i + 1 < n && command.byte(i + 1) == '&' { sl = 2 }
-        else if b == '|' && i + 1 < n && command.byte(i + 1) == '|' { sl = 2 }
-        else if b == ';' || b == '|' || b == '\n' { sl = 1 }
-        if sl > 0 {
-            if i > seg_start {
-                let p = program_of(command[seg_start..i]) ?? ""
-                if p.len() > 0 { res.push(p) }
-            }
-            i += sl
-            seg_start = i
-        } else { i += 1 }
-    }
-    if n > seg_start {
-        let p = program_of(command[seg_start..n]) ?? ""
-        if p.len() > 0 { res.push(p) }
-    }
-    res
-}
-
-@overflow(wrap)
-priv fn cmd_segments(command: str) -> Vec<str> {
-    let res: Vec<str> = []
-    let n = command.len()
-    let seg_start: u64 = 0
-    let i: u64 = 0
-    let quote: u8 = 0
-    while i < n {
-        let b = command.byte(i)
-        if quote != 0 {
-            if quote == '"' && b == '\\' && i + 1 < n { i += 2; continue }
-            if b == quote { quote = 0 }
-            i += 1
-            continue
-        }
-        if b == '\'' || b == '"' { quote = b; i += 1; continue }
-        if b == '\\' && i + 1 < n { i += 2; continue }
-        let sl: u64 = 0
-        if b == '&' && i + 1 < n && command.byte(i + 1) == '&' { sl = 2 }
-        else if b == '|' && i + 1 < n && command.byte(i + 1) == '|' { sl = 2 }
-        else if b == ';' || b == '|' || b == '\n' { sl = 1 }
-        if sl > 0 {
-            if i > seg_start { res.push(command[seg_start..i].clone()) }
-            i += sl
-            seg_start = i
-        } else { i += 1 }
-    }
-    if n > seg_start { res.push(command[seg_start..n].clone()) }
-    res
-}
-
-@overflow(wrap)
-priv fn seg_words(seg: str) -> Vec<str> {
-    let ws: Vec<str> = []
+    let b: [u8] = command
     let pos: u64 = 0
-    let buf = std.bytes.Bytes.new()
-    while next_word(seg, mut pos, mut buf) {
-        ws.push(std.text.from_utf8_lossy(buf.view_of()))
+    while next_segment(b, pos) is .Some(seg) {
+        if program_of(b[seg.start..seg.end]) is .Some(p) && p.len() > 0u64 { res.push(p) }
+        pos = seg.next
     }
-    ws
+    res
 }
 
-@overflow(wrap)
-priv fn unsafe_syntax(command: str) -> bool {
-    let n = command.len()
+priv struct Seg { start: u64 = 0, end: u64 = 0, next: u64 = 0 }
+
+priv fn next_segment(b: [u8], from: u64) -> Option<Seg> {
+    let n = b.len
+    let i = from
+    let start = i
+    let quote: u8 = 0
+    while i < n {
+        let c = b[i]
+        if quote != 0 {
+            if quote == '"' && c == '\\' && i + 1 < n { i += 2; continue }
+            if c == quote { quote = 0 }
+            i += 1
+            continue
+        }
+        if c == '\'' || c == '"' { quote = c; i += 1; continue }
+        if c == '\\' && i + 1 < n { i += 2; continue }
+        let sl: u64 = if c == '&' && i + 1 < n && b[i + 1] == '&' { 2 }
+            else if c == '|' && i + 1 < n && b[i + 1] == '|' { 2 }
+            else if c == ';' || c == '|' || c == '\n' { 1 }
+            else { 0 }
+        if sl > 0 {
+            if i > start { return .Some(Seg { start, end: i, next: i + sl }) }
+            i += sl
+            start = i
+        } else { i += 1 }
+    }
+    if i > start { .Some(Seg { start, end: i, next: i }) } else { .None }
+}
+
+priv fn unsafe_syntax(b: [u8]) -> bool {
+    let n = b.len
     let i: u64 = 0
     let quote: u8 = 0
     while i < n {
-        let b = command.byte(i)
+        let c = b[i]
         if quote == '\'' {
-            if b == '\'' { quote = 0 }
+            if c == '\'' { quote = 0 }
             i += 1
             continue
         }
-        if b == '\\' && i + 1 < n { i += 2; continue }
+        if c == '\\' && i + 1 < n { i += 2; continue }
         if quote == '"' {
-            if b == '"' { quote = 0; i += 1; continue }
-            if b == '`' { return true }
-            if b == '$' && i + 1 < n && command.byte(i + 1) == '(' { return true }
+            if c == '"' { quote = 0; i += 1; continue }
+            if c == '`' { return true }
+            if c == '$' && i + 1 < n && b[i + 1] == '(' { return true }
             i += 1
             continue
         }
-        if b == '\'' || b == '"' { quote = b; i += 1; continue }
-        if b == '`' { return true }
-        if b == '&' {
-            if i + 1 < n && command.byte(i + 1) == '&' { i += 2; continue }
-            if i + 1 < n && command.byte(i + 1) == '>' { i += 1; continue }
-            if i > 0 && command.byte(i - 1) == '>' {
-                i += 1
-                continue
-            }
+        if c == '\'' || c == '"' { quote = c; i += 1; continue }
+        if c == '`' { return true }
+        if c == '&' {
+            if i + 1 < n && b[i + 1] == '&' { i += 2; continue }
+            if i + 1 < n && b[i + 1] == '>' { i += 1; continue }
+            if i > 0 && b[i - 1] == '>' { i += 1; continue }
             return true
         }
-        if b == '$' && i + 1 < n && command.byte(i + 1) == '(' { return true }
-        if b == '<' && i + 1 < n && command.byte(i + 1) == '(' { return true }
-        if b == '>' {
+        if c == '$' && i + 1 < n && b[i + 1] == '(' { return true }
+        if c == '<' && i + 1 < n && b[i + 1] == '(' { return true }
+        if c == '>' {
             let j = i + 1
-            if j < n && command.byte(j) == '&' {
-                if j + 1 < n && command.byte(j + 1) >= '0' && command.byte(j + 1) <= '9' {
+            if j < n && b[j] == '&' {
+                if j + 1 < n && b[j + 1] >= '0' && b[j + 1] <= '9' {
                     i = j + 2
                     continue
                 }
                 return true
             }
-            while j < n && (command.byte(j) == '>' || command.byte(j) == '|') { j += 1 }
-            while j < n && (command.byte(j) == ' ' || command.byte(j) == '\t') { j += 1 }
+            while j < n && (b[j] == '>' || b[j] == '|') { j += 1 }
+            while j < n && (b[j] == ' ' || b[j] == '\t') { j += 1 }
             let start = j
             while j < n {
-                let c = command.byte(j)
-                if c == ' ' || c == '\t' || c == ';' || c == '|' || c == '&' || c == '<' || c == '>' { break }
+                let d = b[j]
+                if d == ' ' || d == '\t' || d == ';' || d == '|' || d == '&' || d == '<' || d == '>' { break }
                 j += 1
             }
-            let target = command[start..j]
-            if target != "/dev/null" { return true }
+            if !listed(b[start..j], "/dev/null", false) { return true }
             i = j
             continue
         }
@@ -509,117 +491,82 @@ priv fn unsafe_syntax(command: str) -> bool {
     false
 }
 
-@overflow(wrap)
-priv fn known_reader(p: str) -> bool {
-    p == "ls" || p == "cat" || p == "head" || p == "tail" || p == "wc" || p == "rg" || p == "grep" ||
-    p == "find" || p == "git" || p == "pwd" || p == "echo" || p == "which" || p == "file" ||
-    p == "stat" || p == "du" || p == "df" || p == "tree" || p == "sort" || p == "uniq" ||
-    p == "cut" || p == "jq" || p == "date" || p == "uname"
-}
-
-@overflow(wrap)
-priv fn git_read_only(ws: Vec<str>, start: u64) -> bool {
-    let i = start
-    let sub = ""
-    while i < ws.len() {
-        let w = ws[i]
-        if w.starts_with("-") {
-            if w == "-C" || w == "-c" { i += 2 } else { i += 1 }
-            continue
-        }
-        sub = w
-        i += 1
+priv fn segment_read_only(seg: [u8], mut buf: std.bytes.Bytes) -> bool {
+    let pos: u64 = 0
+    let kind: u8 = 0
+    while next_word(seg, mut pos, mut buf) {
+        let w = buf.view_of()
+        if var_prefix(w) || wrapper_word(w) { continue }
+        let base = w[base_start(w)..]
+        if listed(base, "find", false) { kind = 1 }
+        else if listed(base, "git", false) { kind = 2 }
+        else if listed(base, "sort", false) { kind = 3 }
+        else if listed(base, "tree", false) { kind = 4 }
+        else if listed(base, "uniq", false) { kind = 5 }
+        else if listed(base, "date", false) { kind = 6 }
+        else if listed(base, "rg", false) { kind = 7 }
+        else if listed(base, "ls\x00cat\x00head\x00tail\x00wc\x00grep\x00pwd\x00echo\x00which\x00file\x00stat\x00du\x00df\x00cut\x00jq\x00uname", false) { return true }
+        else { return false }
         break
     }
-    if sub == "" { return false }
-    if !(sub == "status" || sub == "log" || sub == "diff" || sub == "show" || sub == "branch") { return false }
-    if sub == "branch" {
-        for j in i..ws.len() {
-            let w = ws[j]
-            if !(w == "-a" || w == "-r" || w == "-v" || w == "-vv" || w == "--list" ||
-                 w == "--show-current" || w == "--all" || w == "--no-color" || w == "--color" ||
-                 w == "--no-column") { return false }
-        }
-        return true
-    }
-    for j in i..ws.len() {
-        let w = ws[j]
-        if w == "--output" || w.starts_with("--output=") || w == "-o" || w == "--ext-diff" { return false }
-    }
-    true
-}
-
-@overflow(wrap)
-priv fn segment_read_only(seg: str) -> bool {
-    let ws = seg_words(seg)
-    let idx: u64 = 0
-    while idx < ws.len() {
-        if var_prefix(ws[idx]) || wrapper_word(ws[idx]) { idx += 1 } else { break }
-    }
-    if idx >= ws.len() { return false }
-    let prog = base_name(ws[idx])
-    if !known_reader(prog) { return false }
-    if prog == "find" {
-        for i in idx + 1..ws.len() {
-            let w = ws[i]
-            if w == "-delete" || w.starts_with("-exec") || w.starts_with("-ok") ||
-               w.starts_with("-fprint") || w.starts_with("-fls") { return false }
-        }
-        return true
-    }
-    if prog == "git" { return git_read_only(ws, idx + 1) }
-    if prog == "sort" {
-        for i in idx + 1..ws.len() {
-            let w = ws[i]
-            if w == "-o" || w.starts_with("-o") || w.starts_with("--output") ||
-               w == "-T" || w.starts_with("-T") || w.starts_with("--compress-program") { return false }
-        }
-        return true
-    }
-    if prog == "tree" {
-        for i in idx + 1..ws.len() {
-            let w = ws[i]
-            if w == "-o" || w.starts_with("-o") || w.starts_with("--output") { return false }
-        }
-        return true
-    }
-    if prog == "uniq" {
-        let positional: u64 = 0
-        let i = idx + 1
-        while i < ws.len() {
-            let w = ws[i]
-            if w == "-f" || w == "-s" || w == "-w" { i += 2; continue }
-            if !w.starts_with("-") { positional += 1 }
-            i += 1
-        }
-        return positional <= 1
-    }
-    if prog == "date" {
-        for i in idx + 1..ws.len() {
-            let w = ws[i]
-            if w == "-s" || w.starts_with("--set") { return false }
-            if !w.starts_with("-") && !w.starts_with("+") { return false }
-        }
-        return true
-    }
-    if prog == "rg" {
-        for i in idx + 1..ws.len() {
-            let w = ws[i]
-            if w == "--pre" || w.starts_with("--pre=") || w == "--hostname-bin" ||
-               w.starts_with("--hostname-bin=") { return false }
+    if kind == 0 { return false }
+    let sub: u8 = 0
+    let skip = false
+    let positional: u64 = 0
+    while next_word(seg, mut pos, mut buf) {
+        let w = buf.view_of()
+        if skip { skip = false; continue }
+        if kind == 1 {
+            if listed(w, "-delete", false) || listed(w, "-exec\x00-ok\x00-fprint\x00-fls", true) { return false }
+        } else if kind == 2 {
+            if sub == 0 {
+                if w.len > 0u64 && w[0] == '-' {
+                    if listed(w, "-C\x00-c", false) { skip = true }
+                    continue
+                }
+                if listed(w, "status\x00log\x00diff\x00show\x00branch", false) {
+                    sub = if listed(w, "branch", false) { 1 } else { 2 }
+                    continue
+                }
+                return false
+            }
+            if sub == 1 {
+                if !listed(w, "-a\x00-r\x00-v\x00-vv\x00--list\x00--show-current\x00--all\x00--no-color\x00--color\x00--no-column", false) { return false }
+            } else {
+                if listed(w, "--output\x00-o\x00--ext-diff", false) || listed(w, "--output=", true) { return false }
+            }
+        } else if kind == 3 {
+            if listed(w, "-o\x00--output\x00-T\x00--compress-program", true) { return false }
+        } else if kind == 4 {
+            if listed(w, "-o\x00--output", true) { return false }
+        } else if kind == 5 {
+            if listed(w, "-f\x00-s\x00-w", false) { skip = true }
+            else if w.len == 0u64 || w[0] != '-' { positional += 1 }
+        } else if kind == 6 {
+            if listed(w, "-s", false) || listed(w, "--set", true) { return false }
+            if w.len == 0u64 || (w[0] != '-' && w[0] != '+') { return false }
+        } else if kind == 7 {
+            if listed(w, "--pre", false) || listed(w, "--pre=", true) ||
+               listed(w, "--hostname-bin", false) || listed(w, "--hostname-bin=", true) { return false }
         }
     }
+    if kind == 2 { return sub != 0 }
+    if kind == 5 { return positional <= 1 }
     true
 }
 
 /// True when every program in the line only reads.
 @overflow(wrap)
 pub fn read_only(command: str) -> bool {
-    if unsafe_syntax(command) { return false }
-    let segs = cmd_segments(command)
-    if segs.len() == 0 { return false }
-    for seg in segs {
-        if !segment_read_only(seg) { return false }
+    let b: [u8] = command
+    if unsafe_syntax(b) { return false }
+    let pos: u64 = 0
+    let any = false
+    let buf = std.bytes.Bytes.new()
+    while next_segment(b, pos) is .Some(seg) {
+        any = true
+        if !segment_read_only(b[seg.start..seg.end], mut buf) { return false }
+        pos = seg.next
     }
-    true
+    any
 }
