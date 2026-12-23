@@ -1,39 +1,6 @@
 /// Settings in ~/.typ0/config.json and the gateway key.
 namespace app.config
 
-@overflow(wrap)
-priv fn join_path(base: str, child: str) -> str {
-    if child.is_empty() { return base.clone() }
-    if base.is_empty() || child.byte(0) == '/' { return child.clone() }
-    let out = std.text.with_capacity(base.len() + child.len() + 1)
-    out.push(base)
-    if base.byte(base.len() - 1) != '/' { out.push("/") }
-    out.push(child)
-    out
-}
-
-@overflow(wrap)
-priv fn parent_path(p: str) -> Option<str> {
-    if p.is_empty() { return .None }
-    let e = p.len()
-    while e > 0 && p.byte(e - 1) == '/' { e -= 1 }
-    if e == 0 { return .None }
-    let s = e
-    let found = false
-    while s > 0 {
-        s -= 1
-        if p.byte(s) == '/' { found = true; break }
-    }
-    if !found { return .Some("") }
-    let limit = s
-    while limit > 0 && p.byte(limit - 1) == '/' { limit -= 1 }
-    if limit == 0 {
-        if p.byte(0) == '/' { return .Some("/") }
-        return .Some("")
-    }
-    .Some(p[0..limit].clone())
-}
-
 pub struct Config {
     pub model: str = "anthropic/claude-sonnet-5.6"
     pub effort: str = ""
@@ -118,10 +85,10 @@ priv fn mode_file(m: app.types.Mode) -> str {
 
 @overflow(wrap)
 priv fn config_path() -> Option<str> needs { std.sys.Env } {
-    match std.sys.home_dir() {
-        .Some(home) => .Some(join_path(join_path(home, ".typ0"), "config.json")),
-        .None => .None,
-    }
+    let .Some(home) = std.sys.home_dir() else { return .None }
+    if home.is_empty() { return .Some(".typ0/config.json") }
+    let sep = if home.ends_with("/") { "" } else { "/" }
+    .Some("${home}${sep}.typ0/config.json")
 }
 
 @overflow(wrap)
@@ -135,9 +102,14 @@ priv fn read_file(path: str) -> Option<str> needs { std.sys.Fs } {
 
 @overflow(wrap)
 priv fn make_parent(path: str) -> bool needs { std.sys.Fs } {
-    let .Some(dir) = parent_path(path) else { return false }
+    let i = path.len()
+    while i > 0u64 {
+        i -= 1u64
+        if path.byte(i) == '/' { break }
+    }
+    if i == 0u64 || path.byte(i) != '/' { return false }
     try {
-        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.make_dir_all(path[0..i])?
         true
     } catch {
         std.sys.IoError { .. } => false,
@@ -263,18 +235,10 @@ priv fn apply_env(mut c: Config) needs { std.sys.Env } {
 @overflow(wrap)
 priv fn normalize_base(s: str) -> Option<str> {
     if !valid_base(s) { return .None }
-    let n: u64 = trim_slashes(s)
-    if n == s.len() { return .Some(s.clone()) }
+    let n: u64 = s.len()
+    while n > 0u64 && s.byte(n - 1u64) == '/' { n -= 1u64 }
     let part: view str = s[0..n]
     .Some(part.to_owned())
-}
-
-@overflow(wrap)
-priv fn trim_slashes(s: str) -> u64 {
-    loop (n: u64 = s.len()) {
-        if n == 0 || s.byte(n - 1u64) != '/' { break n }
-        continue(n - 1u64)
-    }
 }
 
 @overflow(wrap)
@@ -315,7 +279,9 @@ priv fn host_is_localhost(host: view str) -> bool {
     let want: str = "localhost"
     if host.len() != want.len() { return false }
     for i in 0..want.len() {
-        if std.text.ascii_lower(host.byte(i)) != want.byte(i) { return false }
+        let c = host.byte(i)
+        let w = want.byte(i)
+        if c != w && c != w - 32 { return false }
     }
     true
 }
