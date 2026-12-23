@@ -9,16 +9,31 @@ priv const TAIL_CAP: u64 = 28672
 pub struct Spec { pub command: str, pub timeout_ms: u64 }
 
 /// None when `command` is missing.
+@overflow(wrap)
 pub fn parse(args: str) -> Option<Spec> {
-    let cur = std.json.Cursor.new(args)
-    let doc_opt = cur.next_doc() catch { std.json.Bad { .. } => .None }
-    let .Some(doc) = doc_opt else { return .None }
-    let k = doc.kind() catch { std.json.Bad { .. } => return .None }
-    if k != .Object { return .None }
-    let command = doc.opt_str("command") catch { std.json.Bad { .. } => .None }
-    let .Some(cmd) = command else { return .None }
-    let timeout = doc.opt_u64("timeout_ms") catch { std.json.Bad { .. } => .None }
-    if !cur.at_end() { return .None }
+    let bytes: [u8] = args
+    let pos: u64 = 0
+    let cmd: str = ""
+    let has_cmd = false
+    let timeout: Option<u64> = .None
+    let has_timeout = false
+    loop {
+        let step_opt = app.json.next_field(bytes, pos)
+        let .Some(step) = step_opt else { return .None }
+        let .Some(f) = step.0 else { break }
+        pos = step.1
+        if !has_cmd && app.json.key_is(bytes, f.key_start, f.key_end, "command") {
+            has_cmd = true
+            let .Some(v) = app.json.string_span(bytes, f.val_start, f.val_end) else { return .None }
+            cmd = v
+        } else if !has_timeout && app.json.key_is(bytes, f.key_start, f.key_end, "timeout_ms") {
+            has_timeout = true
+            if f.val_start < f.val_end && bytes[f.val_start] >= '0' && bytes[f.val_start] <= '9' {
+                timeout = app.json.number_span(bytes, f.val_start, f.val_end)
+            }
+        }
+    }
+    if !has_cmd { return .None }
     let ms = timeout ?? DEFAULT_TIMEOUT_MS
     if ms > MAX_TIMEOUT_MS { ms = MAX_TIMEOUT_MS }
     .Some(Spec { command: cmd, timeout_ms: ms })
@@ -39,8 +54,10 @@ pub struct Output {
     priv tail_boundary: bool = false
 }
 
+@overflow(wrap)
 pub fn Output.new() -> Output { Output { head: std.bytes.Bytes.new(), tail: std.bytes.Bytes.new() } }
 
+@overflow(wrap)
 priv fn trailing_utf8(xs: [u8]) -> u64 {
     let len = xs.len()
     if len == 0 { return 0 }
@@ -56,6 +73,7 @@ priv fn trailing_utf8(xs: [u8]) -> u64 {
     if need > have { have } else { 0 }
 }
 
+@overflow(wrap)
 priv fn emit_bytes(mut o: Output, xs: [u8]) {
     if xs.is_empty() { return }
     let from: u64 = 0
@@ -80,12 +98,14 @@ priv fn emit_bytes(mut o: Output, xs: [u8]) {
     o.dropped = o.total - o.head.len() - o.tail.len()
 }
 
+@overflow(wrap)
 priv fn emit_skip(mut o: Output, n: u64) {
     if n == 0 { return }
     o.total += n
     o.dropped = o.total - o.head.len() - o.tail.len()
 }
 
+@overflow(wrap)
 priv fn line_push_byte(mut o: Output, b: u8) {
     if o.lh.len() < HEAD_CAP {
         o.lh.push_byte(b)
@@ -107,12 +127,14 @@ priv fn line_push_byte(mut o: Output, b: u8) {
     }
 }
 
+@overflow(wrap)
 priv fn line_clear(mut o: Output) {
     o.lh.clear()
     o.lt.clear()
     o.lmid = 0
 }
 
+@overflow(wrap)
 priv fn line_emit(mut o: Output, newline: bool) {
     if o.lt.len() > TAIL_CAP {
         let over = o.lt.len() - TAIL_CAP
@@ -132,11 +154,13 @@ priv fn line_emit(mut o: Output, newline: bool) {
     line_clear(mut o)
 }
 
+@overflow(wrap)
 priv fn push_text_byte(mut o: Output, b: u8) {
     if o.cr { o.cr = false; line_clear(mut o) }
     line_push_byte(mut o, b)
 }
 
+@overflow(wrap)
 pub fn Output.push(mut o: Output, data: [u8]) {
     for i in 0..data.len() {
         let b = data[i]
@@ -174,6 +198,7 @@ pub fn Output.push(mut o: Output, data: [u8]) {
     }
 }
 
+@overflow(wrap)
 priv fn trim_bounds(mut o: Output) {
     if o.total <= HEAD_CAP + TAIL_CAP { return }
     if o.tail.len() > TAIL_CAP {
@@ -201,6 +226,7 @@ priv fn trim_bounds(mut o: Output) {
 }
 
 /// The result for the model and the transcript. `code` is the exit code; `why` is "" or "timed out" or "interrupted".
+@overflow(wrap)
 pub fn finish(move o: Output, command: str, code: i32, why: str) -> app.types.ToolResult {
     let ob = o
     ob.esc = 0
@@ -239,6 +265,7 @@ pub fn finish(move o: Output, command: str, code: i32, why: str) -> app.types.To
     app.types.ToolResult { ok: code == 0, output: body.into_str_lossy(), act: .Run, label: label }
 }
 
+@overflow(wrap)
 priv fn result_label(command: str, code: i32, why: str) -> str {
     let out = std.bytes.Bytes.new()
     if why == "timed out" { out.push_str("Timed out") }
@@ -251,6 +278,7 @@ priv fn result_label(command: str, code: i32, why: str) -> str {
     out.into_str_lossy()
 }
 
+@overflow(wrap)
 priv fn append_programs(mut out: std.bytes.Bytes, command: str) {
     let ps = programs(command)
     let n = ps.len()
@@ -266,6 +294,7 @@ priv fn append_programs(mut out: std.bytes.Bytes, command: str) {
     if n > 4 { out.push_str(", …") }
 }
 
+@overflow(wrap)
 priv fn var_prefix(w: str) -> bool {
     let n = w.len()
     if n == 0 { return false }
@@ -279,10 +308,12 @@ priv fn var_prefix(w: str) -> bool {
     false
 }
 
+@overflow(wrap)
 priv fn wrapper_word(w: str) -> bool {
     w == "env" || w == "time" || w == "nohup"
 }
 
+@overflow(wrap)
 priv fn next_word(s: str, mut pos: u64, mut out: std.bytes.Bytes) -> bool {
     out.clear()
     let n = s.len()
@@ -314,6 +345,7 @@ priv fn next_word(s: str, mut pos: u64, mut out: std.bytes.Bytes) -> bool {
     true
 }
 
+@overflow(wrap)
 priv fn base_name(w: str) -> str {
     let last: u64 = 0
     let found = false
@@ -323,6 +355,7 @@ priv fn base_name(w: str) -> str {
     if found { w[last..w.len()].clone() } else { w.clone() }
 }
 
+@overflow(wrap)
 priv fn program_of(seg: str) -> Option<str> {
     let pos: u64 = 0
     let buf = std.bytes.Bytes.new()
@@ -337,6 +370,7 @@ priv fn program_of(seg: str) -> Option<str> {
 }
 
 /// Program names in a command line: "ls -la && echo hi" -> ["ls", "echo"].
+@overflow(wrap)
 pub fn programs(command: str) -> Vec<str> {
     let res: Vec<str> = []
     let n = command.len()
@@ -373,6 +407,7 @@ pub fn programs(command: str) -> Vec<str> {
     res
 }
 
+@overflow(wrap)
 priv fn cmd_segments(command: str) -> Vec<str> {
     let res: Vec<str> = []
     let n = command.len()
@@ -403,6 +438,7 @@ priv fn cmd_segments(command: str) -> Vec<str> {
     res
 }
 
+@overflow(wrap)
 priv fn seg_words(seg: str) -> Vec<str> {
     let ws: Vec<str> = []
     let pos: u64 = 0
@@ -413,6 +449,7 @@ priv fn seg_words(seg: str) -> Vec<str> {
     ws
 }
 
+@overflow(wrap)
 priv fn unsafe_syntax(command: str) -> bool {
     let n = command.len()
     let i: u64 = 0
@@ -472,6 +509,7 @@ priv fn unsafe_syntax(command: str) -> bool {
     false
 }
 
+@overflow(wrap)
 priv fn known_reader(p: str) -> bool {
     p == "ls" || p == "cat" || p == "head" || p == "tail" || p == "wc" || p == "rg" || p == "grep" ||
     p == "find" || p == "git" || p == "pwd" || p == "echo" || p == "which" || p == "file" ||
@@ -479,6 +517,7 @@ priv fn known_reader(p: str) -> bool {
     p == "cut" || p == "jq" || p == "date" || p == "uname"
 }
 
+@overflow(wrap)
 priv fn git_read_only(ws: Vec<str>, start: u64) -> bool {
     let i = start
     let sub = ""
@@ -510,6 +549,7 @@ priv fn git_read_only(ws: Vec<str>, start: u64) -> bool {
     true
 }
 
+@overflow(wrap)
 priv fn segment_read_only(seg: str) -> bool {
     let ws = seg_words(seg)
     let idx: u64 = 0
@@ -573,6 +613,7 @@ priv fn segment_read_only(seg: str) -> bool {
 }
 
 /// True when every program in the line only reads.
+@overflow(wrap)
 pub fn read_only(command: str) -> bool {
     if unsafe_syntax(command) { return false }
     let segs = cmd_segments(command)
