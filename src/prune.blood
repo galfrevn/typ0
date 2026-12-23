@@ -79,16 +79,10 @@ priv fn is_pruned(t: str) -> bool {
 }
 
 @overflow(wrap)
-priv fn push_size(mut s: str, n: u64) {
-    s.push_u64(n / 1024)
-    s.push_byte('.')
-    s.push_byte('0' + (n % 1024 * 10 / 1024).to_u8())
-    s.push(" KB")
-}
-
-@overflow(wrap)
-priv fn push_desc(mut s: str, kind: u8, name: str, args: str) {
-    s.push(name)
+priv fn marker(kind: u8, name: str, args: str, size: u64) -> str {
+    let s = std.bytes.Bytes.with_capacity(160)
+    s.push_str("[older output of `")
+    s.push_str(name)
     let key = if kind == K_BASH {
         "command"
     } else if kind == K_SEARCH {
@@ -99,21 +93,20 @@ priv fn push_desc(mut s: str, kind: u8, name: str, args: str) {
     let raw = app.json.text_at(args, key) ?? ""
     if raw.len() > 0 {
         s.push_byte(' ')
+        let rb: [u8] = raw
         let lim = raw.len()
-        if lim > 64 { lim = raw.floor_char_boundary(64) }
-        s.push(raw[0..lim])
+        if lim > 64 {
+            lim = 64
+            while lim > 0 && (rb[lim] & 0xc0) == 0x80 { lim -= 1 }
+        }
+        s.push_bytes(rb[0..lim])
     }
-}
-
-@overflow(wrap)
-priv fn marker(kind: u8, name: str, args: str, size: u64) -> str {
-    let s = std.text.with_capacity(160)
-    s.push("[older output of `")
-    push_desc(mut s, kind, name, args)
-    s.push("` removed, ")
-    push_size(mut s, size)
-    s.push("; run it again if you need it]")
-    s
+    s.push_str("` removed, ")
+    s.push_u64(size / 1024)
+    s.push_byte('.')
+    s.push_byte('0' + (size % 1024 * 10 / 1024).to_u8())
+    s.push_str(" KB; run it again if you need it]")
+    s.into_str_lossy()
 }
 
 @overflow(wrap)
@@ -129,25 +122,20 @@ priv fn failed_trim(text: str) -> Option<str> {
     }
     let head = pos
     let end = if b[n - 1] == '\n' { n - 1 } else { n }
-    let found: u64 = 0
     let tail: u64 = end
-    let j = end
-    while j > 0 {
-        j -= 1
-        if b[j] == '\n' {
-            found += 1
-            if found == 5 {
-                tail = j + 1
-                break
-            }
-        }
+    for _ in 0..5 {
+        if tail == 0 { return .None }
+        let nl_opt = std.bytes.rfind_byte(b[0..tail], '\n')
+        let .Some(nl) = nl_opt else { return .None }
+        tail = nl
     }
-    if found < 5 || tail <= head { return .None }
-    let s = std.text.with_capacity(head + (n - tail) + 48)
-    s.push(text[0..head])
-    s.push("[... older output cut]\n")
-    s.push(text[tail..n])
-    .Some(s)
+    let cut = tail + 1
+    if cut <= head { return .None }
+    let s = std.bytes.Bytes.with_capacity(head + (n - cut) + 48)
+    s.push_bytes(b[0..head])
+    s.push_str("[... older output cut]\n")
+    s.push_bytes(b[cut..n])
+    .Some(s.into_str_lossy())
 }
 
 @overflow(wrap)
