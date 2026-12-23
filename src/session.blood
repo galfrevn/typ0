@@ -11,32 +11,7 @@ priv const SUFFIX_MOD: u64 = 195112u64
 priv const TITLE_CHARS: u64 = 60u64
 priv const HEAD_LIMIT: u64 = 8192u64
 
-@derive(std.Json)
-priv struct Header {
-    id: str = ""
-    cwd: str = ""
-    at_ms: u64 = 0u64
-    title: str = ""
-}
-
-@derive(std.Json)
-priv struct SavedCall {
-    id: str = ""
-    name: str = ""
-    args: str = ""
-}
-
-@derive(std.Json)
-priv struct SavedMsg {
-    role: str = ""
-    text: str = ""
-    reasoning: str = ""
-    calls: Vec<SavedCall> = []
-    call_id: str = ""
-}
-
 priv struct Candidate {
-    path: str
     id: str
     mtime_ns: i64 = 0i64
 }
@@ -70,43 +45,84 @@ priv fn push_b58(mut out: str, value: u64, digits: u64) {
 
 pub fn append(id: str, cwd: str, msgs: Vec<app.types.Msg>) needs { std.sys.Fs, std.sys.Env } {
     if bad_id(id) { return }
-    if !ensure_sessions_dir() { return }
-    let path: str = file_path(id)
-    let exists: bool = std.sys.Fs.exists(path) ?? false
-    let body: std.bytes.Bytes = std.bytes.Bytes.new()
-    if exists {
-        push_messages(mut body, msgs)
-        if body.is_empty() { return }
-        let fd: std.os.Fd = try {
-            std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.Append, 384u32)?
-        } catch {
-            std.sys.IoError { .. } => return,
-        }
-        defer std.sys.Fs.close_quiet(move fd)
-        let _ = try { std.sys.Fs.write_all(fd, body.view_of())?; true } catch { std.sys.IoError { .. } => false }
-        return
+    let .Some(home) = std.sys.home_dir() else { return }
+    let base: str = std.path.join(home, ".typ0")
+    let dir: str = std.path.join(base, "sessions")
+    if !ensure_dir(base, 448u32) { return }
+    if !ensure_dir(dir, 448u32) { return }
+    let lock_path: str = std.path.join(dir, ".lock")
+    let lfd: std.os.Fd = try {
+        std.sys.Fs.open_mode_os(std.path.OsPath.from_str(lock_path), std.sys.OpenHow.ReadWriteCreate, 384u32)?
+    } catch {
+        std.sys.IoError { .. } => return,
     }
+    defer std.sys.Fs.close_quiet(move lfd)
+    let locked: bool = try {
+        std.sys.Fs.lock(lfd, std.os.FlockMode.Exclusive)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !locked { return }
+    append_locked(dir, id, cwd, msgs)
+}
+
+priv fn append_locked(dir: str, id: str, cwd: str, msgs: Vec<app.types.Msg>) needs { std.sys.Fs } {
+    let path: str = std.path.join(dir, file_name(id))
     let fd: std.os.Fd = try {
-        std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.CreateNew, 384u32)?
+        std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.ReadWriteCreate, 384u32)?
     } catch {
         std.sys.IoError { .. } => return,
     }
     defer std.sys.Fs.close_quiet(move fd)
-    let header: Header = Header {
-        id: id.clone(),
-        cwd: cwd.clone(),
-        at_ms: now_ms_from_fd(fd),
-        title: title_of(msgs),
+    let st: std.sys.Stat = try { std.sys.Fs.stat_fd(fd)? } catch { std.sys.IoError { .. } => return }
+    let len: u64 = st.len
+    if len == 0u64 {
+        let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+        write_header(mut body, id, cwd, now_ms_from_fd(fd), title_of(msgs))
+        push_messages(mut body, msgs)
+        let _ = write_at_body(fd, 0u64, body.view_of())
+        return
     }
-    body.push_str(std.json.encode(header))
-    body.push_byte('\n')
+    let body: std.bytes.Bytes = std.bytes.Bytes.new()
     push_messages(mut body, msgs)
-    let _ = try { std.sys.Fs.write_all(fd, body.view_of())?; true } catch { std.sys.IoError { .. } => false }
+    if body.is_empty() { return }
+    let tail: Vec<u8> = try { std.sys.Fs.read_exact_at(fd, len - 1u64, 1u64)? } catch { std.sys.IoError { .. } => return }
+    if tail.len() == 1u64 && tail[0] == '\n' {
+        let _ = write_at_body(fd, len, body.view_of())
+        return
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(body.len() + 1u64)
+    out.push_byte('\n')
+    out.push_bytes(body.view_of())
+    let _ = write_at_body(fd, len, out.view_of())
+}
+
+priv fn write_at_body(fd: std.os.Fd, at: u64, bytes: [u8]) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.write_at(fd, at, bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn write_header(mut out: std.bytes.Bytes, id: str, cwd: str, at_ms: u64, title: str) {
+    out.push_bytes(b"{\"id\":")
+    app.json.quote(mut out, id)
+    out.push_bytes(b",\"cwd\":")
+    app.json.quote(mut out, cwd)
+    out.push_bytes(b",\"at_ms\":")
+    out.push_u64(at_ms)
+    out.push_bytes(b",\"title\":")
+    app.json.quote(mut out, title)
+    out.push_byte('}')
+    out.push_byte('\n')
 }
 
 pub fn load(id: str) -> Option<Vec<app.types.Msg>> needs { std.sys.Fs, std.sys.Env } {
     if bad_id(id) { return .None }
-    let path: str = file_path(id)
+    let .Some(path) = file_path(id) else { return .None }
     let bytes: Vec<u8> = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return .None }
     let data: [u8] = bytes.view_of()
     let n: u64 = data.len()
@@ -140,7 +156,7 @@ pub fn load(id: str) -> Option<Vec<app.types.Msg>> needs { std.sys.Fs, std.sys.E
 pub fn recent(cwd: str, cap: u64) -> Vec<Info> needs { std.sys.Fs, std.sys.Env } {
     let out: Vec<Info> = []
     if cap == 0u64 { return out }
-    let dir: str = dir_path()
+    let .Some(dir) = sessions_dir() else { return out }
     let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return out }
     let cands: Vec<Candidate> = []
     for e in entries {
@@ -151,15 +167,16 @@ pub fn recent(cwd: str, cap: u64) -> Vec<Info> needs { std.sys.Fs, std.sys.Env }
         if bad_id(id) { continue }
         let path: str = std.path.join(dir, name)
         let st: std.sys.Stat = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => continue }
-        cands.push(Candidate { path, id, mtime_ns: st.modified.ns })
+        cands.push(Candidate { id, mtime_ns: st.modified.ns })
     }
     cands.sort_by { a: Candidate, b: Candidate => sort_candidates(a, b) }
     for c in cands {
         if out.len() >= cap { break }
-        let h: Header = read_head(c.path) ?? continue
+        let path: str = std.path.join(dir, file_name(c.id))
+        let h: Info = read_head(path) ?? continue
         if h.id.is_empty() { continue }
         if cwd.len() > 0u64 && h.cwd != cwd { continue }
-        out.push(Info { id: h.id, title: h.title, cwd: h.cwd, at_ms: h.at_ms })
+        out.push(h)
     }
     out
 }
@@ -186,16 +203,25 @@ priv fn bad_id(id: str) -> bool {
     false
 }
 
-priv fn dir_path() -> str needs { std.sys.Env } {
-    let home: str = std.sys.Env.var("HOME") ?? "."
-    std.path.join(std.path.join(home, ".typ0"), "sessions")
+priv fn sessions_dir() -> Option<str> needs { std.sys.Env } {
+    match std.sys.home_dir() {
+        .Some(home) => .Some(std.path.join(std.path.join(home, ".typ0"), "sessions")),
+        .None => .None,
+    }
 }
 
-priv fn file_path(id: str) -> str needs { std.sys.Env } {
+priv fn file_name(id: str) -> str {
     let name: str = std.text.with_capacity(id.len() + 6u64)
     name.push(id)
     name.push(".jsonl")
-    std.path.join(dir_path(), name)
+    name
+}
+
+priv fn file_path(id: str) -> Option<str> needs { std.sys.Env } {
+    match sessions_dir() {
+        .Some(dir) => .Some(std.path.join(dir, file_name(id))),
+        .None => .None,
+    }
 }
 
 priv fn ensure_dir(path: str, mode: u32) -> bool needs { std.sys.Fs } {
@@ -206,13 +232,6 @@ priv fn ensure_dir(path: str, mode: u32) -> bool needs { std.sys.Fs } {
         std.sys.IoError { .. } => false,
     }
     created || (std.sys.Fs.exists(path) ?? false)
-}
-
-priv fn ensure_sessions_dir() -> bool needs { std.sys.Fs, std.sys.Env } {
-    let home: str = std.sys.Env.var("HOME") ?? "."
-    let base: str = std.path.join(home, ".typ0")
-    if !ensure_dir(base, 448u32) { return false }
-    ensure_dir(std.path.join(base, "sessions"), 448u32)
 }
 
 priv fn now_ms_from_fd(fd: std.os.Fd) -> u64 needs { std.sys.Fs } {
@@ -272,52 +291,106 @@ priv fn role_name(r: app.types.Role) -> str {
     }
 }
 
-priv fn parse_role(s: str) -> Option<app.types.Role> {
-    if s == "user" { .Some(app.types.Role.User) }
-    else if s == "assistant" { .Some(app.types.Role.Assistant) }
-    else if s == "tool" { .Some(app.types.Role.Tool) }
+priv fn parse_role_span(line: [u8], s: u64, e: u64) -> Option<app.types.Role> {
+    if app.json.key_is(line, s, e, "user") { .Some(app.types.Role.User) }
+    else if app.json.key_is(line, s, e, "assistant") { .Some(app.types.Role.Assistant) }
+    else if app.json.key_is(line, s, e, "tool") { .Some(app.types.Role.Tool) }
     else { .None }
 }
 
 priv fn push_messages(mut out: std.bytes.Bytes, msgs: Vec<app.types.Msg>) {
     for m in msgs {
         if m.role != app.types.Role.System {
-            let calls: Vec<SavedCall> = Vec.with_capacity<SavedCall>(m.calls.len())
+            out.push_bytes(b"{\"role\":")
+            app.json.quote(mut out, role_name(m.role))
+            out.push_bytes(b",\"text\":")
+            app.json.quote(mut out, m.text)
+            out.push_bytes(b",\"reasoning\":")
+            app.json.quote(mut out, m.reasoning)
+            out.push_bytes(b",\"calls\":[")
+            let first: bool = true
             for c in m.calls {
-                calls.push(SavedCall { id: c.id.clone(), name: c.name.clone(), args: c.args.clone() })
+                if !first { out.push_byte(',') }
+                out.push_bytes(b"{\"id\":")
+                app.json.quote(mut out, c.id)
+                out.push_bytes(b",\"name\":")
+                app.json.quote(mut out, c.name)
+                out.push_bytes(b",\"args\":")
+                app.json.quote(mut out, c.args)
+                out.push_byte('}')
+                first = false
             }
-            let sm: SavedMsg = SavedMsg {
-                role: role_name(m.role).clone(),
-                text: m.text.clone(),
-                reasoning: m.reasoning.clone(),
-                calls,
-                call_id: m.call_id.clone(),
-            }
-            out.push_str(std.json.encode(sm))
-            out.push_byte('\n')
+            out.push_bytes(b"],\"call_id\":")
+            app.json.quote(mut out, m.call_id)
+            out.push_bytes(b"}\n")
         }
     }
 }
 
 priv fn parse_bytes_line(line: [u8]) -> Option<app.types.Msg> {
-    let text: str = try { std.text.from_utf8_slice(line)? } catch { std.Malformed { .. } => return .None }
-    parse_line(text)
+    parse_line(line)
 }
 
-priv fn parse_line(line: str) -> Option<app.types.Msg> {
-    let sm: SavedMsg = try { std.json.decode<SavedMsg>(line)? } catch { std.json.Bad { .. } => return .None }
-    let .Some(role) = parse_role(sm.role) else { return .None }
-    let calls: Vec<app.types.ToolCall> = Vec.with_capacity<app.types.ToolCall>(sm.calls.len())
-    for c in sm.calls {
-        calls.push(app.types.ToolCall { id: c.id.clone(), name: c.name.clone(), args: c.args.clone() })
+priv fn parse_line(line: [u8]) -> Option<app.types.Msg> {
+    let role_opt: Option<app.types.Role> = .None
+    let text: str = ""
+    let reasoning: str = ""
+    let call_id: str = ""
+    let calls: Vec<app.types.ToolCall> = []
+    let pos: u64 = 0
+    loop {
+        let step_opt = app.json.next_field(line, pos)
+        let .Some(step) = step_opt else { return .None }
+        let .Some(f) = step.0 else { break }
+        pos = step.1
+        if app.json.key_is(line, f.key_start, f.key_end, "role") {
+            role_opt = parse_role_span(line, f.val_start, f.val_end)
+        } else if app.json.key_is(line, f.key_start, f.key_end, "text") {
+            if app.json.string_span(line, f.val_start, f.val_end) is .Some(v) { text = v }
+        } else if app.json.key_is(line, f.key_start, f.key_end, "reasoning") {
+            if app.json.string_span(line, f.val_start, f.val_end) is .Some(v) { reasoning = v }
+        } else if app.json.key_is(line, f.key_start, f.key_end, "calls") {
+            if app.json.array_items(line, f.val_start, f.val_end) is .Some(items) {
+                calls = parse_calls(line, items)
+            }
+        } else if app.json.key_is(line, f.key_start, f.key_end, "call_id") {
+            if app.json.string_span(line, f.val_start, f.val_end) is .Some(v) { call_id = v }
+        }
     }
-    .Some(app.types.Msg {
-        role,
-        text: sm.text.clone(),
-        reasoning: sm.reasoning.clone(),
-        calls,
-        call_id: sm.call_id.clone(),
-    })
+    let .Some(role) = role_opt else { return .None }
+    .Some(app.types.Msg { role, text, reasoning, calls, call_id })
+}
+
+priv fn parse_calls(line: [u8], items: Vec<(u64, u64)>) -> Vec<app.types.ToolCall> {
+    let out: Vec<app.types.ToolCall> = Vec.with_capacity<app.types.ToolCall>(items.len())
+    for item in items {
+        let s: u64 = item.0
+        let e: u64 = item.1
+        if s >= e || e > line.len { continue }
+        if parse_call(line[s..e]) is .Some(c) { out.push(c) }
+    }
+    out
+}
+
+priv fn parse_call(raw: [u8]) -> Option<app.types.ToolCall> {
+    let id: str = ""
+    let name: str = ""
+    let args: str = ""
+    let pos: u64 = 0
+    loop {
+        let step_opt = app.json.next_field(raw, pos)
+        let .Some(step) = step_opt else { return .None }
+        let .Some(f) = step.0 else { break }
+        pos = step.1
+        if app.json.key_is(raw, f.key_start, f.key_end, "id") {
+            if app.json.string_span(raw, f.val_start, f.val_end) is .Some(v) { id = v }
+        } else if app.json.key_is(raw, f.key_start, f.key_end, "name") {
+            if app.json.string_span(raw, f.val_start, f.val_end) is .Some(v) { name = v }
+        } else if app.json.key_is(raw, f.key_start, f.key_end, "args") {
+            if app.json.string_span(raw, f.val_start, f.val_end) is .Some(v) { args = v }
+        }
+    }
+    .Some(app.types.ToolCall { id, name, args })
 }
 
 priv fn calls_answered(msgs: Vec<app.types.Msg>, at: u64, calls: Vec<app.types.ToolCall>) -> bool {
@@ -334,7 +407,7 @@ priv fn calls_answered(msgs: Vec<app.types.Msg>, at: u64, calls: Vec<app.types.T
     !all
 }
 
-priv fn read_head(path: str) -> Option<Header> needs { std.sys.Fs } {
+priv fn read_head(path: str) -> Option<Info> needs { std.sys.Fs } {
     let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Read) ?? return .None
     defer std.sys.Fs.close_quiet(move fd)
     let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
@@ -351,8 +424,28 @@ priv fn read_head(path: str) -> Option<Header> needs { std.sys.Fs } {
     }
     if buf.is_empty() { return .None }
     let text: str = try { buf.to_str()? } catch { std.Malformed { .. } => return .None }
-    let header: Header = try { std.json.decode<Header>(text)? } catch { std.json.Bad { .. } => return .None }
-    .Some(header)
+    let bytes: [u8] = text
+    let id: str = ""
+    let cwd: str = ""
+    let title: str = ""
+    let at_ms: u64 = 0u64
+    let pos: u64 = 0
+    loop {
+        let step_opt = app.json.next_field(bytes, pos)
+        let .Some(step) = step_opt else { return .None }
+        let .Some(f) = step.0 else { break }
+        pos = step.1
+        if app.json.key_is(bytes, f.key_start, f.key_end, "id") {
+            if app.json.string_span(bytes, f.val_start, f.val_end) is .Some(v) { id = v }
+        } else if app.json.key_is(bytes, f.key_start, f.key_end, "cwd") {
+            if app.json.string_span(bytes, f.val_start, f.val_end) is .Some(v) { cwd = v }
+        } else if app.json.key_is(bytes, f.key_start, f.key_end, "at_ms") {
+            at_ms = app.json.number_span(bytes, f.val_start, f.val_end) ?? 0u64
+        } else if app.json.key_is(bytes, f.key_start, f.key_end, "title") {
+            if app.json.string_span(bytes, f.val_start, f.val_end) is .Some(v) { title = v }
+        }
+    }
+    .Some(Info { id, title, cwd, at_ms })
 }
 
 priv fn find_nl(bytes: [u8], from: u64) -> u64 {
