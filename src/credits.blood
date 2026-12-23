@@ -1,0 +1,78 @@
+/// Formats the gateway credits answer without floating point.
+namespace app.credits
+
+priv fn credits_parse_cents(s: str) -> Option<u64> {
+    let n: u64 = s.len()
+    if n == 0u64 || s.byte(0) == '-' { return .None }
+    let i: u64 = 0u64
+    let whole: u64 = 0u64
+    let digits: bool = false
+    while i < n {
+        let c: u8 = s.byte(i)
+        if c < '0' || c > '9' { break }
+        digits = true
+        whole = std.u64.saturating_add(std.u64.saturating_mul(whole, 10u64), (c - '0').to_u64())
+        i = i + 1u64
+    }
+    let frac: u64 = 0u64
+    let fcount: u64 = 0u64
+    let up: bool = false
+    if i < n && s.byte(i) == '.' {
+        i = i + 1u64
+        while i < n && fcount < 2u64 {
+            let c: u8 = s.byte(i)
+            if c < '0' || c > '9' { break }
+            digits = true
+            frac = frac * 10u64 + (c - '0').to_u64()
+            fcount = fcount + 1u64
+            i = i + 1u64
+        }
+        if i < n {
+            let c: u8 = s.byte(i)
+            if c >= '5' && c <= '9' { up = true }
+        }
+    }
+    if !digits { return .None }
+    if fcount == 1u64 { frac = frac * 10u64 }
+    let cents: u64 = std.u64.saturating_add(std.u64.saturating_mul(whole, 100u64), frac)
+    if up { .Some(std.u64.saturating_add(cents, 1u64)) } else { .Some(cents) }
+}
+
+priv fn credits_push_money(mut out: str, cents: u64) {
+    out.push("$")
+    std.text.push_u64(mut out, cents / 100u64)
+    out.push(".")
+    let frac: u64 = cents % 100u64
+    if frac < 10u64 { out.push("0") }
+    std.text.push_u64(mut out, frac)
+}
+
+/// {"balance":"14.413709748","total_used":"0.586290252"} -> "$14.41 left · $0.59 used".
+pub fn text(body: [u8]) -> str {
+    let balance: Option<u64> = .None
+    let used: Option<u64> = .None
+    let pos: u64 = 0u64
+    loop {
+        let step_opt = app.json.next_field(body, pos)
+        let .Some(step) = step_opt else { break }
+        let .Some(f) = step.0 else { break }
+        pos = step.1
+        if app.json.key_is(body, f.key_start, f.key_end, "balance") {
+            if app.json.string_span(body, f.val_start, f.val_end) is .Some(v) {
+                if credits_parse_cents(v) is .Some(c) { balance = .Some(c) }
+            }
+        } else if app.json.key_is(body, f.key_start, f.key_end, "total_used") {
+            if app.json.string_span(body, f.val_start, f.val_end) is .Some(v) {
+                if credits_parse_cents(v) is .Some(c) { used = .Some(c) }
+            }
+        }
+    }
+    let .Some(left) = balance else { return "" }
+    let .Some(spent) = used else { return "" }
+    let out: str = std.text.with_capacity(40u64)
+    credits_push_money(mut out, left)
+    out.push(" left · ")
+    credits_push_money(mut out, spent)
+    out.push(" used")
+    out
+}
