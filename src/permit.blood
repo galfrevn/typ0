@@ -7,161 +7,51 @@ namespace app.permit
 pub fn check(mode: app.types.Mode, call: app.types.ToolCall, workspace: str) -> Verdict {
     match mode {
         .Full => .Run,
-        .Ask => check_ask(call, workspace),
-        .Auto => check_auto(call, workspace),
+        .Ask => decide(call, workspace, true),
+        .Auto => decide(call, workspace, false),
     }
 }
 
-priv fn check_ask(call: app.types.ToolCall, workspace: str) -> Verdict {
+priv fn decide(call: app.types.ToolCall, ws: str, ask: bool) -> Verdict {
     let nb: [u8] = call.name
-    if is_read_tool(nb) {
-        if path_tool_blocked(call, workspace) { return .Ask }
-        return .Run
+    if irt(nb) {
+        return if ptb(call, ws) { .Ask } else { .Run }
     }
-    if b_eq(nb, b"bash") {
-        let cmd = text_arg(call.args, "command")
-        if cmd == "" { return .Ask }
-        if command_risky(cmd, workspace, 0) { return .Ask }
-        if app.shell.read_only(cmd) { return .Run }
+    if be(nb, b"bash") {
+        let cmd = targ(call.args, "command")
+        if cmd != "" && !cri(cmd, ws, 0) && (!ask || app.shell.read_only(cmd)) { return .Run }
         return .Ask
     }
-    if b_eq(nb, b"write") || b_eq(nb, b"edit") || b_eq(nb, b"fetch") {
+    if be(nb, b"write") || be(nb, b"edit") {
+        if ask { return .Ask }
+        let raw = targ(call.args, "path")
+        if raw != "" && !ps(raw) && uw(raw, ws) { return .Run }
         return .Ask
     }
+    if be(nb, b"fetch") { return if ask { .Ask } else { .Run } }
     .Ask
 }
 
-priv fn check_auto(call: app.types.ToolCall, workspace: str) -> Verdict {
+priv fn irt(name: [u8]) -> bool {
+    be(name, b"read") || be(name, b"grep") || be(name, b"glob") || be(name, b"list")
+}
+
+priv fn targ(args: str, key: str) -> str {
+    app.json.text_at(args, key) ?? ""
+}
+
+priv fn ptb(call: app.types.ToolCall, ws: str) -> bool {
     let nb: [u8] = call.name
-    if is_read_tool(nb) {
-        if path_tool_blocked(call, workspace) { return .Ask }
-        return .Run
+    if be(nb, b"glob") {
+        let pat = targ(call.args, "pattern")
+        if pat != "" && (ps(pat) || !uw(pat, ws)) { return true }
     }
-    if b_eq(nb, b"write") || b_eq(nb, b"edit") {
-        let raw = text_arg(call.args, "path")
-        if raw == "" { return .Ask }
-        if path_secret(raw) { return .Ask }
-        if under_workspace(raw, workspace) { return .Run }
-        return .Ask
+    if be(nb, b"grep") {
+        let glob = targ(call.args, "glob")
+        if glob != "" && (ps(glob) || !uw(glob, ws)) { return true }
     }
-    if b_eq(nb, b"bash") {
-        let cmd = text_arg(call.args, "command")
-        if cmd == "" { return .Ask }
-        if command_risky(cmd, workspace, 0) { return .Ask }
-        return .Run
-    }
-    if b_eq(nb, b"fetch") { return .Run }
-    .Ask
-}
-
-priv fn is_read_tool(name: [u8]) -> bool {
-    b_eq(name, b"read") || b_eq(name, b"grep") || b_eq(name, b"glob") || b_eq(name, b"list")
-}
-
-priv fn json_ws(b: [u8], i0: u64) -> u64 {
-    let i = i0
-    while i < b.len() {
-        let c = b[i]
-        if c == ' ' || c == '\t' || c == '\n' || c == '\r' { i += 1 } else { break }
-    }
-    i
-}
-
-priv fn json_str_end(b: [u8], at: u64) -> u64 {
-    let n = b.len()
-    if at >= n || b[at] != '"' { return 0 }
-    let i = at + 1
-    while i < n {
-        let c = b[i]
-        if c == '\\' { i += 2; continue }
-        if c == '"' { return i + 1 }
-        if c < 0x20 { return 0 }
-        i += 1
-    }
-    0
-}
-
-priv fn json_skip_value(b: [u8], start: u64) -> u64 {
-    let n = b.len()
-    let i = start
-    let depth: u64 = 0
-    while i < n {
-        let c = b[i]
-        if c == '"' {
-            let e = json_str_end(b, i)
-            if e == 0 { return n }
-            if depth == 0 { return e }
-            i = e
-            continue
-        }
-        if c == '{' || c == '[' { depth += 1; i += 1; continue }
-        if c == '}' || c == ']' {
-            if depth == 0 { return i }
-            depth -= 1
-            i += 1
-            if depth == 0 { return i }
-            continue
-        }
-        if depth == 0 && (c == ',' || c == ' ' || c == '\t' || c == '\n' || c == '\r') { return i }
-        i += 1
-    }
-    i
-}
-
-priv fn text_arg(args: str, key: str) -> str {
-    let b: [u8] = args
-    let kb: [u8] = key
-    let n = b.len()
-    let i = json_ws(b, 0)
-    if i >= n || b[i] != '{' { return "" }
-    i += 1
-    while i < n {
-        i = json_ws(b, i)
-        if i >= n || b[i] != '"' { break }
-        let ke = json_str_end(b, i)
-        if ke == 0 { break }
-        let raw = b[i + 1..ke - 1]
-        let hit = if b_eq(raw, kb) {
-            true
-        } else if b_has(raw, '\\') {
-            let kat = i
-            let kv = std.json.get_str_bytes(b, mut kat) catch { std.json.Bad { .. } => std.bytes.Bytes.new() }
-            b_eq(kv.view_of(), kb)
-        } else {
-            false
-        }
-        i = json_ws(b, ke)
-        if i >= n || b[i] != ':' { break }
-        i = json_ws(b, i + 1)
-        if hit {
-            if i < n && b[i] == '"' {
-                let at = i
-                let out = std.json.get_str_bytes(b, mut at) catch { std.json.Bad { .. } => std.bytes.Bytes.new() }
-                return out.to_str() ?? ""
-            }
-            return ""
-        }
-        let nxt = json_skip_value(b, i)
-        if nxt <= i { break }
-        i = json_ws(b, nxt)
-        if i < n && b[i] == ',' { i += 1; continue }
-        break
-    }
-    ""
-}
-
-priv fn path_tool_blocked(call: app.types.ToolCall, ws: str) -> bool {
-    let nb: [u8] = call.name
-    if b_eq(nb, b"glob") {
-        let pat = text_arg(call.args, "pattern")
-        if pat != "" && (path_secret(pat) || !under_workspace(pat, ws)) { return true }
-    }
-    if b_eq(nb, b"grep") {
-        let glob = text_arg(call.args, "glob")
-        if glob != "" && (path_secret(glob) || !under_workspace(glob, ws)) { return true }
-    }
-    let raw = text_arg(call.args, "path")
-    if raw != "" && (path_secret(raw) || !under_workspace(raw, ws)) { return true }
+    let raw = targ(call.args, "path")
+    if raw != "" && (ps(raw) || !uw(raw, ws)) { return true }
     false
 }
 
@@ -173,7 +63,7 @@ priv fn lo(c: u8) -> u8 {
     if c >= 'A' && c <= 'Z' { c + 32 } else { c }
 }
 
-priv fn b_eq(a: [u8], b: [u8]) -> bool {
+priv fn be(a: [u8], b: [u8]) -> bool {
     let n = a.len()
     if n != b.len() { return false }
     let i: u64 = 0
@@ -184,7 +74,7 @@ priv fn b_eq(a: [u8], b: [u8]) -> bool {
     true
 }
 
-priv fn b_starts(a: [u8], b: [u8]) -> bool {
+priv fn bs(a: [u8], b: [u8]) -> bool {
     let m = b.len()
     if a.len() < m { return false }
     let i: u64 = 0
@@ -195,7 +85,7 @@ priv fn b_starts(a: [u8], b: [u8]) -> bool {
     true
 }
 
-priv fn b_has(a: [u8], c: u8) -> bool {
+priv fn bh(a: [u8], c: u8) -> bool {
     let i: u64 = 0
     while i < a.len() {
         if a[i] == c { return true }
@@ -204,7 +94,7 @@ priv fn b_has(a: [u8], c: u8) -> bool {
     false
 }
 
-priv fn b_contains(a: [u8], b: [u8]) -> bool {
+priv fn bc(a: [u8], b: [u8]) -> bool {
     let m = b.len()
     if m == 0 { return true }
     let n = a.len()
@@ -220,18 +110,7 @@ priv fn b_contains(a: [u8], b: [u8]) -> bool {
     false
 }
 
-priv fn b_ci_eq(a: [u8], b: [u8]) -> bool {
-    let n = a.len()
-    if n != b.len() { return false }
-    let i: u64 = 0
-    while i < n {
-        if lo(a[i]) != lo(b[i]) { return false }
-        i += 1
-    }
-    true
-}
-
-priv fn b_ci_starts(a: [u8], b: [u8]) -> bool {
+priv fn bcs(a: [u8], b: [u8]) -> bool {
     let m = b.len()
     if a.len() < m { return false }
     let i: u64 = 0
@@ -242,7 +121,7 @@ priv fn b_ci_starts(a: [u8], b: [u8]) -> bool {
     true
 }
 
-priv fn b_ci_ends(a: [u8], b: [u8]) -> bool {
+priv fn bce(a: [u8], b: [u8]) -> bool {
     let m = b.len()
     let n = a.len()
     if n < m { return false }
@@ -255,7 +134,7 @@ priv fn b_ci_ends(a: [u8], b: [u8]) -> bool {
     true
 }
 
-priv fn b_ci_has(a: [u8], b: [u8]) -> bool {
+priv fn bch(a: [u8], b: [u8]) -> bool {
     let m = b.len()
     if m == 0 { return true }
     let n = a.len()
@@ -272,7 +151,7 @@ priv fn b_ci_has(a: [u8], b: [u8]) -> bool {
 }
 
 // mode: 0 exact, 1 prefix, 3 ci prefix, 4 ci suffix
-priv fn in_list(w: [u8], list: [u8], mode: u64) -> bool {
+priv fn il(w: [u8], list: [u8], mode: u64) -> bool {
     let nw = w.len()
     let m = list.len()
     let ci = mode == 3 || mode == 4
@@ -303,22 +182,22 @@ priv fn in_list(w: [u8], list: [u8], mode: u64) -> bool {
     false
 }
 
-priv fn http_read(v: [u8]) -> bool {
-    b_eq(v, b"GET") || b_eq(v, b"HEAD")
+priv fn hr(v: [u8]) -> bool {
+    be(v, b"GET") || be(v, b"HEAD")
 }
 
-priv fn b_path_ok(b: [u8], ws: str) -> bool {
-    under_workspace(std.text.from_utf8_lossy(b), ws)
+priv fn bpo(b: [u8], ws: str) -> bool {
+    uw(std.text.from_utf8_lossy(b), ws)
 }
 
-priv fn component_secret(c: [u8]) -> bool {
-    if in_list(c, SECRET_NAMES, 0) { return true }
-    if in_list(c, SECRET_SUFFIXES, 4) { return true }
-    if in_list(c, SECRET_PREFIXES, 3) { return true }
-    b_ci_has(c, b"private_key")
+priv fn cmps(c: [u8]) -> bool {
+    if il(c, SECRET_NAMES, 0) { return true }
+    if il(c, SECRET_SUFFIXES, 4) { return true }
+    if il(c, SECRET_PREFIXES, 3) { return true }
+    bch(c, b"private_key")
 }
 
-priv fn path_components_secret(p: str) -> bool {
+priv fn pcs(p: str) -> bool {
     let pb: [u8] = p
     let n = pb.len()
     loop (i: u64 = 0, start: u64 = 0, git: bool = false) {
@@ -326,9 +205,9 @@ priv fn path_components_secret(p: str) -> bool {
         if i == n || pb[i] == '/' {
             if i > start {
                 let c = pb[start..i]
-                if component_secret(c) { break true }
-                if git && (c.len() == 5 && b_ci_starts(c, b"hooks") || c.len() == 6 && b_ci_starts(c, b"config")) { break true }
-                git = c.len() == 4 && b_ci_starts(c, b".git")
+                if cmps(c) { break true }
+                if git && (c.len() == 5 && bcs(c, b"hooks") || c.len() == 6 && bcs(c, b"config")) { break true }
+                git = c.len() == 4 && bcs(c, b".git")
             } else {
                 git = false
             }
@@ -339,14 +218,14 @@ priv fn path_components_secret(p: str) -> bool {
     }
 }
 
-priv fn path_secret(raw: str) -> bool {
+priv fn ps(raw: str) -> bool {
     let p = std.path.normalize(raw)
-    if path_components_secret(p) { return true }
-    if path_components_secret(raw) { return true }
+    if pcs(p) { return true }
+    if pcs(raw) { return true }
     false
 }
 
-priv fn resolve_path(raw: str, workspace: str) -> str {
+priv fn rp(raw: str, workspace: str) -> str {
     if raw.starts_with("~") { return std.path.normalize(raw) }
     if raw.starts_with("/") { return std.path.normalize(raw) }
     let base = std.path.normalize(workspace)
@@ -354,10 +233,10 @@ priv fn resolve_path(raw: str, workspace: str) -> str {
     std.path.normalize(std.path.join(base, raw))
 }
 
-priv fn under_workspace(raw: str, workspace: str) -> bool {
+priv fn uw(raw: str, workspace: str) -> bool {
     let rb: [u8] = raw
-    if b_has(rb, '$') || b_has(rb, '`') { return false }
-    let p = resolve_path(raw, workspace)
+    if bh(rb, '$') || bh(rb, '`') { return false }
+    let p = rp(raw, workspace)
     let w = std.path.normalize(workspace)
     if w == "/" { return p.starts_with("/") }
     if p == w { return true }
@@ -367,31 +246,31 @@ priv fn under_workspace(raw: str, workspace: str) -> bool {
 
 pub fn panel(call: app.types.ToolCall, preview: Vec<str>, at: u64, cols: u64) -> Vec<str> {
     let rows: Vec<str> = []
-    rows.push(rule_row(cols))
-    rows.push(fit_row(title_row(call), cols))
+    rows.push(rrow(cols))
+    rows.push(frow(trow(call), cols))
     if call.name == "bash" {
-        let cmd = text_arg(call.args, "command")
+        let cmd = targ(call.args, "command")
         let lines = cmd.lines()
         for line in lines {
-            rows.push(fit_row(body_row("$ ", line), cols))
+            rows.push(frow(brow("$ ", line), cols))
         }
     } else if preview.len() > 0 {
         for line in preview {
             rows.push(line.clone())
         }
     } else {
-        let target = panel_target(call)
-        if target != "" { rows.push(fit_row(body_row("  ", target), cols)) }
+        let target = ptgt(call)
+        if target != "" { rows.push(frow(brow("  ", target), cols)) }
     }
-    rows.push(fit_row(choice_row("Yes", at == 0), cols))
-    rows.push(fit_row(choice_row("Yes, and don't ask again this session", at == 1), cols))
-    rows.push(fit_row(choice_row("No, and say what to do differently", at == 2), cols))
-    rows.push(rule_row(cols))
-    rows.push(fit_row(hint_row(), cols))
+    rows.push(frow(crow("Yes", at == 0), cols))
+    rows.push(frow(crow("Yes, and don't ask again this session", at == 1), cols))
+    rows.push(frow(crow("No, and say what to do differently", at == 2), cols))
+    rows.push(rrow(cols))
+    rows.push(frow(hrow(), cols))
     rows
 }
 
-priv fn rule_row(cols: u64) -> str {
+priv fn rrow(cols: u64) -> str {
     let b = std.bytes.Bytes.new()
     b.push_str(app.style.RULE)
     // Cap rule width against bad terminal sizes.
@@ -401,7 +280,7 @@ priv fn rule_row(cols: u64) -> str {
     b.to_str() ?? (app.style.RULE.clone())
 }
 
-priv fn titled(prefix: str, value: str) -> str {
+priv fn ttl(prefix: str, value: str) -> str {
     let b = std.bytes.Bytes.with_capacity(prefix.len() + value.len() + 1)
     b.push_str(prefix)
     b.push_str(value)
@@ -409,8 +288,8 @@ priv fn titled(prefix: str, value: str) -> str {
     b.to_str() ?? ""
 }
 
-priv fn title_row(call: app.types.ToolCall) -> str {
-    let title = panel_title(call)
+priv fn trow(call: app.types.ToolCall) -> str {
+    let title = pttl(call)
     let b = std.bytes.Bytes.with_capacity(title.len() + app.style.BOLD.len() + app.style.RESET.len() + 2)
     b.push_str(app.style.BOLD)
     b.push_str("  ")
@@ -419,45 +298,45 @@ priv fn title_row(call: app.types.ToolCall) -> str {
     b.to_str() ?? ""
 }
 
-priv fn panel_title(call: app.types.ToolCall) -> str {
+priv fn pttl(call: app.types.ToolCall) -> str {
     let name = call.name
     if name == "bash" { return "Run this command?" }
     if name == "grep" { return "Run this search?" }
     if name == "glob" { return "List matching files?" }
-    let raw = text_arg(call.args, "path")
-    let path = if raw == "" { panel_target(call) } else { raw }
-    if name == "edit" { return titled("Edit ", path) }
+    let raw = targ(call.args, "path")
+    let path = if raw == "" { ptgt(call) } else { raw }
+    if name == "edit" { return ttl("Edit ", path) }
     if name == "write" {
         if raw == "" { return "Write a file?" }
-        return titled("Write ", path)
+        return ttl("Write ", path)
     }
     if name == "fetch" {
-        let url = text_arg(call.args, "url")
+        let url = targ(call.args, "url")
         if url == "" { return "Fetch this URL?" }
-        return titled("Fetch ", url)
+        return ttl("Fetch ", url)
     }
     if name == "read" {
         if path == "" { return "Read this file?" }
-        return titled("Read ", path)
+        return ttl("Read ", path)
     }
     if name == "list" {
         if path == "" { return "List files?" }
-        return titled("List ", path)
+        return ttl("List ", path)
     }
     "Allow this tool?"
 }
 
-priv fn panel_target(call: app.types.ToolCall) -> str {
-    if call.name == "bash" { return text_arg(call.args, "command") }
-    if call.name == "fetch" { return text_arg(call.args, "url") }
-    let p = text_arg(call.args, "path")
+priv fn ptgt(call: app.types.ToolCall) -> str {
+    if call.name == "bash" { return targ(call.args, "command") }
+    if call.name == "fetch" { return targ(call.args, "url") }
+    let p = targ(call.args, "path")
     if p != "" { return p }
-    let pat = text_arg(call.args, "pattern")
+    let pat = targ(call.args, "pattern")
     if pat != "" { return pat }
     ""
 }
 
-priv fn body_row(prefix: str, text: str) -> str {
+priv fn brow(prefix: str, text: str) -> str {
     let b = std.bytes.Bytes.with_capacity(prefix.len() + text.len() + 2)
     b.push_str("  ")
     b.push_str(prefix)
@@ -465,11 +344,11 @@ priv fn body_row(prefix: str, text: str) -> str {
     b.to_str() ?? ""
 }
 
-priv fn fit_row(row: str, cols: u64) -> str {
+priv fn frow(row: str, cols: u64) -> str {
     app.width.fit(row, cols)
 }
 
-priv fn choice_row(label: str, selected: bool) -> str {
+priv fn crow(label: str, selected: bool) -> str {
     let b = std.bytes.Bytes.new()
     b.push_str("  ")
     if selected {
@@ -484,7 +363,7 @@ priv fn choice_row(label: str, selected: bool) -> str {
     b.to_str() ?? label.clone()
 }
 
-priv fn hint_row() -> str {
+priv fn hrow() -> str {
     let b = std.bytes.Bytes.new()
     b.push_str("  ")
     b.push_str(app.style.DIM)
@@ -519,7 +398,7 @@ priv const GH_READ_SUB: [u8; 21] = b"view list diff checks"
 priv const GH_GROUP: [u8; 38] = b"gist cache extension ext org team user"
 priv const INTERPS: [u8; 38] = b"perl ruby node nodejs bun deno php lua"
 
-priv fn letter_in(c: u8, letters: [u8]) -> bool {
+priv fn li(c: u8, letters: [u8]) -> bool {
     let i: u64 = 0
     while i < letters.len() {
         if c == letters[i] { return true }
@@ -528,17 +407,17 @@ priv fn letter_in(c: u8, letters: [u8]) -> bool {
     false
 }
 
-priv fn short_any(w: [u8], letters: [u8]) -> bool {
+priv fn sa(w: [u8], letters: [u8]) -> bool {
     if w.len() < 2 || w[0] != '-' || w[1] == '-' { return false }
     let k: u64 = 1
     while k < w.len() {
-        if letter_in(w[k], letters) { return true }
+        if li(w[k], letters) { return true }
         k += 1
     }
     false
 }
 
-priv fn has_short(w: [u8], want: u8) -> bool {
+priv fn hs(w: [u8], want: u8) -> bool {
     if w.len() < 2 || w[0] != '-' || w[1] == '-' { return false }
     let i: u64 = 1
     while i < w.len() {
@@ -548,21 +427,21 @@ priv fn has_short(w: [u8], want: u8) -> bool {
     false
 }
 
-priv fn word_risky(w: str) -> bool {
+priv fn wr(w: str) -> bool {
     let wb: [u8] = w
-    if b_ci_has(wb, b"$ifs") || b_ci_has(wb, b"${ifs}") { return true }
-    if b_has(wb, '$') && sensitive_word(wb) { return true }
-    path_components_secret(w)
+    if bch(wb, b"$ifs") || bch(wb, b"${ifs}") { return true }
+    if bh(wb, '$') && sw(wb) { return true }
+    pcs(w)
 }
 
-priv fn sensitive_word(wb: [u8]) -> bool {
-    b_ci_has(wb, b"secret") || b_ci_has(wb, b"token") || b_ci_has(wb, b"password")
-        || b_ci_has(wb, b"passwd") || b_ci_has(wb, b"api_key") || b_ci_has(wb, b"apikey")
-        || b_ci_has(wb, b"private_key") || b_ci_has(wb, b"credential") || b_ci_ends(wb, b"_key")
-        || b_ci_ends(wb, b"_token") || b_ci_ends(wb, b"_secret")
+priv fn sw(wb: [u8]) -> bool {
+    bch(wb, b"secret") || bch(wb, b"token") || bch(wb, b"password")
+        || bch(wb, b"passwd") || bch(wb, b"api_key") || bch(wb, b"apikey")
+        || bch(wb, b"private_key") || bch(wb, b"credential") || bce(wb, b"_key")
+        || bce(wb, b"_token") || bce(wb, b"_secret")
 }
 
-priv fn last_slash(w: [u8]) -> u64 {
+priv fn lsl(w: [u8]) -> u64 {
     let i: u64 = 0
     let last: u64 = 0
     while i < w.len() {
@@ -572,11 +451,11 @@ priv fn last_slash(w: [u8]) -> u64 {
     last
 }
 
-priv fn is_interp(name: [u8]) -> bool {
-    b_starts(name, b"python") || in_list(name, INTERPS, 0)
+priv fn iip(name: [u8]) -> bool {
+    bs(name, b"python") || il(name, INTERPS, 0)
 }
 
-priv fn is_assignment(w: [u8]) -> bool {
+priv fn ias(w: [u8]) -> bool {
     let n = w.len()
     if n < 2 { return false }
     let c0 = w[0]
@@ -591,7 +470,7 @@ priv fn is_assignment(w: [u8]) -> bool {
     false
 }
 
-priv fn eq_off(w: [u8]) -> u64 {
+priv fn eo(w: [u8]) -> u64 {
     let i: u64 = 0
     while i < w.len() {
         if w[i] == '=' { return i + 1 }
@@ -600,25 +479,14 @@ priv fn eq_off(w: [u8]) -> u64 {
     w.len()
 }
 
-priv fn eq_value(w: str) -> str {
-    let n = w.len()
-    let i: u64 = 0
-    while i < n {
-        if w.byte(i) == '=' { return w[i + 1..n].clone() }
-        i += 1
-    }
-    let empty: str = ""
-    empty
-}
-
-@inline(never) priv fn xargs_start(argv: [str], from: u64) -> u64 {
+@inline(never) priv fn xst(argv: [str], from: u64) -> u64 {
     let n = argv.len()
     let j = from
     while j < n {
         let wb: [u8] = argv[j]
-        if b_eq(wb, b"--") { j += 1; break }
+        if be(wb, b"--") { j += 1; break }
         if wb.len() > 0 && wb[0] == '-' {
-            let takes = in_list(wb, b"-I -n -P -L -s -d -E -a", 0)
+            let takes = il(wb, b"-I -n -P -L -s -d -E -a", 0)
             j += 1
             if takes && j < n { j += 1 }
             continue
@@ -628,13 +496,13 @@ priv fn eq_value(w: str) -> str {
     j
 }
 
-priv struct Jump {
-    idx: u64
-    risky: bool
-    xargs: bool
+priv struct Jmp {
+    ix: u64
+    risk: bool
+    xa: bool
 }
 
-priv fn jump_cmd(argv: [str], from: u64, ws: str) -> Jump {
+priv fn jcmd(argv: [str], from: u64, ws: str) -> Jmp {
     let n = argv.len()
     let j = from
     let hops: u64 = 0
@@ -642,61 +510,61 @@ priv fn jump_cmd(argv: [str], from: u64, ws: str) -> Jump {
     let had_xargs = false
     while j < n {
         let wb: [u8] = argv[j]
-        if is_assignment(wb) || in_list(wb, RESERVED, 0) { j += 1; continue }
-        let p = wb[last_slash(wb)..wb.len()]
-        if b_eq(p, b"xargs") || b_eq(p, b"env") || in_list(p, WRAPPERS, 0) {
+        if ias(wb) || il(wb, RESERVED, 0) { j += 1; continue }
+        let p = wb[lsl(wb)..wb.len()]
+        if be(p, b"xargs") || be(p, b"env") || il(p, WRAPPERS, 0) {
             hops += 1
             if hops > 8 { bad = true; break }
         }
-        if b_eq(p, b"env") {
+        if be(p, b"env") {
             j += 1
             while j < n {
                 let ab: [u8] = argv[j]
-                if b_eq(ab, b"--") { j += 1; break }
+                if be(ab, b"--") { j += 1; break }
                 if ab.len() > 0 && ab[0] == '-' {
-                    if b_starts(ab, b"-S") || b_starts(ab, b"--split-string") { bad = true }
-                    if b_eq(ab, b"-C") || b_eq(ab, b"--chdir") {
-                        if j + 1 < n && !under_workspace(argv[j + 1], ws) { bad = true }
+                    if bs(ab, b"-S") || bs(ab, b"--split-string") { bad = true }
+                    if be(ab, b"-C") || be(ab, b"--chdir") {
+                        if j + 1 < n && !uw(argv[j + 1], ws) { bad = true }
                         j += 2
                         continue
                     }
-                    if b_starts(ab, b"-C") && ab.len() > 2 {
-                        if !b_path_ok(ab[2..ab.len()], ws) { bad = true }
+                    if bs(ab, b"-C") && ab.len() > 2 {
+                        if !bpo(ab[2..ab.len()], ws) { bad = true }
                         j += 1
                         continue
                     }
-                    if b_starts(ab, b"--chdir=") {
-                        if !b_path_ok(ab[eq_off(ab)..ab.len()], ws) { bad = true }
+                    if bs(ab, b"--chdir=") {
+                        if !bpo(ab[eo(ab)..ab.len()], ws) { bad = true }
                         j += 1
                         continue
                     }
-                    if in_list(ab, ENV_VALUE, 0) { j += 2; continue }
+                    if il(ab, ENV_VALUE, 0) { j += 2; continue }
                     j += 1
                     continue
                 }
-                if is_assignment(ab) { j += 1; continue }
+                if ias(ab) { j += 1; continue }
                 break
             }
             continue
         }
-        if b_eq(p, b"xargs") {
+        if be(p, b"xargs") {
             had_xargs = true
-            j = xargs_start(argv, j + 1)
+            j = xst(argv, j + 1)
             continue
         }
-        if in_list(p, WRAPPERS, 0) {
+        if il(p, WRAPPERS, 0) {
             j += 1
             while j < n {
                 let ab: [u8] = argv[j]
                 if ab.len() == 0 || ab[0] != '-' { break }
-                let takes = (b_eq(p, b"time") && in_list(ab, b"-f -o --format --output", 0))
-                    || (b_eq(p, b"exec") && b_eq(ab, b"-a"))
-                    || (b_eq(p, b"watch") && in_list(ab, b"-n --interval", 0))
-                    || (b_eq(p, b"timeout") && in_list(ab, b"-s --signal -k --kill-after", 0))
-                    || (b_eq(p, b"nice") && b_eq(ab, b"-n"))
+                let takes = (be(p, b"time") && il(ab, b"-f -o --format --output", 0))
+                    || (be(p, b"exec") && be(ab, b"-a"))
+                    || (be(p, b"watch") && il(ab, b"-n --interval", 0))
+                    || (be(p, b"timeout") && il(ab, b"-s --signal -k --kill-after", 0))
+                    || (be(p, b"nice") && be(ab, b"-n"))
                 j += if takes { 2 } else { 1 }
             }
-            if b_eq(p, b"timeout") && j < n {
+            if be(p, b"timeout") && j < n {
                 let ab: [u8] = argv[j]
                 if ab.len() == 0 || ab[0] != '-' { j += 1 }
             }
@@ -704,15 +572,15 @@ priv fn jump_cmd(argv: [str], from: u64, ws: str) -> Jump {
         }
         break
     }
-    Jump { idx: j, risky: bad, xargs: had_xargs }
+    Jmp { ix: j, risk: bad, xa: had_xargs }
 }
 
-priv fn str_ci_has(s: str, lit: [u8]) -> bool {
+priv fn sch(s: str, lit: [u8]) -> bool {
     let b: [u8] = s
-    b_ci_has(b, lit)
+    bch(b, lit)
 }
 
-priv fn nested_risky(cmd: str, ws: str, depth: u64) -> bool {
+priv fn nri(cmd: str, ws: str, depth: u64) -> bool {
     let n = cmd.len()
     let i: u64 = 0
     let dq = false
@@ -737,7 +605,7 @@ priv fn nested_risky(cmd: str, ws: str, depth: u64) -> bool {
                 j += 1
             }
             if !found { return true }
-            if j > start && command_risky(cmd[start..j], ws, depth + 1) { return true }
+            if j > start && cri(cmd[start..j], ws, depth + 1) { return true }
             i = j + 1
             continue
         }
@@ -765,8 +633,8 @@ priv fn nested_risky(cmd: str, ws: str, depth: u64) -> bool {
             if level > 0 { return true }
             if j > start {
                 let inner = cmd[start..j]
-                if command_risky(inner, ws, depth + 1) { return true }
-                if (c == '<' || c == '>') && (str_ci_has(inner, b"curl") || str_ci_has(inner, b"wget")) { return true }
+                if cri(inner, ws, depth + 1) { return true }
+                if (c == '<' || c == '>') && (sch(inner, b"curl") || sch(inner, b"wget")) { return true }
             }
             i = j + 1
             continue
@@ -776,18 +644,18 @@ priv fn nested_risky(cmd: str, ws: str, depth: u64) -> bool {
     false
 }
 
-priv struct Scan {
-    argv: Vec<str>
-    delims: Vec<str>
-    body: std.bytes.Bytes
-    tainted: bool = false
-    body_on: bool = false
-    line_shell: bool = false
-    input_outside: bool = false
-    piped: bool = false
+priv struct Sc {
+    av: Vec<str>
+    dl: Vec<str>
+    bd: std.bytes.Bytes
+    tn: bool = false
+    bo: bool = false
+    lh: bool = false
+    io: bool = false
+    pp: bool = false
 }
 
-priv fn scan_word(cmd: str, mut pos: u64, mut b: std.bytes.Bytes) -> str {
+priv fn swd(cmd: str, mut pos: u64, mut b: std.bytes.Bytes) -> str {
     b.clear()
     let cb: [u8] = cmd
     let n = cb.len()
@@ -825,15 +693,15 @@ priv fn scan_word(cmd: str, mut pos: u64, mut b: std.bytes.Bytes) -> str {
     b.to_str() ?? ""
 }
 
-priv fn write_target_safe(t: [u8], ws: str) -> bool {
+priv fn wts(t: [u8], ws: str) -> bool {
     if t.len() == 0 || (t.len() == 1 && t[0] == '-') { return true }
-    if in_list(t, SAFE_TARGETS, 0) { return true }
+    if il(t, SAFE_TARGETS, 0) { return true }
     let ts = std.text.from_utf8_lossy(t)
-    if path_secret(ts) { return false }
-    under_workspace(ts, ws)
+    if ps(ts) { return false }
+    uw(ts, ws)
 }
 
-priv fn fd_target(t: str) -> bool {
+priv fn fdt(t: str) -> bool {
     if t == "" || t == "-" { return true }
     let tb: [u8] = t
     let i: u64 = 0
@@ -845,13 +713,13 @@ priv fn fd_target(t: str) -> bool {
     true
 }
 
-priv fn redir_space(cmd: str, mut i: u64) -> u64 {
+priv fn rsp(cmd: str, mut i: u64) -> u64 {
     let cb: [u8] = cmd
     while i < cb.len() && (cb[i] == ' ' || cb[i] == '\t') { i += 1 }
     i
 }
 
-priv fn scan_redir(cmd: str, mut pos: u64, ws: str, mut s: Scan, mut word: std.bytes.Bytes) -> bool {
+priv fn srd(cmd: str, mut pos: u64, ws: str, mut s: Sc, mut word: std.bytes.Bytes) -> bool {
     let cb: [u8] = cmd
     let n = cb.len()
     let i = pos
@@ -873,113 +741,113 @@ priv fn scan_redir(cmd: str, mut pos: u64, ws: str, mut s: Scan, mut word: std.b
             if nx == '>' || nx == '|' { i += 1 }
             else if nx == '&' { i += 1; dup = true }
         }
-        i = redir_space(cmd, mut i)
-        let t = scan_word(cmd, mut i, mut word)
+        i = rsp(cmd, mut i)
+        let t = swd(cmd, mut i, mut word)
         pos = i
-        if word_risky(t) { return true }
-        if dup && fd_target(t) { return false }
+        if wr(t) { return true }
+        if dup && fdt(t) { return false }
         let tb: [u8] = t
-        return !write_target_safe(tb, ws)
+        return !wts(tb, ws)
     }
     i += 1
     if i < n && cb[i] == '<' {
         i += 1
         if i < n && cb[i] == '<' {
             i += 1
-            i = redir_space(cmd, mut i)
+            i = rsp(cmd, mut i)
             if i < n && cb[i] == '-' { i += 1 }
-            i = redir_space(cmd, mut i)
-            let t = scan_word(cmd, mut i, mut word)
+            i = rsp(cmd, mut i)
+            let t = swd(cmd, mut i, mut word)
             pos = i
-            if word_risky(t) { return true }
+            if wr(t) { return true }
             if t.len() > 0 {
-                if s.body.len() < 65536 {
-                    s.body.push_str(t)
-                    s.body.push_byte('\n')
+                if s.bd.len() < 65536 {
+                    s.bd.push_str(t)
+                    s.bd.push_byte('\n')
                 }
-                s.body_on = true
+                s.bo = true
             }
             return false
         }
         if i < n && cb[i] == '-' { i += 1 }
-        i = redir_space(cmd, mut i)
-        let delim = scan_word(cmd, mut i, mut word)
+        i = rsp(cmd, mut i)
+        let delim = swd(cmd, mut i, mut word)
         pos = i
         if delim != "" {
-            s.delims.push(delim)
-            s.body_on = true
+            s.dl.push(delim)
+            s.bo = true
         }
         return false
     }
     if i < n && cb[i] == '&' {
         i += 1
-        i = redir_space(cmd, mut i)
-        let _ = scan_word(cmd, mut i, mut word)
+        i = rsp(cmd, mut i)
+        let _ = swd(cmd, mut i, mut word)
         pos = i
         return false
     }
     if i < n && cb[i] == '>' {
         i += 1
-        i = redir_space(cmd, mut i)
-        let t = scan_word(cmd, mut i, mut word)
+        i = rsp(cmd, mut i)
+        let t = swd(cmd, mut i, mut word)
         pos = i
-        if word_risky(t) { return true }
+        if wr(t) { return true }
         let tb: [u8] = t
-        return !write_target_safe(tb, ws)
+        return !wts(tb, ws)
     }
-    i = redir_space(cmd, mut i)
-    let t = scan_word(cmd, mut i, mut word)
+    i = rsp(cmd, mut i)
+    let t = swd(cmd, mut i, mut word)
     pos = i
-    if word_risky(t) { return true }
+    if wr(t) { return true }
     let tb: [u8] = t
     if tb.len() > 0 && !(tb.len() == 1 && tb[0] == '-') {
-        s.input_outside = true
+        s.io = true
     }
     false
 }
 
-priv fn scan_finish(mut s: Scan, ws: str, depth: u64, pipe: bool) -> bool {
-    if s.argv.len() > 0 {
-        if analyze_at(s.argv, 0, ws, depth) { return true }
-        let jmp = jump_cmd(s.argv, 0, ws)
+priv fn sfn(mut s: Sc, ws: str, depth: u64, pipe: bool) -> bool {
+    if s.av.len() > 0 {
+        if aat(s.av, 0, ws, depth) { return true }
+        let jmp = jcmd(s.av, 0, ws)
         let shell = false
-        if jmp.idx < s.argv.len() {
-            let wb: [u8] = s.argv[jmp.idx]
-            let p = wb[last_slash(wb)..wb.len()]
-            if in_list(p, SHELLS, 0) {
-                if s.tainted || s.input_outside || s.piped || pipe { return true }
+        if jmp.ix < s.av.len() {
+            let wb: [u8] = s.av[jmp.ix]
+            let p = wb[lsl(wb)..wb.len()]
+            if il(p, SHELLS, 0) {
+                if s.tn || s.io || s.pp || pipe { return true }
                 shell = true
             } else {
-                if s.body_on && is_interp(p) { return true }
-                if in_list(p, TAINTERS, 0) { s.tainted = true }
+                if s.bo && iip(p) { return true }
+                if il(p, TAINTERS, 0) { s.tn = true }
             }
         }
-        s.line_shell = shell
-        s.argv.clear()
+        s.lh = shell
+        s.av.clear()
     }
-    s.input_outside = false
-    s.piped = false
+    s.io = false
+    s.pp = false
     let _ = pipe
     false
 }
 
-priv fn scan_line_end(mut s: Scan, ws: str, depth: u64) -> bool {
-    if s.body_on && s.line_shell {
-        let text = s.body.to_str() ?? ""
-        if command_risky(text, ws, depth + 1) { return true }
+priv fn sle(mut s: Sc, ws: str, depth: u64) -> bool {
+    if s.bo && s.lh {
+        let text = s.bd.to_str() ?? ""
+        if cri(text, ws, depth + 1) { return true }
     }
-    s.body.clear()
-    s.body_on = false
-    s.line_shell = false
+    s.bd.clear()
+    s.bo = false
+    s.lh = false
     false
 }
 
-priv fn command_risky(cmd: str, workspace: str, depth: u64) -> bool {
+priv fn cri(cmd: str, workspace: str, depth: u64) -> bool {
     if depth > 8 { return true }
     let cb: [u8] = cmd
-    if b_contains(cb, b"(){") || b_contains(cb, b"() {") { return true }
-    if nested_risky(cmd, workspace, depth) { return true }
-    let s = Scan { argv: [], delims: [], body: std.bytes.Bytes.new() }
+    if bc(cb, b"(){") || bc(cb, b"() {") { return true }
+    if nri(cmd, workspace, depth) { return true }
+    let s = Sc { av: [], dl: [], bd: std.bytes.Bytes.new() }
     let word = std.bytes.Bytes.new()
     let n = cmd.len()
     let i: u64 = 0
@@ -988,11 +856,11 @@ priv fn command_risky(cmd: str, workspace: str, depth: u64) -> bool {
         if c == ' ' || c == '\t' || c == '\r' { i += 1; continue }
         if c == '\n' {
             i += 1
-            if scan_finish(mut s, workspace, depth, false) { return true }
-            if s.delims.len() > 0 {
+            if sfn(mut s, workspace, depth, false) { return true }
+            if s.dl.len() > 0 {
                 let k: u64 = 0
-                while k < s.delims.len() {
-                    let delim = s.delims.get_cloned(k) ?? ""
+                while k < s.dl.len() {
+                    let delim = s.dl.get_cloned(k) ?? ""
                     let done = false
                     while i < n {
                         let ls = i
@@ -1004,17 +872,17 @@ priv fn command_risky(cmd: str, workspace: str, depth: u64) -> bool {
                             if i < n { i += 1 }
                             break
                         }
-                        if s.body.len() < 65536 {
-                            s.body.push_str(line)
-                            s.body.push_byte('\n')
+                        if s.bd.len() < 65536 {
+                            s.bd.push_str(line)
+                            s.bd.push_byte('\n')
                         }
                         if i < n { i += 1 }
                     }
-                    if !done { k = s.delims.len() } else { k += 1 }
+                    if !done { k = s.dl.len() } else { k += 1 }
                 }
-                s.delims.clear()
+                s.dl.clear()
             }
-            if scan_line_end(mut s, workspace, depth) { return true }
+            if sle(mut s, workspace, depth) { return true }
             continue
         }
         if c == '#' {
@@ -1023,122 +891,122 @@ priv fn command_risky(cmd: str, workspace: str, depth: u64) -> bool {
         }
         if c == ';' || c == '(' || c == ')' {
             i += 1
-            if scan_finish(mut s, workspace, depth, false) { return true }
+            if sfn(mut s, workspace, depth, false) { return true }
             continue
         }
         if c == '&' {
             if i + 1 < n && cmd.byte(i + 1) == '&' {
                 i += 2
-                if scan_finish(mut s, workspace, depth, false) { return true }
+                if sfn(mut s, workspace, depth, false) { return true }
                 continue
             }
             if i + 1 < n && cmd.byte(i + 1) == '>' {
-                if scan_redir(cmd, mut i, workspace, mut s, mut word) { return true }
+                if srd(cmd, mut i, workspace, mut s, mut word) { return true }
                 continue
             }
             i += 1
-            if scan_finish(mut s, workspace, depth, false) { return true }
+            if sfn(mut s, workspace, depth, false) { return true }
             continue
         }
         if c == '|' {
             if i + 1 < n && cmd.byte(i + 1) == '|' {
                 i += 2
-                if scan_finish(mut s, workspace, depth, false) { return true }
+                if sfn(mut s, workspace, depth, false) { return true }
             } else {
                 i += 1
                 if i < n && cmd.byte(i) == '&' { i += 1 }
-                if scan_finish(mut s, workspace, depth, true) { return true }
-                s.piped = true
+                if sfn(mut s, workspace, depth, true) { return true }
+                s.pp = true
             }
             continue
         }
         if c == '>' || c == '<' {
-            if scan_redir(cmd, mut i, workspace, mut s, mut word) { return true }
+            if srd(cmd, mut i, workspace, mut s, mut word) { return true }
             continue
         }
         if c >= '0' && c <= '9' {
             let j = i
             while j < n && cmd.byte(j) >= '0' && cmd.byte(j) <= '9' { j += 1 }
             if j < n && (cmd.byte(j) == '>' || cmd.byte(j) == '<') {
-                if scan_redir(cmd, mut i, workspace, mut s, mut word) { return true }
+                if srd(cmd, mut i, workspace, mut s, mut word) { return true }
                 continue
             }
         }
-        let w = scan_word(cmd, mut i, mut word)
-        if word_risky(w) { return true }
-        s.argv.push(w)
+        let w = swd(cmd, mut i, mut word)
+        if wr(w) { return true }
+        s.av.push(w)
     }
-    if scan_finish(mut s, workspace, depth, false) { return true }
-    if scan_line_end(mut s, workspace, depth) { return true }
+    if sfn(mut s, workspace, depth, false) { return true }
+    if sle(mut s, workspace, depth) { return true }
     false
 }
 
-priv fn env_dump_risky(argv: [str], start: u64) -> bool {
+priv fn edr(argv: [str], start: u64) -> bool {
     let n = argv.len()
     let i = start
-    while i < n && (is_assignment(argv[i]) || in_list(argv[i], RESERVED, 0)) { i += 1 }
+    while i < n && (ias(argv[i]) || il(argv[i], RESERVED, 0)) { i += 1 }
     if i >= n { return false }
     let wb: [u8] = argv[i]
-    let prog = wb[last_slash(wb)..wb.len()]
-    if b_eq(prog, b"set") { return i + 1 >= n }
-    if b_eq(prog, b"env") {
+    let prog = wb[lsl(wb)..wb.len()]
+    if be(prog, b"set") { return i + 1 >= n }
+    if be(prog, b"env") {
         let j = i + 1
         while j < n {
             let ab: [u8] = argv[j]
             if ab.len() > 0 && ab[0] == '-' { j += 1; continue }
-            if is_assignment(ab) { j += 1; continue }
+            if ias(ab) { j += 1; continue }
             return false
         }
         return true
     }
-    if b_eq(prog, b"printenv") {
+    if be(prog, b"printenv") {
         let j = i + 1
         let count: u64 = 0
         while j < n {
             let ab: [u8] = argv[j]
             if ab.len() > 0 && ab[0] == '-' { j += 1; continue }
-            if sensitive_word(ab) { return true }
+            if sw(ab) { return true }
             count += 1
             j += 1
         }
         return count == 0 || count > 1
     }
-    if b_eq(prog, b"export") {
+    if be(prog, b"export") {
         let j = i + 1
         if j >= n { return true }
         while j < n {
             let ab: [u8] = argv[j]
-            if b_eq(ab, b"-p") || sensitive_word(ab) { return true }
-            if !is_assignment(ab) { return false }
+            if be(ab, b"-p") || sw(ab) { return true }
+            if !ias(ab) { return false }
             j += 1
         }
     }
     false
 }
 
-priv fn path_arg_ok(w: [u8], ws: str) -> bool {
+priv fn pao(w: [u8], ws: str) -> bool {
     if w.len() == 0 || (w.len() == 1 && w[0] == '-') { return true }
-    if in_list(w, SAFE_TARGETS, 0) { return true }
+    if il(w, SAFE_TARGETS, 0) { return true }
     let s = std.text.from_utf8_lossy(w)
-    if word_risky(s) { return false }
-    under_workspace(s, ws)
+    if wr(s) { return false }
+    uw(s, ws)
 }
 
-priv fn readers_risky(prog: [u8], argv: [str], from: u64, ws: str) -> bool {
+priv fn rdr(prog: [u8], argv: [str], from: u64, ws: str) -> bool {
     let n = argv.len()
-    let awk = in_list(prog, b"awk gawk mawk nawk", 0)
-    let sed = b_eq(prog, b"sed")
-    let search = in_list(prog, b"grep egrep fgrep rg", 0)
+    let awk = il(prog, b"awk gawk mawk nawk", 0)
+    let sed = be(prog, b"sed")
+    let search = il(prog, b"grep egrep fgrep rg", 0)
     let script_done = false
     let j = from
     while j < n {
         let wb: [u8] = argv[j]
         if wb.len() > 0 && wb[0] == '-' {
-            if (sed || awk) && (b_eq(wb, b"-e") || b_eq(wb, b"-f")) {
+            if (sed || awk) && (be(wb, b"-e") || be(wb, b"-f")) {
                 script_done = true
                 if j + 1 < n {
                     let sv: [u8] = argv[j + 1]
-                    if sed_script_risky(sv) { return true }
+                    if ssr(sv) { return true }
                 }
                 j += 2
                 continue
@@ -1150,19 +1018,19 @@ priv fn readers_risky(prog: [u8], argv: [str], from: u64, ws: str) -> bool {
             script_done = true
             if sed {
                 let sv: [u8] = argv[j]
-                if sed_script_risky(sv) { return true }
+                if ssr(sv) { return true }
             }
             j += 1
             continue
         }
-        if search && sensitive_word(wb) { return true }
-        if !path_arg_ok(wb, ws) { return true }
+        if search && sw(wb) { return true }
+        if !pao(wb, ws) { return true }
         j += 1
     }
     false
 }
 
-priv fn sed_script_risky(wb: [u8]) -> bool {
+priv fn ssr(wb: [u8]) -> bool {
     let n = wb.len()
     let i: u64 = 0
     let start = true
@@ -1205,15 +1073,15 @@ priv fn sed_script_risky(wb: [u8]) -> bool {
     false
 }
 
-priv fn dangerous_rm_target(t: str, ws: str) -> bool {
+priv fn drt(t: str, ws: str) -> bool {
     if t == "" { return false }
     let tb: [u8] = t
-    if has_dotdot(tb) || b_has(tb, '?') { return true }
-    if b_has(tb, '*') && (tb.len() < 3 || tb[0] != '*' || tb[1] != '.' || b_has(tb, '/')) { return true }
-    resolve_path(t, ws) == std.path.normalize(ws)
+    if hdd(tb) || bh(tb, '?') { return true }
+    if bh(tb, '*') && (tb.len() < 3 || tb[0] != '*' || tb[1] != '.' || bh(tb, '/')) { return true }
+    rp(t, ws) == std.path.normalize(ws)
 }
 
-priv fn has_dotdot(pb: [u8]) -> bool {
+priv fn hdd(pb: [u8]) -> bool {
     let n = pb.len()
     let i: u64 = 0
     let start: u64 = 0
@@ -1227,7 +1095,7 @@ priv fn has_dotdot(pb: [u8]) -> bool {
     false
 }
 
-priv fn rm_risky(argv: [str], from: u64, ws: str) -> bool {
+priv fn rmr(argv: [str], from: u64, ws: str) -> bool {
     let n = argv.len()
     let rec = false
     let force = false
@@ -1235,10 +1103,10 @@ priv fn rm_risky(argv: [str], from: u64, ws: str) -> bool {
     let j = from
     while j < n {
         let wb: [u8] = argv[j]
-        if flags && b_eq(wb, b"--") { flags = false; j += 1; continue }
+        if flags && be(wb, b"--") { flags = false; j += 1; continue }
         if flags && wb.len() > 1 && wb[0] == '-' {
-            if b_eq(wb, b"--recursive") { rec = true }
-            if b_eq(wb, b"--force") { force = true }
+            if be(wb, b"--recursive") { rec = true }
+            if be(wb, b"--force") { force = true }
             if wb[1] != '-' {
                 let k: u64 = 1
                 while k < wb.len() {
@@ -1255,60 +1123,60 @@ priv fn rm_risky(argv: [str], from: u64, ws: str) -> bool {
     j = from
     while j < n {
         let wb: [u8] = argv[j]
-        if flags && b_eq(wb, b"--") { flags = false; j += 1; continue }
+        if flags && be(wb, b"--") { flags = false; j += 1; continue }
         if flags && wb.len() > 1 && wb[0] == '-' { j += 1; continue }
-        if b_has(wb, '$') || b_has(wb, '`') { return true }
-        if !under_workspace(argv[j], ws) { return true }
-        if (rec || force) && dangerous_rm_target(argv[j], ws) { return true }
+        if bh(wb, '$') || bh(wb, '`') { return true }
+        if !uw(argv[j], ws) { return true }
+        if (rec || force) && drt(argv[j], ws) { return true }
         j += 1
     }
     false
 }
 
-priv fn operands_ok(argv: [str], from: u64, ws: str, reject_rec: bool) -> bool {
+priv fn ook(argv: [str], from: u64, ws: str, reject_rec: bool) -> bool {
     let n = argv.len()
     let j = from
     let flags = true
     while j < n {
         let wb: [u8] = argv[j]
-        if flags && b_eq(wb, b"--") { flags = false; j += 1; continue }
+        if flags && be(wb, b"--") { flags = false; j += 1; continue }
         if flags && wb.len() > 1 && wb[0] == '-' {
-            if reject_rec && (b_eq(wb, b"--recursive") || has_short(wb, 'R')) { return false }
-            if b_starts(wb, b"--target-directory=") && !write_target_safe(wb[19..wb.len()], ws) { return false }
+            if reject_rec && (be(wb, b"--recursive") || hs(wb, 'R')) { return false }
+            if bs(wb, b"--target-directory=") && !wts(wb[19..wb.len()], ws) { return false }
             j += 1
             continue
         }
-        if !write_target_safe(wb, ws) { return false }
+        if !wts(wb, ws) { return false }
         j += 1
     }
     true
 }
 
-priv fn find_risky(argv: [str], from: u64) -> bool {
+priv fn fri(argv: [str], from: u64) -> bool {
     let j = from
     while j < argv.len() {
         let wb: [u8] = argv[j]
-        if b_eq(wb, b"-delete") || in_list(wb, b"-exec -ok -fprint -fls", 1) { return true }
+        if be(wb, b"-delete") || il(wb, b"-exec -ok -fprint -fls", 1) { return true }
         j += 1
     }
     false
 }
 
-priv fn shell_risky(argv: [str], from: u64, ws: str, depth: u64) -> bool {
+priv fn shr(argv: [str], from: u64, ws: str, depth: u64) -> bool {
     let n = argv.len()
     let j = from
     let cflag = false
     while j < n {
         let wb: [u8] = argv[j]
-        if b_eq(wb, b"--") { j += 1; break }
+        if be(wb, b"--") { j += 1; break }
         if wb.len() > 1 && (wb[0] == '-' || wb[0] == '+') {
-            if b_starts(wb, b"--") {
-                if b_starts(wb, b"--rcfile") || b_starts(wb, b"--init-file") {
-                    if b_has(wb, '=') {
-                        if !path_arg_ok(wb[eq_off(wb)..wb.len()], ws) { return true }
+            if bs(wb, b"--") {
+                if bs(wb, b"--rcfile") || bs(wb, b"--init-file") {
+                    if bh(wb, '=') {
+                        if !pao(wb[eo(wb)..wb.len()], ws) { return true }
                         j += 1
                     } else {
-                        if j + 1 < n && !path_arg_ok(argv[j + 1], ws) { return true }
+                        if j + 1 < n && !pao(argv[j + 1], ws) { return true }
                         j += 2
                     }
                     continue
@@ -1316,31 +1184,31 @@ priv fn shell_risky(argv: [str], from: u64, ws: str, depth: u64) -> bool {
                 j += 1
                 continue
             }
-            if has_short(wb, 'c') { cflag = true }
-            j += if has_short(wb, 'o') || has_short(wb, 'O') { 2 } else { 1 }
+            if hs(wb, 'c') { cflag = true }
+            j += if hs(wb, 'o') || hs(wb, 'O') { 2 } else { 1 }
             continue
         }
         break
     }
     if cflag {
         if j >= n { return true }
-        return command_risky(argv[j], ws, depth + 1)
+        return cri(argv[j], ws, depth + 1)
     }
     if j < n { return true }
     false
 }
 
-priv fn git_config_risky(argv: [str], from: u64) -> bool {
+priv fn gcr(argv: [str], from: u64) -> bool {
     let n = argv.len()
     let k = from
     let pos: u64 = 0
     let read = false
     while k < n {
         let wb: [u8] = argv[k]
-        if in_list(wb, GIT_CFG_READ, 1) || has_short(wb, 'l') { read = true }
-        if in_list(wb, GIT_CFG_WRITE, 1) || has_short(wb, 'e') { return true }
-        if b_starts(wb, b"-") {
-            k += if in_list(wb, GIT_CFG_VALUE, 0) { 2 } else { 1 }
+        if il(wb, GIT_CFG_READ, 1) || hs(wb, 'l') { read = true }
+        if il(wb, GIT_CFG_WRITE, 1) || hs(wb, 'e') { return true }
+        if bs(wb, b"-") {
+            k += if il(wb, GIT_CFG_VALUE, 0) { 2 } else { 1 }
             continue
         }
         pos += 1
@@ -1349,31 +1217,31 @@ priv fn git_config_risky(argv: [str], from: u64) -> bool {
     !read && pos >= 2
 }
 
-priv fn git_risky(argv: [str], from: u64, ws: str) -> bool {
+priv fn gitr(argv: [str], from: u64, ws: str) -> bool {
     let n = argv.len()
     let j = from
     while j < n {
         let wb: [u8] = argv[j]
-        if b_eq(wb, b"--") { j += 1; break }
-        if !b_starts(wb, b"-") { break }
-        if b_starts(wb, b"-C") {
+        if be(wb, b"--") { j += 1; break }
+        if !bs(wb, b"-") { break }
+        if bs(wb, b"-C") {
             if wb.len() > 2 {
-                if !b_path_ok(wb[2..wb.len()], ws) { return true }
+                if !bpo(wb[2..wb.len()], ws) { return true }
                 j += 1
                 continue
             }
-            if j + 1 < n && !under_workspace(argv[j + 1], ws) { return true }
+            if j + 1 < n && !uw(argv[j + 1], ws) { return true }
             j += 2
             continue
         }
-        if has_short(wb, 'c') || in_list(wb, GIT_RISK, 1) { return true }
-        if in_list(wb, GIT_PATH, 0) {
-            if j + 1 < n && !under_workspace(argv[j + 1], ws) { return true }
+        if hs(wb, 'c') || il(wb, GIT_RISK, 1) { return true }
+        if il(wb, GIT_PATH, 0) {
+            if j + 1 < n && !uw(argv[j + 1], ws) { return true }
             j += 2
             continue
         }
-        if in_list(wb, GIT_PATH_EQ, 1) {
-            if !b_path_ok(wb[eq_off(wb)..wb.len()], ws) { return true }
+        if il(wb, GIT_PATH_EQ, 1) {
+            if !bpo(wb[eo(wb)..wb.len()], ws) { return true }
             j += 1
             continue
         }
@@ -1381,65 +1249,65 @@ priv fn git_risky(argv: [str], from: u64, ws: str) -> bool {
     }
     if j >= n { return false }
     let sb: [u8] = argv[j]
-    if in_list(sb, b"push clean alias filter-branch filter-repo clone", 0) { return true }
-    if b_eq(sb, b"checkout") || b_eq(sb, b"restore") {
+    if il(sb, b"push clean alias filter-branch filter-repo clone", 0) { return true }
+    if be(sb, b"checkout") || be(sb, b"restore") {
         let k = j + 1
         while k < n {
             let kb: [u8] = argv[k]
-            if b_eq(kb, b".") || b_eq(kb, b"./") { return true }
+            if be(kb, b".") || be(kb, b"./") { return true }
             k += 1
         }
     }
-    if b_eq(sb, b"stash") {
-        if j + 1 < n && in_list(argv[j + 1], b"drop clear", 0) { return true }
+    if be(sb, b"stash") {
+        if j + 1 < n && il(argv[j + 1], b"drop clear", 0) { return true }
     }
-    if b_eq(sb, b"rebase") {
+    if be(sb, b"rebase") {
         let k = j + 1
         while k < n {
             let kb: [u8] = argv[k]
-            if b_eq(kb, b"-i") || b_eq(kb, b"--interactive") { return true }
+            if be(kb, b"-i") || be(kb, b"--interactive") { return true }
             k += 1
         }
     }
-    if b_eq(sb, b"branch") {
+    if be(sb, b"branch") {
         let k = j + 1
         while k < n {
             let kb: [u8] = argv[k]
-            if b_eq(kb, b"-D") || b_eq(kb, b"--delete") { return true }
+            if be(kb, b"-D") || be(kb, b"--delete") { return true }
             k += 1
         }
     }
-    if b_eq(sb, b"reset") {
+    if be(sb, b"reset") {
         let k = j + 1
         while k < n {
             let kb: [u8] = argv[k]
-            if b_eq(kb, b"--hard") { return true }
+            if be(kb, b"--hard") { return true }
             k += 1
         }
     }
-    if b_eq(sb, b"config") { return git_config_risky(argv, j + 1) }
+    if be(sb, b"config") { return gcr(argv, j + 1) }
     false
 }
 
-priv fn kill_risky(argv: [str], from: u64) -> bool {
+priv fn kir(argv: [str], from: u64) -> bool {
     let n = argv.len()
     let j = from
     let sig = false
     let target = false
     while j < n {
         let wb: [u8] = argv[j]
-        if in_list(wb, b"-9 -KILL -SIGKILL", 0) { sig = true }
-        if b_eq(wb, b"-s") && j + 1 < n {
+        if il(wb, b"-9 -KILL -SIGKILL", 0) { sig = true }
+        if be(wb, b"-s") && j + 1 < n {
             let sb: [u8] = argv[j + 1]
-            if in_list(sb, b"9 KILL SIGKILL", 0) { sig = true }
+            if il(sb, b"9 KILL SIGKILL", 0) { sig = true }
         }
-        if b_eq(wb, b"1") || b_eq(wb, b"-1") { target = true }
+        if be(wb, b"1") || be(wb, b"-1") { target = true }
         j += 1
     }
     sig && target
 }
 
-priv fn sed_risky(argv: [str], from: u64, ws: str) -> bool {
+priv fn sdr(argv: [str], from: u64, ws: str) -> bool {
     let n = argv.len()
     let j = from
     let inplace = false
@@ -1447,13 +1315,13 @@ priv fn sed_risky(argv: [str], from: u64, ws: str) -> bool {
     let ops: Vec<u64> = []
     while j < n {
         let wb: [u8] = argv[j]
-        if b_eq(wb, b"--") {
+        if be(wb, b"--") {
             j += 1
             while j < n { ops.push(j); j += 1 }
             break
         }
         if wb.len() > 1 && wb[0] == '-' {
-            if b_eq(wb, b"-i") {
+            if be(wb, b"-i") {
                 inplace = true
                 if j + 1 < n {
                     let nb: [u8] = argv[j + 1]
@@ -1462,39 +1330,39 @@ priv fn sed_risky(argv: [str], from: u64, ws: str) -> bool {
                 j += 1
                 continue
             }
-            if b_starts(wb, b"--in-place") { inplace = true; j += 1; continue }
-            if in_list(wb, b"--expression --file --line-length", 1) {
-                if !b_starts(wb, b"--line-length") {
+            if bs(wb, b"--in-place") { inplace = true; j += 1; continue }
+            if il(wb, b"--expression --file --line-length", 1) {
+                if !bs(wb, b"--line-length") {
                     have_script = true
-                    if b_has(wb, '=') {
-                        if sed_script_risky(wb[eq_off(wb)..wb.len()]) { return true }
-                    } else if j + 1 < n && sed_script_risky(argv[j + 1]) {
+                    if bh(wb, '=') {
+                        if ssr(wb[eo(wb)..wb.len()]) { return true }
+                    } else if j + 1 < n && ssr(argv[j + 1]) {
                         return true
                     }
                 }
-                j += if b_has(wb, '=') { 1 } else { 2 }
+                j += if bh(wb, '=') { 1 } else { 2 }
                 continue
             }
-            if b_starts(wb, b"--") { j += 1; continue }
-            if has_short(wb, 'i') { inplace = true }
-            if has_short(wb, 'e') || has_short(wb, 'f') {
+            if bs(wb, b"--") { j += 1; continue }
+            if hs(wb, 'i') { inplace = true }
+            if hs(wb, 'e') || hs(wb, 'f') {
                 have_script = true
                 let last = wb[wb.len() - 1]
                 if last == 'e' || last == 'f' {
                     if j + 1 < n {
                     let sv: [u8] = argv[j + 1]
-                    if sed_script_risky(sv) { return true }
+                    if ssr(sv) { return true }
                 }
                     j += 1
-                } else if sed_script_risky(wb[wb.len() - 1..wb.len()]) { return true }
-            } else if has_short(wb, 'l') && wb[wb.len() - 1] == 'l' {
+                } else if ssr(wb[wb.len() - 1..wb.len()]) { return true }
+            } else if hs(wb, 'l') && wb[wb.len() - 1] == 'l' {
                 j += 1
             }
             j += 1
             continue
         }
         ops.push(j)
-        if !have_script && ops.len() == 1 && sed_script_risky(argv[j]) { return true }
+        if !have_script && ops.len() == 1 && ssr(argv[j]) { return true }
         j += 1
     }
     if !inplace { return false }
@@ -1502,42 +1370,42 @@ priv fn sed_risky(argv: [str], from: u64, ws: str) -> bool {
     while k < ops.len() {
         let idx = ops.get_cloned(k) ?? 0
         let tb: [u8] = argv[idx]
-        if !write_target_safe(tb, ws) { return true }
+        if !wts(tb, ws) { return true }
         k += 1
     }
     false
 }
 
-priv fn net_risky(prog: [u8], argv: [str], from: u64, ws: str) -> bool {
+priv fn ner(prog: [u8], argv: [str], from: u64, ws: str) -> bool {
     let n = argv.len()
-    let curl = b_eq(prog, b"curl")
+    let curl = be(prog, b"curl")
     let j = from
     while j < n {
         let wb: [u8] = argv[j]
-        if b_contains(wb, b"169.254.169.254") || b_starts(wb, b"file://") { return true }
-        if in_list(wb, NET_RISK, 1) { return true }
-        if b_eq(wb, b"-X") || in_list(wb, b"--method --request", 0) {
+        if bc(wb, b"169.254.169.254") || bs(wb, b"file://") { return true }
+        if il(wb, NET_RISK, 1) { return true }
+        if be(wb, b"-X") || il(wb, b"--method --request", 0) {
             if j + 1 < n {
                 let nb: [u8] = argv[j + 1]
-                if !http_read(nb) { return true }
+                if !hr(nb) { return true }
             }
             j += 2
             continue
         }
-        if in_list(wb, b"--method= --request=", 1) {
-            if !http_read(wb[eq_off(wb)..wb.len()]) { return true }
+        if il(wb, b"--method= --request=", 1) {
+            if !hr(wb[eo(wb)..wb.len()]) { return true }
             j += 1
             continue
         }
-        if in_list(wb, NET_OUT, 1) {
-            let safe = if b_has(wb, '=') {
-                write_target_safe(wb[eq_off(wb)..wb.len()], ws)
+        if il(wb, NET_OUT, 1) {
+            let safe = if bh(wb, '=') {
+                wts(wb[eo(wb)..wb.len()], ws)
             } else if j + 1 < n {
                 j += 1
                 let nb: [u8] = argv[j]
-                write_target_safe(nb, ws)
+                wts(nb, ws)
             } else {
-                write_target_safe(b"", ws)
+                wts(b"", ws)
             }
             if !safe { return true }
             j += 1
@@ -1548,25 +1416,25 @@ priv fn net_risky(prog: [u8], argv: [str], from: u64, ws: str) -> bool {
             let consumed = false
             while k < wb.len() {
                 let ch = wb[k]
-                if (curl && letter_in(ch, b"dDFTKO")) || (!curl && letter_in(ch, b"erm")) { return true }
+                if (curl && li(ch, b"dDFTKO")) || (!curl && li(ch, b"erm")) { return true }
                 let find = curl && ch == 'X'
-                let out = if curl { letter_in(ch, b"oDc") } else { letter_in(ch, b"OoPa") }
+                let out = if curl { li(ch, b"oDc") } else { li(ch, b"OoPa") }
                 if find || out {
                     if k + 1 < wb.len() {
                         let v = wb[k + 1..wb.len()]
-                        if find && !http_read(v) { return true }
-                        if out && !write_target_safe(v, ws) { return true }
+                        if find && !hr(v) { return true }
+                        if out && !wts(v, ws) { return true }
                     } else if j + 1 < n {
                         consumed = true
                         let nb: [u8] = argv[j + 1]
-                        if find && !http_read(nb) { return true }
-                        if out && !write_target_safe(nb, ws) { return true }
+                        if find && !hr(nb) { return true }
+                        if out && !wts(nb, ws) { return true }
                     } else if find {
                         return true
                     }
                     break
                 }
-                if (curl && letter_in(ch, b"AbCeEHmPrQtuUwxyYz")) || (!curl && letter_in(ch, b"UTtwQlARDIiXB")) {
+                if (curl && li(ch, b"AbCeEHmPrQtuUwxyYz")) || (!curl && li(ch, b"UTtwQlARDIiXB")) {
                     if k + 1 >= wb.len() && j + 1 < n { consumed = true }
                     break
                 }
@@ -1581,128 +1449,128 @@ priv fn net_risky(prog: [u8], argv: [str], from: u64, ws: str) -> bool {
     false
 }
 
-priv fn gh_api_risky(argv: [str], from: u64) -> bool {
+priv fn gar(argv: [str], from: u64) -> bool {
     let n = argv.len()
     let k = from
     while k < n {
         let wb: [u8] = argv[k]
-        if b_eq(wb, b"-X") || in_list(wb, b"--method --request", 0) {
+        if be(wb, b"-X") || il(wb, b"--method --request", 0) {
             if k + 1 < n {
                 let nb: [u8] = argv[k + 1]
-                if !b_eq(nb, b"GET") { return true }
+                if !be(nb, b"GET") { return true }
             }
             k += 2
             continue
         }
-        if b_starts(wb, b"-X") && wb.len() > 2 {
-            if !b_eq(wb[2..wb.len()], b"GET") { return true }
+        if bs(wb, b"-X") && wb.len() > 2 {
+            if !be(wb[2..wb.len()], b"GET") { return true }
             k += 1
             continue
         }
-        if in_list(wb, b"--method= --request=", 1) {
-            if !b_eq(wb[eq_off(wb)..wb.len()], b"GET") { return true }
+        if il(wb, b"--method= --request=", 1) {
+            if !be(wb[eo(wb)..wb.len()], b"GET") { return true }
             k += 1
             continue
         }
-        if short_any(wb, b"fF") || in_list(wb, b"--field --raw-field --input", 1) { return true }
+        if sa(wb, b"fF") || il(wb, b"--field --raw-field --input", 1) { return true }
         k += 1
     }
     false
 }
 
-priv fn gh_risky(argv: [str], from: u64) -> bool {
+priv fn ghr(argv: [str], from: u64) -> bool {
     let n = argv.len()
     let j = from
     while j < n {
         let wb: [u8] = argv[j]
-        if !b_starts(wb, b"-") { break }
-        let takes = in_list(wb, b"-R --repo -H --hostname", 0)
+        if !bs(wb, b"-") { break }
+        let takes = il(wb, b"-R --repo -H --hostname", 0)
         j += 1
         if takes && j < n { j += 1 }
     }
     if j >= n { return false }
     let tb: [u8] = argv[j]
-    if b_eq(tb, b"api") { return gh_api_risky(argv, j + 1) }
-    if in_list(tb, GH_READ_TOP, 0) { return false }
-    if b_eq(tb, b"auth") {
+    if be(tb, b"api") { return gar(argv, j + 1) }
+    if il(tb, GH_READ_TOP, 0) { return false }
+    if be(tb, b"auth") {
         if j + 1 >= n { return false }
         let nb: [u8] = argv[j + 1]
-        return !b_eq(nb, b"status")
+        return !be(nb, b"status")
     }
-    if j + 1 >= n { return !b_eq(tb, b"status") }
+    if j + 1 >= n { return !be(tb, b"status") }
     let sb: [u8] = argv[j + 1]
-    if in_list(sb, GH_READ_SUB, 0) { return false }
-    if in_list(sb, b"search checkout", 0) { return !in_list(tb, GH_GROUP, 0) }
-    if b_eq(sb, b"status") { return !in_list(tb, b"pr issue", 0) }
-    if b_eq(sb, b"get") { return !in_list(tb, b"config alias", 0) }
-    if in_list(sb, b"field-list item-list", 0) { return !b_eq(tb, b"project") }
+    if il(sb, GH_READ_SUB, 0) { return false }
+    if il(sb, b"search checkout", 0) { return !il(tb, GH_GROUP, 0) }
+    if be(sb, b"status") { return !il(tb, b"pr issue", 0) }
+    if be(sb, b"get") { return !il(tb, b"config alias", 0) }
+    if il(sb, b"field-list item-list", 0) { return !be(tb, b"project") }
     true
 }
 
-priv fn publish_risky(prog: [u8], argv: [str], from: u64) -> bool {
-    if !in_list(prog, PUBLISHERS, 0) { return false }
+priv fn pbr(prog: [u8], argv: [str], from: u64) -> bool {
+    if !il(prog, PUBLISHERS, 0) { return false }
     let k = from
     while k < argv.len() {
         let wb: [u8] = argv[k]
-        if in_list(wb, PUBLISH_WORDS, 0) { return true }
+        if il(wb, PUBLISH_WORDS, 0) { return true }
         k += 1
     }
     false
 }
 
-priv fn any_ci_sub(wb: [u8], list: [u8]) -> bool {
+priv fn acs(wb: [u8], list: [u8]) -> bool {
     let n = list.len()
     let i: u64 = 0
     while i < n {
         let st = i
         while i < n && list[i] != ' ' { i += 1 }
-        if i > st && b_ci_has(wb, list[st..i]) { return true }
+        if i > st && bch(wb, list[st..i]) { return true }
         i += 1
     }
     false
 }
 
-priv fn inline_code_risky(code: [u8]) -> bool {
-    any_ci_sub(code, b"import open read write remove delete rename unlink exec eval compile system popen spawn fork socket http fetch require process child subprocess sys. shutil pathlib requests urllib env module __")
+priv fn icr(code: [u8]) -> bool {
+    acs(code, b"import open read write remove delete rename unlink exec eval compile system popen spawn fork socket http fetch require process child subprocess sys. shutil pathlib requests urllib env module __")
 }
 
-priv fn inline_risky(prog: [u8], argv: [str], from: u64) -> bool {
+priv fn inr(prog: [u8], argv: [str], from: u64) -> bool {
     let n = argv.len()
     let j = from
-    if b_eq(prog, b"deno") {
+    if be(prog, b"deno") {
         if j >= n { return false }
         let wb: [u8] = argv[j]
-        if !b_eq(wb, b"eval") { return false }
+        if !be(wb, b"eval") { return false }
         if j + 1 >= n { return true }
         let code: [u8] = argv[j + 1]
-        return inline_code_risky(code)
+        return icr(code)
     }
-    if in_list(prog, b"awk gawk mawk nawk", 0) {
+    if il(prog, b"awk gawk mawk nawk", 0) {
         while j < n {
             let wb: [u8] = argv[j]
-            if b_contains(wb, b"system") || b_has(wb, '>') || b_has(wb, '|') { return true }
-            if b_eq(wb, b"-f") || b_eq(wb, b"-i") { return true }
+            if bc(wb, b"system") || bh(wb, '>') || bh(wb, '|') { return true }
+            if be(wb, b"-f") || be(wb, b"-i") { return true }
             j += 1
         }
         return false
     }
-    let code: [u8] = if b_starts(prog, b"python") { b"c" } else if in_list(prog, b"perl ruby", 0) { b"eE" } else if in_list(prog, b"node nodejs bun", 0) { b"ep" } else if b_eq(prog, b"php") { b"r" } else if b_eq(prog, b"lua") { b"e" } else { b"" }
+    let code: [u8] = if bs(prog, b"python") { b"c" } else if il(prog, b"perl ruby", 0) { b"eE" } else if il(prog, b"node nodejs bun", 0) { b"ep" } else if be(prog, b"php") { b"r" } else if be(prog, b"lua") { b"e" } else { b"" }
     if code.len() == 0 { return false }
     while j < n {
         let wb: [u8] = argv[j]
-        if b_eq(wb, b"--eval") || b_eq(wb, b"--print") {
+        if be(wb, b"--eval") || be(wb, b"--print") {
             if j + 1 >= n { return true }
             let arg: [u8] = argv[j + 1]
-            return inline_code_risky(arg)
+            return icr(arg)
         }
-        if b_starts(wb, b"--eval=") || b_starts(wb, b"--print=") {
-            return inline_code_risky(wb[eq_off(wb)..wb.len()])
+        if bs(wb, b"--eval=") || bs(wb, b"--print=") {
+            return icr(wb[eo(wb)..wb.len()])
         }
-        if short_any(wb, code) {
+        if sa(wb, code) {
             if wb.len() == 2 {
                 if j + 1 >= n { return true }
                 let arg: [u8] = argv[j + 1]
-                return inline_code_risky(arg)
+                return icr(arg)
             }
             return true
         }
@@ -1711,46 +1579,46 @@ priv fn inline_risky(prog: [u8], argv: [str], from: u64) -> bool {
     false
 }
 
-@inline(never) priv fn analyze_at(argv: [str], start: u64, ws: str, depth: u64) -> bool {
+@inline(never) priv fn aat(argv: [str], start: u64, ws: str, depth: u64) -> bool {
     if depth > 8 { return true }
     let n = argv.len()
-    if env_dump_risky(argv, start) { return true }
-    let jmp = jump_cmd(argv, start, ws)
-    if jmp.risky { return true }
-    let i = jmp.idx
+    if edr(argv, start) { return true }
+    let jmp = jcmd(argv, start, ws)
+    if jmp.risk { return true }
+    let i = jmp.ix
     if i >= n { return false }
     let wb: [u8] = argv[i]
-    let prog = wb[last_slash(wb)..wb.len()]
-    if b_has(prog, '$') || b_has(prog, '`') { return true }
-    if b_eq(prog, b"eval") { return i + 1 < n }
-    if b_eq(prog, b"alias") {
+    let prog = wb[lsl(wb)..wb.len()]
+    if bh(prog, '$') || bh(prog, '`') { return true }
+    if be(prog, b"eval") { return i + 1 < n }
+    if be(prog, b"alias") {
         if i + 1 >= n { return false }
         let ab: [u8] = argv[i + 1]
-        return !b_starts(ab, b"-")
+        return !bs(ab, b"-")
     }
-    if b_eq(prog, b"find") && find_risky(argv, i + 1) { return true }
-    if in_list(prog, SHELLS, 0) && shell_risky(argv, i + 1, ws, depth) { return true }
-    if b_eq(prog, b"rm") && rm_risky(argv, i + 1, ws) { return true }
-    if b_eq(prog, b"git") && git_risky(argv, i + 1, ws) { return true }
-    if b_eq(prog, b"chmod") && !operands_ok(argv, i + 1, ws, true) { return true }
-    if in_list(prog, FILE_WRITERS, 0) && !operands_ok(argv, i + 1, ws, false) { return true }
-    if b_eq(prog, b"kill") && kill_risky(argv, i + 1) { return true }
-    if b_eq(prog, b"gh") && gh_risky(argv, i + 1) { return true }
-    if in_list(prog, b"docker podman", 0) && i + 1 < n && b_eq(argv[i + 1], b"run") {
+    if be(prog, b"find") && fri(argv, i + 1) { return true }
+    if il(prog, SHELLS, 0) && shr(argv, i + 1, ws, depth) { return true }
+    if be(prog, b"rm") && rmr(argv, i + 1, ws) { return true }
+    if be(prog, b"git") && gitr(argv, i + 1, ws) { return true }
+    if be(prog, b"chmod") && !ook(argv, i + 1, ws, true) { return true }
+    if il(prog, FILE_WRITERS, 0) && !ook(argv, i + 1, ws, false) { return true }
+    if be(prog, b"kill") && kir(argv, i + 1) { return true }
+    if be(prog, b"gh") && ghr(argv, i + 1) { return true }
+    if il(prog, b"docker podman", 0) && i + 1 < n && be(argv[i + 1], b"run") {
         let k = i + 2
         while k < n {
             let kb: [u8] = argv[k]
-            if b_starts(kb, b"--privileged") || b_starts(kb, b"--pid=host") || b_starts(kb, b"--net=host") { return true }
+            if bs(kb, b"--privileged") || bs(kb, b"--pid=host") || bs(kb, b"--net=host") { return true }
             k += 1
         }
     }
-    if b_eq(prog, b"cargo") && i + 1 < n && in_list(argv[i + 1], b"install", 0) { return true }
-    if b_eq(prog, b"sed") && sed_risky(argv, i + 1, ws) { return true }
-    if in_list(prog, NETWORK, 0) && net_risky(prog, argv, i + 1, ws) { return true }
-    if in_list(prog, ALWAYS, 0) || b_eq(prog, b"mkfs") || b_starts(prog, b"mkfs.") { return true }
-    if inline_risky(prog, argv, i + 1) { return true }
-    if publish_risky(prog, argv, i + 1) { return true }
-    if in_list(prog, READERS, 0) && readers_risky(prog, argv, i + 1, ws) { return true }
-    if jmp.xargs && in_list(prog, XARGS_MUT, 0) { return true }
+    if be(prog, b"cargo") && i + 1 < n && il(argv[i + 1], b"install", 0) { return true }
+    if be(prog, b"sed") && sdr(argv, i + 1, ws) { return true }
+    if il(prog, NETWORK, 0) && ner(prog, argv, i + 1, ws) { return true }
+    if il(prog, ALWAYS, 0) || be(prog, b"mkfs") || bs(prog, b"mkfs.") { return true }
+    if inr(prog, argv, i + 1) { return true }
+    if pbr(prog, argv, i + 1) { return true }
+    if il(prog, READERS, 0) && rdr(prog, argv, i + 1, ws) { return true }
+    if jmp.xa && il(prog, XARGS_MUT, 0) { return true }
     false
 }
