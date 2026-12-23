@@ -92,7 +92,7 @@ static int set_handler(int sig, void (*fn)(int)) {
     return sigaction(sig, &sa, NULL);
 }
 
-static int nonblock_cloexec(int fd) {
+int32_t sys_fd_flags(int32_t fd) {
     int fl = fcntl(fd, F_GETFL, 0);
     if (fl < 0 || fcntl(fd, F_SETFL, fl | O_NONBLOCK) < 0) return -1;
     int fdfl = fcntl(fd, F_GETFD, 0);
@@ -118,7 +118,7 @@ int32_t sys_term_raw(void) {
     if (g_sig_r < 0) {
         int p[2];
         if (pipe(p) != 0) return -1;
-        if (nonblock_cloexec(p[0]) != 0 || nonblock_cloexec(p[1]) != 0) {
+        if (sys_fd_flags(p[0]) != 0 || sys_fd_flags(p[1]) != 0) {
             close(p[0]);
             close(p[1]);
             return -1;
@@ -138,8 +138,11 @@ int32_t sys_term_raw(void) {
     int ok = set_handler(SIGWINCH, on_wake_signal) == 0 &&
              set_handler(SIGTERM, on_wake_signal) == 0 &&
              set_handler(SIGHUP, on_wake_signal) == 0 &&
+             set_handler(SIGINT, on_wake_signal) == 0 &&
              set_handler(SIGCONT, on_wake_signal) == 0 &&
              set_handler(SIGSEGV, on_fatal_signal) == 0 &&
+             set_handler(SIGTRAP, on_fatal_signal) == 0 &&
+             set_handler(SIGILL, on_fatal_signal) == 0 &&
              set_handler(SIGABRT, on_fatal_signal) == 0 &&
              set_handler(SIGBUS, on_fatal_signal) == 0;
     if (!ok) {
@@ -204,8 +207,13 @@ int32_t sys_stdout_write(const uint8_t *data, size_t len) {
         if (n > 0) {
             data += n;
             len -= (size_t)n;
-        } else if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
+        } else if (n < 0 && errno == EINTR) {
             continue;
+        } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            struct pollfd p = {STDOUT_FILENO, POLLOUT, 0};
+            int pr = poll(&p, 1, -1);
+            if (pr < 0 && errno == EINTR) continue;
+            if (pr <= 0 || (p.revents & (POLLERR | POLLHUP | POLLNVAL))) return -1;
         } else {
             return -1;
         }
@@ -223,42 +231,36 @@ uint32_t sys_wait(int32_t timeout_ms) {
         if (proc_avail < 0) proc_avail = 0;
         if (proc_avail > MAX_PROC_FDS) proc_avail = MAX_PROC_FDS;
 
-        struct pollfd pfds[MAX_PROC_FDS + 4];
+        struct pollfd pfds[MAX_PROC_FDS + 5];
         nfds_t nf = 0;
-        int i_stdin = -1, i_net = -1, i_proc = -1, i_wake = -1;
+        int i_stdin = -1, i_net = -1, i_proc = -1, i_wake = -1, i_pwake = -1;
         if (!g_stdin_eof) {
             i_stdin = (int)nf;
-            pfds[nf].fd = STDIN_FILENO;
-            pfds[nf].events = POLLIN;
-            pfds[nf].revents = 0;
-            nf++;
+            pfds[nf++] = (struct pollfd){STDIN_FILENO, POLLIN, 0};
         }
         int net_fd = sys_net_wake_fd();
         if (net_fd >= 0) {
             i_net = (int)nf;
-            pfds[nf].fd = net_fd;
-            pfds[nf].events = POLLIN;
-            pfds[nf].revents = 0;
-            nf++;
+            pfds[nf++] = (struct pollfd){net_fd, POLLIN, 0};
         }
         i_proc = (int)nf;
         int proc_count = 0;
         for (int i = 0; i < proc_avail; i++) {
             if (proc_fds[i] < 0) continue;
-            pfds[nf].fd = proc_fds[i];
-            pfds[nf].events = POLLIN;
-            pfds[nf].revents = 0;
-            nf++;
+            pfds[nf++] = (struct pollfd){proc_fds[i], POLLIN, 0};
             proc_count++;
         }
         if (g_sig_r >= 0) {
             i_wake = (int)nf;
-            pfds[nf].fd = g_sig_r;
-            pfds[nf].events = POLLIN;
-            pfds[nf].revents = 0;
-            nf++;
+            pfds[nf++] = (struct pollfd){g_sig_r, POLLIN, 0};
+        }
+        int pwake_fd = sys_proc_wake_fd();
+        if (pwake_fd >= 0) {
+            i_pwake = (int)nf;
+            pfds[nf++] = (struct pollfd){pwake_fd, POLLIN, 0};
         }
 
+        int32_t proc_tmo = sys_proc_timeout_ms();
         int tmo = -1;
         if (timeout_ms >= 0) {
             uint64_t now = sys_now_ms();
@@ -269,6 +271,7 @@ uint32_t sys_wait(int32_t timeout_ms) {
                 tmo = rem > 0x7fffffffu ? 0x7fffffff : (int)rem;
             }
         }
+        if (proc_tmo >= 0 && (tmo < 0 || proc_tmo < tmo)) tmo = proc_tmo;
 
         int r = poll(pfds, nf, tmo);
         int saved_errno = errno;
@@ -300,6 +303,10 @@ uint32_t sys_wait(int32_t timeout_ms) {
             }
             if (i_wake >= 0 && (pfds[i_wake].revents & (POLLIN | POLLHUP | POLLERR)))
                 drain_signal_pipe();
+            if (i_pwake >= 0 && (pfds[i_pwake].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL))) {
+                sys_proc_wake_drain();
+                ev |= SYS_EV_PROC;
+            }
         }
 
         unsigned bits = atomic_exchange_explicit(&g_pending, 0, memory_order_relaxed);
@@ -312,7 +319,7 @@ uint32_t sys_wait(int32_t timeout_ms) {
 
         if (ev != 0) return ev;
         if (r > 0) continue;
-        if (r == 0) return 0;
+        if (r == 0) { if (proc_tmo >= 0) sys_proc_tick(); return 0; }
         if (saved_errno == EINTR) continue;
         return 0;
     }

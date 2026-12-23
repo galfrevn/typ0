@@ -1,5 +1,1844 @@
 /// The interactive program: one loop that waits, reads keys, polls the agent and paints.
 namespace app.tui
 
+priv const DEFAULT_BASE: str = "https://ai-gateway.vercel.sh/v1"
+priv const SPINNER_MS: u64 = 500
+priv const NOTE_MS: u64 = 3000
+priv const EXIT_ARM_MS: u64 = 2000
+priv const STREAM_MS: u64 = 16
+priv const ESC_MS: u64 = 30
+priv const FILE_CAP: u64 = 2000
+priv const FUZZY_CAP: u64 = 20
+priv const MAX_BODY_BYTES: u64 = 4_194_304
+priv const HINT_TEXT: str = "interactive mode needs a terminal; use `ask` for a single request"
+
+priv const MENU_NONE: u8 = 0
+priv const MENU_SLASH: u8 = 1
+priv const MENU_MODELS: u8 = 2
+priv const MENU_SESSIONS: u8 = 3
+priv const MENU_FILES: u8 = 4
+priv const MENU_EFFORT: u8 = 5
+priv const MENU_MODE: u8 = 6
+priv const MENU_HELP: u8 = 7
+
+priv struct Mention {
+    at: u64 = 0
+    query: str = ""
+}
+
+priv struct App {
+    a: app.agent.Agent,
+    cwd: str,
+    scr: app.screen.Screen,
+    comp: app.composer.Composer = app.composer.Composer.new(),
+    parser: app.keys.Parser = app.keys.Parser.new(),
+    menu: app.menu.Menu = app.menu.Menu { title: "", items: [] },
+    menu_kind: u8 = MENU_NONE
+    has_approval: bool = false
+    approval_call: app.types.ToolCall = app.types.ToolCall { id: "", name: "", args: "" }
+    approval_at: u64 = 0
+    approval_preview: Vec<str> = []
+    stream_md: str = ""
+    cur_reply: str = ""
+    last_reply: str = ""
+    commit: Vec<str> = []
+    has_committed: bool = false
+    turn_results: Vec<app.types.ToolResult> = []
+    turn_started_ms: u64 = 0
+    step_results: Vec<app.types.ToolResult> = []
+    queued: Vec<str> = []
+    note_text: str = ""
+    note_bad: bool = false
+    note_until: u64 = 0
+    spinner_word: str = "Working"
+    esc_deadline: u64 = 0
+    armed_until: u64 = 0
+    login: bool = false
+    cancel_requested: bool = false
+    fail_text: str = ""
+    cat_h: i32 = -1
+    catalog: Vec<app.types.Model> = []
+    cat_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    want_models: bool = false
+    diff_h: i32 = -1
+    diff_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    file_paths: Vec<str> = []
+    files_built: bool = false
+    mention: Mention = Mention {}
+    out: std.bytes.Bytes = std.bytes.Bytes.new()
+    paint_dirty: bool = false
+    stream_dirty: bool = false
+    force_paint: bool = false
+    force_live: bool = false
+    last_paint_ms: u64 = 0
+    last_blink: u64 = 0
+    quit: bool = false
+    exit_code: u8 = 0
+    pending_eof: bool = false
+}
+
+priv fn app_now_sub(a: u64, b: u64) -> u64 {
+    if a > b { a - b } else { 0 }
+}
+
+priv fn app_is_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0b || b == 0x0c
+}
+
+priv fn app_has_break(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '\n' || b == '\r' { return true }
+    }
+    false
+}
+
+priv fn app_has_space(s: str) -> bool {
+    for i in 0..s.len() {
+        if app_is_space(s.byte(i)) { return true }
+    }
+    false
+}
+
+priv fn app_prev_cut(s: str, end: u64) -> u64 {
+    if end == 0 { return 0 }
+    let cut = end - 1
+    while cut > 0 && !s.is_char_boundary(cut) {
+        cut -= 1
+    }
+    cut
+}
+
+priv fn app_has_key(a: App) -> bool {
+    !(a.a.cfg.key.is_empty() && a.a.cfg.base == DEFAULT_BASE)
+}
+
+priv fn app_busy(a: App) -> bool {
+    a.a.phase != .Idle || a.cancel_requested
+}
+
+priv fn app_commit_block(mut ui: App, move rows: Vec<str>) {
+    if rows.len() == 0 { return }
+    if ui.has_committed {
+        ui.commit.push("")
+    }
+    std.Vec.append_move(mut ui.commit, move rows)
+    ui.has_committed = true
+}
+
+priv fn app_set_note(mut ui: App, move text: str, bad: bool, until: u64) {
+    ui.note_text = move text
+    ui.note_bad = bad
+    ui.note_until = until
+}
+
+priv fn app_clear_note(mut ui: App) {
+    ui.note_text = ""
+    ui.note_bad = false
+    ui.note_until = 0
+}
+
+priv fn app_base_note(a: App) -> str {
+    if a.a.cfg.mode == .Full {
+        return "Full access enabled: permission checks disabled"
+    }
+    ""
+}
+
+priv fn app_effective_note(a: App) -> str {
+    if !a.note_text.is_empty() {
+        return a.note_text.clone()
+    }
+    app_base_note(a)
+}
+
+priv fn app_clear_transcript(mut ui: App) {
+    ui.scr.live.clear()
+    ui.scr.at = 0
+    ui.commit.clear()
+    ui.has_committed = false
+    ui.out.push_str("\x1b[0m\x1b[2J\x1b[3J\x1b[H")
+    let header: Vec<str> = [app.activity.header(app.VERSION)]
+    app_commit_block(mut ui, header)
+    ui.force_paint = true
+    ui.paint_dirty = true
+}
+
+priv fn app_notice_block(mut ui: App, text: str, bad: bool) {
+    let cols = ui.scr.cols
+    let rows = app.activity.notice(text, bad, cols)
+    app_commit_block(mut ui, rows)
+    ui.paint_dirty = true
+}
+
+priv fn app_key_notice(mut ui: App) {
+    app_notice_block(mut ui, "No API key set. Run /login to save one or set AI_GATEWAY_API_KEY.", true)
+}
+
+priv fn app_composer_view(mut ui: App, cols: u64) -> app.composer.View {
+    if !ui.login {
+        return ui.comp.view(cols, 6)
+    }
+    let src = ui.comp.text
+    let masked = std.bytes.Bytes.with_capacity(src.len())
+    let i: u64 = 0
+    while i < src.len() {
+        let b = src.byte(i)
+        if b == '\n' || b == '\r' {
+            masked.push_byte(b)
+        } else {
+            masked.push_byte('*')
+        }
+        i += 1
+    }
+    let secret = masked.to_str() ?? ""
+    let real = ui.comp.text.clone()
+    ui.comp.text = secret
+    let v = ui.comp.view(cols, 6)
+    ui.comp.text = real
+    v
+}
+
+priv fn app_queued_rows(text: str, cols: u64) -> Vec<str> {
+    let rows: Vec<str> = []
+    let lines = text.split("\n")
+    for line in lines {
+        let clean = line.trim_end()
+        if clean.is_empty() { continue }
+        let raw = "  "
+        raw.push(clean)
+        let styled = app.style.paint(app.style.DIM, raw)
+        rows.push(app.width.fit(styled, cols))
+    }
+    rows
+}
+
+priv fn app_spinner_word(a: App) -> str {
+    match a.a.phase {
+        .Waiting => "Working",
+        .Tools => "Running",
+        .Approval => "Running",
+        .Compacting => "Working",
+        .Streaming => a.spinner_word.clone(),
+        .Idle => "Working",
+    }
+}
+
+priv fn app_build_frame(mut ui: App, now: u64) -> app.screen.Frame {
+    let cols = ui.scr.cols
+    let commit: Vec<str> = std.mem.take(mut ui.commit)
+    let live: Vec<str> = []
+    if ui.has_committed {
+        live.push("")
+    }
+    let body: Vec<str> = []
+    if !ui.stream_md.is_empty() {
+        let rows = app.markdown.render(ui.stream_md, cols)
+        std.Vec.append_move(mut body, move rows)
+    }
+    if ui.step_results.len() > 0 {
+        if body.len() > 0 {
+            body.push("")
+        }
+        let group = app.activity.tool_group(ui.step_results, true, cols)
+        std.Vec.append_move(mut body, move group)
+    }
+    std.Vec.append_move(mut live, move body)
+    let busy = app_busy(ui)
+    if busy {
+        if ui.stream_md.len() > 0 || ui.step_results.len() > 0 {
+            live.push("")
+        }
+        let started = ui.a.started_ms
+        let elapsed = app_now_sub(now, started)
+        let word = app_spinner_word(ui)
+        live.push(app.activity.spinner(word, elapsed, ui.a.used, now))
+        live.push("")
+    }
+    if ui.queued.len() > 0 {
+        for q in ui.queued {
+            let rows = app_queued_rows(q, cols)
+            std.Vec.append_move(mut live, move rows)
+        }
+    }
+    let cv = app_composer_view(mut ui, cols)
+    let comp_top = live.len()
+    std.Vec.append_move(mut live, move cv.rows)
+    let cursor_row = comp_top + cv.row
+    let cursor_col = cv.col
+    if ui.has_approval {
+        let panel = app.permit.panel(ui.approval_call, ui.approval_preview.clone(), ui.approval_at, cols)
+        std.Vec.append_move(mut live, move panel)
+    } else if ui.menu_kind != MENU_NONE {
+        let mv = ui.menu.view(cols)
+        std.Vec.append_move(mut live, move mv)
+    } else {
+        live.push("")
+        if ui.armed_until > now {
+            let hint = app.style.paint(app.style.DIM, "press ctrl+c again to exit")
+            live.push(app.width.fit(hint, cols))
+        } else {
+            let model = app.models.short_name(ui.a.cfg.model)
+            let note = app_effective_note(ui)
+            live.push(app.activity.status(ui.a.cfg.mode, model, ui.a.cfg.effort, note, cols))
+        }
+    }
+    app.screen.Frame { commit: commit, live: live, row: cursor_row, col: cursor_col }
+}
+
+priv fn app_paint(mut ui: App, now: u64) {
+    if ui.force_live {
+        for i in 0..ui.scr.live.len() {
+            ui.scr.live[i] = "\x00"
+        }
+        ui.force_live = false
+    }
+    let frame = app_build_frame(mut ui, now)
+    ui.scr.paint(frame, mut ui.out)
+    ui.last_paint_ms = now
+    ui.last_blink = now / SPINNER_MS
+    ui.paint_dirty = false
+    ui.stream_dirty = false
+    ui.force_paint = false
+}
+
+priv fn app_should_paint(a: App, now: u64) -> bool {
+    if a.force_paint || a.paint_dirty { return true }
+    if a.stream_dirty {
+        let due = std.u64.saturating_add(a.last_paint_ms, STREAM_MS)
+        if a.last_paint_ms == 0 || now >= due { return true }
+    }
+    if app_busy(a) {
+        if a.last_blink != now / SPINNER_MS { return true }
+    }
+    false
+}
+
+priv fn app_timeout(a: App, now: u64) -> i32 needs { app.sys.C } {
+    if a.cancel_requested { return 0 }
+    let best: i64 = -1
+    let agent_ms = app.agent.Agent.timeout_ms(a.a)
+    if agent_ms >= 0 {
+        best = agent_ms.to_i64()
+    }
+    if app_busy(a) {
+        let rem: u64 = SPINNER_MS - (now % SPINNER_MS)
+        let r = rem.to_i64()
+        if best < 0 || r < best { best = r }
+    }
+    if a.esc_deadline > 0 {
+        let r = app_now_sub(a.esc_deadline, now).to_i64()
+        if best < 0 || r < best { best = r }
+    }
+    if a.note_until > 0 {
+        let r = app_now_sub(a.note_until, now).to_i64()
+        if best < 0 || r < best { best = r }
+    }
+    if a.armed_until > 0 {
+        let r = app_now_sub(a.armed_until, now).to_i64()
+        if best < 0 || r < best { best = r }
+    }
+    if a.stream_dirty && a.last_paint_ms > 0 {
+        let due = std.u64.saturating_add(a.last_paint_ms, STREAM_MS)
+        let r = app_now_sub(due, now).to_i64()
+        if best < 0 || r < best { best = r }
+    }
+    if best < 0 { return -1 }
+    if best > 2_000_000_000 { return 2_000_000_000 }
+    best.to_i32()
+}
+
+priv fn app_find_mention(a: App) -> Option<Mention> {
+    let text = a.comp.text
+    let cur0 = a.comp.cursor
+    let cur = if cur0 > text.len() { text.len() } else { cur0 }
+    let i = cur
+    while i > 0 {
+        let p = i - 1
+        let b = text.byte(p)
+        if b == '@' {
+            if p == 0 || app_is_space(text.byte(p - 1)) {
+                let q: str = text[p + 1..cur].clone()
+                Option.Some(Mention { at: p, query: q })
+            } else {
+                return .None
+            }
+        } else if app_is_space(b) {
+            return Option.None
+        }
+        i = p
+    }
+    Option.None
+}
+
+priv fn app_open_slash(mut ui: App) {
+    let items = app.commands.items()
+    ui.menu = app.menu.Menu {
+        title: "commands",
+        items: items,
+        hint: "↑↓ navigate     enter use     esc close",
+        rows: 5,
+    }
+    let filter = ui.comp.text.clone()
+    ui.menu.set_filter(filter)
+    ui.menu_kind = MENU_SLASH
+}
+
+priv fn app_open_files(mut ui: App, m: Mention) needs { std.sys.Fs } {
+    if !ui.files_built {
+        ui.file_paths = app.search.index(ui.cwd, FILE_CAP)
+        ui.files_built = true
+    }
+    let paths: Vec<str> = []
+    for p in ui.file_paths {
+        paths.push(p.clone())
+    }
+    let matches = app.search.fuzzy(paths, m.query, FUZZY_CAP)
+    let items: Vec<app.menu.Item> = []
+    for p in matches {
+        items.push(app.menu.Item { name: p.clone(), about: "", tail: "", value: p.clone() })
+    }
+    ui.menu = app.menu.Menu {
+        title: "files",
+        items: items,
+        hint: "↑↓ navigate     tab complete     enter insert     esc close",
+        rows: 5,
+    }
+    ui.menu_kind = MENU_FILES
+    ui.mention = Mention { at: m.at, query: m.query.clone() }
+}
+
+priv fn app_close_menu(mut ui: App) {
+    ui.menu_kind = MENU_NONE
+    ui.menu = app.menu.Menu { title: "", items: [] }
+    ui.paint_dirty = true
+}
+
+priv fn app_sync_menu(mut ui: App) needs { std.sys.Fs } {
+    if ui.login {
+        if ui.menu_kind != MENU_NONE { app_close_menu(mut ui) }
+        return
+    }
+    let text = ui.comp.text
+    let starts_slash = !text.is_empty() && text.byte(0) == '/'
+    let slash = starts_slash && !app_has_space(text)
+    let mention = app_find_mention(ui)
+    if ui.menu_kind == MENU_FILES {
+        if mention is .Some(m) && !starts_slash {
+            app_open_files(mut ui, m)
+        } else {
+            app_close_menu(mut ui)
+        }
+        return
+    }
+    if slash {
+        if ui.menu_kind == MENU_SLASH {
+            let filter = ui.comp.text.clone()
+            ui.menu.set_filter(filter)
+        } else if ui.menu_kind == MENU_NONE {
+            app_open_slash(mut ui)
+        }
+        return
+    }
+    if ui.menu_kind == MENU_SLASH {
+        app_close_menu(mut ui)
+    }
+    if starts_slash {
+        return
+    }
+    if ui.menu_kind == MENU_NONE {
+        if mention is .Some(m) {
+            app_open_files(mut ui, m)
+        }
+    }
+}
+
+priv fn app_open_models_menu(mut ui: App) {
+    let items: Vec<app.menu.Item> = []
+    let current: u64 = 0
+    let found = false
+    for i in 0..ui.catalog.len() {
+        if ui.catalog.get_view(i) is .Some(m) {
+            if m.id == ui.a.cfg.model {
+                current = items.len()
+                found = true
+                ui.a.context = m.context
+            }
+            items.push(app.menu.Item {
+                name: m.id.clone(),
+                about: "${app.models.tokens_text(m.context)} context",
+                tail: "${app.models.tokens_text(m.max_output)} output",
+                value: m.id.clone(),
+            })
+        }
+    }
+    ui.menu = app.menu.Menu {
+        title: "models",
+        items: items,
+        hint: "↑↓ navigate     enter use     esc close",
+        rows: 5,
+    }
+    if found { ui.menu.at = current }
+    ui.menu_kind = MENU_MODELS
+}
+
+priv fn app_open_effort_menu(mut ui: App) {
+    let items: Vec<app.menu.Item> = [
+        app.menu.Item { name: "low", about: "less thinking", tail: "", value: "low" },
+        app.menu.Item { name: "medium", about: "balanced", tail: "", value: "medium" },
+        app.menu.Item { name: "high", about: "more thinking", tail: "", value: "high" },
+        app.menu.Item { name: "none", about: "use the model default", tail: "", value: "" },
+    ]
+    ui.menu = app.menu.Menu {
+        title: "effort",
+        items: items,
+        hint: "↑↓ navigate     enter use     esc close",
+        rows: 4,
+    }
+    let cur = ui.a.cfg.effort
+    if cur == "low" { ui.menu.at = 0u64 }
+    else if cur == "medium" { ui.menu.at = 1u64 }
+    else if cur == "high" { ui.menu.at = 2u64 }
+    else { ui.menu.at = 3u64 }
+    ui.menu_kind = MENU_EFFORT
+}
+
+priv fn app_open_mode_menu(mut ui: App) {
+    let items: Vec<app.menu.Item> = [
+        app.menu.Item { name: "auto", about: "run safe tools without asking", tail: "", value: "auto" },
+        app.menu.Item { name: "ask", about: "ask before running tools", tail: "", value: "ask" },
+        app.menu.Item { name: "full access", about: "skip permission checks", tail: "", value: "full" },
+    ]
+    ui.menu = app.menu.Menu {
+        title: "mode",
+        items: items,
+        hint: "↑↓ navigate     enter use     esc close",
+        rows: 3,
+    }
+    match ui.a.cfg.mode {
+        .Auto => { ui.menu.at = 0u64 }
+        .Ask => { ui.menu.at = 1u64 }
+        .Full => { ui.menu.at = 2u64 }
+    }
+    ui.menu_kind = MENU_MODE
+}
+
+priv fn app_open_help_menu(mut ui: App) {
+    ui.menu = app.menu.Menu {
+        title: "commands",
+        items: app.commands.items(),
+        hint: "↑↓ navigate     enter close     esc close",
+        rows: 12,
+    }
+    ui.menu_kind = MENU_HELP
+}
+
+priv fn app_open_session_menu(mut ui: App) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    let recent = app.session.recent(ui.cwd, 20)
+    if recent.len() == 0 {
+        app_notice_block(mut ui, "No saved conversations in this folder", false)
+        return
+    }
+    let now = app.sys.C.unix_ms()
+    let items: Vec<app.menu.Item> = []
+    for info in recent {
+        items.push(app.menu.Item {
+            name: info.id.clone(),
+            about: info.title.clone(),
+            tail: app.session.ago(info.at_ms, now),
+            value: info.id.clone(),
+        })
+    }
+    ui.menu = app.menu.Menu {
+        title: "sessions",
+        items: items,
+        hint: "↑↓ navigate     enter resume     esc close",
+        rows: 5,
+    }
+    ui.menu_kind = MENU_SESSIONS
+}
+
+priv fn app_start_catalog(mut ui: App) needs { app.sys.C } {
+    if ui.cat_h >= 0 { return }
+    let url = ui.a.cfg.base.clone()
+    url.push("/models")
+    let headers = "Accept: application/json\n"
+    let hdrs = if ui.a.cfg.key.is_empty() {
+        headers.clone()
+    } else {
+        let h = "Authorization: Bearer "
+        h.push(ui.a.cfg.key)
+        h.push("\n")
+        h
+    }
+    let body = std.bytes.Bytes.new()
+    ui.cat_buf.clear()
+    let h = app.sys.C.net_open(url, hdrs, body)
+    ui.cat_h = h
+    if h < 0 && ui.want_models {
+        ui.want_models = false
+        app_clear_note(mut ui)
+        app_notice_block(mut ui, "Could not load models", true)
+    }
+}
+
+priv fn app_poll_catalog(mut ui: App, now: u64) needs { app.sys.C } {
+    if ui.cat_h < 0 { return }
+    let h = ui.cat_h
+    let status = app.sys.C.net_status(h)
+    if status == 0 { return }
+    if status < 0 {
+        app.sys.C.net_close(h)
+        ui.cat_h = -1
+        if ui.want_models {
+            ui.want_models = false
+            app_notice_block(mut ui, "Could not load models", true)
+        }
+        return
+    }
+    if status != 200 {
+        app.sys.C.net_close(h)
+        ui.cat_h = -1
+        if ui.want_models {
+            ui.want_models = false
+            app_notice_block(mut ui, "Could not load models", true)
+        }
+        return
+    }
+    let buf: [u8; 8192] = [0; 8192]
+    let eof = false
+    let going = true
+    while going {
+        let n = app.sys.C.net_read(h, mut buf)
+        if n > 0 {
+            let len = n.to_u64()
+            let take = if len > 8192u64 { 8192u64 } else { len }
+            let room = app_now_sub(MAX_BODY_BYTES, ui.cat_buf.len())
+            let add = if take > room { room } else { take }
+            if add > 0 { ui.cat_buf.push_bytes(buf[0..add]) }
+        } else if n < 0 {
+            eof = true
+            going = false
+        } else {
+            going = false
+        }
+    }
+    if !eof { return }
+    app.sys.C.net_close(h)
+    ui.cat_h = -1
+    ui.catalog = app.models.parse(ui.cat_buf.view_of())
+    ui.cat_buf.clear()
+    ui.paint_dirty = true
+    if ui.want_models {
+        ui.want_models = false
+        app_clear_note(mut ui)
+        if ui.catalog.len() == 0 {
+            app_notice_block(mut ui, "No models in the catalog", true)
+        } else {
+            app_open_models_menu(mut ui)
+        }
+    } else {
+        for i in 0..ui.catalog.len() {
+            if ui.catalog.get_view(i) is .Some(m) {
+                if m.id == ui.a.cfg.model {
+                    ui.a.context = m.context
+                }
+            }
+        }
+    }
+    let _ = now
+}
+
+priv fn app_start_diff(mut ui: App) needs { app.sys.C } {
+    if ui.diff_h >= 0 {
+        app_set_note(mut ui, "Diff is already loading", false, std.u64.saturating_add(app.sys.C.now_ms(), NOTE_MS))
+        ui.paint_dirty = true
+        return
+    }
+    let h = app.sys.C.proc_spawn("git --no-pager diff --color=always", ui.cwd)
+    if h < 0 {
+        app_notice_block(mut ui, "Could not run git diff", true)
+        return
+    }
+    ui.diff_h = h
+    ui.diff_buf.clear()
+}
+
+priv fn app_poll_diff(mut ui: App) needs { app.sys.C } {
+    if ui.diff_h < 0 { return }
+    let h = ui.diff_h
+    let buf: [u8; 8192] = [0; 8192]
+    let eof = false
+    let going = true
+    while going {
+        let n = app.sys.C.proc_read(h, mut buf)
+        if n > 0 {
+            let len = n.to_u64()
+            let take = if len > 8192u64 { 8192u64 } else { len }
+            ui.diff_buf.push_bytes(buf[0..take])
+        } else if n < 0 {
+            eof = true
+            going = false
+        } else {
+            going = false
+        }
+    }
+    let code = app.sys.C.proc_exit(h)
+    if !(eof || code != -1) { return }
+    app.sys.C.proc_close(h)
+    ui.diff_h = -1
+    let text = std.text.from_utf8_lossy(ui.diff_buf.view_of())
+    ui.diff_buf.clear()
+    let cols = ui.scr.cols
+    if text.trim().is_empty() {
+        app_notice_block(mut ui, "No changes", false)
+        return
+    }
+    let rows: Vec<str> = []
+    let lines = text.split("\n")
+    for line in lines {
+        let clean = line.trim_end()
+        rows.push(app.width.fit(clean, cols))
+    }
+    app_commit_block(mut ui, rows)
+    ui.paint_dirty = true
+}
+
+priv fn app_open_slash_command(mut ui: App, name: str, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    let _ = now
+    ui.menu_kind = MENU_NONE
+    ui.menu = app.menu.Menu { title: "", items: [] }
+    ui.comp.set("")
+    app_run_line(mut ui, name, now)
+}
+
+priv fn app_accept_files(mut ui: App) {
+    if ui.menu.selected() is .Some(item) {
+        let path = if item.value.is_empty() { item.name.clone() } else { item.value.clone() }
+        let text = ui.comp.text.clone()
+        let start = ui.mention.at
+        let cur0 = ui.comp.cursor
+        let cur = if cur0 > text.len() { text.len() } else { cur0 }
+        if start <= cur {
+            let built = text[0..start].clone()
+            built.push(path)
+            built.push(text[cur..])
+            ui.comp.set(built)
+        }
+    }
+    ui.mention = Mention {}
+    app_close_menu(mut ui)
+}
+
+priv fn app_accept_slash(mut ui: App, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    if ui.menu.selected() is .Some(item) {
+        let name = if item.value.is_empty() { item.name.clone() } else { item.value.clone() }
+        app_open_slash_command(mut ui, name, now)
+        return
+    }
+    let line = ui.comp.take()
+    app_close_menu(mut ui)
+    if !line.trim().is_empty() {
+        app_run_line(mut ui, line, now)
+    }
+}
+
+priv fn app_parse_mode_name(s: str) -> Option<app.types.Mode> {
+    if s == "auto" { .Some(.Auto) }
+    else if s == "ask" { .Some(.Ask) }
+    else if s == "full" || s == "full access" || s == "full-access" { .Some(.Full) }
+    else { .None }
+}
+
+priv fn app_replace_agent(mut ui: App, sid: str, move msgs: Vec<app.types.Msg>) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    if ui.a.phase != .Idle || ui.cancel_requested { ui.a.cancel() }
+    let old = ui.a.cfg
+    let cfg = app.config.Config {
+        model: old.model.clone(),
+        effort: old.effort.clone(),
+        mode: old.mode,
+        base: old.base.clone(),
+        key: old.key.clone(),
+    }
+    let next = app.agent.Agent.new(cfg, ui.cwd.clone(), sid.clone())
+    next.msgs = move msgs
+    ui.a = next
+    ui.stream_md = ""
+    ui.cur_reply = ""
+    ui.last_reply = ""
+    ui.step_results.clear()
+    ui.turn_results.clear()
+    ui.queued.clear()
+    ui.turn_started_ms = 0
+    ui.cancel_requested = false
+    ui.has_approval = false
+    ui.approval_at = 0
+    ui.approval_preview.clear()
+    ui.fail_text = ""
+    ui.spinner_word = "Working"
+    ui.login = false
+    ui.mention = Mention {}
+    ui.armed_until = 0
+    app_clear_note(mut ui)
+    ui.comp.set("")
+    app_close_menu(mut ui)
+}
+
+priv fn app_replay_msgs(mut ui: App) {
+    let cols = ui.scr.cols
+    let n = ui.a.msgs.len()
+    for i in 0..n {
+        if ui.a.msgs.get_view(i) is .Some(m) {
+            if m.role == .User {
+                let rows = app.activity.prompt_card(m.text, cols)
+                app_commit_block(mut ui, rows)
+            } else if m.role == .Assistant && !m.text.is_empty() {
+                let rows = app.markdown.render(m.text, cols)
+                app_commit_block(mut ui, rows)
+                ui.last_reply = m.text.clone()
+            }
+        }
+    }
+}
+
+priv fn app_load_session(mut ui: App, id: str, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    match app.session.load(id) {
+        .Some(msgs) => {
+            app_replace_agent(mut ui, id, msgs)
+            app_clear_transcript(mut ui)
+            app_replay_msgs(mut ui)
+            ui.paint_dirty = true
+        }
+        .None => {
+            let _ = now
+            let msg = "No such conversation: $id"
+            app_notice_block(mut ui, msg, true)
+        }
+    }
+}
+
+priv fn app_reset_session(mut ui: App, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    let sid = app.session.new_id(app.sys.C.unix_ms())
+    let empty: Vec<app.types.Msg> = []
+    app_replace_agent(mut ui, sid, empty)
+    app_clear_transcript(mut ui)
+    app_set_approval_none(mut ui)
+    ui.force_live = true
+    ui.force_paint = true
+    ui.paint_dirty = true
+    let _ = now
+}
+
+priv fn app_set_approval_none(mut ui: App) {
+    ui.has_approval = false
+    ui.approval_preview.clear()
+}
+
+priv fn app_accept_models(mut ui: App, now: u64) needs { std.sys.Fs, std.sys.Env } {
+    if ui.menu.selected() is .Some(item) {
+        let id = if item.value.is_empty() { item.name.clone() } else { item.value.clone() }
+        ui.a.cfg.model = id.clone()
+        for i in 0..ui.catalog.len() {
+            if ui.catalog.get_view(i) is .Some(m) {
+                if m.id == id {
+                    ui.a.context = m.context
+                }
+            }
+        }
+        let ok = app.config.save(ui.a.cfg)
+        let shown = app.models.short_name(id)
+        if ok {
+            app_set_note(mut ui, "Model set to $shown", false, std.u64.saturating_add(now, NOTE_MS))
+        } else {
+            app_notice_block(mut ui, "Could not save the model", true)
+        }
+    }
+    app_close_menu(mut ui)
+}
+
+priv fn app_accept_effort(mut ui: App, now: u64) needs { std.sys.Fs, std.sys.Env } {
+    if ui.menu.selected() is .Some(item) {
+        let effort = item.value.clone()
+        ui.a.cfg.effort = effort.clone()
+        let ok = app.config.save(ui.a.cfg)
+        if ok {
+            let shown = if effort.is_empty() { "default".clone() } else { effort }
+            app_set_note(mut ui, "Effort set to $shown", false, std.u64.saturating_add(now, NOTE_MS))
+        } else {
+            app_notice_block(mut ui, "Could not save the effort", true)
+        }
+    }
+    app_close_menu(mut ui)
+}
+
+priv fn app_accept_mode(mut ui: App, now: u64) needs { std.sys.Fs, std.sys.Env } {
+    if ui.menu.selected() is .Some(item) {
+        if app_parse_mode_name(item.value) is .Some(m) {
+            ui.a.cfg.mode = m
+            let ok = app.config.save(ui.a.cfg)
+            if !ok {
+                app_notice_block(mut ui, "Could not save the mode", true)
+            } else {
+                app_clear_note(mut ui)
+                let _ = now
+            }
+        }
+    }
+    app_close_menu(mut ui)
+}
+
+priv fn app_accept_session(mut ui: App, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    let id = ""
+    if ui.menu.selected() is .Some(item) {
+        id = if item.value.is_empty() { item.name.clone() } else { item.value.clone() }
+    }
+    app_close_menu(mut ui)
+    if !id.is_empty() {
+        app_load_session(mut ui, id, now)
+    }
+}
+
+priv fn app_menu_accept(mut ui: App, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    match ui.menu_kind {
+        MENU_MODELS => app_accept_models(mut ui, now)
+        MENU_SESSIONS => app_accept_session(mut ui, now)
+        MENU_EFFORT => app_accept_effort(mut ui, now)
+        MENU_MODE => app_accept_mode(mut ui, now)
+        MENU_HELP => app_close_menu(mut ui)
+        _ => {}
+    }
+}
+
+priv fn app_cycle_mode(mut ui: App, now: u64) needs { std.sys.Fs, std.sys.Env } {
+    let next = match ui.a.cfg.mode {
+        .Auto => app.types.Mode.Ask,
+        .Ask => app.types.Mode.Full,
+        .Full => app.types.Mode.Auto,
+    }
+    ui.a.cfg.mode = next
+    let ok = app.config.save(ui.a.cfg)
+    if ok {
+        let _ = now
+        app_clear_note(mut ui)
+    } else {
+        app_set_note(mut ui, "Could not save settings", true, std.u64.saturating_add(now, NOTE_MS))
+    }
+    ui.paint_dirty = true
+}
+
+priv fn app_finish_login(mut ui: App, now: u64) needs { std.sys.Fs, std.sys.Env } {
+    let raw = ui.comp.take()
+    let key = raw.trim().clone()
+    ui.login = false
+    app_clear_note(mut ui)
+    if key.is_empty() {
+        app_set_note(mut ui, "No key entered", false, std.u64.saturating_add(now, NOTE_MS))
+        ui.paint_dirty = true
+        return
+    }
+    ui.a.cfg.key = key.clone()
+    let ok = app.config.save_key(key)
+    if ok {
+        app_set_note(mut ui, "API key saved", false, std.u64.saturating_add(now, NOTE_MS))
+    } else {
+        app_notice_block(mut ui, "Could not save the API key", true)
+    }
+    ui.paint_dirty = true
+}
+
+priv fn app_send_prompt(mut ui: App, text: str, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    if text.trim().is_empty() { return }
+    let cols = ui.scr.cols
+    let busy = ui.a.phase != .Idle
+    if busy {
+        ui.a.submit(text)
+        ui.queued.push(text.clone())
+    } else {
+        let rows = app.activity.prompt_card(text, cols)
+        app_commit_block(mut ui, rows)
+        ui.a.submit(text)
+        ui.turn_started_ms = now
+        ui.turn_results.clear()
+        ui.spinner_word = "Working"
+    }
+    ui.paint_dirty = true
+}
+
+priv fn app_run_command(mut ui: App, cmd: app.commands.Command, rest: str, now: u64)
+needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    let cols = ui.scr.cols
+    match cmd {
+        .Help => {
+            app_open_help_menu(mut ui)
+        }
+        .Clear => {
+            app_reset_session(mut ui, now)
+        }
+        .New => {
+            app_reset_session(mut ui, now)
+        }
+        .Resume => {
+            if !rest.is_empty() {
+                app_load_session(mut ui, rest, now)
+            } else {
+                app_open_session_menu(mut ui)
+            }
+        }
+        .Model => {
+            if !rest.is_empty() {
+                ui.a.cfg.model = rest.clone()
+                for i in 0..ui.catalog.len() {
+                    if ui.catalog.get_view(i) is .Some(m) {
+                        if m.id == rest { ui.a.context = m.context }
+                    }
+                }
+                let ok = app.config.save(ui.a.cfg)
+                if ok {
+                    let shown = app.models.short_name(rest)
+                    app_set_note(mut ui, "Model set to $shown", false, std.u64.saturating_add(now, NOTE_MS))
+                } else {
+                    app_notice_block(mut ui, "Could not save the model", true)
+                }
+            } else if ui.catalog.len() > 0 {
+                app_open_models_menu(mut ui)
+            } else {
+                ui.want_models = true
+                app_set_note(mut ui, "Loading models", false, 0)
+                app_start_catalog(mut ui)
+            }
+        }
+        .Effort => {
+            if rest.is_empty() {
+                app_open_effort_menu(mut ui)
+            } else {
+                let value = if rest == "none" || rest == "off" || rest == "default" { "" } else if rest == "low" || rest == "medium" || rest == "high" { rest.clone() } else { "?" }
+                if value == "?" {
+                    app_notice_block(mut ui, "Unknown effort: $rest. Use low, medium or high.", true)
+                } else {
+                    ui.a.cfg.effort = value.clone()
+                    let ok = app.config.save(ui.a.cfg)
+                    if ok {
+                        let shown = if value.is_empty() { "default".clone() } else { value }
+                        app_set_note(mut ui, "Effort set to $shown", false, std.u64.saturating_add(now, NOTE_MS))
+                    } else {
+                        app_notice_block(mut ui, "Could not save the effort", true)
+                    }
+                }
+            }
+        }
+        .Mode => {
+            if rest.is_empty() {
+                app_open_mode_menu(mut ui)
+            } else if app_parse_mode_name(rest) is .Some(m) {
+                ui.a.cfg.mode = m
+                let ok = app.config.save(ui.a.cfg)
+                if ok {
+                    app_clear_note(mut ui)
+                } else {
+                    app_notice_block(mut ui, "Could not save the mode", true)
+                }
+            } else {
+                app_notice_block(mut ui, "Unknown mode: $rest. Use auto, ask or full access.", true)
+            }
+        }
+        .Undo => {
+            match app.files.Undo.pop(mut ui.a.undo) {
+                .Some(line) => app_notice_block(mut ui, line, false)
+                .None => app_notice_block(mut ui, "Nothing to undo", false)
+            }
+        }
+        .Copy => {
+            let target = ui.last_reply.trim().clone()
+            if target.is_empty() {
+                app_set_note(mut ui, "Nothing to copy", false, std.u64.saturating_add(now, NOTE_MS))
+            } else {
+                let b64 = std.enc.base64_str(target, std.enc.Base64.Standard)
+                let seq = "\x1b]52;c;"
+                seq.push(b64)
+                seq.push("\x07")
+                let _ = app.sys.C.stdout_write(seq)
+                app_set_note(mut ui, "Copied the latest reply", false, std.u64.saturating_add(now, NOTE_MS))
+            }
+        }
+        .Compact => {
+            if ui.a.phase != .Idle {
+                app_set_note(mut ui, "Cannot compact while a turn is running", false, std.u64.saturating_add(now, NOTE_MS))
+            } else if ui.a.msgs.len() == 0 {
+                app_notice_block(mut ui, "Nothing to compact", false)
+            } else {
+                ui.a.compact()
+                ui.spinner_word = "Working"
+            }
+        }
+        .Login => {
+            if !rest.is_empty() {
+                let key = rest.trim().clone()
+                if app.config.save_key(key) {
+                    ui.a.cfg.key = key
+                    app_set_note(mut ui, "API key saved", false, std.u64.saturating_add(now, NOTE_MS))
+                } else {
+                    app_notice_block(mut ui, "Could not save the API key", true)
+                }
+            } else {
+                ui.login = true
+                ui.comp.set("")
+                app_close_menu(mut ui)
+                app_set_note(mut ui, "Enter your API key", false, 0)
+                ui.paint_dirty = true
+            }
+        }
+        .Logout => {
+            let ok = app.config.save_key("")
+            ui.a.cfg.key = ""
+            if ok {
+                app_set_note(mut ui, "Signed out", false, std.u64.saturating_add(now, NOTE_MS))
+            } else {
+                app_notice_block(mut ui, "Could not clear the API key", true)
+            }
+        }
+        .Status => {
+            let text = "session ${ui.a.session}\nmodel ${ui.a.cfg.model}\neffort ${ui.a.cfg.effort}\nmode ${app.config.mode_name(ui.a.cfg.mode)}\nfolder ${ui.cwd}\nmessages ${ui.a.msgs.len()}"
+            let rows = app.activity.notice(text, false, cols)
+            app_commit_block(mut ui, rows)
+            ui.paint_dirty = true
+        }
+        .Diff => {
+            app_start_diff(mut ui)
+        }
+        .Init => {
+            if !app_has_key(ui) {
+                app_key_notice(mut ui)
+            } else {
+                let text = "Create an AGENTS.md file in this folder with concise instructions for coding agents: how to build, test and run the project, and the conventions you find."
+                app_send_prompt(mut ui, text, now)
+            }
+        }
+        .Version => {
+            let text = "v"
+            text.push(app.VERSION)
+            app_notice_block(mut ui, text, false)
+        }
+        .Quit => {
+            ui.quit = true
+            ui.exit_code = 0
+        }
+        .Unknown(word) => {
+            let text = "Unknown command: /$word"
+            app_notice_block(mut ui, text, true)
+        }
+    }
+    ui.paint_dirty = true
+}
+
+priv const CMD_WORDS: [str; 21] = [
+    "help", "clear", "new", "resume", "continue", "model", "models",
+    "effort", "mode", "undo", "copy", "compact", "login", "logout",
+    "status", "diff", "init", "version", "quit", "exit", "q",
+]
+
+priv const CMD_IDS: [u8; 21] = [
+    0, 1, 2, 3, 3, 4, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 16, 16,
+]
+
+priv fn app_command_of(code: u8, word: view str) -> app.commands.Command {
+    match code {
+        0 => .Help,
+        1 => .Clear,
+        2 => .New,
+        3 => .Resume,
+        4 => .Model,
+        5 => .Effort,
+        6 => .Mode,
+        7 => .Undo,
+        8 => .Copy,
+        9 => .Compact,
+        10 => .Login,
+        11 => .Logout,
+        12 => .Status,
+        13 => .Diff,
+        14 => .Init,
+        15 => .Version,
+        16 => .Quit,
+        _ => .Unknown(word.to_owned()),
+    }
+}
+
+priv fn app_parse_command(line: str) -> Option<(app.commands.Command, str)> {
+    if line.len() < 2 { return .None }
+    if line.byte(0) != '/' { return .None }
+    if !std.text.is_ascii_alpha(line.byte(1)) { return .None }
+    let end = line.len()
+    for i in 1..line.len() {
+        if std.text.is_ascii_space(line.byte(i)) {
+            end = i
+            break
+        }
+    }
+    let word: view str = line[1..end]
+    if word.contains("/") { return .None }
+    let rest: str = line[end..].trim()
+    let i: u64 = 0
+    while i < CMD_WORDS.len() {
+        if word == CMD_WORDS[i] {
+            return .Some((app_command_of(CMD_IDS[i], word), rest))
+        }
+        i += 1
+    }
+    .Some((.Unknown(word.to_owned()), rest))
+}
+
+priv fn app_run_line(mut ui: App, line: str, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    if line.trim().is_empty() { return }
+    if line.byte(0) == '/' {
+        match app_parse_command(line) {
+            .Some((cmd, rest)) => app_run_command(mut ui, cmd, rest, now),
+            .None => {
+                let text = "Unknown command: $line"
+                app_notice_block(mut ui, text, true)
+            }
+        }
+        return
+    }
+    if !app_has_key(ui) {
+        app_key_notice(mut ui)
+        return
+    }
+    app_send_prompt(mut ui, line, now)
+}
+
+priv fn app_cancel_turn(mut ui: App, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    if ui.a.phase == .Idle && !ui.cancel_requested {
+        return
+    }
+    ui.a.cancel()
+    ui.cancel_requested = true
+    ui.has_approval = false
+    ui.approval_preview.clear()
+    ui.queued.clear()
+    ui.spinner_word = "Working"
+    let _ = now
+    ui.paint_dirty = true
+}
+
+priv fn app_handle_login_key(mut ui: App, k: app.keys.Key, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    match k {
+        .Esc => {
+            ui.login = false
+            ui.comp.set("")
+            app_clear_note(mut ui)
+            ui.paint_dirty = true
+        }
+        .Enter => {
+            app_finish_login(mut ui, now)
+        }
+        .Ctrl(c) => {
+            if c == 'c' {
+                if !ui.comp.text.is_empty() {
+                    ui.comp.set("")
+                } else {
+                    ui.login = false
+                    app_clear_note(mut ui)
+                }
+                ui.paint_dirty = true
+            }
+        }
+        _ => {
+            if ui.comp.key(k) == .Submit {
+                app_finish_login(mut ui, now)
+            } else {
+                ui.paint_dirty = true
+            }
+        }
+    }
+}
+
+priv fn app_handle_approval_key(mut ui: App, k: app.keys.Key, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    match k {
+        .Up => {
+            if ui.approval_at == 0 { ui.approval_at = 2u64 } else { ui.approval_at -= 1 }
+            ui.paint_dirty = true
+        }
+        .Left => {
+            if ui.approval_at == 0 { ui.approval_at = 2u64 } else { ui.approval_at -= 1 }
+            ui.paint_dirty = true
+        }
+        .Down => {
+            ui.approval_at = (ui.approval_at + 1) % 3
+            ui.paint_dirty = true
+        }
+        .Right => {
+            ui.approval_at = (ui.approval_at + 1) % 3
+            ui.paint_dirty = true
+        }
+        .Tab => {
+            ui.approval_at = (ui.approval_at + 1) % 3
+            ui.paint_dirty = true
+        }
+        .BackTab => {
+            if ui.approval_at == 0 { ui.approval_at = 2u64 } else { ui.approval_at -= 1 }
+            ui.paint_dirty = true
+        }
+        .Enter => {
+            let choice = ui.approval_at
+            ui.has_approval = false
+            ui.approval_preview.clear()
+            ui.a.answer(choice)
+            ui.paint_dirty = true
+        }
+        .Esc => {
+            ui.has_approval = false
+            ui.approval_preview.clear()
+            ui.a.answer(2)
+            ui.paint_dirty = true
+        }
+        _ => {}
+    }
+}
+
+priv fn app_handle_menu_key(mut ui: App, k: app.keys.Key, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    if ui.menu_kind == MENU_SLASH || ui.menu_kind == MENU_FILES {
+        match k {
+            .Esc => {
+                if ui.menu_kind == MENU_FILES {
+                    ui.mention = Mention {}
+                }
+                app_close_menu(mut ui)
+            }
+            .Up => {
+                ui.menu.step(-1)
+                ui.paint_dirty = true
+            }
+            .Down => {
+                ui.menu.step(1)
+                ui.paint_dirty = true
+            }
+            .PageUp => {
+                ui.menu.step(-5)
+                ui.paint_dirty = true
+            }
+            .PageDown => {
+                ui.menu.step(5)
+                ui.paint_dirty = true
+            }
+            .Tab => {
+                if ui.menu_kind == MENU_SLASH {
+                    if ui.menu.selected() is .Some(item) {
+                        let name = if item.value.is_empty() { item.name.clone() } else { item.value.clone() }
+                        let t = name.clone()
+                        t.push(" ")
+                        ui.comp.set(t)
+                        app_close_menu(mut ui)
+                    }
+                } else {
+                    app_accept_files(mut ui)
+                }
+            }
+            .Enter => {
+                if ui.menu_kind == MENU_SLASH {
+                    app_accept_slash(mut ui, now)
+                } else {
+                    app_accept_files(mut ui)
+                }
+            }
+            _ => {
+                if ui.comp.key(k) == .Submit {
+                    app_accept_slash(mut ui, now)
+                } else {
+                    app_sync_menu(mut ui)
+                    ui.paint_dirty = true
+                }
+            }
+        }
+        return
+    }
+    match k {
+        .Esc => app_close_menu(mut ui),
+        .Up => {
+            ui.menu.step(-1)
+            ui.paint_dirty = true
+        }
+        .Down => {
+            ui.menu.step(1)
+            ui.paint_dirty = true
+        }
+        .PageUp => {
+            ui.menu.step(-5)
+            ui.paint_dirty = true
+        }
+        .PageDown => {
+            ui.menu.step(5)
+            ui.paint_dirty = true
+        }
+        .Enter => {
+            app_menu_accept(mut ui, now)
+        }
+        .Text(t) => {
+            let f = ui.menu.filter.clone()
+            f.push(t)
+            ui.menu.set_filter(f)
+            ui.paint_dirty = true
+        }
+        .Backspace => {
+            let f = ui.menu.filter.clone()
+            if f.len() > 0 {
+                let cut = app_prev_cut(f, f.len())
+                ui.menu.set_filter(f[0..cut].clone())
+                ui.paint_dirty = true
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn app_handle_composer_key(mut ui: App, k: app.keys.Key, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    match k {
+        .Esc => {
+            if app_busy(ui) {
+                app_cancel_turn(mut ui, now)
+            }
+            return
+        }
+        _ => {}
+    }
+    if ui.comp.key(k) == .Submit {
+        let line = ui.comp.text.clone()
+        if line.trim().is_empty() { return }
+        if line.byte(0) != '/' && !app_has_key(ui) {
+            app_key_notice(mut ui)
+            ui.paint_dirty = true
+            return
+        }
+        let taken = ui.comp.take()
+        ui.mention = Mention {}
+        app_close_menu(mut ui)
+        app_run_line(mut ui, taken, now)
+        return
+    }
+    app_sync_menu(mut ui)
+    ui.paint_dirty = true
+}
+
+priv fn app_handle_key(mut ui: App, k: app.keys.Key, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    if ui.login {
+        app_handle_login_key(mut ui, k, now)
+        return
+    }
+    match k {
+        .Ctrl(c) => {
+            if c == 'l' {
+                ui.force_live = true
+                ui.paint_dirty = true
+                return
+            }
+            if c == 'c' {
+                if !ui.comp.text.is_empty() {
+                    ui.comp.set("")
+                    ui.mention = Mention {}
+                    app_sync_menu(mut ui)
+                } else if app_busy(ui) {
+                    app_cancel_turn(mut ui, now)
+                } else {
+                    app_close_menu(mut ui)
+                    if ui.armed_until > now {
+                        ui.quit = true
+                        ui.exit_code = 0
+                    } else {
+                        ui.armed_until = std.u64.saturating_add(now, EXIT_ARM_MS)
+                        ui.paint_dirty = true
+                    }
+                }
+                return
+            }
+            if c == 'd' {
+                if ui.comp.text.is_empty() {
+                    ui.quit = true
+                    ui.exit_code = 0
+                }
+                return
+            }
+        }
+        _ => {}
+    }
+    if ui.has_approval {
+        app_handle_approval_key(mut ui, k, now)
+        return
+    }
+    match k {
+        .BackTab => {
+            app_cycle_mode(mut ui, now)
+            return
+        }
+        _ => {}
+    }
+    if ui.menu_kind != MENU_NONE {
+        app_handle_menu_key(mut ui, k, now)
+        return
+    }
+    app_handle_composer_key(mut ui, k, now)
+}
+
+priv fn app_flush_stream(mut ui: App) {
+    if ui.stream_md.is_empty() { return }
+    let cols = ui.scr.cols
+    let rows = app.markdown.render(ui.stream_md, cols)
+    app_commit_block(mut ui, rows)
+    ui.stream_md = ""
+}
+
+priv fn app_text_event(mut ui: App, t: str) {
+    ui.spinner_word = "Generating"
+    ui.cur_reply.push(t)
+    ui.stream_md.push(t)
+    let raw_k = app.markdown.settled(ui.stream_md)
+    let k0 = if raw_k > ui.stream_md.len() { ui.stream_md.len() } else { raw_k }
+    let k = if k0 > 0 && !ui.stream_md.is_char_boundary(k0) { app_prev_cut(ui.stream_md, k0) } else { k0 }
+    if k > 0 {
+        let cols = ui.scr.cols
+        let head = ui.stream_md[0..k].clone()
+        let tail = ui.stream_md[k..].clone()
+        let rows = app.markdown.render(head, cols)
+        app_commit_block(mut ui, rows)
+        ui.stream_md = tail
+    }
+    ui.stream_dirty = true
+}
+
+priv fn app_handle_events(mut ui: App, move evs: Vec<app.agent.Event>, now: u64, prev_used: app.types.Usage)
+needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    let cols = ui.scr.cols
+    let ended = false
+    let cancelled = false
+    let failed = false
+    for e in move evs {
+        match e {
+            .Text(t) => {
+                app_text_event(mut ui, t)
+            }
+            .Reasoning(_) => {
+                ui.spinner_word = "Thinking"
+                ui.stream_dirty = true
+            }
+            .TextEnd => {
+                app_flush_stream(mut ui)
+                if !ui.cur_reply.trim().is_empty() {
+                    ui.last_reply = ui.cur_reply.clone()
+                }
+                ui.cur_reply = ""
+                ui.paint_dirty = true
+            }
+            .CallBegan(_) => {
+                ui.spinner_word = "Running"
+                ui.paint_dirty = true
+            }
+            .CallDone(r) => {
+                ui.spinner_word = "Running"
+                ui.turn_results.push(r.clone())
+                ui.step_results.push(r)
+                ui.paint_dirty = true
+            }
+            .StepEnd => {
+                if ui.step_results.len() > 0 {
+                    let group = app.activity.tool_group(ui.step_results, false, cols)
+                    ui.step_results.clear()
+                    app_commit_block(mut ui, group)
+                }
+                ui.spinner_word = "Working"
+                ui.paint_dirty = true
+            }
+            .NeedApproval(call) => {
+                app_close_menu_for_approval(mut ui)
+                ui.mention = Mention {}
+                ui.has_approval = true
+                ui.approval_at = 0
+                let preview = app.files.preview(call.name, call.args, ui.cwd, cols)
+                ui.approval_call = call
+                ui.approval_preview = preview
+                ui.spinner_word = "Running"
+                ui.paint_dirty = true
+            }
+            .TurnEnd => {
+                ended = true
+                if ui.cancel_requested { cancelled = true }
+                if !ui.fail_text.is_empty() { failed = true }
+            }
+            .Compacted => {
+                app_notice_block(mut ui, "Context compacted", false)
+            }
+            .Failed(msg) => {
+                ui.fail_text = msg
+                ui.paint_dirty = true
+            }
+        }
+    }
+    if !ended { return }
+    app_flush_stream(mut ui)
+    if !ui.cur_reply.trim().is_empty() {
+        ui.last_reply = ui.cur_reply.clone()
+    }
+    ui.cur_reply = ""
+    ui.has_approval = false
+    ui.approval_preview.clear()
+    if ui.step_results.len() > 0 {
+        let group = app.activity.tool_group(ui.step_results, false, cols)
+        ui.step_results.clear()
+        app_commit_block(mut ui, group)
+    }
+    let elapsed = app_now_sub(now, ui.turn_started_ms)
+    let used = if ui.a.phase == .Idle { ui.a.used } else { prev_used }
+    if failed {
+        let msg = ui.fail_text.clone()
+        ui.fail_text = ""
+        let rows = app.activity.notice(msg, true, cols)
+        app_commit_block(mut ui, rows)
+    } else if cancelled {
+        ui.fail_text = ""
+        let rows: Vec<str> = [app.activity.cancelled()]
+        app_commit_block(mut ui, rows)
+    } else {
+        ui.fail_text = ""
+        let summary = app.activity.turn_summary(ui.turn_results, elapsed, used)
+        if !summary.is_empty() {
+            let rows: Vec<str> = [summary]
+            app_commit_block(mut ui, rows)
+        }
+    }
+    ui.turn_results.clear()
+    ui.cancel_requested = false
+    ui.spinner_word = "Working"
+    if ui.queued.len() > 0 {
+        let qs: Vec<str> = std.mem.take(mut ui.queued)
+        for q in qs {
+            let rows = app.activity.prompt_card(q, cols)
+            app_commit_block(mut ui, rows)
+        }
+        ui.turn_started_ms = now
+    }
+    ui.paint_dirty = true
+}
+
+priv fn app_close_menu_for_approval(mut ui: App) {
+    ui.menu_kind = MENU_NONE
+    ui.menu = app.menu.Menu { title: "", items: [] }
+}
+
+priv fn app_read_keys(mut ui: App, mut keys: Vec<app.keys.Key>) needs { app.sys.C } {
+    let buf: [u8; 16384] = [0; 16384]
+    let going = true
+    while going {
+        let n = app.sys.C.stdin_read(mut buf)
+        if n > 0 {
+            let len = n.to_u64()
+            let take = if len > 16384u64 { 16384u64 } else { len }
+            ui.parser.feed(buf[0..take], mut keys)
+        } else if n < 0 {
+            ui.pending_eof = true
+            going = false
+        } else {
+            going = false
+        }
+    }
+}
+
+fn app_term_size() -> (u64, u64) needs { app.sys.C } {
+    let sz = app.sys.C.term_size()
+    let c0 = (sz >> 16).to_u64()
+    let r0 = (sz & 0xffff).to_u64()
+    let cols = if c0 == 0 { 80u64 } else { c0 }
+    let rows = if r0 == 0 { 24u64 } else { r0 }
+    (cols, rows)
+}
+
 pub fn run(args: app.cli.Args, move cfg: app.config.Config, cwd: str) -> u8
-needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } { 1 }
+needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    if app.sys.C.is_tty(0) == 0 || app.sys.C.is_tty(1) == 0 {
+        std.sys.Stdio.eprintln(HINT_TEXT)
+        return 2
+    }
+    let mut_cfg = cfg
+    if !args.model.is_empty() { mut_cfg.model = args.model.clone() }
+    if !args.effort.is_empty() { mut_cfg.effort = args.effort.clone() }
+    match args.mode {
+        .Some(m) => { mut_cfg.mode = m }
+        .None => {}
+    }
+    let raw = app.sys.C.term_raw()
+    if raw < 0 {
+        std.sys.Stdio.eprintln(HINT_TEXT)
+        return 2
+    }
+    let start_ms = app.sys.C.now_ms()
+    let start_unix = app.sys.C.unix_ms()
+    let sid = if !args.resume.is_empty() { args.resume.clone() } else { app.session.new_id(start_unix) }
+    let agent = app.agent.Agent.new(mut_cfg, cwd.clone(), sid.clone())
+    let size = app_term_size()
+    let scr = app.screen.Screen { cols: size.0, rows: size.1 }
+    let ui = App { a: agent, cwd: cwd.clone(), scr: scr }
+    ui.paint_dirty = true
+    ui.force_paint = true
+    ui.has_committed = false
+    let header: Vec<str> = [app.activity.header(app.VERSION)]
+    app_commit_block(mut ui, header)
+    let title = "${app.NAME} v"
+    title.push(app.VERSION)
+    ui.out.clear()
+    ui.out.push_str(app.screen.enter(ui.scr.rows, title))
+    app_paint(mut ui, start_ms)
+    let _ = app.sys.C.stdout_write(ui.out.view_of())
+    // First frame is on screen; start network and load the session after it.
+    let warm = ui.a.cfg.base.clone()
+    warm.push("/models")
+    app.sys.C.net_warm(warm)
+    app_start_catalog(mut ui)
+    if !args.resume.is_empty() {
+        match app.session.load(args.resume) {
+            .Some(msgs) => {
+                app_replace_agent(mut ui, args.resume.clone(), msgs)
+                app_replay_msgs(mut ui)
+                ui.paint_dirty = true
+            }
+            .None => {
+                let msg = "No such conversation: ${args.resume}"
+                let fresh = app.session.new_id(app.sys.C.unix_ms())
+                let empty: Vec<app.types.Msg> = []
+                app_replace_agent(mut ui, fresh, empty)
+                app_notice_block(mut ui, msg, true)
+            }
+        }
+    } else if args.last {
+        let recent = app.session.recent(ui.cwd, 1)
+        if recent.get_view(0) is .Some(info) {
+            let id = info.id.clone()
+            match app.session.load(id) {
+                .Some(msgs) => {
+                    app_replace_agent(mut ui, id, msgs)
+                    app_replay_msgs(mut ui)
+                    ui.paint_dirty = true
+                }
+                .None => {
+                    let fresh = app.session.new_id(app.sys.C.unix_ms())
+                    let empty: Vec<app.types.Msg> = []
+                    app_replace_agent(mut ui, fresh, empty)
+                    app_notice_block(mut ui, "No saved conversations in this folder", true)
+                }
+            }
+        } else {
+            app_notice_block(mut ui, "No saved conversations in this folder", false)
+        }
+    }
+    if !args.prompt.is_empty() {
+        if !app_has_key(ui) {
+            app_key_notice(mut ui)
+        } else {
+            app_send_prompt(mut ui, args.prompt, app.sys.C.now_ms())
+        }
+    }
+    if ui.paint_dirty || ui.force_paint {
+        ui.out.clear()
+        app_paint(mut ui, app.sys.C.now_ms())
+        if ui.out.len() > 0 {
+            let _ = app.sys.C.stdout_write(ui.out.view_of())
+        }
+    }
+    while !ui.quit {
+        ui.out.clear()
+        let now0 = app.sys.C.now_ms()
+        if ui.note_until > 0 && now0 >= ui.note_until {
+            ui.note_text = ""
+            ui.note_bad = false
+            ui.note_until = 0
+            ui.paint_dirty = true
+        }
+        if ui.armed_until > 0 && now0 >= ui.armed_until {
+            ui.armed_until = 0
+            ui.paint_dirty = true
+        }
+        if app_should_paint(ui, now0) {
+            app_paint(mut ui, now0)
+            if ui.out.len() > 0 {
+                let _ = app.sys.C.stdout_write(ui.out.view_of())
+            }
+        }
+        let timeout = app_timeout(ui, now0)
+        let ev = app.sys.C.wait(timeout)
+        if (ev & app.sys.EV_QUIT) != 0 {
+            ui.quit = true
+            break
+        }
+        ui.out.clear()
+        let now1 = app.sys.C.now_ms()
+        if (ev & app.sys.EV_RESIZE) != 0 {
+            let size2 = app_term_size()
+            ui.scr.resize(size2.0, size2.1, mut ui.out)
+            if ui.has_approval {
+                let preview = app.files.preview(ui.approval_call.name, ui.approval_call.args, ui.cwd, ui.scr.cols)
+                ui.approval_preview = preview
+            }
+            ui.force_paint = true
+            ui.paint_dirty = true
+        }
+        let keys: Vec<app.keys.Key> = []
+        if (ev & app.sys.EV_STDIN) != 0 {
+            app_read_keys(mut ui, mut keys)
+        }
+        let now2 = app.sys.C.now_ms()
+        if ui.parser.pending() {
+            if ui.esc_deadline == 0 {
+                ui.esc_deadline = std.u64.saturating_add(now2, ESC_MS)
+            } else if now2 >= ui.esc_deadline {
+                ui.parser.flush(mut keys)
+                ui.esc_deadline = 0
+            }
+        } else {
+            ui.esc_deadline = 0
+        }
+        if keys.len() > 0 {
+            for k in keys {
+                app_handle_key(mut ui, k, now2)
+                if ui.quit { break }
+            }
+        }
+        if !ui.quit && ui.pending_eof {
+            ui.quit = true
+        }
+        if ui.quit { break }
+        app_poll_catalog(mut ui, now2)
+        app_poll_diff(mut ui)
+        let prev_used = ui.a.used
+        let events: Vec<app.agent.Event> = []
+        ui.a.poll(mut events)
+        app_handle_events(mut ui, move events, now2, prev_used)
+        if app_should_paint(ui, now2) || ui.out.len() > 0 {
+            app_paint(mut ui, now2)
+        }
+        if ui.out.len() > 0 {
+            let _ = app.sys.C.stdout_write(ui.out.view_of());
+        }
+    }
+    if ui.diff_h >= 0 {
+        app.sys.C.proc_kill(ui.diff_h)
+        app.sys.C.proc_close(ui.diff_h)
+        ui.diff_h = -1
+    }
+    if ui.cat_h >= 0 {
+        app.sys.C.net_close(ui.cat_h)
+        ui.cat_h = -1
+    }
+    if ui.a.phase != .Idle || ui.cancel_requested {
+        ui.a.cancel()
+    }
+    let had_messages = ui.a.msgs.len() > 0 && !ui.a.session.is_empty()
+    let session_id = ui.a.session.clone()
+    ui.out.clear()
+    ui.out.push_str(app.screen.leave(ui.scr))
+    if had_messages {
+        let line1 = app.style.paint(app.style.DIM, "Resume this session with:")
+        ui.out.push_str(line1)
+        ui.out.push_str("\r\n${app.NAME} --resume ")
+        ui.out.push_str(session_id)
+        ui.out.push_str("\r\n")
+    }
+    let _ = app.sys.C.stdout_write(ui.out.view_of())
+    app.sys.C.term_restore()
+    let code = ui.exit_code
+    code
+}
