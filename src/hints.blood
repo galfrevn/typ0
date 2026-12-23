@@ -34,6 +34,7 @@ priv fn h_start() -> std.bytes.Bytes {
     b
 }
 
+@inline(never)
 priv fn h_row(mut out: std.bytes.Bytes, s: [u8]) {
     let left = HM - out.len()
     if left <= 1 { return }
@@ -42,10 +43,12 @@ priv fn h_row(mut out: std.bytes.Bytes, s: [u8]) {
     out.push_byte('\n')
 }
 
+@inline(never)
 priv fn h_has(s: [u8], needle: [u8]) -> bool {
     std.bytes.find(s, 0, s.len, needle) < s.len
 }
 
+@inline(never)
 priv fn h_spans(text: [u8]) -> Vec<(u64, u64)> {
     let out: Vec<(u64, u64)> = []
     let at: u64 = 0
@@ -57,6 +60,7 @@ priv fn h_spans(text: [u8]) -> Vec<(u64, u64)> {
     out
 }
 
+@inline(never)
 priv fn h_putnums(mut out: std.bytes.Bytes, text: [u8], sp: Vec<(u64, u64)>, s: u64, e: u64) {
     let j = s
     while j <= e && j < sp.len() {
@@ -69,6 +73,7 @@ priv fn h_putnums(mut out: std.bytes.Bytes, text: [u8], sp: Vec<(u64, u64)>, s: 
     }
 }
 
+@inline(never)
 priv fn h_inside(abs: str, base: str) -> str {
     let r = std.path.relative(base, abs)
     let rb: [u8] = r
@@ -124,6 +129,7 @@ priv fn h_text(p: str, cap: u64) -> str needs { std.sys.Fs } {
     }
 }
 
+@inline(never)
 priv fn h_find(s: [u8], needle: [u8], from: u64) -> u64 {
     if from >= s.len { return s.len }
     std.bytes.find(s, from, s.len, needle)
@@ -140,10 +146,12 @@ priv fn h_digits(s: [u8], from: u64) -> (u64, u64) {
     (n, i)
 }
 
+@inline(never)
 priv fn h_ident(c: u8) -> bool {
     (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
 }
 
+@inline(never)
 priv fn h_def(line: [u8]) -> bool {
     let t = std.bytes.trim_ascii(line)
     let e: u64 = 0
@@ -153,12 +161,14 @@ priv fn h_def(line: [u8]) -> bool {
     std.bytes.ends_with(t, b"{") || std.bytes.ends_with(t, b":")
 }
 
+@inline(never)
 priv fn h_indent(s: [u8]) -> u64 {
     let i: u64 = 0
     while i < s.len && (s[i] == ' ' || s[i] == '\t') { i += 1 }
     i
 }
 
+@inline(never)
 priv fn h_braces(s: [u8]) -> i64 {
     let d: i64 = 0
     for i in 0..s.len {
@@ -168,6 +178,7 @@ priv fn h_braces(s: [u8]) -> i64 {
     d
 }
 
+@inline(never)
 priv fn h_span(text: [u8], sp: Vec<(u64, u64)>, mi: u64) -> (u64, u64) {
     if mi >= sp.len() { return (0, 0) }
     let (ma, mb) = sp[mi]
@@ -415,10 +426,10 @@ needs { std.sys.Fs, std.sys.Env } {
 }
 
 @inline(never)
-priv fn h_resolve(mut row: std.bytes.Bytes, root: str, self_abs: str, cwd: str, seen: Vec<str>, exts: str) -> bool
+priv fn h_resolve(mut row: std.bytes.Bytes, root: view str, self_abs: str, cwd: str, seen: Vec<str>, exts: str) -> bool
 needs { std.sys.Fs, std.sys.Env } {
     if root.len() == 0 { return false }
-    let cand = root.clone()
+    let cand = root.to_owned()
     let i: u64 = 0
     while true {
         let sz = h_flen(cand)
@@ -440,17 +451,24 @@ needs { std.sys.Fs, std.sys.Env } {
         if i >= exts.len() { return false }
         let s = i
         while i < exts.len() && exts.byte(i) != ' ' { i += 1 }
-        cand = root.clone()
+        cand = root.to_owned()
         cand.push(exts[s..i])
     }
     false
 }
 
-priv fn h_norm(dir: str, p: str) -> str {
-    if p.starts_with("/") { std.path.normalize(p) } else { std.path.normalize(std.path.join(dir, p)) }
+priv fn h_norm(dir: view str, p: view str) -> str {
+    if std.bytes.starts_with(p, b"/") {
+        return std.path.normalize(p.to_owned())
+    }
+    let b = std.bytes.Bytes.with_capacity(dir.len() + p.len() + 1)
+    b.push_bytes(dir)
+    b.push_byte('/')
+    b.push_bytes(p)
+    std.path.normalize(b.into_str_lossy())
 }
 
-priv fn h_try(mut row: std.bytes.Bytes, dir: str, tok: str, self_abs: str, base: str, seen: Vec<str>, exts: str) -> bool
+priv fn h_try(mut row: std.bytes.Bytes, dir: view str, tok: view str, self_abs: str, base: str, seen: Vec<str>, exts: str) -> bool
 needs { std.sys.Fs, std.sys.Env } {
     let p = h_norm(dir, tok)
     h_resolve(mut row, p, self_abs, base, seen, exts)
@@ -469,7 +487,7 @@ needs { std.sys.Fs, std.sys.Env } {
             let s = i
             while i < tb.len && h_ident(tb[i]) { i += 1 }
             if i > s && !std.bytes.eq(tb[s..i], b"from") && !std.bytes.eq(tb[s..i], b"import") && !std.bytes.eq(tb[s..i], b"as") {
-                let tok = t[s..i].clone()
+                let tok = t[s..i]
                 let ok = h_try(mut row, dir, tok, self_abs, base, seen, HPY)
                 if !ok && dir != base {
                     let _ = h_try(mut row, base, tok, self_abs, base, seen, HPY)
@@ -485,7 +503,7 @@ needs { std.sys.Fs, std.sys.Env } {
         let e = s
         while e < tb.len && h_ident(tb[e]) { e += 1 }
         if e > s {
-            let tok = t[s..e].clone()
+            let tok = t[s..e]
             let _ = h_try(mut row, dir, tok, self_abs, base, seen, HRS)
         }
         return
@@ -504,7 +522,7 @@ needs { std.sys.Fs, std.sys.Env } {
         if j >= tb.len { break }
         let qb = tb[s..j]
         if qb.len > 1 && (std.bytes.starts_with(qb, b".") || std.bytes.starts_with(qb, b"/") || relreq || isinc) {
-            let q = t[s..j].clone()
+            let q = t[s..j]
             let b = h_norm(dir, q)
             let exts: str = if isinc { HC } else { HWEB }
             let _ = h_resolve(mut row, b, self_abs, base, seen, exts)
