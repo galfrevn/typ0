@@ -87,6 +87,9 @@ priv struct App {
     bang_notes: str = ""
     file_paths: Vec<str> = []
     files_built: bool = false
+    walk: app.search.Walk = app.search.Walk.new("", 0)
+    walking: bool = false
+    walk_seen: u64 = 0
     mention: Mention = Mention {}
     out: std.bytes.Bytes = std.bytes.Bytes.new()
     paint_dirty: bool = false
@@ -372,6 +375,7 @@ priv fn app_should_paint(a: App, now: u64) -> bool {
 
 priv fn app_timeout(a: App, now: u64) -> i32 needs { app.sys.C } {
     if a.cancel_requested { return 0 }
+    if a.walking { return 0 }
     let best: i64 = -1
     let agent_ms = app.agent.Agent.timeout_ms(a.a)
     if agent_ms >= 0 {
@@ -443,28 +447,62 @@ priv fn app_open_slash(mut ui: App) needs { std.sys.Fs, std.sys.Env } {
     ui.menu_kind = MENU_SLASH
 }
 
+priv fn app_file_items(ui: App) -> Vec<app.menu.Item> {
+    let out: Vec<app.menu.Item> = []
+    let refs = app.search.fuzzy_ref(ui.file_paths, ui.mention.query, FUZZY_CAP)
+    for idx in refs {
+        if idx < ui.file_paths.len() {
+            let p = ui.file_paths[idx].clone()
+            out.push(app.menu.Item { name: p.clone(), about: "", tail: "", value: p })
+        }
+    }
+    out
+}
+
 priv fn app_open_files(mut ui: App, m: Mention) needs { std.sys.Fs } {
-    if !ui.files_built {
-        ui.file_paths = app.search.index(ui.cwd, FILE_CAP)
-        ui.files_built = true
+    if !ui.files_built && !ui.walking {
+        ui.walk = app.search.Walk.new(ui.cwd, FILE_CAP)
+        ui.file_paths.clear()
+        ui.walk_seen = 0
+        ui.walking = true
     }
-    let paths: Vec<str> = []
-    for p in ui.file_paths {
-        paths.push(p.clone())
-    }
-    let matches = app.search.fuzzy(paths, m.query, FUZZY_CAP)
-    let items: Vec<app.menu.Item> = []
-    for p in matches {
-        items.push(app.menu.Item { name: p.clone(), about: "", tail: "", value: p.clone() })
-    }
+    ui.mention = Mention { at: m.at, query: m.query.clone() }
     ui.menu = app.menu.Menu {
         title: "files",
-        items: items,
+        items: app_file_items(ui),
         hint: "↑↓ navigate     tab complete     enter insert     esc close",
         rows: 5,
     }
     ui.menu_kind = MENU_FILES
-    ui.mention = Mention { at: m.at, query: m.query.clone() }
+    ui.paint_dirty = true
+}
+
+priv fn app_step_walk(mut ui: App) needs { std.sys.Fs } {
+    if !ui.walking { return }
+    let done = app.search.Walk.step(mut ui.walk, 128u64)
+    let total = app.search.Walk.len(ui.walk)
+    let grew = total > ui.walk_seen
+    while ui.walk_seen < total {
+        ui.file_paths.push(app.search.Walk.path(ui.walk, ui.walk_seen))
+        ui.walk_seen += 1
+    }
+    if done {
+        ui.walking = false
+        ui.files_built = true
+    }
+    if grew && ui.menu_kind == MENU_FILES {
+        let items = app_file_items(ui)
+        let n = items.len()
+        ui.menu.items = items
+        let matches = ui.menu.matches().len()
+        if matches == 0 {
+            ui.menu.at = 0
+            ui.menu.top = 0
+        } else if ui.menu.at >= matches {
+            ui.menu.at = matches - 1
+        }
+        ui.paint_dirty = true
+    }
 }
 
 priv fn app_close_menu(mut ui: App) {
@@ -2131,6 +2169,7 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     while !ui.quit {
         ui.out.clear()
         let now0 = app.sys.C.now_ms()
+        app_step_walk(mut ui)
         if ui.note_until > 0 && now0 >= ui.note_until {
             ui.note_text = ""
             ui.note_bad = false
