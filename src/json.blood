@@ -67,6 +67,169 @@ priv fn skip_ws(bytes: [u8], from: u64) -> u64 {
     i
 }
 
+priv struct JErr { at: u64, code: u16 }
+
+@overflow(wrap)
+priv fn report(at: u64, code: u16) -> JErr { JErr { at: at, code: code } }
+
+/// Message text for a validator error code.
+@inline(never)
+pub fn emsg(code: u16) -> str {
+    if code == 100 { "expected a value" }
+    else if code == 101 { "too deeply nested" }
+    else if code == 102 { "expected }" }
+    else if code == 103 { "expected a key" }
+    else if code == 104 { "expected a colon" }
+    else if code == 105 { "expected a comma" }
+    else if code == 106 { "expected ]" }
+    else if code == 107 { "unterminated string" }
+    else if code == 108 { "bad escape" }
+    else if code == 109 { "control character in string" }
+    else if code == 110 { "bad number" }
+    else if code == 111 { "trailing text" }
+    else { "invalid json" }
+}
+
+@overflow(wrap)
+priv fn line_at(b: [u8], off: u64) -> u64 {
+    let n: u64 = if off < b.len { off } else { b.len }
+    let l: u64 = 1
+    for i in 0..n { if b[i] == '\n' { l += 1 } }
+    l
+}
+
+@overflow(wrap)
+priv fn check_str(b: [u8], i: u64) -> u64 fails { JErr } {
+    let n: u64 = b.len
+    let j: u64 = i + 1
+    while j < n {
+        let c: u8 = b[j]
+        if c == '"' { return j + 1 }
+        if c == '\\' {
+            if n - j < 2 { fail report(j, 107) }
+            let e: u8 = b[j + 1]
+            if e == '"' || e == '\\' || e == '/' || e == 'b' || e == 'f' || e == 'n' || e == 'r' || e == 't' {
+                j += 2
+            } else if e == 'u' {
+                if n - j < 6 { fail report(j, 108) }
+                for k in 0..4 {
+                    let h: u8 = b[j + 2 + k]
+                    if !((h >= '0' && h <= '9') || (h >= 'a' && h <= 'f') || (h >= 'A' && h <= 'F')) {
+                        fail report(j, 108)
+                    }
+                }
+                j += 6
+            } else {
+                fail report(j, 108)
+            }
+            continue
+        }
+        if c < 0x20 { fail report(j, 109) }
+        j += 1
+    }
+    fail report(i, 107)
+}
+
+@overflow(wrap)
+priv fn check_num(b: [u8], i: u64) -> u64 fails { JErr } {
+    let n: u64 = b.len
+    let j: u64 = i
+    if b[j] == '-' {
+        j += 1
+        if j >= n { fail report(i, 110) }
+    }
+    if b[j] == '0' {
+        j += 1
+    } else if b[j] >= '1' && b[j] <= '9' {
+        j += 1
+        while j < n && b[j] >= '0' && b[j] <= '9' { j += 1 }
+    } else {
+        fail report(i, 110)
+    }
+    if j < n && b[j] == '.' {
+        j += 1
+        if j >= n || b[j] < '0' || b[j] > '9' { fail report(j, 110) }
+        while j < n && b[j] >= '0' && b[j] <= '9' { j += 1 }
+    }
+    if j < n && (b[j] == 'e' || b[j] == 'E') {
+        j += 1
+        if j < n && (b[j] == '+' || b[j] == '-') { j += 1 }
+        if j >= n || b[j] < '0' || b[j] > '9' { fail report(j, 110) }
+        while j < n && b[j] >= '0' && b[j] <= '9' { j += 1 }
+    }
+    j
+}
+
+@overflow(wrap)
+priv fn check_val(b: [u8], from: u64, d: u64, md: u64) -> u64 fails { JErr } {
+    let i: u64 = skip_ws(b, from)
+    let n: u64 = b.len
+    if i >= n { fail report(i, 100) }
+    let c: u8 = b[i]
+    if c == '"' { return check_str(b, i)? }
+    if c == '{' {
+        if d >= md { fail report(i, 101) }
+        let k: u64 = skip_ws(b, i + 1)
+        if k >= n { fail report(k, 102) }
+        if b[k] == '}' { return k + 1 }
+        let going: bool = true
+        while going {
+            if k >= n || b[k] != '"' { fail report(k, 103) }
+            k = skip_ws(b, check_str(b, k)?)
+            if k >= n || b[k] != ':' { fail report(k, 104) }
+            k = skip_ws(b, check_val(b, k + 1, d + 1, md)?)
+            if k >= n { fail report(k, 102) }
+            if b[k] == '}' { return k + 1 }
+            if b[k] != ',' { fail report(k, 105) }
+            k = skip_ws(b, k + 1)
+        }
+    }
+    if c == '[' {
+        if d >= md { fail report(i, 101) }
+        let k: u64 = skip_ws(b, i + 1)
+        if k >= n { fail report(k, 106) }
+        if b[k] == ']' { return k + 1 }
+        let going: bool = true
+        while going {
+            k = skip_ws(b, check_val(b, k, d + 1, md)?)
+            if k >= n { fail report(k, 106) }
+            if b[k] == ']' { return k + 1 }
+            if b[k] != ',' { fail report(k, 105) }
+            k = skip_ws(b, k + 1)
+        }
+    }
+    if c == 't' {
+        if n - i >= 4 && b[i + 1] == 'r' && b[i + 2] == 'u' && b[i + 3] == 'e' { return i + 4 }
+        fail report(i, 100)
+    }
+    if c == 'f' {
+        if n - i >= 5 && b[i + 1] == 'a' && b[i + 2] == 'l' && b[i + 3] == 's' && b[i + 4] == 'e' { return i + 5 }
+        fail report(i, 100)
+    }
+    if c == 'n' {
+        if n - i >= 4 && b[i + 1] == 'u' && b[i + 2] == 'l' && b[i + 3] == 'l' { return i + 4 }
+        fail report(i, 100)
+    }
+    if c == '-' || (c >= '0' && c <= '9') { return check_num(b, i)? }
+    fail report(i, 100)
+}
+
+/// The line and error code of the first JSON syntax error in `text`, or None when valid.
+@overflow(wrap)
+pub fn validate(text: str) -> Option<(u64, u16)> {
+    let b: [u8] = text
+    let n: u64 = b.len
+    let start: u64 = if n >= 3 && b[0] == 0xEF && b[1] == 0xBB && b[2] == 0xBF { 3 } else { 0 }
+    let end: u64 = try {
+        check_val(b, start, 0, 200)?
+    } catch {
+        JErr { at, code } => return .Some((line_at(b, at), code)),
+    }
+    let t: u64 = skip_ws(b, end)
+    if t != n { return .Some((line_at(b, t), 111)) }
+    .None
+}
+
 @overflow(wrap)
 priv fn hex4(bytes: [u8], at: u64) -> Option<u32> {
     let n: u64 = bytes.len
@@ -155,143 +318,21 @@ priv fn append_utf8(mut out: std.bytes.Bytes, cp: u32) {
 
 @overflow(wrap)
 priv fn skip_string(bytes: [u8], from: u64) -> Option<u64> {
-    let n: u64 = bytes.len
-    let i: u64 = from
-    if i >= n || bytes[i] != '"' { return .None }
-    i += 1
-    while i < n {
-        let esc: u64 = scan_escape(bytes, i)
-        if esc >= n { return .None }
-        let c: u8 = bytes[esc]
-        if c == '"' { return .Some(esc + 1u64) }
-        if c < 0x20 { return .None }
-        let pair_opt: Option<(u32, u64)> = decode_escape(bytes, esc)
-        let .Some(pair) = pair_opt else { return .None }
-        i = pair.1
+    if from >= bytes.len || bytes[from] != '"' { return .None }
+    try {
+        .Some(check_str(bytes, from)?)
+    } catch {
+        JErr { .. } => .None,
     }
-    .None
-}
-
-@overflow(wrap)
-priv fn skip_number(bytes: [u8], from: u64) -> Option<u64> {
-    let n: u64 = bytes.len
-    let i: u64 = from
-    if i >= n { return .None }
-    if bytes[i] == '-' {
-        i += 1
-        if i >= n { return .None }
-    }
-    let c: u8 = bytes[i]
-    if c == '0' {
-        i += 1
-    } else if c >= '1' && c <= '9' {
-        i += 1
-        while i < n && bytes[i] >= '0' && bytes[i] <= '9' { i += 1 }
-    } else {
-        return .None
-    }
-    if i < n && bytes[i] == '.' {
-        i += 1
-        let frac: u64 = i
-        while i < n && bytes[i] >= '0' && bytes[i] <= '9' { i += 1 }
-        if i == frac { return .None }
-    }
-    if i < n && (bytes[i] == 'e' || bytes[i] == 'E') {
-        i += 1
-        if i < n && (bytes[i] == '+' || bytes[i] == '-') { i += 1 }
-        let exp: u64 = i
-        while i < n && bytes[i] >= '0' && bytes[i] <= '9' { i += 1 }
-        if i == exp { return .None }
-    }
-    .Some(i)
 }
 
 @overflow(wrap)
 priv fn skip_value(bytes: [u8], from: u64, depth: u64) -> Option<u64> {
-    let n: u64 = bytes.len
-    let i: u64 = skip_ws(bytes, from)
-    if i >= n { return .None }
-    let c: u8 = bytes[i]
-    if c == '"' { return skip_string(bytes, i) }
-    if c == '{' {
-        if depth >= MAX_DEPTH { return .None }
-        return skip_object(bytes, i, depth)
+    try {
+        .Some(check_val(bytes, from, depth, MAX_DEPTH)?)
+    } catch {
+        JErr { .. } => .None,
     }
-    if c == '[' {
-        if depth >= MAX_DEPTH { return .None }
-        return skip_array(bytes, i, depth)
-    }
-    if c == 't' {
-        if n - i >= 4 && bytes[i + 1] == 'r' && bytes[i + 2] == 'u' && bytes[i + 3] == 'e' {
-            return .Some(i + 4)
-        }
-        return .None
-    }
-    if c == 'f' {
-        if n - i >= 5 && bytes[i + 1] == 'a' && bytes[i + 2] == 'l' && bytes[i + 3] == 's' && bytes[i + 4] == 'e' {
-            return .Some(i + 5)
-        }
-        return .None
-    }
-    if c == 'n' {
-        if n - i >= 4 && bytes[i + 1] == 'u' && bytes[i + 2] == 'l' && bytes[i + 3] == 'l' {
-            return .Some(i + 4)
-        }
-        return .None
-    }
-    if c == '-' || (c >= '0' && c <= '9') { return skip_number(bytes, i) }
-    .None
-}
-
-@overflow(wrap)
-priv fn skip_object(bytes: [u8], start: u64, depth: u64) -> Option<u64> {
-    let n: u64 = bytes.len
-    let i: u64 = skip_ws(bytes, start + 1)
-    if i >= n { return .None }
-    if bytes[i] == '}' { return .Some(i + 1) }
-    while i < n {
-        if bytes[i] != '"' { return .None }
-        let k_opt: Option<u64> = skip_string(bytes, i)
-        let .Some(kend) = k_opt else { return .None }
-        i = skip_ws(bytes, kend)
-        if i >= n || bytes[i] != ':' { return .None }
-        let v_opt: Option<u64> = skip_value(bytes, i + 1, depth + 1)
-        let .Some(vend) = v_opt else { return .None }
-        i = skip_ws(bytes, vend)
-        if i >= n { return .None }
-        let c: u8 = bytes[i]
-        if c == ',' {
-            i = skip_ws(bytes, i + 1)
-            if i >= n { return .None }
-            continue
-        }
-        if c == '}' { return .Some(i + 1) }
-        return .None
-    }
-    .None
-}
-
-@overflow(wrap)
-priv fn skip_array(bytes: [u8], start: u64, depth: u64) -> Option<u64> {
-    let n: u64 = bytes.len
-    let i: u64 = skip_ws(bytes, start + 1)
-    if i >= n { return .None }
-    if bytes[i] == ']' { return .Some(i + 1) }
-    while i < n {
-        let v_opt: Option<u64> = skip_value(bytes, i, depth + 1)
-        let .Some(vend) = v_opt else { return .None }
-        i = skip_ws(bytes, vend)
-        if i >= n { return .None }
-        let c: u8 = bytes[i]
-        if c == ',' {
-            i = skip_ws(bytes, i + 1)
-            if i >= n { return .None }
-            continue
-        }
-        if c == ']' { return .Some(i + 1) }
-        return .None
-    }
-    .None
 }
 
 @overflow(wrap)

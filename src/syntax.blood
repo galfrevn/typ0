@@ -62,25 +62,56 @@ priv fn open_code(c: u8) -> u64 {
     if c == '(' { 0 } else if c == '[' { 1 } else { 2 }
 }
 
-priv fn open_msg(code: u64) -> str {
-    if code == 0 { "unclosed (" } else if code == 1 { "unclosed [" } else if code == 2 { "unclosed {" } else if code == 3 || code == 7 { "unclosed $${" } else { "unclosed string" }
+priv fn left_open(b: [u8], st: Stk) -> Option<(u64, u16)> {
+    if st.n == 0 { return .None }
+    let top = peekv(st)
+    let k = top & 7
+    let code: u16 = if k == 0 { 1 } else if k == 1 { 2 } else if k == 2 { 3 } else if k == 3 || k == 7 { 4 } else { 5 }
+    .Some((line_of(b, top >> 3), code))
 }
 
-priv fn left_open(b: [u8], st: Vec<u64>) -> Option<(u64, str)> {
-    if st.len() == 0 { return .None }
-    let top = st[st.len() - 1]
-    .Some((line_of(b, top >> 3), open_msg(top & 7)))
-}
+const STKN: u64 = 512
+priv struct Stk { a: [u64; 512], n: u64 }
 
-priv fn close_ok(mut st: Vec<u64>, code: u64) -> bool {
-    if st.len() == 0 { return false }
-    if (st[st.len() - 1] & 7) != code { return false }
-    let _ = st.pop() ?? 0
+@inline(never)
+priv fn pushv(mut st: Stk, v: u64) { if st.n < STKN { st.a[st.n] = v; st.n += 1 } }
+
+@inline(never)
+priv fn popv(mut st: Stk) -> u64 { if st.n == 0 { u64.MAX } else { st.n -= 1; st.a[st.n] } }
+
+@inline(never)
+priv fn peekv(st: Stk) -> u64 { if st.n == 0 { u64.MAX } else { st.a[st.n - 1] } }
+
+priv fn close_ok(mut st: Stk, code: u64) -> bool {
+    if st.n == 0 { return false }
+    if (peekv(st) & 7) != code { return false }
+    let _ = popv(mut st)
     true
 }
 
-priv fn close_msg(c: u8) -> str {
-    if c == ')' { "unexpected )" } else if c == ']' { "unexpected ]" } else { "unexpected }" }
+priv fn close_code(c: u8) -> u16 {
+    if c == ')' { 6 } else if c == ']' { 7 } else { 8 }
+}
+
+@inline(never)
+priv fn emsg(code: u16) -> str {
+    if code == 1 { "unclosed (" }
+    else if code == 2 { "unclosed [" }
+    else if code == 3 { "unclosed {" }
+    else if code == 4 { "unclosed $${" }
+    else if code == 5 { "unclosed string" }
+    else if code == 6 { "unexpected )" }
+    else if code == 7 { "unexpected ]" }
+    else if code == 8 { "unexpected }" }
+    else if code == 9 { "unclosed comment" }
+    else if code == 10 { "mixed tabs and spaces" }
+    else if code == 11 { "tab in indentation" }
+    else if code == 12 { "expected ]" }
+    else if code == 13 { "expected =" }
+    else if code == 14 { "expected a value" }
+    else if code == 15 { "expected a key" }
+    else if code == 16 { "conflict marker" }
+    else { app.json.emsg(code) }
 }
 
 priv fn skip_quote(b: [u8], i: u64, q: u8, nl: bool) -> Option<u64> {
@@ -228,9 +259,9 @@ priv fn js_re(b: [u8], i: u64) -> Option<u64> {
     .None
 }
 
-priv fn brace(b: [u8], kind: u8) -> Option<(u64, str)> {
+priv fn brace(b: [u8], kind: u8) -> Option<(u64, u16)> {
     let n = b.len
-    let st: Vec<u64> = Vec.with_capacity(16)
+    let st = Stk { a: [0; 512], n: 0 }
     let i: u64 = 0
     let ctx = true
     let smode: u8 = 0
@@ -240,14 +271,14 @@ priv fn brace(b: [u8], kind: u8) -> Option<(u64, str)> {
             if c == '\\' { i += 2; continue }
             if smode == 1 {
                 if c == '`' {
-                    let _ = st.pop() ?? 0
+                    let _ = popv(mut st)
                     smode = 0
                     ctx = false
                     i += 1
                     continue
                 }
                 if c == '$' && i + 1 < n && b[i + 1] == '{' {
-                    st.push((i << 3) | 3)
+                    pushv(mut st, (i << 3) | 3)
                     smode = 0
                     ctx = true
                     i += 2
@@ -262,7 +293,7 @@ priv fn brace(b: [u8], kind: u8) -> Option<(u64, str)> {
                     continue
                 }
                 if i + 1 < n && b[i + 1] == '{' {
-                    st.push((i << 3) | 7)
+                    pushv(mut st, (i << 3) | 7)
                     smode = 0
                     ctx = true
                     i += 2
@@ -274,14 +305,14 @@ priv fn brace(b: [u8], kind: u8) -> Option<(u64, str)> {
                     let run: u64 = 0
                     while i + run < n && b[i + run] == '"' { run += 1 }
                     if run >= 3 {
-                        let _ = st.pop() ?? 0
+                        let _ = popv(mut st)
                         smode = 0
                         ctx = false
                     }
                     i += run
                     continue
                 }
-                let _ = st.pop() ?? 0
+                let _ = popv(mut st)
                 smode = 0
                 ctx = false
                 i += 1
@@ -313,7 +344,7 @@ priv fn brace(b: [u8], kind: u8) -> Option<(u64, str)> {
                         i += 1
                     }
                 }
-                if depth > 0 { return .Some((line_of(b, start), "unclosed comment")) }
+                if depth > 0 { return .Some((line_of(b, start), 9)) }
                 continue
             }
         }
@@ -349,7 +380,7 @@ priv fn brace(b: [u8], kind: u8) -> Option<(u64, str)> {
             if j < n && b[j] == '"' {
                 let hashes = j - i - 1
                 let end = skip_raw(b, j + 1, hashes)
-                if end is .None { return .Some((line_of(b, i), "unclosed string")) }
+                if end is .None { return .Some((line_of(b, i), 5)) }
                 i = end ?? j + 1
                 ctx = false
                 continue
@@ -384,7 +415,7 @@ priv fn brace(b: [u8], kind: u8) -> Option<(u64, str)> {
                     }
                     k += 1
                 }
-                if !found { return .Some((line_of(b, i), "unclosed string")) }
+                if !found { return .Some((line_of(b, i), 5)) }
                 ctx = false
                 continue
             }
@@ -404,14 +435,14 @@ priv fn brace(b: [u8], kind: u8) -> Option<(u64, str)> {
                     }
                     k += 1
                 }
-                if !done { return .Some((line_of(b, i), "unclosed string")) }
+                if !done { return .Some((line_of(b, i), 5)) }
                 ctx = false
                 continue
             }
         }
         if c == '`' {
             if kind == 1 {
-                st.push((i << 3) | 4)
+                pushv(mut st, (i << 3) | 4)
                 smode = 1
                 ctx = true
                 i += 1
@@ -420,7 +451,7 @@ priv fn brace(b: [u8], kind: u8) -> Option<(u64, str)> {
             if kind == 0 {
                 let j = i + 1
                 while j < n && b[j] != '`' { j += 1 }
-                if j >= n { return .Some((line_of(b, i), "unclosed string")) }
+                if j >= n { return .Some((line_of(b, i), 5)) }
                 i = j + 1
                 ctx = false
                 continue
@@ -428,11 +459,11 @@ priv fn brace(b: [u8], kind: u8) -> Option<(u64, str)> {
         }
         if kind == 4 && c == 'b' && i + 1 < n && b[i + 1] == '"' {
             if i + 3 < n && b[i + 2] == '"' && b[i + 3] == '"' {
-                st.push(((i + 1) << 3) | 6)
+                pushv(mut st, ((i + 1) << 3) | 6)
                 smode = 5
                 i += 4
             } else {
-                st.push(((i + 1) << 3) | 5)
+                pushv(mut st, ((i + 1) << 3) | 5)
                 smode = 4
                 i += 2
             }
@@ -441,11 +472,11 @@ priv fn brace(b: [u8], kind: u8) -> Option<(u64, str)> {
         }
         if kind == 4 && c == '"' {
             if i + 2 < n && b[i + 1] == '"' && b[i + 2] == '"' {
-                st.push((i << 3) | 6)
+                pushv(mut st, (i << 3) | 6)
                 smode = 3
                 i += 3
             } else {
-                st.push((i << 3) | 5)
+                pushv(mut st, (i << 3) | 5)
                 smode = 2
                 i += 1
             }
@@ -456,7 +487,7 @@ priv fn brace(b: [u8], kind: u8) -> Option<(u64, str)> {
             let q = c
             if (kind == 6 || kind == 7) && i + 2 < n && b[i + 1] == q && b[i + 2] == q {
                 let end = skip_triple(b, i, q, kind != 7)
-                if end is .None { return .Some((line_of(b, i), "unclosed string")) }
+                if end is .None { return .Some((line_of(b, i), 5)) }
                 i = end ?? i + 3
                 ctx = false
                 continue
@@ -477,23 +508,23 @@ priv fn brace(b: [u8], kind: u8) -> Option<(u64, str)> {
             }
             let nl = kind == 2
             let end = skip_quote(b, i, c, nl)
-            if end is .None { return .Some((line_of(b, i), "unclosed string")) }
+            if end is .None { return .Some((line_of(b, i), 5)) }
             i = end ?? i + 1
             ctx = false
             continue
         }
         if c == '(' || c == '[' || c == '{' {
-            st.push((i << 3) | open_code(c))
+            pushv(mut st, (i << 3) | open_code(c))
             i += 1
             ctx = true
             continue
         }
         if c == ')' || c == ']' || c == '}' {
-            if c == '}' && st.len() > 0 {
-                let t = st[st.len() - 1] & 7
+            if c == '}' && st.n > 0 {
+                let t = peekv(st) & 7
                 if t == 3 || t == 7 {
-                    let _ = st.pop() ?? 0
-                    let nt = if st.len() > 0 { st[st.len() - 1] & 7 } else { 0 }
+                    let _ = popv(mut st)
+                    let nt = if st.n > 0 { peekv(st) & 7 } else { 0 }
                     if nt == 4 {
                         smode = 1
                     } else if nt == 5 {
@@ -508,7 +539,7 @@ priv fn brace(b: [u8], kind: u8) -> Option<(u64, str)> {
                 }
             }
             if !close_ok(mut st, open_code(if c == ')' { '(' } else if c == ']' { '[' } else { '{' })) {
-                return .Some((line_of(b, i), close_msg(c)))
+                return .Some((line_of(b, i), close_code(c)))
             }
             i += 1
             ctx = false
@@ -522,139 +553,9 @@ priv fn brace(b: [u8], kind: u8) -> Option<(u64, str)> {
     left_open(b, st)
 }
 
-priv struct JErr { at: u64, msg: str }
-
-priv fn jws(b: [u8], from: u64) -> u64 {
-    let i = from
+priv fn py(b: [u8]) -> Option<(u64, u16)> {
     let n = b.len
-    while i < n && (b[i] == ' ' || b[i] == '\t' || b[i] == '\n' || b[i] == '\r') { i += 1 }
-    i
-}
-
-priv fn jstr(b: [u8], i: u64) -> u64 fails { JErr } {
-    let n = b.len
-    let j = i + 1
-    while j < n {
-        let c = b[j]
-        if c == '"' { return j + 1 }
-        if c == '\\' {
-            if n - j < 2 { fail JErr { at: j, msg: "unterminated string" } }
-            let e = b[j + 1]
-            if e == '"' || e == '\\' || e == '/' || e == 'b' || e == 'f' || e == 'n' || e == 'r' || e == 't' {
-                j += 2
-            } else if e == 'u' {
-                if n - j < 6 { fail JErr { at: j, msg: "bad escape" } }
-                for k in 0..4 {
-                    if !is_hex(b[j + 2 + k]) { fail JErr { at: j, msg: "bad escape" } }
-                }
-                j += 6
-            } else {
-                fail JErr { at: j, msg: "bad escape" }
-            }
-            continue
-        }
-        if c < 0x20 { fail JErr { at: j, msg: "control character in string" } }
-        j += 1
-    }
-    fail JErr { at: i, msg: "unterminated string" }
-}
-
-priv fn jnum(b: [u8], i: u64) -> u64 fails { JErr } {
-    let n = b.len
-    let j = i
-    if b[j] == '-' {
-        j += 1
-        if j >= n { fail JErr { at: i, msg: "bad number" } }
-    }
-    if b[j] == '0' {
-        j += 1
-    } else if b[j] >= '1' && b[j] <= '9' {
-        j += 1
-        while j < n && b[j] >= '0' && b[j] <= '9' { j += 1 }
-    } else {
-        fail JErr { at: i, msg: "bad number" }
-    }
-    if j < n && b[j] == '.' {
-        j += 1
-        if j >= n || b[j] < '0' || b[j] > '9' { fail JErr { at: j, msg: "bad number" } }
-        while j < n && b[j] >= '0' && b[j] <= '9' { j += 1 }
-    }
-    if j < n && (b[j] == 'e' || b[j] == 'E') {
-        j += 1
-        if j < n && (b[j] == '+' || b[j] == '-') { j += 1 }
-        if j >= n || b[j] < '0' || b[j] > '9' { fail JErr { at: j, msg: "bad number" } }
-        while j < n && b[j] >= '0' && b[j] <= '9' { j += 1 }
-    }
-    j
-}
-
-priv fn jval(b: [u8], from: u64, d: u64) -> u64 fails { JErr } {
-    let i = jws(b, from)
-    let n = b.len
-    if i >= n { fail JErr { at: i, msg: "expected a value" } }
-    let c = b[i]
-    if c == '"' { return jstr(b, i)? }
-    if c == '{' {
-        if d >= 200 { fail JErr { at: i, msg: "too deeply nested" } }
-        let k = jws(b, i + 1)
-        if k >= n { fail JErr { at: k, msg: "expected }" } }
-        if b[k] == '}' { return k + 1 }
-        let going = true
-        while going {
-            if k >= n || b[k] != '"' { fail JErr { at: k, msg: "expected a key" } }
-            k = jws(b, jstr(b, k)?)
-            if k >= n || b[k] != ':' { fail JErr { at: k, msg: "expected a colon" } }
-            k = jws(b, jval(b, k + 1, d + 1)?)
-            if k >= n { fail JErr { at: k, msg: "expected }" } }
-            if b[k] == '}' { return k + 1 }
-            if b[k] != ',' { fail JErr { at: k, msg: "expected a comma" } }
-            k = jws(b, k + 1)
-        }
-    }
-    if c == '[' {
-        if d >= 200 { fail JErr { at: i, msg: "too deeply nested" } }
-        let k = jws(b, i + 1)
-        if k >= n { fail JErr { at: k, msg: "expected ]" } }
-        if b[k] == ']' { return k + 1 }
-        let going = true
-        while going {
-            k = jws(b, jval(b, k, d + 1)?)
-            if k >= n { fail JErr { at: k, msg: "expected ]" } }
-            if b[k] == ']' { return k + 1 }
-            if b[k] != ',' { fail JErr { at: k, msg: "expected a comma" } }
-            k = jws(b, k + 1)
-        }
-    }
-    if c == 't' {
-        if n - i >= 4 && b[i + 1] == 'r' && b[i + 2] == 'u' && b[i + 3] == 'e' { return i + 4 }
-        fail JErr { at: i, msg: "expected a value" }
-    }
-    if c == 'f' {
-        if n - i >= 5 && b[i + 1] == 'a' && b[i + 2] == 'l' && b[i + 3] == 's' && b[i + 4] == 'e' { return i + 5 }
-        fail JErr { at: i, msg: "expected a value" }
-    }
-    if c == 'n' {
-        if n - i >= 4 && b[i + 1] == 'u' && b[i + 2] == 'l' && b[i + 3] == 'l' { return i + 4 }
-        fail JErr { at: i, msg: "expected a value" }
-    }
-    if c == '-' || (c >= '0' && c <= '9') { return jnum(b, i)? }
-    fail JErr { at: i, msg: "expected a value" }
-}
-
-priv fn json(b: [u8]) -> Option<(u64, str)> {
-    let n = b.len
-    let start: u64 = if n >= 3 && b[0] == 0xEF && b[1] == 0xBB && b[2] == 0xBF { 3 } else { 0 }
-    let end: u64 = try { jval(b, start, 0)? } catch {
-        JErr { at, msg } => return .Some((line_of(b, at), msg)),
-    }
-    let t = jws(b, end)
-    if t != n { return .Some((line_of(b, t), "trailing text")) }
-    .None
-}
-
-priv fn py(b: [u8]) -> Option<(u64, str)> {
-    let n = b.len
-    let st: Vec<u64> = Vec.with_capacity(8)
+    let st = Stk { a: [0; 512], n: 0 }
     let i: u64 = 0
     while i < n {
         let c = b[i]
@@ -667,7 +568,7 @@ priv fn py(b: [u8]) -> Option<(u64, str)> {
                 j += 1
             }
             if sp && tb && j < n && b[j] != '\n' && b[j] != '\r' && b[j] != '#' {
-                return .Some((line_of(b, i), "mixed tabs and spaces"))
+                return .Some((line_of(b, i), 10))
             }
         }
         if c == '#' {
@@ -677,18 +578,18 @@ priv fn py(b: [u8]) -> Option<(u64, str)> {
         if c == '\'' || c == '"' {
             let triple = i + 2 < n && b[i + 1] == c && b[i + 2] == c
             let end: Option<u64> = if triple { skip_triple(b, i, c, true) } else { skip_quote(b, i, c, false) }
-            if end is .None { return .Some((line_of(b, i), "unclosed string")) }
+            if end is .None { return .Some((line_of(b, i), 5)) }
             i = end ?? i + 1
             continue
         }
         if c == '(' || c == '[' || c == '{' {
-            st.push((i << 3) | open_code(c))
+            pushv(mut st, (i << 3) | open_code(c))
             i += 1
             continue
         }
         if c == ')' || c == ']' || c == '}' {
             let code = open_code(if c == ')' { '(' } else if c == ']' { '[' } else { '{' })
-            if !close_ok(mut st, code) { return .Some((line_of(b, i), close_msg(c))) }
+            if !close_ok(mut st, code) { return .Some((line_of(b, i), close_code(c))) }
             i += 1
             continue
         }
@@ -726,9 +627,9 @@ priv fn yaml_block(b: [u8], pos: u64, le: u64, ls: u64) -> bool {
     true
 }
 
-priv fn yaml(b: [u8]) -> Option<(u64, str)> {
+priv fn yaml(b: [u8]) -> Option<(u64, u16)> {
     let n = b.len
-    let st: Vec<u64> = Vec.with_capacity(8)
+    let st = Stk { a: [0; 512], n: 0 }
     let i: u64 = 0
     let ln: u64 = 1
     let q: u8 = 0
@@ -751,7 +652,7 @@ priv fn yaml(b: [u8]) -> Option<(u64, str)> {
             if ind - ls > bsind { i = if le < n { le + 1 } else { le }; ln += 1; continue }
             bsin = false
         }
-        if !blank && has_tab { return .Some((ln, "tab in indentation")) }
+        if !blank && has_tab { return .Some((ln, 11)) }
         let block = false
         let pos = ls
         while pos < le {
@@ -777,13 +678,13 @@ priv fn yaml(b: [u8]) -> Option<(u64, str)> {
                 continue
             }
             if c == '[' || c == '{' {
-                st.push(((ls + pos) << 3) | open_code(c))
+                pushv(mut st, ((ls + pos) << 3) | open_code(c))
                 pos += 1
                 continue
             }
             if c == ']' || c == '}' {
                 let code = open_code(if c == ']' { '[' } else { '{' })
-                if !close_ok(mut st, code) { return .Some((ln, close_msg(c))) }
+                if !close_ok(mut st, code) { return .Some((ln, close_code(c))) }
                 pos += 1
                 continue
             }
@@ -801,13 +702,13 @@ priv fn yaml(b: [u8]) -> Option<(u64, str)> {
             i = le
         }
     }
-    if q != 0 { return .Some((line_of(b, qoff), "unclosed string")) }
+    if q != 0 { return .Some((line_of(b, qoff), 5)) }
     left_open(b, st)
 }
 
-priv fn toml(b: [u8]) -> Option<(u64, str)> {
+priv fn toml(b: [u8]) -> Option<(u64, u16)> {
     let n = b.len
-    let st: Vec<u64> = Vec.with_capacity(8)
+    let st = Stk { a: [0; 512], n: 0 }
     let i: u64 = 0
     let ln: u64 = 1
     let mq: u8 = 0
@@ -821,14 +722,14 @@ priv fn toml(b: [u8]) -> Option<(u64, str)> {
     let lastc: u8 = 0
     while i <= n {
         if i == n {
-            if mq != 0 { return .Some((line_of(b, mqoff), "unclosed string")) }
-            if st.len() > 0 { return left_open(b, st) }
+            if mq != 0 { return .Some((line_of(b, mqoff), 5)) }
+            if st.n > 0 { return left_open(b, st) }
             if !line_skip {
                 if header {
-                    if lastc != ']' { return .Some((ln, "expected ]")) }
+                    if lastc != ']' { return .Some((ln, 12)) }
                 } else if seen {
-                    if !has_eq { return .Some((ln, "expected =")) }
-                    if !tail { return .Some((ln, "expected a value")) }
+                    if !has_eq { return .Some((ln, 13)) }
+                    if !tail { return .Some((ln, 14)) }
                 }
             }
             break
@@ -869,11 +770,11 @@ priv fn toml(b: [u8]) -> Option<(u64, str)> {
         if c == '\n' {
             if !line_skip {
                 if header {
-                    if st.len() > 0 { return left_open(b, st) }
-                    if lastc != ']' { return .Some((ln, "expected ]")) }
+                    if st.n > 0 { return left_open(b, st) }
+                    if lastc != ']' { return .Some((ln, 12)) }
                 } else if seen {
-                    if !has_eq { return .Some((ln, "expected =")) }
-                    if !tail { return .Some((ln, "expected a value")) }
+                    if !has_eq { return .Some((ln, 13)) }
+                    if !tail { return .Some((ln, 14)) }
                 }
             }
             seen = false
@@ -882,7 +783,7 @@ priv fn toml(b: [u8]) -> Option<(u64, str)> {
             header = false
             started = false
             lastc = 0
-            line_skip = st.len() > 0
+            line_skip = st.n > 0
             ln += 1
             i += 1
             continue
@@ -897,7 +798,7 @@ priv fn toml(b: [u8]) -> Option<(u64, str)> {
             if c == '[' && !line_skip { header = true }
         }
         if c == '[' || c == '{' {
-            st.push((i << 3) | open_code(c))
+            pushv(mut st, (i << 3) | open_code(c))
             seen = true
             if has_eq { tail = true }
             lastc = c
@@ -906,7 +807,7 @@ priv fn toml(b: [u8]) -> Option<(u64, str)> {
         }
         if c == ']' || c == '}' {
             let code = open_code(if c == ']' { '[' } else { '{' })
-            if !close_ok(mut st, code) { return .Some((line_of(b, i), close_msg(c))) }
+            if !close_ok(mut st, code) { return .Some((line_of(b, i), close_code(c))) }
             if has_eq { tail = true }
             lastc = c
             i += 1
@@ -920,7 +821,7 @@ priv fn toml(b: [u8]) -> Option<(u64, str)> {
                 i += 3
             } else {
                 let end: Option<u64> = if c == '"' { skip_quote(b, i, c, false) } else { skip_plain(b, i, c) }
-                if end is .None { return .Some((line_of(b, i), "unclosed string")) }
+                if end is .None { return .Some((line_of(b, i), 5)) }
                 i = end ?? i + 1
             }
             seen = true
@@ -928,8 +829,8 @@ priv fn toml(b: [u8]) -> Option<(u64, str)> {
             lastc = c
             continue
         }
-        if c == '=' && !has_eq && st.len() == 0 {
-            if !seen { return .Some((ln, "expected a key")) }
+        if c == '=' && !has_eq && st.n == 0 {
+            if !seen { return .Some((ln, 15)) }
             has_eq = true
             lastc = c
             i += 1
@@ -967,12 +868,12 @@ priv fn conflict(b: [u8]) -> Option<u64> {
     .None
 }
 
-priv fn check(path: str, text: str) -> Option<(u64, str)> {
+priv fn check(path: str, text: str) -> Option<(u64, u16)> {
     let b: [u8] = text
     if b.len == 0 { return .None }
-    if conflict(b) is .Some(l) { return .Some((l, "conflict marker")) }
+    if conflict(b) is .Some(l) { return .Some((l, 16)) }
     match ext_kind(path) {
-        'j' => json(b),
+        'j' => app.json.validate(text),
         'p' => py(b),
         'y' => yaml(b),
         't' => toml(b),
@@ -993,12 +894,13 @@ pub fn quick(path: str, old: str, new: str) -> str {
     if old.len() > 0 {
         if check(path, old) is .Some(pre) && pre.1 == err.1 { return "" }
     }
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(path.len() + err.1.len() + 24)
+    let msg = emsg(err.1)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(path.len() + msg.len() + 24)
     out.push_str(path)
     out.push_byte(':')
     out.push_u64(err.0)
     out.push_bytes(b": ")
-    out.push_str(err.1)
+    out.push_str(msg)
     out.to_str() ?? ""
 }
 
