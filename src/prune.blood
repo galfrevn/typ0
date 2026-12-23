@@ -24,7 +24,6 @@ priv struct Call {
     ok: bool = false
     pruned: bool = false
     path: str = ""
-    hash: u64 = 0
 }
 
 priv struct Action {
@@ -32,6 +31,7 @@ priv struct Action {
     value: str
 }
 
+@overflow(wrap)
 priv fn kind_of(name: str) -> u8 {
     if name == "read" {
         K_READ
@@ -48,17 +48,7 @@ priv fn kind_of(name: str) -> u8 {
     }
 }
 
-priv fn hash_call(name: str, args: str) -> u64 {
-    let h: u64 = 1469598103934665603
-    for i in 0..name.len() {
-        h = std.u64.wrapping_mul(h ^ name.byte(i).to_u64(), 1099511628211)
-    }
-    for i in 0..args.len() {
-        h = std.u64.wrapping_mul(h ^ args.byte(i).to_u64(), 1099511628211)
-    }
-    h
-}
-
+@overflow(wrap)
 priv fn call_ok(kind: u8, t: str) -> bool {
     if kind == 0 { return false }
     if t == "Interrupted by the user" || t == "The user declined this call" {
@@ -83,10 +73,12 @@ priv fn call_ok(kind: u8, t: str) -> bool {
     true
 }
 
+@overflow(wrap)
 priv fn is_pruned(t: str) -> bool {
     t.starts_with("[older output of `")
 }
 
+@overflow(wrap)
 priv fn push_size(mut s: str, n: u64) {
     s.push_u64(n / 1024)
     s.push_byte('.')
@@ -94,6 +86,7 @@ priv fn push_size(mut s: str, n: u64) {
     s.push(" KB")
 }
 
+@overflow(wrap)
 priv fn push_desc(mut s: str, kind: u8, name: str, args: str) {
     s.push(name)
     let key = if kind == K_BASH {
@@ -112,6 +105,7 @@ priv fn push_desc(mut s: str, kind: u8, name: str, args: str) {
     }
 }
 
+@overflow(wrap)
 priv fn marker(kind: u8, name: str, args: str, size: u64) -> str {
     let s = std.text.with_capacity(160)
     s.push("[older output of `")
@@ -122,22 +116,25 @@ priv fn marker(kind: u8, name: str, args: str, size: u64) -> str {
     s
 }
 
+@overflow(wrap)
 priv fn failed_trim(text: str) -> Option<str> {
-    let n = text.len()
+    let b: [u8] = text
+    let n = b.len()
     if n == 0 { return .None }
     let pos: u64 = 0
     for _ in 0..5 {
-        let at = std.text.find_from(text, "\n", pos) catch { std.NotFound { .. } => return .None }
+        let at = std.bytes.find_byte(b, pos, n, '\n')
+        if at >= n { return .None }
         pos = at + 1
     }
     let head = pos
-    let end = if text.byte(n - 1) == '\n' { n - 1 } else { n }
+    let end = if b[n - 1] == '\n' { n - 1 } else { n }
     let found: u64 = 0
     let tail: u64 = end
     let j = end
     while j > 0 {
         j -= 1
-        if text.byte(j) == '\n' {
+        if b[j] == '\n' {
             found += 1
             if found == 5 {
                 tail = j + 1
@@ -153,6 +150,7 @@ priv fn failed_trim(text: str) -> Option<str> {
     .Some(s)
 }
 
+@overflow(wrap)
 priv fn add_action(mut plan: Vec<Action>, msg: u64, old_len: u64, move value: str) -> u64 {
     let new_len = value.len()
     if new_len >= old_len { return 0 }
@@ -162,6 +160,7 @@ priv fn add_action(mut plan: Vec<Action>, msg: u64, old_len: u64, move value: st
     gain
 }
 
+@overflow(wrap)
 pub fn run(mut msgs: Vec<app.types.Msg>, context: u64, idle_ms: u64) -> u64 {
     let calls: Vec<Call> = Vec.new<Call>()
     let steps: u64 = 0
@@ -184,7 +183,6 @@ pub fn run(mut msgs: Vec<app.types.Msg>, context: u64, idle_ms: u64) -> u64 {
                     step: cur,
                     kind: kind,
                     path: path,
-                    hash: hash_call(c.name, c.args),
                 })
             }
         } else if m.role == .Tool {
@@ -215,7 +213,9 @@ pub fn run(mut msgs: Vec<app.types.Msg>, context: u64, idle_ms: u64) -> u64 {
         for k in order + 1..calls.len() {
             let d = calls[k]
             if !d.ok || d.pruned { continue }
-            if d.hash == c.hash {
+            let dc = msgs[d.msg].calls[d.idx]
+            let cc = msgs[c.msg].calls[c.idx]
+            if dc.name == cc.name && dc.args == cc.args {
                 repeated = true
                 break
             }
