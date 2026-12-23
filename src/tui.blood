@@ -5,7 +5,7 @@ priv const DEFAULT_BASE: str = "https://ai-gateway.vercel.sh/v1"
 priv const SPINNER_MS: u64 = 500
 priv const NOTE_MS: u64 = 3000
 priv const EXIT_ARM_MS: u64 = 2000
-priv const STREAM_MS: u64 = 16
+priv const STREAM_MS: u64 = 8
 priv const ESC_MS: u64 = 30
 priv const FILE_CAP: u64 = 2000
 priv const FUZZY_CAP: u64 = 20
@@ -72,6 +72,10 @@ priv struct App {
     note_text: str = ""
     note_until: u64 = 0
     spinner_word: str = "Working"
+    /// The spinner row, redrawn on its own beat and not with every word.
+    spin_row: str = ""
+    spin_word: str = ""
+    spin_beat: u64 = 0
     esc_deadline: u64 = 0
     armed_until: u64 = 0
     login: bool = false
@@ -395,7 +399,13 @@ priv fn app_build_frame(mut ui: App, now: u64) -> app.screen.Frame needs { app.s
         let started = ui.a.started_ms
         let elapsed = app_now_sub(now, started)
         let word = app_spinner_word(ui)
-        app_push_row(mut live, app.activity.spinner(word, elapsed, app_turn_usage(ui, ui.a.used), now))
+        let beat = now / (SPINNER_MS / 2)
+        if beat != ui.spin_beat || word != ui.spin_word {
+            ui.spin_beat = beat
+            ui.spin_row = app.activity.spinner(word, elapsed, app_turn_usage(ui, ui.a.used), now)
+            ui.spin_word = word
+        }
+        app_push_row(mut live, ui.spin_row.clone())
         app_push_row(mut live, "")
     }
     for q in ui.queued {
