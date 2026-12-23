@@ -1,0 +1,1528 @@
+/// Minimal MCP client: stdio and Streamable HTTP, one call at a time.
+namespace app.mcp
+
+pub extern service P {
+    fn spawn(argv: [u8], env: [u8], cwd: [u8]) -> i32 = "sys_mcp_spawn";
+    fn write(h: i32, data: [u8]) -> i64 = "sys_mcp_write";
+    fn read(h: i32, mut out: [u8]) -> i64 = "sys_mcp_read";
+    fn close(h: i32) = "sys_mcp_close";
+}
+
+priv const LEGACY: str = "2025-06-18"
+priv const MODERN: str = "2026-07-28"
+priv const MAX_SERVERS: u64 = 32
+priv const MAX_TOOLS: u64 = 512
+priv const MAX_BODY: u64 = 8 * 1024 * 1024
+priv const TIMEOUT_CALL: u64 = 60_000
+priv const TIMEOUT_REQ: u64 = 15_000
+priv const TIMEOUT_PROBE: u64 = 1_500
+priv const PH_IDLE: u64 = 0
+priv const PH_PROBE: u64 = 1
+priv const PH_INIT: u64 = 2
+priv const PH_LIST: u64 = 3
+priv const PH_CALL: u64 = 4
+priv const PH_DONE: u64 = 5
+priv const PH_NOTE: u64 = 6
+priv const OP_LIST: u64 = 0
+priv const OP_SCHEMA: u64 = 1
+priv const OP_CALL: u64 = 2
+priv const NOTE_INIT: str = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
+priv const NOTE_NON_TEXT: str = "[non-text content omitted]"
+
+priv struct Server {
+    name: str = ""
+    url: str = ""
+    data: std.bytes.Bytes = std.bytes.Bytes.new()
+    split: u64 = 0
+    project: bool = false
+    http: bool = false
+    era: u64 = 0
+    handle: i32 = -1
+}
+
+pub struct Hub {
+    cwd: str = ""
+    servers: Vec<Server> = []
+    phase: u64 = 0
+    op: u64 = 0
+    idx: u64 = 0
+    only: bool = false
+    query: str = ""
+    tool: str = ""
+    call_args: str = ""
+    req_id: u64 = 0
+    deadline: u64 = 0
+    http_h: i32 = -1
+    http_mode: u64 = 0
+    side: Vec<i32> = []
+    out: std.bytes.Bytes = std.bytes.Bytes.new()
+    inbuf: std.bytes.Bytes = std.bytes.Bytes.new()
+    sse: std.bytes.Bytes = std.bytes.Bytes.new()
+    res: std.bytes.Bytes = std.bytes.Bytes.new()
+    cursor: str = ""
+    pages: u64 = 0
+    seen: u64 = 0
+    res_ok: bool = true
+    label: str = ""
+    had_error: bool = false
+}
+
+@inline(never)
+priv fn bput(mut b: std.bytes.Bytes, s: str) { b.push_str(s) }
+
+@inline(never)
+priv fn bbyt(mut b: std.bytes.Bytes, c: u8) { b.push_byte(c) }
+
+@inline(never)
+priv fn bnum(mut b: std.bytes.Bytes, n: u64) { b.push_u64(n) }
+
+@inline(never)
+priv fn bbytes(mut b: std.bytes.Bytes, v: [u8]) { b.push_bytes(v) }
+
+@inline(never)
+priv fn cat(a: str, mid: str, b: str) -> str {
+    let o: std.bytes.Bytes = std.bytes.Bytes.with_capacity(a.len() + mid.len() + b.len())
+    bput(mut o, a)
+    bput(mut o, mid)
+    bput(mut o, b)
+    std.bytes.Bytes.into_str_lossy(move o)
+}
+
+priv fn mcp_ws(v: [u8], i: u64) -> u64 {
+    let n: u64 = v.len
+    let j: u64 = i
+    while j < n {
+        let c: u8 = v[j]
+        if c != ' ' && c != '\t' && c != '\n' && c != '\r' { break }
+        j += 1
+    }
+    j
+}
+
+priv fn mcp_str_end(v: [u8], i: u64) -> u64 {
+    let n: u64 = v.len
+    let j: u64 = i
+    while j < n {
+        let c: u8 = v[j]
+        if c == '\\' {
+            if j + 1 >= n { return 0 }
+            j += 2
+            continue
+        }
+        j += 1
+        if c == '"' { return j }
+    }
+    0
+}
+
+priv fn mcp_vend(v: [u8], start: u64) -> u64 {
+    let n: u64 = v.len
+    let i: u64 = mcp_ws(v, start)
+    if i >= n { return 0 }
+    let b: u8 = v[i]
+    if b == '"' { return mcp_str_end(v, i + 1) }
+    if b == '{' || b == '[' {
+        let depth: u64 = 0
+        let j: u64 = i
+        while j < n {
+            let c: u8 = v[j]
+            if c == '"' {
+                j = mcp_str_end(v, j + 1)
+                if j == 0 { return 0 }
+                continue
+            }
+            if c == '{' || c == '[' {
+                depth += 1
+            } else if c == '}' || c == ']' {
+                if depth == 0 { return 0 }
+                depth -= 1
+                if depth == 0 { return j + 1 }
+            }
+            j += 1
+        }
+        return 0
+    }
+    let j: u64 = i
+    while j < n {
+        let c: u8 = v[j]
+        if c == ',' || c == '}' || c == ']' || c == ' ' || c == '\t' || c == '\n' || c == '\r' { break }
+        j += 1
+    }
+    if j == i { return 0 }
+    j
+}
+
+priv fn mcp_key_eq(v: [u8], s: u64, e: u64, want: str) -> bool {
+    let w: [u8] = want
+    if e <= s || e > v.len || e - s != w.len { return false }
+    let i: u64 = 0
+    while i < w.len {
+        if v[s + i] != w[i] { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn mcp_raw_at(text: str, key: str) -> Option<view str> from { text } {
+    let v: [u8] = text
+    let n: u64 = v.len
+    let i: u64 = mcp_ws(v, 0)
+    if i >= n || v[i] != '{' { return .None }
+    i = mcp_ws(v, i + 1)
+    while i < n && v[i] != '}' {
+        if v[i] != '"' { return .None }
+        let ks: u64 = i + 1
+        let ke: u64 = mcp_str_end(v, ks)
+        if ke == 0 || ke > n || ke <= ks { return .None }
+        i = mcp_ws(v, ke)
+        if i >= n || v[i] != ':' { return .None }
+        i = mcp_ws(v, i + 1)
+        let ve: u64 = mcp_vend(v, i)
+        if ve == 0 || ve <= i || ve > n { return .None }
+        if mcp_key_eq(v, ks, ke - 1, key) {
+            let part: view str = text[i..ve]
+            return .Some(part)
+        }
+        i = mcp_ws(v, ve)
+        if i < n && v[i] == ',' { i = mcp_ws(v, i + 1) } else { break }
+    }
+    .None
+}
+
+priv fn mcp_part(s: str, a: u64, b: u64) -> view str from { s } {
+    let part: view str = s[a..b]
+    part
+}
+
+priv fn mcp_dec(raw: str) -> Option<str> {
+    let b: [u8] = raw
+    let at: u64 = 0
+    let r: Option<str> = try { .Some(std.json.get_str(b, mut at)?) } catch { std.json.Bad { .. } => .None }
+    r
+}
+
+priv fn mcp_expand_to(mut out: std.bytes.Bytes, s: str) needs { std.sys.Env } {
+    let n: u64 = s.len()
+    let pos: u64 = 0
+    let go = true
+    while go {
+        let found = std.text.find_sub_in(s, pos, n, "$${")
+        if found is .Some(f) {
+            let e = std.text.find_byte_in(s, f + 2, n, '}')
+            if e >= n {
+                go = false
+            } else {
+                if f > pos { bput(mut out, s[pos..f]) }
+                if e > f + 2 {
+                    let part: view str = s[f + 2..e]
+                    let name: str = part.to_owned()
+                    if std.sys.Env.var(name) is .Some(v) { bput(mut out, v) }
+                }
+                pos = e + 1
+            }
+        } else {
+            go = false
+        }
+    }
+    if pos < n { bput(mut out, s[pos..n]) }
+}
+
+priv fn mcp_parse_args(mut out: std.bytes.Bytes, raw: str) needs { std.sys.Env } {
+    let v: [u8] = raw
+    let n: u64 = v.len
+    let i: u64 = mcp_ws(v, 0)
+    if i >= n || v[i] != '[' { return }
+    i = mcp_ws(v, i + 1)
+    while i < n && v[i] != ']' {
+        let ve: u64 = mcp_vend(v, i)
+        if ve == 0 || ve <= i || ve > n { break }
+        if v[i] == '"' {
+            if mcp_dec(mcp_part(raw, i, ve)) is .Some(sv) {
+                mcp_expand_to(mut out, sv)
+                bbyt(mut out, 0)
+            }
+        }
+        i = mcp_ws(v, ve)
+        if i < n && v[i] == ',' { i = mcp_ws(v, i + 1) } else { break }
+    }
+}
+
+priv fn mcp_parse_kv(mut out: std.bytes.Bytes, raw: str, header: bool) needs { std.sys.Env } {
+    let v: [u8] = raw
+    let n: u64 = v.len
+    let i: u64 = mcp_ws(v, 0)
+    if i >= n || v[i] != '{' { return }
+    i = mcp_ws(v, i + 1)
+    while i < n && v[i] != '}' {
+        if v[i] != '"' { break }
+        let ks: u64 = i
+        let ke: u64 = mcp_str_end(v, i + 1)
+        if ke == 0 || ke > n || ke <= i + 1 { break }
+        i = mcp_ws(v, ke)
+        if i >= n || v[i] != ':' { break }
+        i = mcp_ws(v, i + 1)
+        let ve: u64 = mcp_vend(v, i)
+        if ve == 0 || ve <= i || ve > n { break }
+        if v[i] == '"' {
+            let ko = mcp_dec(mcp_part(raw, ks, ke))
+            let vo = mcp_dec(mcp_part(raw, i, ve))
+            if ko is .Some(kn) && vo is .Some(vs) {
+                if kn.len() > 0 && !kn.contains("\n") {
+                    if header {
+                        if !vs.contains("\n") {
+                            mcp_expand_to(mut out, kn)
+                            bput(mut out, ": ")
+                            mcp_expand_to(mut out, vs)
+                            bbyt(mut out, '\n')
+                        }
+                    } else if !kn.contains("=") {
+                        mcp_expand_to(mut out, kn)
+                        bbyt(mut out, '=')
+                        mcp_expand_to(mut out, vs)
+                        bbyt(mut out, 0)
+                    }
+                }
+            }
+        }
+        i = mcp_ws(v, ve)
+        if i < n && v[i] == ',' { i = mcp_ws(v, i + 1) } else { break }
+    }
+}
+
+priv fn mcp_find_server(h: Hub, name: str) -> Option<u64> {
+    for i in 0..h.servers.len() {
+        if h.servers[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn mcp_load_file(mut h: Hub, path: str, project: bool) needs { std.sys.Fs, std.sys.Env } {
+    let text: str = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => return,
+        std.Malformed { .. } => return,
+    }
+    if text.len() > 2_000_000 { return }
+    let top_raw = mcp_raw_at(text, "mcpServers") ?? return
+    let v: [u8] = top_raw
+    let n: u64 = v.len
+    let i: u64 = mcp_ws(v, 0)
+    if i >= n || v[i] != '{' { return }
+    i = mcp_ws(v, i + 1)
+    while i < n && v[i] != '}' {
+        if v[i] != '"' { break }
+        let ks: u64 = i
+        let ke: u64 = mcp_str_end(v, i + 1)
+        if ke == 0 || ke > n || ke <= i + 1 { break }
+        i = mcp_ws(v, ke)
+        if i >= n || v[i] != ':' { break }
+        i = mcp_ws(v, i + 1)
+        let ve: u64 = mcp_vend(v, i)
+        if ve == 0 || ve <= i || ve > n { break }
+        if v[i] == '{' {
+            let name_opt = mcp_dec(mcp_part(top_raw, ks, ke))
+            if name_opt is .Some(name) && name.len() > 0 && name.len() <= 128 {
+                let st: view str = top_raw[i..ve]
+                if app.json.is_object(st) {
+                    let s: Server = Server { name: name, project: project }
+                    if app.json.text_at(st, "url") is .Some(uv) {
+                        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(uv.len())
+                        mcp_expand_to(mut out, uv)
+                        s.url = std.bytes.Bytes.into_str_lossy(move out)
+                        s.http = true
+                        if mcp_raw_at(st, "headers") is .Some(hr) { mcp_parse_kv(mut s.data, hr, true) }
+                    } else if app.json.text_at(st, "command") is .Some(cv) {
+                        mcp_expand_to(mut s.data, cv)
+                        bbyt(mut s.data, 0)
+                        if mcp_raw_at(st, "args") is .Some(ar) { mcp_parse_args(mut s.data, ar) }
+                        s.split = s.data.len()
+                        if mcp_raw_at(st, "env") is .Some(er) { mcp_parse_kv(mut s.data, er, false) }
+                    }
+                    let good = if s.http { s.url.len() > 0 } else { s.data.len() > 0 }
+                    if good {
+                        let found = mcp_find_server(h, s.name)
+                        if found is .Some(pos) {
+                            let _ = std.mem.replace(mut h.servers[pos], move s)
+                        } else if h.servers.len() < MAX_SERVERS {
+                            h.servers.push(move s)
+                        }
+                    }
+                }
+            }
+        }
+        i = mcp_ws(v, ve)
+        if i < n && v[i] == ',' { i = mcp_ws(v, i + 1) } else { break }
+    }
+}
+
+pub fn Hub.new(cwd: str) -> Hub needs { std.sys.Fs, std.sys.Env } {
+    let h: Hub = Hub { cwd: cwd.clone() }
+    if std.sys.home_dir() is .Some(home) {
+        let folder: str = "."
+        folder.push(app.NAME)
+        mcp_load_file(mut h, std.path.join(std.path.join(home, folder), "mcp.json"), false)
+    }
+    mcp_load_file(mut h, std.path.join(cwd, ".mcp.json"), true)
+    h
+}
+
+pub fn Hub.any(h: Hub) -> bool needs { app.sys.C, app.mcp.P, std.sys.Fs, std.sys.Env } {
+    h.servers.len() > 0
+}
+
+priv fn mcp_clear(mut h: Hub) {
+    h.idx = 0
+    h.only = false
+    h.query = ""
+    h.tool = ""
+    h.call_args = ""
+    h.label = ""
+    h.res_ok = true
+    h.res.clear()
+    h.inbuf.clear()
+    h.sse.clear()
+    h.out.clear()
+    h.http_mode = 0
+    h.cursor = ""
+    h.pages = 0
+    h.seen = 0
+    h.had_error = false
+    h.deadline = 0
+}
+
+priv fn mcp_end(mut h: Hub, ok: bool, label: str) {
+    h.phase = PH_DONE
+    h.res_ok = ok
+    h.label = label.clone()
+    h.deadline = 0
+}
+
+priv fn mcp_finish(mut h: Hub, ok: bool, text: str, label: str) {
+    h.res.clear()
+    bput(mut h.res, text)
+    mcp_end(mut h, ok, label)
+}
+
+pub fn Hub.start(mut h: Hub, args: str, now_ms: u64) needs { app.sys.C, app.mcp.P, std.sys.Fs, std.sys.Env } {
+    if h.phase != PH_IDLE { return }
+    mcp_clear(mut h)
+    h.op = OP_LIST
+    if h.servers.len() == 0 {
+        mcp_finish(mut h, false, "No MCP servers configured", "MCP")
+        return
+    }
+    if !app.json.is_object(args) {
+        mcp_finish(mut h, false, "arguments must be a JSON object", "MCP")
+        return
+    }
+    let req_server = app.json.text_at(args, "server") ?? ""
+    let req_tool = app.json.text_at(args, "tool") ?? ""
+    let req_query = app.json.text_at(args, "query") ?? ""
+    let has_args = false
+    if mcp_raw_at(args, "args") is .Some(raw) {
+        if raw == "null" {
+            has_args = false
+        } else if app.json.is_object(raw) {
+            h.call_args = raw.to_owned()
+            has_args = true
+        } else if raw.starts_with("\"") {
+            let sv = mcp_dec(raw)
+            if sv is .Some(s) && app.json.is_object(s) {
+                h.call_args = s
+                has_args = true
+            } else {
+                mcp_finish(mut h, false, "args must be a JSON object", "MCP")
+                return
+            }
+        } else {
+            mcp_finish(mut h, false, "args must be a JSON object", "MCP")
+            return
+        }
+    }
+    if req_tool.len() == 0 {
+        if has_args {
+            mcp_finish(mut h, false, "tool is required with args", "MCP")
+            return
+        }
+        h.op = OP_LIST
+    } else if has_args {
+        h.op = OP_CALL
+    } else {
+        h.op = OP_SCHEMA
+    }
+    h.query = req_query
+    if req_server.len() > 0 {
+        let found = mcp_find_server(h, req_server)
+        if found is .Some(pos) {
+            h.only = true
+            h.idx = pos
+        } else {
+            let msg = cat("unknown MCP server ", req_server, mcp_server_list(h))
+            mcp_finish(mut h, false, msg, "MCP")
+            return
+        }
+    }
+    h.tool = req_tool
+    if h.phase != PH_DONE { mcp_next(mut h, now_ms) }
+}
+
+pub fn Hub.poll(mut h: Hub, now_ms: u64) -> Option<app.types.ToolResult> needs { app.sys.C, app.mcp.P, std.sys.Fs, std.sys.Env } {
+    mcp_poll_side(mut h)
+    if h.phase == PH_IDLE { return .None }
+    if h.phase == PH_DONE { return mcp_take_result(mut h) }
+    if h.deadline > 0 && now_ms >= h.deadline {
+        mcp_timeout(mut h, now_ms)
+        if h.phase == PH_DONE { return mcp_take_result(mut h) }
+        return .None
+    }
+    let idx = h.idx
+    if idx >= h.servers.len() {
+        mcp_finish_all(mut h)
+        return mcp_take_result(mut h)
+    }
+    if h.servers[idx].http {
+        mcp_poll_http(mut h, now_ms)
+    } else {
+        mcp_poll_stdio(mut h, now_ms)
+    }
+    if h.phase == PH_DONE { return mcp_take_result(mut h) }
+    .None
+}
+
+pub fn Hub.timeout_ms(h: Hub, now_ms: u64) -> i32 needs { app.sys.C, app.mcp.P, std.sys.Fs, std.sys.Env } {
+    if h.phase == PH_IDLE { return -1 }
+    if h.phase == PH_DONE { return 0 }
+    let rem = if h.deadline > now_ms { h.deadline - now_ms } else { 0 }
+    let idx = h.idx
+    let stdio = idx < h.servers.len() && !h.servers[idx].http
+    let wait = if stdio && rem > 5 { 5 } else { rem }
+    if wait > 2_000_000_000 { return 2_000_000_000 }
+    wait.to_i32()
+}
+
+pub fn Hub.cancel(mut h: Hub) needs { app.sys.C, app.mcp.P, std.sys.Fs, std.sys.Env } {
+    if h.phase == PH_IDLE || h.phase == PH_DONE { return }
+    let idx = h.idx
+    if idx < h.servers.len() {
+        if (h.phase == PH_LIST || h.phase == PH_CALL) && h.req_id > 0 {
+            mcp_cancel_note(mut h)
+        } else {
+            mcp_reset_server(mut h, idx)
+        }
+    }
+    mcp_close_http(mut h)
+    h.inbuf.clear()
+    h.sse.clear()
+    mcp_finish(mut h, false, "Cancelled by the user", "Cancelled")
+}
+
+pub fn Hub.stop(mut h: Hub) needs { app.sys.C, app.mcp.P, std.sys.Fs, std.sys.Env } {
+    mcp_close_http(mut h)
+    if h.side.len() > 0 {
+        let hs = std.mem.take(mut h.side)
+        for sh in move hs {
+            if sh >= 0 { app.sys.C.net_close(sh) }
+        }
+    }
+    for i in 0..h.servers.len() {
+        let hd = h.servers[i].handle
+        if hd >= 0 {
+            P.close(hd)
+            h.servers[i].handle = -1
+        }
+        h.servers[i].era = 0
+    }
+    h.phase = PH_IDLE
+    mcp_clear(mut h)
+}
+
+pub fn Hub.untrusted(h: Hub) -> Vec<str> needs { app.sys.C, app.mcp.P, std.sys.Fs, std.sys.Env } {
+    let out: Vec<str> = []
+    for i in 0..h.servers.len() {
+        if !h.servers[i].project { continue }
+        if h.servers[i].http {
+            out.push(h.servers[i].url.clone())
+        } else {
+            let sp = h.servers[i].split
+            let v: [u8] = h.servers[i].data.view_of()
+            let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(sp)
+            for j in 0..sp {
+                let c: u8 = v[j]
+                if c != 0 {
+                    bbyt(mut b, c)
+                } else if j + 1 < sp && v[j + 1] != 0 {
+                    bbyt(mut b, ' ')
+                }
+            }
+            out.push(std.bytes.Bytes.into_str_lossy(move b))
+        }
+    }
+    out
+}
+
+pub fn schema(h: Hub) -> str needs { app.sys.C, app.mcp.P, std.sys.Fs, std.sys.Env } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512)
+    bput(mut out, "{\"type\":\"function\",\"function\":{\"name\":\"mcp\",\"description\":\"MCP tools")
+    if h.servers.len() > 0 {
+        bput(mut out, ": ")
+        let used: u64 = 0
+        let listed: u64 = 0
+        for i in 0..h.servers.len() {
+            let ln = h.servers[i].name.len()
+            let need = if listed > 0 { ln + 2 } else { ln }
+            if used + need > 64 || listed >= 8 {
+                bput(mut out, ", ...")
+                break
+            }
+            if listed > 0 { bput(mut out, ", ") }
+            bput(mut out, h.servers[i].name)
+            used += need
+            listed += 1
+        }
+    }
+    bput(mut out, ". Lists tools; server+tool gives schema; add args to call.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"server\":{\"type\":\"string\"},\"tool\":{\"type\":\"string\"},\"args\":{\"type\":\"object\"},\"query\":{\"type\":\"string\"}}}}}")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn mcp_server_list(h: Hub) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64)
+    bput(mut out, ". Servers: ")
+    for i in 0..h.servers.len() {
+        if i > 0 { bput(mut out, ", ") }
+        bput(mut out, h.servers[i].name)
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn mcp_take_result(mut h: Hub) -> Option<app.types.ToolResult> {
+    let text = std.text.from_utf8_lossy(h.res.view_of())
+    let label = h.label.clone()
+    let ok = h.res_ok
+    h.phase = PH_IDLE
+    h.res.clear()
+    .Some(app.types.ToolResult { ok: ok, output: text, act: .Other, label: label })
+}
+
+priv fn mcp_new_id(mut h: Hub) -> u64 {
+    h.req_id += 1
+    h.req_id
+}
+
+priv fn mcp_client(mut out: std.bytes.Bytes) {
+    bput(mut out, "{\"name\":")
+    app.json.quote(mut out, app.NAME)
+    bput(mut out, ",\"version\":")
+    app.json.quote(mut out, app.VERSION)
+    bput(mut out, "}")
+}
+
+priv fn mcp_meta(mut out: std.bytes.Bytes) {
+    bput(mut out, "\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"")
+    bput(mut out, MODERN)
+    bput(mut out, "\",\"io.modelcontextprotocol/clientInfo\":")
+    mcp_client(mut out)
+    bput(mut out, ",\"io.modelcontextprotocol/clientCapabilities\":{}}")
+}
+
+priv fn mcp_head(mut out: std.bytes.Bytes, id: u64, method: str) {
+    bput(mut out, "{\"jsonrpc\":\"2.0\",\"id\":")
+    bnum(mut out, id)
+    bput(mut out, ",\"method\":\"")
+    bput(mut out, method)
+    bput(mut out, "\"")
+}
+
+priv fn mcp_req_init(id: u64) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
+    mcp_head(mut out, id, "initialize")
+    bput(mut out, ",\"params\":{\"protocolVersion\":\"")
+    bput(mut out, LEGACY)
+    bput(mut out, "\",\"capabilities\":{},\"clientInfo\":")
+    mcp_client(mut out)
+    bput(mut out, "}}")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn mcp_req_discover(id: u64) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(320)
+    mcp_head(mut out, id, "server/discover")
+    bput(mut out, ",\"params\":{")
+    mcp_meta(mut out)
+    bput(mut out, "}}")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn mcp_req_list(id: u64, cursor: str, modern: bool) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(320)
+    mcp_head(mut out, id, "tools/list")
+    bput(mut out, ",\"params\":{")
+    if cursor.len() > 0 {
+        bput(mut out, "\"cursor\":")
+        app.json.quote(mut out, cursor)
+        if modern { bbyt(mut out, ',') }
+    }
+    if modern { mcp_meta(mut out) }
+    bput(mut out, "}}")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn mcp_req_call(id: u64, tool: str, args: str, modern: bool) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(384)
+    mcp_head(mut out, id, "tools/call")
+    bput(mut out, ",\"params\":{\"name\":")
+    app.json.quote(mut out, tool)
+    bput(mut out, ",\"arguments\":")
+    bput(mut out, args)
+    if modern {
+        bbyt(mut out, ',')
+        mcp_meta(mut out)
+    }
+    bput(mut out, "}}")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn mcp_note_cancel(id: u64) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(160)
+    bput(mut out, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":")
+    bnum(mut out, id)
+    bput(mut out, ",\"reason\":\"Cancelled by user\"}}")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn mcp_header_safe(s: str) -> bool {
+    let n: u64 = s.len()
+    if n == 0 { return false }
+    for i in 0..n {
+        let b: u8 = s.byte(i)
+        if b < 33 || b > 126 { return false }
+    }
+    true
+}
+
+priv fn mcp_b64(mut out: std.bytes.Bytes, raw: [u8]) {
+    let ab: [u8] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let n: u64 = raw.len
+    let i: u64 = 0
+    while i + 2 < n {
+        let v: u64 = (raw[i].to_u64() << 16) | (raw[i + 1].to_u64() << 8) | raw[i + 2].to_u64()
+        bbyt(mut out, ab[(v >> 18) & 63])
+        bbyt(mut out, ab[(v >> 12) & 63])
+        bbyt(mut out, ab[(v >> 6) & 63])
+        bbyt(mut out, ab[v & 63])
+        i += 3
+    }
+    let rem: u64 = n - i
+    if rem == 1 {
+        let v: u64 = raw[i].to_u64() << 16
+        bbyt(mut out, ab[(v >> 18) & 63])
+        bbyt(mut out, ab[(v >> 12) & 63])
+        bput(mut out, "==")
+    } else if rem == 2 {
+        let v: u64 = (raw[i].to_u64() << 16) | (raw[i + 1].to_u64() << 8)
+        bbyt(mut out, ab[(v >> 18) & 63])
+        bbyt(mut out, ab[(v >> 12) & 63])
+        bbyt(mut out, ab[(v >> 6) & 63])
+        bbyt(mut out, '=')
+    }
+}
+
+priv fn mcp_header_name(mut out: std.bytes.Bytes, s: str) {
+    if mcp_header_safe(s) && !(s.starts_with("=?base64?") && s.ends_with("?=")) {
+        bput(mut out, s)
+        return
+    }
+    let raw: [u8] = s
+    bput(mut out, "=?base64?")
+    mcp_b64(mut out, raw)
+    bput(mut out, "?=")
+}
+
+priv fn mcp_http_headers(h: Hub, idx: u64, method: str, name: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
+    bput(mut out, "Content-Type: application/json\nAccept: application/json, text/event-stream\nMCP-Protocol-Version: ")
+    let era = h.servers[idx].era
+    if era == 2 { bput(mut out, LEGACY) } else { bput(mut out, MODERN) }
+    bbyt(mut out, '\n')
+    if era != 2 {
+        if method.len() > 0 {
+            bput(mut out, "Mcp-Method: ")
+            bput(mut out, method)
+            bbyt(mut out, '\n')
+        }
+        if name.len() > 0 {
+            bput(mut out, "Mcp-Name: ")
+            mcp_header_name(mut out, name)
+            bbyt(mut out, '\n')
+        }
+    }
+    bbytes(mut out, h.servers[idx].data.view_of())
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn mcp_flush(mut h: Hub) -> bool needs { app.mcp.P } {
+    let idx = h.idx
+    if idx >= h.servers.len() { return false }
+    let hd = h.servers[idx].handle
+    if hd < 0 { return false }
+    while h.out.len() > 0 {
+        let n = P.write(hd, h.out.view_of())
+        if n > 0 {
+            let take = n.to_u64()
+            if take >= h.out.len() {
+                h.out.clear()
+            } else {
+                h.out.consume(take)
+            }
+        } else if n == 0 {
+            return true
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+priv fn mcp_spawn_server(mut h: Hub, idx: u64) -> bool needs { app.mcp.P } {
+    let d: [u8] = h.servers[idx].data.view_of()
+    let sp = h.servers[idx].split
+    let av: [u8] = d[0..sp]
+    let ev: [u8] = d[sp..d.len]
+    let hd = P.spawn(av, ev, h.cwd)
+    if hd < 0 { return false }
+    h.servers[idx].handle = hd
+    true
+}
+
+priv fn mcp_close_http(mut h: Hub) needs { app.sys.C } {
+    if h.http_h >= 0 {
+        app.sys.C.net_close(h.http_h)
+        h.http_h = -1
+    }
+}
+
+priv fn mcp_reset_server(mut h: Hub, idx: u64) needs { app.sys.C, app.mcp.P } {
+    mcp_close_http(mut h)
+    if idx < h.servers.len() {
+        let hd = h.servers[idx].handle
+        if hd >= 0 {
+            P.close(hd)
+            h.servers[idx].handle = -1
+        }
+        h.servers[idx].era = 0
+    }
+    h.out.clear()
+    h.inbuf.clear()
+    h.sse.clear()
+    h.http_mode = 0
+}
+
+priv fn mcp_side_send(mut h: Hub, msg: str) needs { app.sys.C } {
+    let idx = h.idx
+    if idx >= h.servers.len() { return }
+    if h.servers[idx].http {
+        if h.servers[idx].era == 1 { return }
+        let hdrs = mcp_http_headers(h, idx, "", "")
+        let sh = app.sys.C.net_open(h.servers[idx].url, hdrs, msg)
+        if sh >= 0 { h.side.push(sh) }
+    } else if h.servers[idx].handle >= 0 {
+        bput(mut h.out, msg)
+        bbyt(mut h.out, '\n')
+    }
+}
+
+priv fn mcp_poll_side(mut h: Hub) needs { app.sys.C } {
+    if h.side.len() == 0 { return }
+    let hs = std.mem.take(mut h.side)
+    let keep: Vec<i32> = []
+    let buf: [u8; 512] = [0; 512]
+    for sh in move hs {
+        if sh < 0 { continue }
+        let n = app.sys.C.net_read(sh, mut buf)
+        let st = app.sys.C.net_status(sh)
+        if n == 0 && st == 0 {
+            keep.push(sh)
+        } else {
+            app.sys.C.net_close(sh)
+        }
+    }
+    h.side = keep
+}
+
+priv fn mcp_cancel_note(mut h: Hub) needs { app.sys.C, app.mcp.P } {
+    let idx = h.idx
+    if idx >= h.servers.len() { return }
+    let msg = mcp_note_cancel(h.req_id)
+    if h.servers[idx].http {
+        mcp_close_http(mut h)
+        if h.servers[idx].era != 1 { mcp_side_send(mut h, msg) }
+    } else if h.servers[idx].handle >= 0 {
+        bput(mut h.out, msg)
+        bbyt(mut h.out, '\n')
+        let _ = mcp_flush(mut h)
+    }
+}
+
+priv fn mcp_send_raw(mut h: Hub, idx: u64, msg: str, now_ms: u64, phase: u64, method: str, tname: str) -> bool needs { app.sys.C, app.mcp.P } {
+    h.idx = idx
+    h.phase = phase
+    h.inbuf.clear()
+    h.http_mode = 0
+    let limit = if phase == PH_PROBE { TIMEOUT_PROBE } else if phase == PH_CALL { TIMEOUT_CALL } else { TIMEOUT_REQ }
+    h.deadline = std.u64.saturating_add(now_ms, limit)
+    if h.servers[idx].http {
+        let hdrs = mcp_http_headers(h, idx, method, tname)
+        let sh = app.sys.C.net_open(h.servers[idx].url, hdrs, msg)
+        if sh < 0 {
+            mcp_fail(mut h, idx, "could not open connection", true)
+            return false
+        }
+        h.http_h = sh
+        return true
+    }
+    if h.servers[idx].handle < 0 {
+        mcp_fail(mut h, idx, "server not running", true)
+        return false
+    }
+    bput(mut h.out, msg)
+    bbyt(mut h.out, '\n')
+    if !mcp_flush(mut h) {
+        mcp_fail(mut h, idx, "could not write to server", true)
+        return false
+    }
+    true
+}
+
+priv fn mcp_begin_probe(mut h: Hub, idx: u64, now_ms: u64) -> bool needs { app.sys.C, app.mcp.P } {
+    h.servers[idx].era = 0
+    if !h.servers[idx].http && h.servers[idx].handle < 0 {
+        if !mcp_spawn_server(mut h, idx) {
+            mcp_fail(mut h, idx, "could not start process", true)
+            return false
+        }
+    }
+    let id = mcp_new_id(mut h)
+    let msg = mcp_req_discover(id)
+    mcp_send_raw(mut h, idx, msg, now_ms, PH_PROBE, "server/discover", "")
+}
+
+priv fn mcp_begin_legacy(mut h: Hub, idx: u64, now_ms: u64) -> bool needs { app.sys.C, app.mcp.P } {
+    h.servers[idx].era = 2
+    h.cursor = ""
+    let id = mcp_new_id(mut h)
+    let msg = mcp_req_init(id)
+    mcp_send_raw(mut h, idx, msg, now_ms, PH_INIT, "initialize", "")
+}
+
+priv fn mcp_begin_list(mut h: Hub, idx: u64, now_ms: u64) -> bool needs { app.sys.C, app.mcp.P } {
+    h.cursor = ""
+    h.pages = 0
+    h.seen = 0
+    let id = mcp_new_id(mut h)
+    let msg = mcp_req_list(id, "", h.servers[idx].era == 1)
+    mcp_send_raw(mut h, idx, msg, now_ms, PH_LIST, "tools/list", "")
+}
+
+priv fn mcp_start_call(mut h: Hub, idx: u64, now_ms: u64) -> bool needs { app.sys.C, app.mcp.P } {
+    h.label = cat(h.servers[idx].name, "/", h.tool)
+    let id = mcp_new_id(mut h)
+    let args = if h.call_args.len() > 0 { h.call_args.clone() } else { "{}".clone() }
+    let msg = mcp_req_call(id, h.tool, args, h.servers[idx].era == 1)
+    mcp_send_raw(mut h, idx, msg, now_ms, PH_CALL, "tools/call", h.tool)
+}
+
+priv fn mcp_after_init(mut h: Hub, idx: u64, now_ms: u64) needs { app.sys.C, app.mcp.P } {
+    let go = false
+    if h.op == OP_CALL && h.only {
+        go = mcp_start_call(mut h, idx, now_ms)
+    } else {
+        go = mcp_begin_list(mut h, idx, now_ms)
+    }
+    if !go && h.phase != PH_DONE { mcp_next(mut h, now_ms) }
+}
+
+priv fn mcp_next(mut h: Hub, now_ms: u64) needs { app.sys.C, app.mcp.P } {
+    let go = true
+    while go && h.phase != PH_DONE && h.idx < h.servers.len() {
+        let idx = h.idx
+        if h.servers[idx].era == 0 {
+            if mcp_begin_probe(mut h, idx, now_ms) { return }
+            continue
+        }
+        if h.op == OP_CALL && h.only {
+            if mcp_start_call(mut h, idx, now_ms) { return }
+            continue
+        }
+        if mcp_begin_list(mut h, idx, now_ms) { return }
+    }
+    if h.phase != PH_DONE { mcp_finish_all(mut h) }
+}
+
+priv fn mcp_route_fail(mut h: Hub, idx: u64, err: str) -> bool {
+    let sn = if idx < h.servers.len() { h.servers[idx].name.clone() } else { "MCP".clone() }
+    let full = cat(sn, ": ", err)
+    if h.only {
+        let label = if h.label.len() > 0 { h.label.clone() } else { "MCP error".clone() }
+        mcp_finish(mut h, false, full, label)
+        return true
+    }
+    if h.op == OP_LIST { h.had_error = true }
+    mcp_add(mut h.res, cat("! ", "", full))
+    h.idx = idx + 1
+    false
+}
+
+priv fn mcp_fail(mut h: Hub, idx: u64, err: str, reset: bool) needs { app.sys.C, app.mcp.P } {
+    if reset { mcp_reset_server(mut h, idx) }
+    let _ = mcp_route_fail(mut h, idx, err)
+}
+
+priv fn mcp_sync_fail(mut h: Hub, idx: u64, err: str, now_ms: u64) needs { app.sys.C, app.mcp.P } {
+    mcp_fail(mut h, idx, err, true)
+    if h.phase != PH_DONE { mcp_next(mut h, now_ms) }
+}
+
+priv fn mcp_async_fail(mut h: Hub, idx: u64, err: str, now_ms: u64) needs { app.sys.C, app.mcp.P } {
+    let reset = h.phase == PH_INIT || h.phase == PH_PROBE
+    mcp_fail(mut h, idx, err, reset)
+    if h.phase != PH_DONE { mcp_next(mut h, now_ms) }
+}
+
+priv fn mcp_finish_all(mut h: Hub) {
+    if h.op == OP_LIST {
+        if h.res.len() == 0 {
+            if h.query.len() > 0 {
+                bput(mut h.res, "No MCP tools match ")
+                bput(mut h.res, h.query)
+                bput(mut h.res, ".")
+            } else {
+                bput(mut h.res, "No MCP tools.")
+            }
+        }
+        mcp_end(mut h, !h.had_error, "MCP tools")
+        return
+    }
+    if h.res.len() > 0 { bbyt(mut h.res, '\n') }
+    bput(mut h.res, "tool ")
+    bput(mut h.res, h.tool)
+    bput(mut h.res, " not found")
+    mcp_end(mut h, false, "MCP error")
+}
+
+priv fn mcp_has_q(hay: str, q: str) -> bool {
+    let h: [u8] = hay
+    let w: [u8] = q
+    let qn: u64 = w.len
+    if qn == 0 { return true }
+    if h.len < qn { return false }
+    let limit: u64 = h.len - qn + 1
+    let i: u64 = 0
+    while i < limit {
+        let j: u64 = 0
+        let ok = true
+        while j < qn {
+            let c: u8 = h[i + j]
+            if c >= 'A' && c <= 'Z' { c += 32 }
+            let d: u8 = w[j]
+            if d >= 'A' && d <= 'Z' { d += 32 }
+            if c != d {
+                ok = false
+                break
+            }
+            j += 1
+        }
+        if ok { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn mcp_one_line(s: str, max: u64) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(max)
+    let i: u64 = 0
+    while i < s.len() && b.len() < max {
+        let c: u8 = s.byte(i)
+        if c == '\n' || c == '\r' || c == '\t' {
+            bbyt(mut b, ' ')
+        } else {
+            bbyt(mut b, c)
+        }
+        i += 1
+    }
+    let flat = std.bytes.Bytes.into_str_lossy(move b)
+    flat.trim()
+}
+
+priv fn mcp_add(mut out: std.bytes.Bytes, s: str) {
+    if s.len() == 0 { return }
+    if out.len() > 0 { bbyt(mut out, '\n') }
+    bput(mut out, s)
+}
+
+priv fn mcp_tools(mut h: Hub, idx: u64, rc: str, now_ms: u64) needs { app.sys.C, app.mcp.P } {
+    let raw = mcp_raw_at(rc, "tools") ?? ""
+    let v: [u8] = raw
+    let n: u64 = v.len
+    let i: u64 = mcp_ws(v, 0)
+    let found = false
+    if i < n && v[i] == '[' {
+        i = mcp_ws(v, i + 1)
+        while i < n && v[i] != ']' && h.seen < MAX_TOOLS && !found {
+            let ve: u64 = mcp_vend(v, i)
+            if ve == 0 || ve <= i || ve > n { break }
+            if v[i] == '{' {
+                let ev: view str = raw[i..ve]
+                let tname = app.json.text_at(ev, "name") ?? ""
+                if tname.len() > 0 {
+                    h.seen += 1
+                    let sname = h.servers[idx].name
+                    if h.op == OP_LIST {
+                        let tdesc = app.json.text_at(ev, "description") ?? ""
+                        let hit = h.query.len() == 0 || mcp_has_q(tname, h.query) || mcp_has_q(tdesc, h.query) || mcp_has_q(sname, h.query)
+                        if hit {
+                            let line: std.bytes.Bytes = std.bytes.Bytes.with_capacity(160)
+                            bput(mut line, sname)
+                            bbyt(mut line, '/')
+                            bput(mut line, tname)
+                            let clean = mcp_one_line(tdesc, 140)
+                            if clean.len() > 0 {
+                                bput(mut line, " - ")
+                                bput(mut line, clean)
+                            }
+                            mcp_add(mut h.res, std.bytes.Bytes.into_str_lossy(move line))
+                        }
+                    } else if tname == h.tool {
+                        found = true
+                        if h.op == OP_SCHEMA {
+                            let schema = (mcp_raw_at(ev, "inputSchema") ?? "{}").to_owned()
+                            h.res.clear()
+                            if schema.len() > 0 { bput(mut h.res, schema) } else { bput(mut h.res, "{}") }
+                            h.label = cat(sname, "/", tname)
+                            h.phase = PH_DONE
+                            h.res_ok = true
+                            h.deadline = 0
+                        } else {
+                            let started = mcp_start_call(mut h, idx, now_ms)
+                            if !started && h.phase != PH_DONE { mcp_next(mut h, now_ms) }
+                        }
+                    }
+                }
+            }
+            if found { break }
+            i = mcp_ws(v, ve)
+            if i < n && v[i] == ',' { i = mcp_ws(v, i + 1) } else { break }
+        }
+    }
+    if found { return }
+    let cur = app.json.text_at(rc, "nextCursor") ?? ""
+    if cur.len() > 0 && h.pages < 64 && h.seen < MAX_TOOLS {
+        h.pages += 1
+        h.cursor = cur
+        let id = mcp_new_id(mut h)
+        let msg = mcp_req_list(id, h.cursor, h.servers[idx].era == 1)
+        if !mcp_send_raw(mut h, idx, msg, now_ms, PH_LIST, "tools/list", "") && h.phase != PH_DONE {
+            mcp_next(mut h, now_ms)
+        }
+        return
+    }
+    h.cursor = ""
+    if h.op == OP_LIST {
+        if h.only {
+            mcp_finish_all(mut h)
+        } else {
+            h.idx = idx + 1
+            mcp_next(mut h, now_ms)
+        }
+    } else if h.only {
+        let mb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128)
+        bput(mut mb, "tool ")
+        bput(mut mb, h.tool)
+        bput(mut mb, " not found on ")
+        bput(mut mb, h.servers[idx].name)
+        mcp_finish(mut h, false, std.bytes.Bytes.into_str_lossy(move mb), "MCP error")
+    } else {
+        h.idx = idx + 1
+        mcp_next(mut h, now_ms)
+    }
+}
+
+priv fn mcp_take_call(mut h: Hub, rc: str) {
+    if (mcp_raw_at(rc, "resultType") ?? "") == "\"input_required\"" {
+        h.res.clear()
+        bput(mut h.res, "This tool requires interactive input, which is not supported.")
+        h.phase = PH_DONE
+        h.res_ok = false
+        h.deadline = 0
+        return
+    }
+    h.res.clear()
+    let raw = mcp_raw_at(rc, "content") ?? ""
+    let v: [u8] = raw
+    let n: u64 = v.len
+    let i: u64 = mcp_ws(v, 0)
+    if i < n && v[i] == '[' {
+        i = mcp_ws(v, i + 1)
+        while i < n && v[i] != ']' {
+            let ve: u64 = mcp_vend(v, i)
+            if ve == 0 || ve <= i || ve > n { break }
+            if v[i] == '{' {
+                let ev: view str = raw[i..ve]
+                if (mcp_raw_at(ev, "type") ?? "") == "\"text\"" {
+                    let txt = app.json.text_at(ev, "text") ?? ""
+                    mcp_add(mut h.res, txt)
+                } else {
+                    mcp_add(mut h.res, NOTE_NON_TEXT)
+                }
+            }
+            i = mcp_ws(v, ve)
+            if i < n && v[i] == ',' { i = mcp_ws(v, i + 1) } else { break }
+        }
+    }
+    if mcp_raw_at(rc, "structuredContent") is .Some(sc) {
+        if sc.len() > 0 && sc != "null" { mcp_add(mut h.res, sc) }
+    }
+    if h.res.len() == 0 { bput(mut h.res, "(no output)") }
+    let is_err = (mcp_raw_at(rc, "isError") ?? "") == "true"
+    h.phase = PH_DONE
+    h.res_ok = !is_err
+    h.deadline = 0
+}
+
+priv fn mcp_on_message(mut h: Hub, msg: str, now_ms: u64) needs { app.sys.C, app.mcp.P } {
+    if !app.json.is_object(msg) { return }
+    if app.json.text_at(msg, "method") is .Some(m) {
+        if mcp_raw_at(msg, "id") is .Some(raw_id) && raw_id != "null" {
+            let out: std.bytes.Bytes = std.bytes.Bytes.new()
+            bput(mut out, "{\"jsonrpc\":\"2.0\",\"id\":")
+            bput(mut out, raw_id)
+            if m == "ping" {
+                bput(mut out, ",\"result\":{}}")
+            } else {
+                bput(mut out, ",\"error\":{\"code\":-32601,\"message\":\"Method not supported by this client\"}}")
+            }
+            mcp_side_send(mut h, std.bytes.Bytes.into_str_lossy(move out))
+        }
+        return
+    }
+    let got_id = app.json.num_at(msg, "id") ?? 0
+    if got_id == 0 || got_id != h.req_id { return }
+    mcp_close_http(mut h)
+    let idx = h.idx
+    if mcp_raw_at(msg, "error") is .Some(ec) && ec != "null" {
+        if h.phase == PH_PROBE {
+            let code = mcp_raw_at(ec, "code") ?? ""
+            if code == "-32022" && ec.contains("\"2026-07-28\"") {
+                mcp_modern_ok(mut h, idx, now_ms)
+                return
+            }
+            if code == "-32022" || code == "-32021" || code == "-32020" {
+                let em = app.json.text_at(ec, "message") ?? ""
+                let m = if em.len() > 0 { em } else { "server rejected MCP request".clone() }
+                mcp_async_fail(mut h, idx, m, now_ms)
+                return
+            }
+            if !mcp_begin_legacy(mut h, idx, now_ms) && h.phase != PH_DONE { mcp_next(mut h, now_ms) }
+            return
+        }
+        let em = app.json.text_at(ec, "message") ?? ""
+        let raw = if em.len() > 0 { em } else { mcp_one_line(ec, 500) }
+        mcp_async_fail(mut h, idx, raw, now_ms)
+        return
+    }
+    let rc_opt = mcp_raw_at(msg, "result")
+    if rc_opt is .None {
+        mcp_async_fail(mut h, idx, "missing result", now_ms)
+        return
+    }
+    let rc = rc_opt ?? ""
+    if h.phase == PH_PROBE {
+        if app.json.is_object(rc) && rc.contains("supportedVersions") {
+            if rc.contains("\"2026-07-28\"") {
+                mcp_modern_ok(mut h, idx, now_ms)
+                return
+            }
+            mcp_async_fail(mut h, idx, "protocol 2026-07-28 not supported", now_ms)
+            return
+        }
+        if !mcp_begin_legacy(mut h, idx, now_ms) && h.phase != PH_DONE { mcp_next(mut h, now_ms) }
+        return
+    }
+    if h.phase == PH_INIT {
+        if !app.json.is_object(rc) {
+            mcp_async_fail(mut h, idx, "invalid initialize result", now_ms)
+            return
+        }
+        h.servers[idx].era = 2
+        if h.servers[idx].http {
+            if !mcp_send_raw(mut h, idx, NOTE_INIT, now_ms, PH_NOTE, "notifications/initialized", "") && h.phase != PH_DONE {
+                mcp_next(mut h, now_ms)
+            }
+        } else {
+            bput(mut h.out, NOTE_INIT)
+            bbyt(mut h.out, '\n')
+            if !mcp_flush(mut h) {
+                mcp_sync_fail(mut h, idx, "could not write to server", now_ms)
+                return
+            }
+            mcp_after_init(mut h, idx, now_ms)
+        }
+        return
+    }
+    if !app.json.is_object(rc) {
+        mcp_async_fail(mut h, idx, "invalid result", now_ms)
+        return
+    }
+    if h.phase == PH_LIST {
+        mcp_tools(mut h, idx, rc, now_ms)
+    } else if h.phase == PH_CALL {
+        mcp_take_call(mut h, rc)
+    }
+}
+
+priv fn mcp_modern_ok(mut h: Hub, idx: u64, now_ms: u64) needs { app.sys.C, app.mcp.P } {
+    h.servers[idx].era = 1
+    let go = false
+    if h.op == OP_CALL && h.only {
+        go = mcp_start_call(mut h, idx, now_ms)
+    } else {
+        go = mcp_begin_list(mut h, idx, now_ms)
+    }
+    if !go && h.phase != PH_DONE { mcp_next(mut h, now_ms) }
+}
+
+priv fn mcp_timeout(mut h: Hub, now_ms: u64) needs { app.sys.C, app.mcp.P } {
+    let idx = h.idx
+    if h.phase == PH_PROBE && idx < h.servers.len() {
+        mcp_close_http(mut h)
+        if !mcp_begin_legacy(mut h, idx, now_ms) && h.phase != PH_DONE { mcp_next(mut h, now_ms) }
+        return
+    }
+    if (h.phase == PH_LIST || h.phase == PH_CALL) && idx < h.servers.len() && h.req_id > 0 {
+        mcp_cancel_note(mut h)
+    }
+    mcp_fail(mut h, idx, "request timed out", true)
+    if h.phase != PH_DONE { mcp_next(mut h, now_ms) }
+}
+
+priv fn mcp_net_error(hh: i32) -> str needs { app.sys.C } {
+    let buf: [u8; 512] = [0; 512]
+    let n = app.sys.C.net_error(hh, mut buf)
+    let len = mcp_len(n, 512)
+    if len == 0 { return "Network error" }
+    std.text.from_utf8_lossy(buf[0..len])
+}
+
+priv fn mcp_len(n: i64, cap: u64) -> u64 {
+    if n <= 0 { return 0 }
+    let u = n.to_u64()
+    if u > cap { cap } else { u }
+}
+
+priv fn mcp_poll_stdio(mut h: Hub, now_ms: u64) needs { app.sys.C, app.mcp.P } {
+    let srv_idx = h.idx
+    if srv_idx >= h.servers.len() { return }
+    let hd = h.servers[srv_idx].handle
+    if hd < 0 {
+        mcp_sync_fail(mut h, srv_idx, "server not running", now_ms)
+        return
+    }
+    if !mcp_flush(mut h) {
+        mcp_sync_fail(mut h, srv_idx, "could not write to server", now_ms)
+        return
+    }
+    let buf: [u8; 16384] = [0; 16384]
+    let eof = false
+    let going = true
+    while going {
+        let n = P.read(hd, mut buf)
+        if n > 0 {
+            let len = mcp_len(n, 16384)
+            if len > MAX_BODY - h.inbuf.len() {
+                mcp_sync_fail(mut h, srv_idx, "response too large", now_ms)
+                return
+            }
+            bbytes(mut h.inbuf, buf[0..len])
+        } else if n < 0 {
+            eof = true
+            going = false
+        } else {
+            going = false
+        }
+    }
+    let processing = true
+    while processing && h.inbuf.len() > 0 {
+        let nl = {
+            let v: [u8] = h.inbuf.view_of()
+            std.bytes.find_byte(v, 0, v.len(), '\n')
+        }
+        if nl >= h.inbuf.len() { break }
+        let line = {
+            let v: [u8] = h.inbuf.view_of()
+            std.text.from_utf8_lossy(v[0..nl])
+        }
+        h.inbuf.consume(nl + 1)
+        if line.trim().len() > 0 {
+            let rid = h.req_id
+            mcp_on_message(mut h, line, now_ms)
+            if h.req_id != rid || h.phase == PH_DONE { break }
+        }
+    }
+    if eof && h.idx == srv_idx && h.servers[srv_idx].handle == hd && h.phase != PH_DONE && h.phase != PH_IDLE {
+        mcp_sync_fail(mut h, srv_idx, "server closed connection", now_ms)
+    }
+}
+
+priv fn mcp_poll_http(mut h: Hub, now_ms: u64) needs { app.sys.C, app.mcp.P } {
+    let hh = h.http_h
+    if hh < 0 {
+        mcp_sync_fail(mut h, h.idx, "connection lost", now_ms)
+        return
+    }
+    let st = app.sys.C.net_status(hh)
+    if st < 0 {
+        let msg = mcp_net_error(hh)
+        mcp_close_http(mut h)
+        mcp_sync_fail(mut h, h.idx, msg, now_ms)
+        return
+    }
+    if st == 0 { return }
+    if h.phase == PH_NOTE && st >= 200 && st < 300 {
+        mcp_close_http(mut h)
+        let idx = h.idx
+        mcp_after_init(mut h, idx, now_ms)
+        return
+    }
+    let cap = if st == 200 { MAX_BODY } else if h.phase == PH_PROBE { 65536 } else { 512 }
+    let tmp: [u8; 8192] = [0; 8192]
+    let eof = false
+    let full = false
+    let going = true
+    while going {
+        let n = app.sys.C.net_read(hh, mut tmp)
+        if n > 0 {
+            let len = mcp_len(n, 8192)
+            if len > cap - h.inbuf.len() {
+                let room = cap - h.inbuf.len()
+                let take = if len > room { room } else { len }
+                if take > 0 { bbytes(mut h.inbuf, tmp[0..take]) }
+                full = true
+                going = false
+            } else {
+                bbytes(mut h.inbuf, tmp[0..len])
+            }
+        } else if n < 0 {
+            eof = true
+            going = false
+        } else {
+            going = false
+        }
+    }
+    if st != 200 {
+        if !(eof || full) { return }
+        let body = std.text.from_utf8_lossy(h.inbuf.view_of())
+        let idx = h.idx
+        let rid = h.req_id
+        mcp_close_http(mut h)
+        if h.phase == PH_PROBE {
+            mcp_on_message(mut h, body, now_ms)
+            if h.phase == PH_PROBE && h.req_id == rid && h.idx == idx {
+                if !mcp_begin_legacy(mut h, idx, now_ms) && h.phase != PH_DONE { mcp_next(mut h, now_ms) }
+            }
+        } else {
+            let snippet = mcp_one_line(body, 200)
+            let eb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(220)
+            bput(mut eb, "HTTP ")
+            bnum(mut eb, st.to_u64())
+            if snippet.len() > 0 {
+                bput(mut eb, ": ")
+                bput(mut eb, snippet)
+            }
+            mcp_sync_fail(mut h, idx, std.bytes.Bytes.into_str_lossy(move eb), now_ms)
+        }
+        return
+    }
+    if full {
+        mcp_close_http(mut h)
+        mcp_sync_fail(mut h, h.idx, "response too large", now_ms)
+        return
+    }
+    if h.http_mode == 0 {
+        let v: [u8] = h.inbuf.view_of()
+        let i: u64 = 0
+        while i < v.len && (v[i] == ' ' || v[i] == '\t' || v[i] == '\r' || v[i] == '\n') { i += 1 }
+        if i >= v.len {
+            if eof {
+                mcp_close_http(mut h)
+                if h.phase == PH_PROBE {
+                    let idx = h.idx
+                    if !mcp_begin_legacy(mut h, idx, now_ms) && h.phase != PH_DONE { mcp_next(mut h, now_ms) }
+                } else {
+                    mcp_sync_fail(mut h, h.idx, "empty response", now_ms)
+                }
+            }
+            return
+        }
+        if v[i] == '{' || v[i] == '[' { h.http_mode = 1 } else { h.http_mode = 2 }
+    }
+    if h.http_mode == 1 {
+        if !eof { return }
+        let body = std.text.from_utf8_lossy(h.inbuf.view_of())
+        mcp_close_http(mut h)
+        let idx = h.idx
+        let rid = h.req_id
+        mcp_on_message(mut h, body, now_ms)
+        if h.idx == idx && h.req_id == rid && h.phase != PH_DONE && h.phase != PH_IDLE && h.http_h < 0 {
+            if h.phase == PH_PROBE {
+                if !mcp_begin_legacy(mut h, idx, now_ms) && h.phase != PH_DONE { mcp_next(mut h, now_ms) }
+            } else {
+                mcp_sync_fail(mut h, idx, "connection closed before response", now_ms)
+            }
+        }
+        return
+    }
+    let before_req = h.req_id
+    let looping = true
+    while looping && h.inbuf.len() > 0 {
+        let nl = {
+            let v: [u8] = h.inbuf.view_of()
+            std.bytes.find_byte(v, 0, v.len(), '\n')
+        }
+        if nl >= h.inbuf.len() { break }
+        let line = {
+            let v: [u8] = h.inbuf.view_of()
+            std.text.from_utf8_lossy(v[0..nl])
+        }
+        h.inbuf.consume(nl + 1)
+        let trimmed = line.trim_end()
+        if trimmed.len() == 0 {
+            if h.sse.len() > 0 {
+                let data = std.text.from_utf8_lossy(h.sse.view_of())
+                h.sse.clear()
+                mcp_on_message(mut h, data, now_ms)
+                if h.req_id != before_req || h.phase == PH_DONE { break }
+            }
+        } else if trimmed.starts_with("data:") {
+            let rest: view str = if trimmed.len() > 6 && trimmed.byte(5) == ' ' {
+                trimmed[6..]
+            } else if trimmed.len() > 5 {
+                trimmed[5..]
+            } else {
+                ""
+            }
+            if h.sse.len() > 0 { bbyt(mut h.sse, '\n') }
+            bput(mut h.sse, rest)
+        }
+    }
+    if eof && h.sse.len() > 0 && h.req_id == before_req && h.phase != PH_DONE && h.phase != PH_IDLE && h.http_h >= 0 {
+        let data = std.text.from_utf8_lossy(h.sse.view_of())
+        h.sse.clear()
+        mcp_on_message(mut h, data, now_ms)
+    }
+    if eof && h.req_id == before_req && h.phase != PH_DONE && h.phase != PH_IDLE && h.http_h >= 0 {
+        mcp_close_http(mut h)
+        if h.phase == PH_PROBE {
+            let idx = h.idx
+            if !mcp_begin_legacy(mut h, idx, now_ms) && h.phase != PH_DONE { mcp_next(mut h, now_ms) }
+        } else {
+            mcp_sync_fail(mut h, h.idx, "connection closed before response", now_ms)
+        }
+    }
+}
