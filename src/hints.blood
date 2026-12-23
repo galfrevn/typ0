@@ -35,6 +35,42 @@ priv fn h_start() -> std.bytes.Bytes {
 }
 
 @inline(never)
+priv fn h_numstr(x: u64, mut buf: [u8; 20]) -> u64 {
+    let i: u64 = 20
+    let n = x
+    if n == 0 { i -= 1; buf[i] = '0' } else {
+        while n > 0 && i > 0 {
+            i -= 1
+            buf[i] = '0' + (n % 10).to_u8()
+            n = n / 10
+        }
+    }
+    i
+}
+
+@inline(never)
+priv fn h_hdr(mut out: std.bytes.Bytes, rel: view str, n: u64) {
+    let rb: [u8] = rel
+    let left = if out.len() < HM { HM - out.len() } else { 0 }
+    if left <= 1 { return }
+    let cap = left - 1
+    if cap <= rb.len {
+        let k = if cap < rb.len { std.bytes.utf8_safe_prefix_len(rb, cap) } else { rb.len }
+        out.push_bytes(rb[0..k])
+    } else {
+        out.push_bytes(rb)
+        out.push_byte(':')
+        let rem = cap - rb.len - 1
+        let ba: [u8; 20] = [0; 20]
+        let st = h_numstr(n, mut ba)
+        let nb = 20 - st
+        let take = if rem < nb { rem } else { nb }
+        out.push_bytes(ba[st..st + take])
+    }
+    out.push_byte('\n')
+}
+
+@inline(never)
 priv fn h_row(mut out: std.bytes.Bytes, s: [u8]) {
     let left = HM - out.len()
     if left <= 1 { return }
@@ -74,10 +110,15 @@ priv fn h_putnums(mut out: std.bytes.Bytes, text: [u8], sp: Vec<(u64, u64)>, s: 
 }
 
 @inline(never)
-priv fn h_inside(abs: str, base: str) -> str {
-    let r = std.path.relative(base, abs)
-    let rb: [u8] = r
-    if rb.len == 0 || std.bytes.eq(rb, b"..") || std.bytes.starts_with(rb, b"../") { "" } else { r }
+priv fn h_inside(abs: str, base: str) -> view str from { abs } {
+    let ab: [u8] = abs
+    let bb: [u8] = base
+    if bb.len == 1 && bb[0] == '/' {
+        if ab.len > 1 && ab[0] == '/' { return abs[1..] }
+        return ""
+    }
+    if ab.len <= bb.len || !std.bytes.starts_with(ab, bb) || ab[bb.len] != '/' { return "" }
+    abs[bb.len + 1..]
 }
 
 priv fn h_json_path(p: [u8]) -> str {
@@ -90,7 +131,8 @@ priv fn h_json_path(p: [u8]) -> str {
 
 priv fn h_secret(abs: str, base: str) -> bool {
     let rel = h_inside(abs, base)
-    let pb: [u8] = if rel.len() > 0 { rel } else { abs }
+    let rb: [u8] = rel
+    let pb: [u8] = if rel.len() > 0 { rb } else { abs }
     if h_has(pb, b"\"") || h_has(pb, b"\\") || h_has(pb, b"\n") { return true }
     let c = app.types.ToolCall { id: "", name: "read", args: h_json_path(pb) }
     app.permit.check(.Ask, c, base) == .Ask
@@ -310,19 +352,22 @@ needs { std.sys.Fs, std.sys.Env } {
     let ob: [u8] = output
     if ob.len == 0 { return "" }
     let out = h_start()
-    let done: Vec<str> = Vec.with_capacity(3)
+    let dabs: [str; 3] = ["", "", ""]
+    let dln: [u64; 3] = [0; 3]
+    let nd: u64 = 0
     let le = ob.len
-    while le > 0 && done.len() < 3 {
+    while le > 0 && nd < 3 {
         let e = if ob[le - 1] == '\n' { le - 1 } else { le }
         let ls = e
         while ls > 0 && ob[ls - 1] != '\n' { ls -= 1 }
         let lb = if e > ls && ob[e - 1] == '\r' { e - 1 } else { e }
         let line = ob[ls..lb]
         let i: u64 = 0
-        while i < line.len && done.len() < 3 {
+        while i < line.len && nd < 3 {
             let b = line[i]
             let adv = i + 1
-            let raw: str = ""
+            let ps: u64 = 0
+            let pe: u64 = 0
             let ln: u64 = 0
             if b == 'F' && std.bytes.starts_with(line[i..], b"File \"") {
                 let q0 = i + 6
@@ -331,7 +376,8 @@ needs { std.sys.Fs, std.sys.Env } {
                 while m < line.len && (line[m] == ' ' || line[m] == '\t') { m += 1 }
                 let (n, de) = h_digits(line, m)
                 if de > m {
-                    raw = output[ls + q0..ls + q1].clone()
+                    ps = ls + q0
+                    pe = ls + q1
                     ln = n
                     adv = de
                 }
@@ -343,22 +389,26 @@ needs { std.sys.Fs, std.sys.Env } {
                     s -= 1
                 }
                 if s < i {
-                    let tok = output[ls + s..ls + i].clone()
+                    let tok = line[s..i]
                     if h_has(tok, b"/") || h_has(tok, b".") {
                         let (n, de) = h_digits(line, i + 1)
-                        raw = tok
+                        ps = ls + s
+                        pe = ls + i
                         ln = n
                         adv = de
                     }
                 }
             }
             i = adv
-            if ln == 0 || raw.len() == 0 { continue }
-            let abs = app.files.resolve(raw, base)
+            if ln == 0 || pe <= ps { continue }
+            let abs = app.files.resolve(output[ps..pe].clone(), base)
             if h_usable(abs, base, seen) == 0 { continue }
             let rel = h_inside(abs, base)
-            let hdr: str = "${rel}:${ln}"
-            if done.contains(hdr) { continue }
+            let dup = false
+            for k in 0..nd {
+                if dln[k] == ln && dabs[k] == abs { dup = true; break }
+            }
+            if dup { continue }
             let text_s = h_text(abs, HREAD)
             let text: [u8] = text_s
             if text.len == 0 { continue }
@@ -366,9 +416,11 @@ needs { std.sys.Fs, std.sys.Env } {
             if ln > sp.len() { continue }
             let off = if ln > 6 { ln - 6 } else { 1 }
             let ee = if off + 11 < sp.len() { off + 11 } else { sp.len() }
-            h_row(mut out, hdr)
+            h_hdr(mut out, rel, ln)
             h_putnums(mut out, text, sp, off - 1, ee - 1)
-            done.push(hdr)
+            dabs[nd] = abs
+            dln[nd] = ln
+            nd += 1
         }
         le = if ls > 0 { ls - 1 } else { 0 }
     }
@@ -395,7 +447,7 @@ priv fn h_source(path: str) -> bool {
 priv fn h_pick(args: str, result: app.types.ToolResult, base: str, seen: Vec<str>, list: bool) -> str
 needs { std.sys.Fs, std.sys.Env } {
     if !result.ok { return "" }
-    let t = std.text.trim(result.output)
+    let t: view str = std.text.trim_view(result.output)
     let tb: [u8] = t
     if tb.len == 0 || h_has(tb, b"\n") { return "" }
     let raw: str = if list {
@@ -411,9 +463,10 @@ needs { std.sys.Fs, std.sys.Env } {
         if sep == u64.MAX || sep == 0 { return "" }
         let root_arg = app.json.text_at(args, "path") ?? ""
         let root = app.files.resolve(root_arg, base)
-        app.files.resolve(t[0..sep].clone(), root)
+        let ts: view str = t[0..sep]
+        app.files.resolve(ts.to_owned(), root)
     } else {
-        app.files.resolve(t.clone(), base)
+        app.files.resolve(t.to_owned(), base)
     }
     if raw.len() == 0 || !h_source(raw) { return "" }
     let sz = h_usable(raw, base, seen)
@@ -439,7 +492,7 @@ needs { std.sys.Fs, std.sys.Env } {
                 let rb: [u8] = rel
                 if !h_has(row.view_of(), rb) {
                     row.push_bytes(b" ")
-                    row.push_str(rel)
+                    row.push_bytes(rel)
                     row.push_bytes(b" (")
                     row.push_u64(sz)
                     row.push_bytes(b" bytes)")
@@ -457,28 +510,29 @@ needs { std.sys.Fs, std.sys.Env } {
     false
 }
 
-priv fn h_norm(dir: view str, p: view str) -> str {
-    if std.bytes.starts_with(p, b"/") {
-        return std.path.normalize(p.to_owned())
+priv fn h_norm(dir: view str, p: [u8]) -> str {
+    let b = if p.len > 0 && p[0] == '/' {
+        std.bytes.Bytes.with_capacity(p.len)
+    } else {
+        let pre = std.bytes.Bytes.with_capacity(dir.len() + p.len + 1)
+        pre.push_bytes(dir)
+        pre.push_byte('/')
+        pre
     }
-    let b = std.bytes.Bytes.with_capacity(dir.len() + p.len() + 1)
-    b.push_bytes(dir)
-    b.push_byte('/')
     b.push_bytes(p)
     std.path.normalize(b.into_str_lossy())
 }
 
-priv fn h_try(mut row: std.bytes.Bytes, dir: view str, tok: view str, self_abs: str, base: str, seen: Vec<str>, exts: str) -> bool
+priv fn h_try(mut row: std.bytes.Bytes, dir: view str, tok: [u8], self_abs: str, base: str, seen: Vec<str>, exts: str) -> bool
 needs { std.sys.Fs, std.sys.Env } {
     let p = h_norm(dir, tok)
     h_resolve(mut row, p, self_abs, base, seen, exts)
 }
 
 @inline(never)
-priv fn h_line(mut row: std.bytes.Bytes, line: view str, dir: str, self_abs: str, base: str, seen: Vec<str>)
+priv fn h_line(mut row: std.bytes.Bytes, line: [u8], dir: str, self_abs: str, base: str, seen: Vec<str>)
 needs { std.sys.Fs, std.sys.Env } {
-    let t: view str = std.text.trim_view(line)
-    let tb: [u8] = t
+    let tb = std.bytes.trim_ascii(line)
     if tb.len == 0 { return }
     if (std.bytes.starts_with(tb, b"from ") || std.bytes.starts_with(tb, b"import ")) && !h_has(tb, b"\"") && !h_has(tb, b"'") {
         let i: u64 = 0
@@ -487,7 +541,7 @@ needs { std.sys.Fs, std.sys.Env } {
             let s = i
             while i < tb.len && h_ident(tb[i]) { i += 1 }
             if i > s && !std.bytes.eq(tb[s..i], b"from") && !std.bytes.eq(tb[s..i], b"import") && !std.bytes.eq(tb[s..i], b"as") {
-                let tok: view str = t[s..i]
+                let tok = tb[s..i]
                 let ok = h_try(mut row, dir, tok, self_abs, base, seen, HPY)
                 if !ok && dir != base {
                     let _ = h_try(mut row, base, tok, self_abs, base, seen, HPY)
@@ -503,7 +557,7 @@ needs { std.sys.Fs, std.sys.Env } {
         let e = s
         while e < tb.len && h_ident(tb[e]) { e += 1 }
         if e > s {
-            let tok: view str = t[s..e]
+            let tok = tb[s..e]
             let _ = h_try(mut row, dir, tok, self_abs, base, seen, HRS)
         }
         return
@@ -522,7 +576,7 @@ needs { std.sys.Fs, std.sys.Env } {
         if j >= tb.len { break }
         let qb = tb[s..j]
         if qb.len > 1 && (std.bytes.starts_with(qb, b".") || std.bytes.starts_with(qb, b"/") || relreq || isinc) {
-            let q: view str = t[s..j]
+            let q = tb[s..j]
             let b = h_norm(dir, q)
             let exts: str = if isinc { HC } else { HWEB }
             let _ = h_resolve(mut row, b, self_abs, base, seen, exts)
@@ -544,10 +598,11 @@ needs { std.sys.Fs, std.sys.Env } {
     let dir = std.path.parent(abs) ?? base
     let row = std.bytes.Bytes.with_capacity(HM)
     row.push_bytes(b"Local imports:")
-    let sp = h_spans(ty)
-    for k in 0..sp.len() {
-        let (a, b) = sp[k]
-        h_line(mut row, text[a..b], dir, abs, base, seen)
+    let at: u64 = 0
+    while at < ty.len {
+        let a = at
+        let b = std.bytes.next_line(ty, mut at)
+        h_line(mut row, ty[a..b], dir, abs, base, seen)
     }
     if row.len() <= 14 { return "" }
     let out = h_start()
