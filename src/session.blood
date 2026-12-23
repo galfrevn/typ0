@@ -143,10 +143,30 @@ pub fn load(id: str) -> Option<Vec<app.types.Msg>> needs { std.sys.Fs, std.sys.E
     loop {
         let n: u64 = msgs.len()
         if n == 0u64 { break }
-        let last = msgs[n - 1u64]
-        if last.role == app.types.Role.Assistant && last.calls.len() > 0u64 && !calls_answered(msgs, n - 1u64) {
-            msgs.truncate(n - 1u64)
+        let at: u64 = last_call_msg(msgs, n)
+        if at >= n { break }
+        let calls = msgs[at].calls
+        let kept: Vec<app.types.ToolCall> = []
+        for c in calls {
+            if call_answered(msgs, at, c.id) {
+                kept.push(app.types.ToolCall {
+                    id: c.id.clone(),
+                    name: c.name.clone(),
+                    args: c.args.clone(),
+                })
+            }
+        }
+        if kept.len() == calls.len() { break }
+        if kept.len() == 0u64 {
+            msgs.truncate(at)
         } else {
+            let old = msgs[at]
+            let msg = app.types.Msg { role: old.role, text: old.text, reasoning: old.reasoning, calls: kept, call_id: old.call_id }
+            try {
+                std.Vec.set(mut msgs, at, move msg)?
+            } catch {
+                std.NotFound { .. } => msgs.truncate(at),
+            }
             break
         }
     }
@@ -443,16 +463,23 @@ priv fn parse_calls(line: [u8], items: Vec<(u64, u64)>) -> Vec<app.types.ToolCal
 }
 
 @overflow(wrap)
-priv fn calls_answered(msgs: Vec<app.types.Msg>, at: u64) -> bool {
+priv fn last_call_msg(msgs: Vec<app.types.Msg>, n: u64) -> u64 {
+    let i: u64 = n
+    while i > 0u64 {
+        i -= 1u64
+        let m = msgs[i]
+        if m.role == app.types.Role.Assistant && m.calls.len() > 0u64 { return i }
+        if m.role == app.types.Role.User { break }
+    }
+    n
+}
+
+@overflow(wrap)
+priv fn call_answered(msgs: Vec<app.types.Msg>, at: u64, id: str) -> bool {
     let i: u64 = at + 1u64
-    let calls = msgs[at].calls
     while i < msgs.len() {
-        if msgs[i].role == app.types.Role.Tool {
-            for c in calls {
-                if c.id == msgs[i].call_id { return true }
-            }
-        }
-        i += 1
+        if msgs[i].role == app.types.Role.Tool && msgs[i].call_id == id { return true }
+        i += 1u64
     }
     false
 }
