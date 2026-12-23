@@ -16,17 +16,15 @@ pub struct Composer {
     priv draft_cursor: u64 = 0
     priv placeholders: Vec<str> = []
     priv undo: Vec<Snap> = []
-    priv undo_bytes: u64 = 0
     priv redo: Vec<Snap> = []
-    priv redo_bytes: u64 = 0
     priv undo_group: u8 = 0
 }
 
 priv const SNAP_MAX: u64 = 64u64
-priv const SNAP_BYTES: u64 = 131_072u64
 
 priv struct Snap { text: str, cursor: u64 }
 
+@overflow(wrap)
 pub fn Composer.new() -> Composer { Composer {} }
 
 @derive(Copy, Eq) pub enum Done { Edited, Submit, Ignored }
@@ -35,22 +33,26 @@ pub struct View { pub rows: Vec<str>, pub row: u64, pub col: u64 }
 
 priv const RAIL: str = "┃"
 
+@overflow(wrap)
 priv fn clamp_at(s: str, at: u64) -> u64 {
     std.text.floor_char_boundary(s, at)
 }
 
+@overflow(wrap)
 priv fn char_len(s: str, at: u64) -> u64 {
     if at >= s.len() { return 0 }
     let n = std.text.scalar_len(s.byte(at))
     if at + n > s.len() { s.len() - at } else { n }
 }
 
+@overflow(wrap)
 priv fn next_char(s: str, at: u64) -> u64 {
     let i = clamp_at(s, at)
     if i >= s.len() { return s.len() }
     i + char_len(s, i)
 }
 
+@overflow(wrap)
 priv fn prev_char(s: str, at: u64) -> u64 {
     let i = clamp_at(s, at)
     if i == 0 { return 0 }
@@ -59,6 +61,7 @@ priv fn prev_char(s: str, at: u64) -> u64 {
     j
 }
 
+@overflow(wrap)
 priv fn is_word_at(s: str, at: u64) -> bool {
     if at >= s.len() { return false }
     let b = s.byte(at)
@@ -66,6 +69,7 @@ priv fn is_word_at(s: str, at: u64) -> bool {
     (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
 }
 
+@overflow(wrap)
 priv fn word_edge(s: str, at: u64, right: bool) -> u64 {
     let i = clamp_at(s, at)
     if right {
@@ -86,6 +90,7 @@ priv fn word_edge(s: str, at: u64, right: bool) -> u64 {
     i
 }
 
+@overflow(wrap)
 priv fn line_edge(s: str, at: u64, end: bool) -> u64 {
     let i = clamp_at(s, at)
     if end {
@@ -96,25 +101,23 @@ priv fn line_edge(s: str, at: u64, end: bool) -> u64 {
     i
 }
 
-priv fn snap_push(mut v: Vec<Snap>, total: u64, text: str, cursor: u64) -> u64 {
-    let cur = total
-    while v.len() > 0 && (v.len() >= SNAP_MAX || cur + text.len() > SNAP_BYTES) {
-        let old = std.Vec.remove(mut v, 0) ?? Snap { text: "", cursor: 0 }
-        let n = old.text.len()
-        cur = if cur >= n { cur - n } else { 0 }
+@overflow(wrap)
+priv fn snap_push(mut v: Vec<Snap>, text: str, cursor: u64) {
+    if v.len() >= SNAP_MAX {
+        let _ = std.Vec.remove(mut v, 0) ?? Snap { text: "", cursor: 0 }
     }
     v.push(Snap { text: text.clone(), cursor })
-    cur + text.len()
 }
 
+@overflow(wrap)
 priv fn save_undo(mut c: Composer, grp: u8) {
     if grp != 0 && grp == c.undo_group { return }
     c.undo_group = grp
     c.redo.clear()
-    c.redo_bytes = 0
-    c.undo_bytes = snap_push(mut c.undo, c.undo_bytes, c.text, c.cursor)
+    snap_push(mut c.undo, c.text, c.cursor)
 }
 
+@overflow(wrap)
 priv fn edit(mut c: Composer, start: u64, cut: u64, t: str, grp: u8) -> Done {
     if start > cut || cut > c.text.len() { return .Ignored }
     if start == cut && t.len() == 0 { return .Ignored }
@@ -126,12 +129,11 @@ priv fn edit(mut c: Composer, start: u64, cut: u64, t: str, grp: u8) -> Done {
     .Edited
 }
 
+@overflow(wrap)
 priv fn do_undo(mut c: Composer) -> Done {
     if c.undo.len() == 0 { return .Ignored }
     let s = std.Vec.pop(mut c.undo) ?? Snap { text: "", cursor: 0 }
-    let n = s.text.len()
-    c.undo_bytes = if c.undo_bytes >= n { c.undo_bytes - n } else { 0 }
-    c.redo_bytes = snap_push(mut c.redo, c.redo_bytes, c.text, c.cursor)
+    snap_push(mut c.redo, c.text, c.cursor)
     c.text = s.text
     c.cursor = clamp_at(c.text, s.cursor)
     c.undo_group = 0
@@ -140,12 +142,11 @@ priv fn do_undo(mut c: Composer) -> Done {
     .Edited
 }
 
+@overflow(wrap)
 priv fn do_redo(mut c: Composer) -> Done {
     if c.redo.len() == 0 { return .Ignored }
     let s = std.Vec.pop(mut c.redo) ?? Snap { text: "", cursor: 0 }
-    let n = s.text.len()
-    c.redo_bytes = if c.redo_bytes >= n { c.redo_bytes - n } else { 0 }
-    c.undo_bytes = snap_push(mut c.undo, c.undo_bytes, c.text, c.cursor)
+    snap_push(mut c.undo, c.text, c.cursor)
     c.text = s.text
     c.cursor = clamp_at(c.text, s.cursor)
     c.undo_group = 0
@@ -154,12 +155,14 @@ priv fn do_redo(mut c: Composer) -> Done {
     .Edited
 }
 
+@overflow(wrap)
 priv fn text_group(t: str) -> u8 {
     if t.len() == 0 { return 0 }
     let b = t.byte(0)
     if b == ' ' || b == '\t' || b == '\n' || b == '\r' { 2 } else { 1 }
 }
 
+@overflow(wrap)
 priv fn digits_at(s: str, at: u64) -> u64 {
     let i = at
     let v: u64 = 0
@@ -172,6 +175,7 @@ priv fn digits_at(s: str, at: u64) -> u64 {
     v
 }
 
+@overflow(wrap)
 priv fn paste_stats(s: str) -> (u64, bool) {
     if s.len() == 0 { return (0, false) }
     let lines: u64 = 1
@@ -187,12 +191,14 @@ priv fn paste_stats(s: str) -> (u64, bool) {
     (lines, chars > 600)
 }
 
+@overflow(wrap)
 priv fn placeholder_for(id: u64, lines: u64) -> str {
     let tail = if lines == 1 { " line]" } else { " lines]" }
     let s: str = "[Pasted text #${id} +${lines}${tail}"
     s
 }
 
+@overflow(wrap)
 priv fn placeholder_at(c: Composer, pos: u64) -> (u64, u64) {
     let s = c.text
     if !std.text.matches_at(s, pos, "[Pasted text #") { return (0, 0) }
@@ -202,6 +208,7 @@ priv fn placeholder_at(c: Composer, pos: u64) -> (u64, u64) {
     if std.text.matches_at(s, pos, ph) { (id, ph.len()) } else { (0, 0) }
 }
 
+@overflow(wrap)
 priv fn placeholder_ending_at(c: Composer, end: u64) -> u64 {
     let min_start = if end > 96 { end - 96 } else { 0 }
     let i = end
@@ -223,6 +230,7 @@ priv struct Layout {
     col: u64
 }
 
+@overflow(wrap)
 priv fn cell_scan(s: str, from: u64, to: u64, want: u64, offset: bool) -> u64 {
     let lim = if to < s.len() { to } else { s.len() }
     let i = from
@@ -236,6 +244,7 @@ priv fn cell_scan(s: str, from: u64, to: u64, want: u64, offset: bool) -> u64 {
     if offset { i } else { n }
 }
 
+@overflow(wrap)
 priv fn make_layout(c: Composer, cols: u64) -> Layout {
     let s = c.text
     let width = if cols > 2 { cols - 2 } else { 0 }
@@ -277,12 +286,14 @@ priv fn make_layout(c: Composer, cols: u64) -> Layout {
     Layout { spans, row: cr, col: cell_scan(s, sp.start, target, 0, false) }
 }
 
+@overflow(wrap)
 priv fn moved(mut c: Composer, to: u64) -> Done {
     if to == c.cursor { return .Ignored }
     c.cursor = to
     .Edited
 }
 
+@overflow(wrap)
 priv fn backspace(mut c: Composer) -> Done {
     if c.cursor == 0 { return .Ignored }
     let p = placeholder_ending_at(c, c.cursor)
@@ -290,6 +301,7 @@ priv fn backspace(mut c: Composer) -> Done {
     edit(mut c, start, c.cursor, "", 4)
 }
 
+@overflow(wrap)
 priv fn delete_forward(mut c: Composer) -> Done {
     if c.cursor >= c.text.len() { return .Ignored }
     let n = placeholder_at(c, c.cursor).1
@@ -297,20 +309,20 @@ priv fn delete_forward(mut c: Composer) -> Done {
     edit(mut c, c.cursor, end, "", 5)
 }
 
+@overflow(wrap)
 priv fn insert_newline(mut c: Composer) -> Done {
     let s = c.text
     let ls = line_edge(s, c.cursor, false)
     let ie = ls
     while ie < c.cursor && (s.byte(ie) == ' ' || s.byte(ie) == '\t') { ie += 1 }
-    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1 + ie - ls)
-    b.push_byte('\n')
-    if ie > ls { b.push_str(s[ls..ie]) }
-    let t = b.to_str() ?? "\n"
+    let t: str = "\n"
+    if ie > ls { t.push(s[ls..ie]) }
     let back = c.cursor > 0 && s.byte(c.cursor - 1) == '\\'
     let start = if back { c.cursor - 1 } else { c.cursor }
     edit(mut c, start, c.cursor, t, 0)
 }
 
+@overflow(wrap)
 priv fn move_line(mut c: Composer, up: bool) -> bool {
     let s = c.text
     let ls = line_edge(s, c.cursor, false)
@@ -328,6 +340,7 @@ priv fn move_line(mut c: Composer, up: bool) -> bool {
     true
 }
 
+@overflow(wrap)
 priv fn history_up(mut c: Composer) -> Done {
     if move_line(mut c, true) { return .Edited }
     if c.history.len() == 0 { return .Ignored }
@@ -347,6 +360,7 @@ priv fn history_up(mut c: Composer) -> Done {
     .Edited
 }
 
+@overflow(wrap)
 priv fn history_down(mut c: Composer) -> Done {
     if move_line(mut c, false) { return .Edited }
     if c.hist_at == 0 { return .Ignored }
@@ -364,6 +378,7 @@ priv fn history_down(mut c: Composer) -> Done {
     .Edited
 }
 
+@overflow(wrap)
 priv fn insert_paste(mut c: Composer, t: str) -> Done {
     if t.len() == 0 { return .Ignored }
     let st = paste_stats(t)
@@ -376,6 +391,7 @@ priv fn insert_paste(mut c: Composer, t: str) -> Done {
     edit(mut c, c.cursor, c.cursor, t, 0)
 }
 
+@overflow(wrap)
 priv fn do_word_delete(mut c: Composer) -> Done {
     if c.cursor == 0 { return .Ignored }
     let p = placeholder_ending_at(c, c.cursor)
@@ -386,6 +402,7 @@ priv fn do_word_delete(mut c: Composer) -> Done {
     edit(mut c, start, c.cursor, "", 0)
 }
 
+@overflow(wrap)
 priv fn do_word_delete_forward(mut c: Composer) -> Done {
     if c.cursor >= c.text.len() { return .Ignored }
     let n = placeholder_at(c, c.cursor).1
@@ -396,6 +413,7 @@ priv fn do_word_delete_forward(mut c: Composer) -> Done {
     edit(mut c, c.cursor, end, "", 0)
 }
 
+@overflow(wrap)
 priv fn transpose(mut c: Composer) -> Done {
     let s = c.text
     if s.len() < 2 || c.cursor == 0 { return .Ignored }
@@ -413,14 +431,14 @@ priv fn transpose(mut c: Composer) -> Done {
         b_end = next_char(s, mid)
         if a == mid || b_end == mid { return .Ignored }
     }
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(b_end - a)
-    out.push_str(s[mid..b_end])
-    out.push_str(s[a..mid])
-    let t = out.to_str() ?? ""
+    let t: str = ""
+    t.push(s[mid..b_end])
+    t.push(s[a..mid])
     edit(mut c, a, b_end, t, 0)
 }
 
 /// Applies one key. Submit leaves the text in place; the caller then calls `take`.
+@overflow(wrap)
 pub fn Composer.key(mut c: Composer, k: app.keys.Key) -> Done {
     c.cursor = clamp_at(c.text, c.cursor)
     let to = c.cursor
@@ -497,6 +515,7 @@ pub fn Composer.key(mut c: Composer, k: app.keys.Key) -> Done {
 }
 
 /// Returns the text with pastes expanded, clears the box and adds it to the history.
+@overflow(wrap)
 pub fn Composer.take(mut c: Composer) -> str {
     let s = c.text
     let out: str = ""
@@ -517,9 +536,7 @@ pub fn Composer.take(mut c: Composer) -> str {
     c.pastes.clear()
     c.placeholders.clear()
     c.undo.clear()
-    c.undo_bytes = 0
     c.redo.clear()
-    c.redo_bytes = 0
     c.undo_group = 0
     c.hist_at = 0
     c.draft = ""
@@ -531,6 +548,7 @@ pub fn Composer.take(mut c: Composer) -> str {
     out
 }
 
+@overflow(wrap)
 pub fn Composer.set(mut c: Composer, text: str) {
     c.text = text.clone()
     c.cursor = c.text.len()
@@ -539,13 +557,12 @@ pub fn Composer.set(mut c: Composer, text: str) {
     c.pastes.clear()
     c.placeholders.clear()
     c.undo.clear()
-    c.undo_bytes = 0
     c.redo.clear()
-    c.redo_bytes = 0
     c.undo_group = 0
 }
 
 /// Rows with the rail "┃ " and the cursor position inside them. At most `max_rows` rows, scrolled to the cursor.
+@overflow(wrap)
 pub fn Composer.view(c: Composer, cols: u64, max_rows: u64) -> View {
     let rail: str = app.style.paint(app.style.BRIGHT, RAIL)
     rail.push(" ")
