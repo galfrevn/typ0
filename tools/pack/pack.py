@@ -6,6 +6,7 @@ usage: pack.py macos --in build/typ0 --out build/typ0-packed [--algo lzma|lzfse]
 """
 import argparse
 import ctypes
+import ctypes.util
 import lzma
 import os
 import shutil
@@ -18,7 +19,63 @@ LZMA = 0x306
 LZFSE = 0x801
 
 
+class _lzma_options(ctypes.Structure):
+    _fields_ = [
+        ("dict_size", ctypes.c_uint32), ("pad", ctypes.c_uint32),
+        ("preset_dict", ctypes.c_void_p), ("preset_dict_size", ctypes.c_uint32),
+        ("lc", ctypes.c_uint32), ("lp", ctypes.c_uint32), ("pb", ctypes.c_uint32),
+        ("mode", ctypes.c_int), ("nice_len", ctypes.c_uint32), ("mf", ctypes.c_int),
+        ("depth", ctypes.c_uint32), ("ext_flags", ctypes.c_uint32),
+        ("ext_size_low", ctypes.c_uint32), ("ext_size_high", ctypes.c_uint32),
+        ("reserved_int4", ctypes.c_uint32), ("reserved_int5", ctypes.c_uint32),
+        ("reserved_int6", ctypes.c_uint32), ("reserved_int7", ctypes.c_uint32),
+        ("reserved_int8", ctypes.c_uint32), ("reserved_enum1", ctypes.c_int),
+        ("reserved_enum2", ctypes.c_int), ("reserved_enum3", ctypes.c_int),
+        ("reserved_enum4", ctypes.c_int), ("reserved_ptr1", ctypes.c_void_p),
+        ("reserved_ptr2", ctypes.c_void_p),
+    ]
+
+
+class _lzma_filter(ctypes.Structure):
+    _fields_ = [("id", ctypes.c_uint64), ("options", ctypes.c_void_p)]
+
+
+def compress_lzma2_arm64(data):
+    try:
+        lib = ctypes.CDLL(ctypes.util.find_library("lzma") or "liblzma.5.dylib")
+        lib.lzma_lzma_preset.argtypes = [ctypes.POINTER(_lzma_options), ctypes.c_uint32]
+        lib.lzma_lzma_preset.restype = ctypes.c_uint8
+        lib.lzma_stream_buffer_encode.argtypes = [
+            ctypes.POINTER(_lzma_filter), ctypes.c_int, ctypes.c_void_p,
+            ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_size_t), ctypes.c_size_t,
+        ]
+        lib.lzma_stream_buffer_encode.restype = ctypes.c_int
+        opts = _lzma_options()
+        if lib.lzma_lzma_preset(ctypes.byref(opts), 9 | 0x80000000):
+            raise ValueError
+        opts.lc, opts.lp, opts.pb, opts.mf = 2, 2, 2, 0x12
+        filters = (_lzma_filter * 3)()
+        filters[0].id, filters[0].options = 0x0A, None
+        filters[1].id = 0x21
+        filters[1].options = ctypes.cast(ctypes.byref(opts), ctypes.c_void_p)
+        filters[2].id = 0xFFFFFFFFFFFFFFFF
+        out = ctypes.create_string_buffer(len(data) + 65536)
+        pos = ctypes.c_size_t(0)
+        ret = lib.lzma_stream_buffer_encode(
+            filters, 0, None, data, len(data), out, ctypes.byref(pos), len(out))
+        if ret:
+            raise ValueError
+        return out.raw[:pos.value]
+    except Exception:
+        filt = [{"id": lzma.FILTER_LZMA2, "preset": 9 | lzma.PRESET_EXTREME,
+                 "lc": 2, "lp": 2, "pb": 2, "mf": lzma.MF_BT2}]
+        return lzma.compress(data, format=lzma.FORMAT_XZ, check=lzma.CHECK_NONE, filters=filt)
+
+
 def compress_macos(data, algo):
+    if algo == "lzma":
+        return compress_lzma2_arm64(data)
     lib = ctypes.CDLL("libcompression.dylib")
     lib.compression_encode_scratch_buffer_size.argtypes = [ctypes.c_int]
     lib.compression_encode_scratch_buffer_size.restype = ctypes.c_size_t
@@ -26,13 +83,12 @@ def compress_macos(data, algo):
         ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_int
     ]
     lib.compression_encode_buffer.restype = ctypes.c_size_t
-    alg = LZFSE if algo == "lzfse" else LZMA
     src = ctypes.create_string_buffer(data, len(data))
     cap = len(data) + 65536
     dst = ctypes.create_string_buffer(cap)
-    scratch_size = lib.compression_encode_scratch_buffer_size(alg)
+    scratch_size = lib.compression_encode_scratch_buffer_size(LZFSE)
     scratch = ctypes.create_string_buffer(scratch_size) if scratch_size else None
-    n = lib.compression_encode_buffer(dst, cap, src, len(data), scratch, alg)
+    n = lib.compression_encode_buffer(dst, cap, src, len(data), scratch, LZFSE)
     if not n:
         raise SystemExit("compression failed")
     return dst.raw[:n]
@@ -86,7 +142,8 @@ def find_lld():
 
 
 def compress_lzma1(data):
-    filt = [{"id": lzma.FILTER_LZMA1, "preset": 6, "lc": 3, "lp": 0, "pb": 2}]
+    filt = [{"id": lzma.FILTER_LZMA1, "preset": 9 | lzma.PRESET_EXTREME,
+             "lc": 3, "lp": 0, "pb": 2, "mf": lzma.MF_BT2, "nice_len": 32}]
     return lzma.compress(data, format=lzma.FORMAT_RAW, filters=filt)
 
 
