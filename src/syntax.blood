@@ -1,8 +1,10 @@
 /// Fast in-process syntax checks for edited files.
 namespace app.syntax
 
+@overflow(wrap)
 priv fn low(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
 
+@overflow(wrap)
 priv fn ext(path: str, want: str) -> bool {
     let p: [u8] = path
     let w: [u8] = want
@@ -19,6 +21,7 @@ priv fn ext(path: str, want: str) -> bool {
 
 const EXT_TABLE: str = "jsonj pyp pywp pyip yamly ymly tomlt jss mjss cjss tss mtss ctss jsxs tsxs rsr zigz bloodb javam ktm ktsm scalam swiftm dartm csd cc hc ccc cppc cxxc hhc hppc hxxc mc mmc goc phpc protoc vertc fragc hlslc metalc cuc cuhc cssc scssc lessc"
 
+@overflow(wrap)
 priv fn ext_kind(path: str) -> u8 {
     let p: [u8] = path
     let n = p.len
@@ -51,6 +54,7 @@ priv fn ext_kind(path: str) -> u8 {
     0
 }
 
+@overflow(wrap)
 priv fn line_of(b: [u8], off: u64) -> u64 {
     let n = if off < b.len { off } else { b.len }
     let l: u64 = 1
@@ -58,30 +62,36 @@ priv fn line_of(b: [u8], off: u64) -> u64 {
     l
 }
 
+@overflow(wrap)
 priv fn open_code(c: u8) -> u64 {
     if c == '(' { 0 } else if c == '[' { 1 } else { 2 }
 }
 
-priv fn left_open(b: [u8], st: Stk) -> Option<(u64, u16)> {
-    if st.n == 0 { return .None }
+@overflow(wrap)
+priv fn left_open(b: [u8], st: Stk) -> u64 {
+    if st.n == 0 { return 0 }
     let top = peekv(st)
     let k = top & 7
-    let code: u16 = if k == 0 { 1 } else if k == 1 { 2 } else if k == 2 { 3 } else if k == 3 || k == 7 { 4 } else { 5 }
-    .Some((line_of(b, top >> 3), code))
+    let code = if k == 0 { 1 } else if k == 1 { 2 } else if k == 2 { 3 } else if k == 3 || k == 7 { 4 } else { 5 }
+    (line_of(b, top >> 3) << 8) | code
 }
 
 const STKN: u64 = 512
 priv struct Stk { a: [u64; 512], n: u64 }
 
 @inline(never)
+@overflow(wrap)
 priv fn pushv(mut st: Stk, v: u64) { if st.n < STKN { st.a[st.n] = v; st.n += 1 } }
 
 @inline(never)
+@overflow(wrap)
 priv fn popv(mut st: Stk) -> u64 { if st.n == 0 { u64.MAX } else { st.n -= 1; st.a[st.n] } }
 
 @inline(never)
+@overflow(wrap)
 priv fn peekv(st: Stk) -> u64 { if st.n == 0 { u64.MAX } else { st.a[st.n - 1] } }
 
+@overflow(wrap)
 priv fn close_ok(mut st: Stk, code: u64) -> bool {
     if st.n == 0 { return false }
     if (peekv(st) & 7) != code { return false }
@@ -89,11 +99,13 @@ priv fn close_ok(mut st: Stk, code: u64) -> bool {
     true
 }
 
+@overflow(wrap)
 priv fn close_code(c: u8) -> u16 {
     if c == ')' { 6 } else if c == ']' { 7 } else { 8 }
 }
 
 @inline(never)
+@overflow(wrap)
 priv fn emsg(code: u16) -> str {
     if code == 1 { "unclosed (" }
     else if code == 2 { "unclosed [" }
@@ -114,12 +126,13 @@ priv fn emsg(code: u16) -> str {
     else { app.json.emsg(code) }
 }
 
-priv fn skip_quote(b: [u8], i: u64, q: u8, nl: bool) -> Option<u64> {
+@overflow(wrap)
+priv fn skip_quote(b: [u8], i: u64, q: u8, nl: bool) -> u64 {
     let n = b.len
     let j = i + 1
     while j < n {
         let c = b[j]
-        if c == q { return .Some(j + 1) }
+        if c == q { return j + 1 }
         if c == '\\' {
             j += 1
             if j < n {
@@ -127,25 +140,41 @@ priv fn skip_quote(b: [u8], i: u64, q: u8, nl: bool) -> Option<u64> {
             }
             continue
         }
-        if !nl && (c == '\n' || c == '\r') { return .None }
+        if !nl && (c == '\n' || c == '\r') { return u64.MAX }
         j += 1
     }
-    .None
+    u64.MAX
 }
 
-priv fn skip_plain(b: [u8], i: u64, q: u8) -> Option<u64> {
+@inline(never)
+@overflow(wrap)
+priv fn skip_str(b: [u8], i: u64, c: u8, kind: u8) -> u64 {
+    if (kind == 6 || kind == 7) && (c == '"' || kind == 6) && i + 2 < b.len && b[i + 1] == c && b[i + 2] == c {
+        return skip_triple(b, i, c, kind != 7)
+    }
+    if kind == 0 && c == '\'' && cpp_sep(b, i) { return i + 1 }
+    if kind == 2 && c == '\'' {
+        let ch = rust_char(b, i)
+        return if ch == u64.MAX { i + 1 } else { ch }
+    }
+    skip_quote(b, i, c, kind == 2)
+}
+
+@overflow(wrap)
+priv fn skip_plain(b: [u8], i: u64, q: u8) -> u64 {
     let n = b.len
     let j = i + 1
     while j < n {
         let c = b[j]
-        if c == q { return .Some(j + 1) }
-        if c == '\n' || c == '\r' { return .None }
+        if c == q { return j + 1 }
+        if c == '\n' || c == '\r' { return u64.MAX }
         j += 1
     }
-    .None
+    u64.MAX
 }
 
-priv fn skip_triple(b: [u8], i: u64, q: u8, esc: bool) -> Option<u64> {
+@overflow(wrap)
+priv fn skip_triple(b: [u8], i: u64, q: u8, esc: bool) -> u64 {
     let n = b.len
     let first: u64 = if esc {
         3
@@ -154,23 +183,24 @@ priv fn skip_triple(b: [u8], i: u64, q: u8, esc: bool) -> Option<u64> {
         while k < n && b[k] == q { k += 1 }
         k - i
     }
-    if i + 3 > n || first < 3 { return .None }
+    if i + 3 > n || first < 3 { return u64.MAX }
     let j = i + first
     while j < n {
         if esc && b[j] == '\\' { j += 2; continue }
         if b[j] == q {
             let run: u64 = 0
             while j + run < n && b[j + run] == q { run += 1 }
-            if run >= first { return .Some(j + run) }
+            if run >= first { return j + run }
             j += run
             continue
         }
         j += 1
     }
-    .None
+    u64.MAX
 }
 
-priv fn skip_raw(b: [u8], from: u64, hashes: u64) -> Option<u64> {
+@overflow(wrap)
+priv fn skip_raw(b: [u8], from: u64, hashes: u64) -> u64 {
     let n = b.len
     let j = from
     while j < n {
@@ -181,17 +211,19 @@ priv fn skip_raw(b: [u8], from: u64, hashes: u64) -> Option<u64> {
                 if j + 1 + m >= n || b[j + 1 + m] != '#' { ok = false; break }
                 m += 1
             }
-            if ok { return .Some(j + 1 + hashes) }
+            if ok { return j + 1 + hashes }
         }
         j += 1
     }
-    .None
+    u64.MAX
 }
 
+@overflow(wrap)
 priv fn is_hex(c: u8) -> bool {
     (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
 }
 
+@overflow(wrap)
 priv fn cpp_sep(b: [u8], i: u64) -> bool {
     if i == 0 { return false }
     let p = b[i - 1]
@@ -207,59 +239,77 @@ priv fn cpp_sep(b: [u8], i: u64) -> bool {
     false
 }
 
+@overflow(wrap)
 priv fn utf8_len(c: u8) -> u64 {
     if c < 0x80 { 1 } else if (c & 0xE0) == 0xC0 { 2 } else if (c & 0xF0) == 0xE0 { 3 } else if (c & 0xF8) == 0xF0 { 4 } else { 1 }
 }
 
-priv fn rust_char(b: [u8], i: u64) -> Option<u64> {
+@overflow(wrap)
+priv fn rust_char(b: [u8], i: u64) -> u64 {
     let n = b.len
     let j = i + 1
-    if j >= n { return .None }
+    if j >= n { return u64.MAX }
     if b[j] == '\\' {
         j += 2
         while j < n && b[j] != '\'' && b[j] != '\n' { j += 1 }
-        if j < n && b[j] == '\'' { return .Some(j + 1) }
-        return .None
+        if j < n && b[j] == '\'' { return j + 1 }
+        return u64.MAX
     }
     let l = utf8_len(b[j])
-    if j + l < n && b[j + l] == '\'' { return .Some(j + l + 1) }
-    .None
+    if j + l < n && b[j + l] == '\'' { return j + l + 1 }
+    u64.MAX
 }
 
+@overflow(wrap)
 priv fn id_char(c: u8) -> bool {
     (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '$' || c >= 0x80
 }
 
+@inline(never)
+@overflow(wrap)
 priv fn js_kw(b: [u8], s: u64, e: u64) -> bool {
-    let w = b[s..e]
-    std.slice.eq(w, b"return") || std.slice.eq(w, b"typeof") || std.slice.eq(w, b"instanceof") ||
-        std.slice.eq(w, b"case") || std.slice.eq(w, b"in") || std.slice.eq(w, b"of") ||
-        std.slice.eq(w, b"new") || std.slice.eq(w, b"delete") || std.slice.eq(w, b"void") ||
-        std.slice.eq(w, b"throw") || std.slice.eq(w, b"yield") || std.slice.eq(w, b"await") ||
-        std.slice.eq(w, b"else") || std.slice.eq(w, b"do")
+    let t: [u8] = b" return typeof instanceof case in of new delete void throw yield await else do "
+    let m = e - s
+    let i: u64 = 0
+    while i < t.len {
+        while i < t.len && t[i] == ' ' { i += 1 }
+        let a = i
+        while i < t.len && t[i] != ' ' { i += 1 }
+        if i - a == m {
+            let ok = true
+            for k in 0..m {
+                if b[s + k] != t[a + k] { ok = false; break }
+            }
+            if ok { return true }
+        }
+    }
+    false
 }
 
-priv fn js_re(b: [u8], i: u64) -> Option<u64> {
+@inline(never)
+@overflow(wrap)
+priv fn js_re(b: [u8], i: u64) -> u64 {
     let n = b.len
     let j = i + 1
     let cls = false
     while j < n {
         let c = b[j]
-        if c == '\n' || c == '\r' { return .None }
+        if c == '\n' || c == '\r' { return u64.MAX }
         if c == '\\' { j += 2; continue }
         if c == '[' { cls = true; j += 1; continue }
         if c == ']' && cls { cls = false; j += 1; continue }
         if c == '/' && !cls {
             j += 1
             while j < n && ((b[j] >= 'a' && b[j] <= 'z') || (b[j] >= 'A' && b[j] <= 'Z')) { j += 1 }
-            return .Some(j)
+            return j
         }
         j += 1
     }
-    .None
+    u64.MAX
 }
 
-priv fn brace(b: [u8], kind: u8) -> Option<(u64, u16)> {
+@overflow(wrap)
+priv fn brace(b: [u8], kind: u8) -> u64 {
     let n = b.len
     let st = Stk { a: [0; 512], n: 0 }
     let i: u64 = 0
@@ -344,12 +394,13 @@ priv fn brace(b: [u8], kind: u8) -> Option<(u64, u16)> {
                         i += 1
                     }
                 }
-                if depth > 0 { return .Some((line_of(b, start), 9)) }
+                if depth > 0 { return (line_of(b, start) << 8) | 9 }
                 continue
             }
         }
         if kind == 1 && c == '/' && ctx {
-            if js_re(b, i) is .Some(e) {
+            let e = js_re(b, i)
+            if e != u64.MAX {
                 i = e
                 ctx = false
                 continue
@@ -380,8 +431,8 @@ priv fn brace(b: [u8], kind: u8) -> Option<(u64, u16)> {
             if j < n && b[j] == '"' {
                 let hashes = j - i - 1
                 let end = skip_raw(b, j + 1, hashes)
-                if end is .None { return .Some((line_of(b, i), 5)) }
-                i = end ?? j + 1
+                if end == u64.MAX { return (line_of(b, i) << 8) | 5 }
+                i = end
                 ctx = false
                 continue
             }
@@ -415,7 +466,7 @@ priv fn brace(b: [u8], kind: u8) -> Option<(u64, u16)> {
                     }
                     k += 1
                 }
-                if !found { return .Some((line_of(b, i), 5)) }
+                if !found { return (line_of(b, i) << 8) | 5 }
                 ctx = false
                 continue
             }
@@ -435,7 +486,7 @@ priv fn brace(b: [u8], kind: u8) -> Option<(u64, u16)> {
                     }
                     k += 1
                 }
-                if !done { return .Some((line_of(b, i), 5)) }
+                if !done { return (line_of(b, i) << 8) | 5 }
                 ctx = false
                 continue
             }
@@ -451,7 +502,7 @@ priv fn brace(b: [u8], kind: u8) -> Option<(u64, u16)> {
             if kind == 0 {
                 let j = i + 1
                 while j < n && b[j] != '`' { j += 1 }
-                if j >= n { return .Some((line_of(b, i), 5)) }
+                if j >= n { return (line_of(b, i) << 8) | 5 }
                 i = j + 1
                 ctx = false
                 continue
@@ -483,33 +534,10 @@ priv fn brace(b: [u8], kind: u8) -> Option<(u64, u16)> {
             ctx = true
             continue
         }
-        if c == '"' || (kind == 6 && c == '\'' && i + 2 < n && b[i + 1] == '\'' && b[i + 2] == '\'') {
-            let q = c
-            if (kind == 6 || kind == 7) && i + 2 < n && b[i + 1] == q && b[i + 2] == q {
-                let end = skip_triple(b, i, q, kind != 7)
-                if end is .None { return .Some((line_of(b, i), 5)) }
-                i = end ?? i + 3
-                ctx = false
-                continue
-            }
-        }
         if c == '"' || c == '\'' {
-            if kind == 0 && c == '\'' && cpp_sep(b, i) { i += 1; continue }
-            if kind == 2 && c == '\'' {
-                let ch = rust_char(b, i)
-                if ch is .Some(end) {
-                    i = end
-                    ctx = false
-                    continue
-                }
-                i += 1
-                ctx = false
-                continue
-            }
-            let nl = kind == 2
-            let end = skip_quote(b, i, c, nl)
-            if end is .None { return .Some((line_of(b, i), 5)) }
-            i = end ?? i + 1
+            let end = skip_str(b, i, c, kind)
+            if end == u64.MAX { return (line_of(b, i) << 8) | 5 }
+            i = end
             ctx = false
             continue
         }
@@ -539,7 +567,7 @@ priv fn brace(b: [u8], kind: u8) -> Option<(u64, u16)> {
                 }
             }
             if !close_ok(mut st, open_code(if c == ')' { '(' } else if c == ']' { '[' } else { '{' })) {
-                return .Some((line_of(b, i), close_code(c)))
+                return (line_of(b, i) << 8) | close_code(c).to_u64()
             }
             i += 1
             ctx = false
@@ -553,7 +581,8 @@ priv fn brace(b: [u8], kind: u8) -> Option<(u64, u16)> {
     left_open(b, st)
 }
 
-priv fn py(b: [u8]) -> Option<(u64, u16)> {
+@overflow(wrap)
+priv fn py(b: [u8]) -> u64 {
     let n = b.len
     let st = Stk { a: [0; 512], n: 0 }
     let i: u64 = 0
@@ -568,7 +597,7 @@ priv fn py(b: [u8]) -> Option<(u64, u16)> {
                 j += 1
             }
             if sp && tb && j < n && b[j] != '\n' && b[j] != '\r' && b[j] != '#' {
-                return .Some((line_of(b, i), 10))
+                return (line_of(b, i) << 8) | 10
             }
         }
         if c == '#' {
@@ -577,9 +606,9 @@ priv fn py(b: [u8]) -> Option<(u64, u16)> {
         }
         if c == '\'' || c == '"' {
             let triple = i + 2 < n && b[i + 1] == c && b[i + 2] == c
-            let end: Option<u64> = if triple { skip_triple(b, i, c, true) } else { skip_quote(b, i, c, false) }
-            if end is .None { return .Some((line_of(b, i), 5)) }
-            i = end ?? i + 1
+            let end = if triple { skip_triple(b, i, c, true) } else { skip_quote(b, i, c, false) }
+            if end == u64.MAX { return (line_of(b, i) << 8) | 5 }
+            i = end
             continue
         }
         if c == '(' || c == '[' || c == '{' {
@@ -589,7 +618,7 @@ priv fn py(b: [u8]) -> Option<(u64, u16)> {
         }
         if c == ')' || c == ']' || c == '}' {
             let code = open_code(if c == ')' { '(' } else if c == ']' { '[' } else { '{' })
-            if !close_ok(mut st, code) { return .Some((line_of(b, i), close_code(c))) }
+            if !close_ok(mut st, code) { return (line_of(b, i) << 8) | close_code(c).to_u64() }
             i += 1
             continue
         }
@@ -598,6 +627,7 @@ priv fn py(b: [u8]) -> Option<(u64, u16)> {
     left_open(b, st)
 }
 
+@overflow(wrap)
 priv fn yaml_qstart(b: [u8], pos: u64, ls: u64) -> bool {
     let k = pos
     while k > ls && (b[k - 1] == ' ' || b[k - 1] == '\t') { k -= 1 }
@@ -609,6 +639,7 @@ priv fn yaml_qstart(b: [u8], pos: u64, ls: u64) -> bool {
     t < k && (b[t] == '!' || b[t] == '&')
 }
 
+@overflow(wrap)
 priv fn yaml_block(b: [u8], pos: u64, le: u64, ls: u64) -> bool {
     let k = pos
     while k > ls && b[k - 1] == ' ' { k -= 1 }
@@ -627,7 +658,8 @@ priv fn yaml_block(b: [u8], pos: u64, le: u64, ls: u64) -> bool {
     true
 }
 
-priv fn yaml(b: [u8]) -> Option<(u64, u16)> {
+@overflow(wrap)
+priv fn yaml(b: [u8]) -> u64 {
     let n = b.len
     let st = Stk { a: [0; 512], n: 0 }
     let i: u64 = 0
@@ -652,7 +684,7 @@ priv fn yaml(b: [u8]) -> Option<(u64, u16)> {
             if ind - ls > bsind { i = if le < n { le + 1 } else { le }; ln += 1; continue }
             bsin = false
         }
-        if !blank && has_tab { return .Some((ln, 11)) }
+        if !blank && has_tab { return (ln << 8) | 11 }
         let block = false
         let pos = ls
         while pos < le {
@@ -684,7 +716,7 @@ priv fn yaml(b: [u8]) -> Option<(u64, u16)> {
             }
             if c == ']' || c == '}' {
                 let code = open_code(if c == ']' { '[' } else { '{' })
-                if !close_ok(mut st, code) { return .Some((ln, close_code(c))) }
+                if !close_ok(mut st, code) { return (ln << 8) | close_code(c).to_u64() }
                 pos += 1
                 continue
             }
@@ -702,11 +734,12 @@ priv fn yaml(b: [u8]) -> Option<(u64, u16)> {
             i = le
         }
     }
-    if q != 0 { return .Some((line_of(b, qoff), 5)) }
+    if q != 0 { return (line_of(b, qoff) << 8) | 5 }
     left_open(b, st)
 }
 
-priv fn toml(b: [u8]) -> Option<(u64, u16)> {
+@overflow(wrap)
+priv fn toml(b: [u8]) -> u64 {
     let n = b.len
     let st = Stk { a: [0; 512], n: 0 }
     let i: u64 = 0
@@ -722,14 +755,14 @@ priv fn toml(b: [u8]) -> Option<(u64, u16)> {
     let lastc: u8 = 0
     while i <= n {
         if i == n {
-            if mq != 0 { return .Some((line_of(b, mqoff), 5)) }
+            if mq != 0 { return (line_of(b, mqoff) << 8) | 5 }
             if st.n > 0 { return left_open(b, st) }
             if !line_skip {
                 if header {
-                    if lastc != ']' { return .Some((ln, 12)) }
+                    if lastc != ']' { return (ln << 8) | 12 }
                 } else if seen {
-                    if !has_eq { return .Some((ln, 13)) }
-                    if !tail { return .Some((ln, 14)) }
+                    if !has_eq { return (ln << 8) | 13 }
+                    if !tail { return (ln << 8) | 14 }
                 }
             }
             break
@@ -771,10 +804,10 @@ priv fn toml(b: [u8]) -> Option<(u64, u16)> {
             if !line_skip {
                 if header {
                     if st.n > 0 { return left_open(b, st) }
-                    if lastc != ']' { return .Some((ln, 12)) }
+                    if lastc != ']' { return (ln << 8) | 12 }
                 } else if seen {
-                    if !has_eq { return .Some((ln, 13)) }
-                    if !tail { return .Some((ln, 14)) }
+                    if !has_eq { return (ln << 8) | 13 }
+                    if !tail { return (ln << 8) | 14 }
                 }
             }
             seen = false
@@ -807,7 +840,7 @@ priv fn toml(b: [u8]) -> Option<(u64, u16)> {
         }
         if c == ']' || c == '}' {
             let code = open_code(if c == ']' { '[' } else { '{' })
-            if !close_ok(mut st, code) { return .Some((line_of(b, i), close_code(c))) }
+            if !close_ok(mut st, code) { return (line_of(b, i) << 8) | close_code(c).to_u64() }
             if has_eq { tail = true }
             lastc = c
             i += 1
@@ -820,9 +853,9 @@ priv fn toml(b: [u8]) -> Option<(u64, u16)> {
                 mqoff = i
                 i += 3
             } else {
-                let end: Option<u64> = if c == '"' { skip_quote(b, i, c, false) } else { skip_plain(b, i, c) }
-                if end is .None { return .Some((line_of(b, i), 5)) }
-                i = end ?? i + 1
+                let end = if c == '"' { skip_quote(b, i, c, false) } else { skip_plain(b, i, c) }
+                if end == u64.MAX { return (line_of(b, i) << 8) | 5 }
+                i = end
             }
             seen = true
             if has_eq { tail = true }
@@ -830,7 +863,7 @@ priv fn toml(b: [u8]) -> Option<(u64, u16)> {
             continue
         }
         if c == '=' && !has_eq && st.n == 0 {
-            if !seen { return .Some((ln, 15)) }
+            if !seen { return (ln << 8) | 15 }
             has_eq = true
             lastc = c
             i += 1
@@ -841,10 +874,11 @@ priv fn toml(b: [u8]) -> Option<(u64, u16)> {
         lastc = c
         i += 1
     }
-    .None
+    0
 }
 
-priv fn conflict(b: [u8]) -> Option<u64> {
+@overflow(wrap)
+priv fn conflict(b: [u8]) -> u64 {
     let n = b.len
     let i: u64 = 0
     let ln: u64 = 1
@@ -858,22 +892,27 @@ priv fn conflict(b: [u8]) -> Option<u64> {
             }
             if ok {
                 let j = i + 7
-                if j >= n || b[j] == ' ' || b[j] == '\t' || b[j] == '\r' || b[j] == '\n' { return .Some(ln) }
+                if j >= n || b[j] == ' ' || b[j] == '\t' || b[j] == '\r' || b[j] == '\n' { return (ln << 8) | 16 }
             }
         }
         while i < n && b[i] != '\n' { i += 1 }
         if i < n { i += 1 }
         ln += 1
     }
-    .None
+    0
 }
 
-priv fn check(path: str, text: str) -> Option<(u64, u16)> {
+@overflow(wrap)
+priv fn check(path: str, text: str) -> u64 {
     let b: [u8] = text
-    if b.len == 0 { return .None }
-    if conflict(b) is .Some(l) { return .Some((l, 16)) }
+    if b.len == 0 { return 0 }
+    let ce = conflict(b)
+    if ce != 0 { return ce }
     match ext_kind(path) {
-        'j' => app.json.validate(text),
+        'j' => {
+            let .Some(e) = app.json.validate(text) else { return 0 }
+            (e.0 << 8) | e.1.to_u64()
+        },
         'p' => py(b),
         'y' => yaml(b),
         't' => toml(b),
@@ -884,26 +923,29 @@ priv fn check(path: str, text: str) -> Option<(u64, u16)> {
         'm' => brace(b, 6),
         'd' => brace(b, 7),
         'c' => brace(b, 0),
-        _ => .None,
+        _ => 0,
     }
 }
 
 /// "" when the edit left nothing new wrong, else one row: path:line: message.
 pub fn quick(path: str, old: str, new: str) -> str {
-    let .Some(err) = check(path, new) else { return "" }
+    let err = check(path, new)
+    if err == 0 { return "" }
     if old.len() > 0 {
-        if check(path, old) is .Some(pre) && pre.1 == err.1 { return "" }
+        let pre = check(path, old)
+        if pre != 0 && (pre & 255) == (err & 255) { return "" }
     }
-    let msg = emsg(err.1)
+    let msg = emsg((err & 255).to_u16())
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(path.len() + msg.len() + 24)
     out.push_str(path)
     out.push_byte(':')
-    out.push_u64(err.0)
+    out.push_u64(err >> 8)
     out.push_bytes(b": ")
     out.push_str(msg)
     out.to_str() ?? ""
 }
 
+@overflow(wrap)
 priv fn cmd(head: str, path: str) -> str {
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(head.len() + path.len() + 8)
     out.push_str(head)
