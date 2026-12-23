@@ -262,73 +262,47 @@ priv fn sanitize(text: str, lang: u8, mut ob: [u8]) {
     while i < n {
         let c: u8 = at(src, i)
         if st != 0 {
+            let done: bool = false
             if st == 1 {
-                while i < n {
-                    if at(src, i) == '*' && i + 1 < n && at(src, i + 1) == '/' { i += 2; break }
-                    i += 1
-                }
+                if c == '*' && i + 1 < n && at(src, i + 1) == '/' { i += 2; done = true } else { i += 1 }
             } else if st == 2 {
-                while i < n {
-                    if at(src, i) == qc && i + 2 < n && at(src, i + 1) == qc && at(src, i + 2) == qc { i += 3; break }
-                    i += 1
-                }
+                if c == qc && i + 2 < n && at(src, i + 1) == qc && at(src, i + 2) == qc { i += 3; done = true } else { i += 1 }
             } else if st == 3 {
-                while i < n {
-                    let x: u8 = at(src, i)
-                    if x == '\\' && lang != L_GO && i + 1 < n { i += 2; continue }
-                    i += 1
-                    if x == '`' { break }
-                }
+                if c == '\\' && lang != L_GO && i + 1 < n { i += 2 } else { i += 1; if c == '`' { done = true } }
             } else if st == 4 {
-                while i < n {
-                    if at(src, i) == '"' {
-                        let h: u64 = 0
-                        while h < a && i + 1 + h < n && at(src, i + 1 + h) == '#' { h += 1 }
-                        if h == a { i += 1 + a; break }
-                    }
-                    i += 1
+                if c == '"' {
+                    let h: u64 = 0
+                    while h < a && i + 1 + h < n && at(src, i + 1 + h) == '#' { h += 1 }
+                    if h == a { i += 1 + a; done = true }
                 }
+                if !done { i += 1 }
             } else if st == 5 {
-                while i < n {
-                    let x: u8 = at(src, i)
-                    if x == '"' {
-                        if i + 1 < n && at(src, i + 1) == '"' { i += 2; continue }
-                        i += 1
-                        break
-                    }
-                    i += 1
-                }
+                if c == '"' {
+                    if i + 1 < n && at(src, i + 1) == '"' { i += 2 } else { i += 1; done = true }
+                } else { i += 1 }
             } else if st == 6 {
-                while i < n {
-                    if at(src, i) == '$' && i + bl <= n {
-                        let h: u64 = 0
-                        while h < bl {
-                            if at(src, i + h) != at(src, a + h) { break }
-                            h += 1
-                        }
-                        if h == bl { i += bl; break }
+                if c == '$' && i + bl <= n {
+                    let h: u64 = 0
+                    while h < bl {
+                        if at(src, i + h) != at(src, a + h) { break }
+                        h += 1
                     }
-                    i += 1
+                    if h == bl { i += bl; done = true }
                 }
+                if !done { i += 1 }
             } else {
-                while i < n {
-                    let x: u8 = at(src, i)
-                    if x == '\n' { break }
-                    if x == '\\' && i + 1 < n {
-                        if at(src, i + 1) == '\n' { i += 1; break }
-                        i += 2
-                        continue
-                    }
-                    if x == qc {
-                        if lang == L_SQL && i + 1 < n && at(src, i + 1) == qc { i += 2; continue }
-                        i += 1
-                        break
-                    }
-                    i += 1
-                }
+                if c == '\n' { done = true }
+                else if c == '\\' && i + 1 < n {
+                    if at(src, i + 1) == '\n' { i += 1; done = true } else { i += 2 }
+                } else if c == qc {
+                    if lang == L_SQL && i + 1 < n && at(src, i + 1) == qc { i += 2 }
+                    else { i += 1; done = true }
+                } else { i += 1 }
             }
-            if st == 7 { blank_fast(mut ob, m, i) } else { blank_nl(mut ob, m, i) }
-            st = 0
+            if done {
+                if st == 7 { blank_fast(mut ob, m, i) } else { blank_nl(mut ob, m, i) }
+                st = 0
+            }
             continue
         }
         if !is_ev(c) { i += 1; continue }
@@ -453,6 +427,7 @@ priv fn sanitize(text: str, lang: u8, mut ob: [u8]) {
         }
         i += 1
     }
+    if st != 0 { blank_nl(mut ob, m, i) }
 }
 
 @overflow(wrap)
