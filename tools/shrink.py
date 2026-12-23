@@ -99,6 +99,24 @@ def fold(t):
         out.append(f"  call fastcc void @typ0_str_push(ptr {s.group(1)}, ptr {src.group(1)}, i64 {c.group(3)})\n  br label %sp_done_{k}\n")
         pos = m.end(); stat["str"] += 1
     out.append(t[pos:]); t = "".join(out)
+    # ---- str.push of another text; it may be a part of the target, so memmove
+    m = re.search(r'@("blood\$std\.rt\.str_push_bytes\$[0-9a-f]+")', t)
+    any_text = m.group(1) if m else None
+    out, pos = [], 0
+    for m in re.finditer(r"  br i1 %sp_go_(\d+), label %sp_fast_\1, label %sp_slow_\1[^\n]*\n", t):
+        k = m.group(1)
+        end = t.find("\n}\n", m.end())
+        i = t.find(f"\nsp_slow_{k}:", m.end(), end)
+        blk = t[i:t.find("\n\n", i)] if i > 0 else ""
+        c = any_text and re.search(re.escape(any_text) + r"\(i64 (\S+), i64 (\S+), i64 (\S+), i64 [^)]*\)", blk)
+        src = c and re.search(re.escape(c.group(2)) + r" = ptrtoint ptr (\S+) to i64", blk)
+        s = re.search(rf"%sp_cur_{k} = load {{ ptr, i64, i64 }}, ptr (\S+), align 8", blk)
+        fast = t[m.end():i] if i > 0 else ""
+        if not (c and src and s) or f"%sp_tail_{k}" not in fast or fast.count("\n\n") > 1 or f"br label %sp_done_{k}" not in fast: continue
+        out.append(t[pos:m.start()])
+        out.append(f"  call fastcc void @typ0_str_add(ptr {s.group(1)}, ptr {src.group(1)}, i64 {c.group(3)})\n  br label %sp_done_{k}\n")
+        pos = m.end(); stat["add"] += 1
+    out.append(t[pos:]); t = "".join(out)
     # ---- Vec.push
     out, pos = [], 0; helpers = {}
     for m in re.finditer(r"  br i1 %bpfull_(\d+), label %bp_grow_\1, label %bp_write_\1[^\n]*\n", t):
@@ -123,9 +141,10 @@ def fold(t):
         out.append(ab.replace(f"br label %bp_write_{k}", "unreachable")); out.append(t[a + len(ab):w]); out.append(nb); pos = we; stat["vec"] += 1
     out.append(t[pos:]); t = "".join(out)
     add = []
-    if slow and stat["str"]:
+    for name, callee, used in (("push", slow, stat["str"]), ("add", any_text, stat["add"])):
+        if not used: continue
         add.append(f"""
-define internal fastcc void @typ0_str_push(ptr nonnull %s, ptr %src, i64 %n) minsize optsize noinline nounwind {{
+define internal fastcc void @typ0_str_{name}(ptr nonnull %s, ptr %src, i64 %n) minsize optsize noinline nounwind {{
   %tmp = alloca {{ ptr, i64, i64 }}, align 8
   %lp = getelementptr inbounds {{ ptr, i64, i64 }}, ptr %s, i64 0, i32 1
   %cp = getelementptr inbounds {{ ptr, i64, i64 }}, ptr %s, i64 0, i32 2
@@ -139,7 +158,7 @@ define internal fastcc void @typ0_str_push(ptr nonnull %s, ptr %src, i64 %n) min
 fast:
   %d = load ptr, ptr %s, align 8
   %e = getelementptr inbounds i8, ptr %d, i64 %l
-  call void @llvm.memcpy.p0.p0.i64(ptr align 1 %e, ptr align 1 %src, i64 %n, i1 false)
+  call void @llvm.memmove.p0.p0.i64(ptr align 1 %e, ptr align 1 %src, i64 %n, i1 false)
   store i64 %sum, ptr %lp, align 8
   ret void
 slow:
@@ -147,7 +166,7 @@ slow:
   store {{ ptr, i64, i64 }} %cur, ptr %tmp, align 8
   %ti = ptrtoint ptr %tmp to i64
   %si = ptrtoint ptr %src to i64
-  %new = call fastcc {{ ptr, i64, i64 }} @{slow}(i64 %ti, i64 %si, i64 %n, i64 0)
+  %new = call fastcc {{ ptr, i64, i64 }} @{callee}(i64 %ti, i64 %si, i64 %n, i64 0)
   store {{ ptr, i64, i64 }} %new, ptr %s, align 8
   ret void
 }}
@@ -187,6 +206,7 @@ write:
   ret ptr %e
 }}
 """)
+    if "declare void @llvm.memmove.p0.p0.i64(" not in t: add.append("\ndeclare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1)\n")
     return t + "".join(add)
 
 
@@ -197,11 +217,16 @@ def guards(t):
     heads = {m.group(1).strip('"') for m in re.finditer(
         r"(?m)^([\w.\"$\-]+):[^\n]*\n\s*(?:tail |musttail )?call fastcc void @(__blood_drop_t_\w+)\(", t) if m.group(2) in drops}
     label = r'%("[^"]+"|[\w.\-$]+)'
+    t = re.sub(rf"br i1 %srdeep_[\w.]+, label {label}, label {label}", r"br i1 true, label %\1, label %\2", t)
     return re.sub(rf"br i1 %sdst_[\w.]+, label {label}, label {label}",
                   lambda m: f"br i1 false, label %{m.group(1)}, label %{m.group(2)}" if m.group(2).strip('"') in heads else m.group(0), t)
 
 
 SSO = "-6917529027641081856"; BOR = "-5764607523034234880"
+# Anything between the loads and the call that may write memory.
+TOUCHES = re.compile(r"^\s*(?:store|(?:%\S+ = )?(?:tail |musttail )?call (?!.*@llvm\.(?:lifetime|assume|experimental)))")
+
+
 def view(t):
     st = collections.Counter(); out = []; pos = 0; uid = 0
     for fm in re.finditer(r"(?ms)^define [^\n]*\{\n.*?^\}\n", t):
@@ -216,16 +241,15 @@ def view(t):
             if m: at[m.group(1)] = i; block[m.group(1)] = blk
         def load(v, ty):
             m = re.match(rf"load {ty}, ptr (%[\w.$\"\-]+)", defs.get(v, "")); return m.group(1) if m else None
-        def base(p, off):
-            if p is None: return None
-            m = re.match(rf"getelementptr (?:inbounds )?(?:nuw )?(?:inbounds )?i8, ptr (%[\w.$\"\-]+), i64 {off}$", defs.get(p, "")) or re.match(rf"getelementptr inbounds (?:nuw )?\{{ ptr, i64, i64 \}}, ptr (%[\w.$\"\-]+), i64 0, i32 {off//8}$", defs.get(p, ""))
-            return m.group(1) if m else None
         def split(p):   # pointer as (root, constant offset)
             o = 0
             while True:
                 m = re.match(r"getelementptr (?:inbounds )?(?:nuw )?i8, ptr (%[\w.$\"\-]+), i64 (\d+)$", defs.get(p, ""))
                 if not m: return p, o
                 p = m.group(1); o += int(m.group(2))
+        def short_len(v, cap):   # (cap >> 56) & 31
+            m = re.match(r"and i64 (%[\w.$\"\-]+), 31$", defs.get(v, ""))
+            return bool(m) and re.match(rf"lshr i64 {re.escape(cap)}, 56$", defs.get(m.group(1), "")) is not None
         sel = collections.defaultdict(list)
         for v, d in defs.items():
             m = re.match(r"select i1 (%[\w.$\"\-]+), (ptr|i64) ([^,]+), (?:ptr|i64) ([^,]+)$", re.sub(r", !.*$", "", d))
@@ -238,21 +262,24 @@ def view(t):
             P = N = None
             for v, ty, a, b in sel[x]:
                 if ty == "ptr" and load(b, "ptr"): P = (v, a, b)
-                if ty == "i64" and load(b, "i64"): N = (v, a, b)
-            if not P or not N: st["shape"] += 1; continue
-            a = P[1]; ra, oa = split(a)
-            pc, pw, pl = load(cap, "i64"), load(P[2], "ptr"), load(N[2], "i64")
-            if not (pc and pw and pl): st["not memory"] += 1; continue
-            if split(pw) != (ra, oa) or split(pl) != (ra, oa + 8) or split(pc) != (ra, oa + 16): st["address"] += 1; continue
-            vs = [cap, P[2], N[2], x, P[0], N[0]]
-            if len({block[v] for v in vs}) != 1: st["blocks"] += 1; continue
+                if ty == "i64" and load(b, "i64") and short_len(a, cap): N = (v, a, b)
+            pc = load(cap, "i64")
+            root = pc and split(pc)
+            if not root or root[1] < 16 or not (P or N): continue
+            root = (root[0], root[1] - 16)
+            if P and (split(load(P[2], "ptr") or "") != root or split(P[1]) != root): continue
+            if N and split(load(N[2], "i64") or "") != (root[0], root[1] + 8): continue
+            vs = [cap, x] + [v for s in (P, N) if s for v in (s[2], s[0])]
+            if len({block[v] for v in vs}) != 1: continue
             lo, hi = min(at[v] for v in vs), max(at[v] for v in vs)
-            if any(re.search(r"^\s*(store|call|tail call|%\S+ = (tail )?call|invoke)", lines[i]) and "llvm." not in lines[i] for i in range(lo, hi)) or any("llvm.mem" in lines[i] for i in range(lo, hi)): st["memory between"] += 1; continue
-            if at.get(a, -1) > min(at[P[0]], at[N[0]]): st["order"] += 1; continue
-            uid += 1; first, second = sorted((P[0], N[0]), key=lambda v: at[v])
-            ex = {P[0]: f"  {P[0]} = extractvalue {{ ptr, i64 }} %tv{uid}, 0", N[0]: f"  {N[0]} = extractvalue {{ ptr, i64 }} %tv{uid}, 1"}
-            edits[at[first]] = f"  %tv{uid} = call preserve_mostcc {{ ptr, i64 }} @typ0_view(ptr {a})\n{ex[first]}"
-            edits[at[second]] = ex[second]; st["folded"] += 1
+            if any(TOUCHES.search(lines[i]) for i in range(lo, hi)): continue
+            uid += 1
+            got = sorted((s[0] for s in (P, N) if s), key=lambda v: at[v])
+            take = {s[0]: f"  {s[0]} = extractvalue {{ ptr, i64 }} %tv{uid}, {n}" for n, s in ((0, P), (1, N)) if s}
+            edits[at[got[0]]] = (f"  %tp{uid} = getelementptr inbounds i8, ptr {root[0]}, i64 {root[1]}\n"
+                                 f"  %tv{uid} = call preserve_mostcc {{ ptr, i64 }} @typ0_view(ptr %tp{uid})\n{take[got[0]]}")
+            for v in got[1:]: edits[at[v]] = take[v]
+            st["folded"] += 1
         if edits:
             for i, l in edits.items(): lines[i] = l
             out.append(t[pos:fm.start()]); out.append("\n".join(lines)); pos = fm.end()
