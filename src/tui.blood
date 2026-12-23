@@ -46,6 +46,7 @@ priv struct App {
     turn_results: Vec<app.types.ToolResult> = []
     turn_started_ms: u64 = 0
     step_results: Vec<app.types.ToolResult> = []
+    step_calls: Vec<app.types.ToolCall> = []
     queued: Vec<str> = []
     note_text: str = ""
     note_bad: bool = false
@@ -360,7 +361,7 @@ priv fn app_find_mention(a: App) -> Option<Mention> {
         if b == '@' {
             if p == 0 || app_is_space(text.byte(p - 1)) {
                 let q: str = text[p + 1..cur].clone()
-                Option.Some(Mention { at: p, query: q })
+                return Option.Some(Mention { at: p, query: q })
             } else {
                 return .None
             }
@@ -768,6 +769,7 @@ priv fn app_replace_agent(mut ui: App, sid: str, move msgs: Vec<app.types.Msg>) 
     ui.cur_reply = ""
     ui.last_reply = ""
     ui.step_results.clear()
+    ui.step_calls.clear()
     ui.turn_results.clear()
     ui.queued.clear()
     ui.turn_started_ms = 0
@@ -1504,6 +1506,54 @@ priv fn app_text_event(mut ui: App, t: str) {
     ui.stream_dirty = true
 }
 
+priv fn app_act_for_name(name: str) -> app.types.Act {
+    if name == "read" || name == "Read" { return .Read }
+    if name == "write" || name == "Write" { return .Write }
+    if name == "edit" || name == "Edit" { return .Edit }
+    if name == "bash" || name == "shell" { return .Run }
+    if name == "grep" || name == "glob" { return .Search }
+    if name == "list" { return .List }
+    if name == "fetch" { return .Fetch }
+    .Other
+}
+
+priv fn app_model_calls(ui: App) -> Vec<app.types.ToolCall> {
+    let n = ui.a.msgs.len()
+    let i = n
+    while i > 0 {
+        i -= 1
+        if ui.a.msgs.get_view(i) is .Some(m) {
+            if m.role == .Assistant && m.calls.len() > 0 {
+                return m.calls.clone()
+            }
+        }
+    }
+    ui.step_calls.clone()
+}
+
+priv fn app_order_results(calls: Vec<app.types.ToolCall>, results: Vec<app.types.ToolResult>) -> Vec<app.types.ToolResult> {
+    let out: Vec<app.types.ToolResult> = []
+    let used: Vec<u8> = Vec.filled<u8>(results.len(), 0)
+    for c in calls {
+        let want = app_act_for_name(c.name)
+        let j: u64 = 0
+        while j < results.len() {
+            if used[j] == 0 && results[j].act == want {
+                used[j] = 1
+                out.push(results[j].clone())
+                break
+            }
+            j += 1
+        }
+    }
+    for i in 0..results.len() {
+        if used[i] == 0 {
+            out.push(results[i].clone())
+        }
+    }
+    out
+}
+
 priv fn app_handle_events(mut ui: App, move evs: Vec<app.agent.Event>, now: u64, prev_used: app.types.Usage)
 needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     let cols = ui.scr.cols
@@ -1527,7 +1577,8 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env } {
                 ui.cur_reply = ""
                 ui.paint_dirty = true
             }
-            .CallBegan(_) => {
+            .CallBegan(call) => {
+                ui.step_calls.push(call.clone())
                 ui.spinner_word = "Running"
                 ui.paint_dirty = true
             }
@@ -1539,10 +1590,12 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env } {
             }
             .StepEnd => {
                 if ui.step_results.len() > 0 {
-                    let group = app.activity.tool_group(ui.step_results, false, cols)
+                    let ordered = app_order_results(app_model_calls(ui), ui.step_results.clone())
+                    let group = app.activity.tool_group(ordered, false, cols)
                     ui.step_results.clear()
                     app_commit_block(mut ui, group)
                 }
+                ui.step_calls.clear()
                 ui.spinner_word = "Working"
                 ui.paint_dirty = true
             }
@@ -1580,10 +1633,12 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     ui.has_approval = false
     ui.approval_preview.clear()
     if ui.step_results.len() > 0 {
-        let group = app.activity.tool_group(ui.step_results, false, cols)
+        let ordered = app_order_results(app_model_calls(ui), ui.step_results.clone())
+        let group = app.activity.tool_group(ordered, false, cols)
         ui.step_results.clear()
         app_commit_block(mut ui, group)
     }
+    ui.step_calls.clear()
     let elapsed = app_now_sub(now, ui.turn_started_ms)
     let used = if ui.a.phase == .Idle { ui.a.used } else { prev_used }
     if failed {
