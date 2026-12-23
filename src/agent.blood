@@ -272,9 +272,15 @@ pub fn Agent.cancel(mut a: Agent) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
         agent_interrupt_calls(mut a)
     } else if phase == .Streaming || phase == .Waiting {
         if a.job == .Chat {
-            let has_stuff = a.stream_text.len() > 0 || a.stream_reason.len() > 0 || a.calls.len() > 0
+            let has_stuff = a.stream_text.len() > 0 || a.calls.len() > 0
             if has_stuff {
                 agent_interrupt_open_stream(mut a)
+            } else {
+                let n = a.msgs.len()
+                if n == 0u64 || a.msgs[n - 1u64].role != .Assistant {
+                    a.msgs.push(app.types.Msg { role: .Assistant, text: "Interrupted by the user" })
+                }
+                agent_save_new(mut a)
             }
         }
     }
@@ -593,6 +599,12 @@ priv fn agent_fail_turn(mut a: Agent, mut out: Vec<Event>, msg: str) needs { app
             if !a.text_end_sent {
                 a.text_end_sent = true
                 out.push(.TextEnd)
+            }
+            agent_save_new(mut a)
+        } else {
+            let n = a.msgs.len()
+            if n == 0u64 || a.msgs[n - 1u64].role != .Assistant {
+                a.msgs.push(app.types.Msg { role: .Assistant, text: "Request failed: $msg" })
             }
             agent_save_new(mut a)
         }
@@ -1104,6 +1116,9 @@ priv fn agent_handle_chat_eof(mut a: Agent, mut out: Vec<Event>) needs { app.sys
     }
     if a.calls.len() == 0 {
         if a.stream_text.len() > 0 {
+            agent_save_new(mut a)
+        } else {
+            a.msgs.push(app.types.Msg { role: .Assistant, text: "Empty response" })
             agent_save_new(mut a)
         }
         agent_reset_attempt(mut a)
