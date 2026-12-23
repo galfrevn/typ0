@@ -144,7 +144,7 @@ pub fn load(id: str) -> Option<Vec<app.types.Msg>> needs { std.sys.Fs, std.sys.E
         let n: u64 = msgs.len()
         if n == 0u64 { break }
         let last = msgs[n - 1u64]
-        if last.role == app.types.Role.Assistant && last.calls.len() > 0u64 && !calls_answered(msgs, n - 1u64) {
+        if last.role == app.types.Role.Assistant && last.calls.len() > 0u64 {
             msgs.truncate(n - 1u64)
         } else {
             break
@@ -273,7 +273,6 @@ pub fn ago(at_ms: u64, now_ms: u64) -> str {
 }
 
 @overflow(wrap)
-@overflow(wrap)
 priv fn bad_id(id: str) -> bool {
     if id.is_empty() { return true }
     if id.contains("/") || id.contains("..") { return true }
@@ -312,7 +311,6 @@ priv fn ensure_dir(path: str, mode: u32) -> bool needs { std.sys.Fs } {
     created || (std.sys.Fs.exists(path) ?? false)
 }
 
-@overflow(wrap)
 @overflow(wrap)
 priv fn title_of(msgs: Vec<app.types.Msg>) -> str {
     for m in msgs {
@@ -432,8 +430,7 @@ priv fn parse_calls(line: [u8], items: Vec<(u64, u64)>) -> Vec<app.types.ToolCal
         let s: u64 = item.0
         let e: u64 = item.1
         if s >= e || e > line.len || line[s] != '{' { continue }
-        let raw_s: Option<str> = try { .Some(std.text.from_utf8_slice(line[s..e])?) } catch { std.Malformed { .. } => .None }
-        let .Some(raw) = raw_s else { continue }
+        let raw: str = std.text.from_utf8_slice(line[s..e]) ?? continue
         let id: str = app.json.text_at(raw, "id") ?? ""
         let name: str = app.json.text_at(raw, "name") ?? ""
         let args: str = app.json.text_at(raw, "args") ?? ""
@@ -443,24 +440,15 @@ priv fn parse_calls(line: [u8], items: Vec<(u64, u64)>) -> Vec<app.types.ToolCal
 }
 
 @overflow(wrap)
-priv fn calls_answered(msgs: Vec<app.types.Msg>, at: u64) -> bool {
-    let i: u64 = at + 1u64
-    let calls = msgs[at].calls
-    while i < msgs.len() {
-        if msgs[i].role == app.types.Role.Tool {
-            for c in calls {
-                if c.id == msgs[i].call_id { return true }
-            }
-        }
-        i += 1
-    }
-    false
+priv fn read_head(path: str) -> Option<Info> needs { std.sys.Fs } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Read) ?? return .None
+    let info = read_head_fd(fd)
+    std.sys.Fs.close_quiet(move fd)
+    info
 }
 
 @overflow(wrap)
-priv fn read_head(path: str) -> Option<Info> needs { std.sys.Fs } {
-    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Read) ?? return .None
-    defer std.sys.Fs.close_quiet(move fd)
+priv fn read_head_fd(fd: std.os.Fd) -> Option<Info> needs { std.sys.Fs } {
     let st: std.sys.Stat = std.sys.Fs.stat_fd(fd) ?? return .None
     if st.len == 0u64 { return .None }
     let want: u64 = if st.len < HEAD_LIMIT { st.len } else { HEAD_LIMIT }
