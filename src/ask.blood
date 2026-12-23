@@ -53,6 +53,7 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     let used = app.types.Usage {}
     let results: Vec<app.types.ToolResult> = []
     let undo = app.files.Undo {}
+    let seen: Vec<str> = []
     let calls: Vec<AskCall> = []
     while !finished {
         let run = chat_step(mut cfg, cwd, msgs, mut out, mut used, mut calls)
@@ -104,6 +105,24 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
                 run_fetch(call)
             } else {
                 app.tools.run(call, cwd, mut undo)
+            }
+            let n = call.name
+            let hinted = n == "grep" || n == "glob" || n == "list" || n == "read" ||
+                ((n == "bash" || n == "shell") && !r.ok)
+            if hinted {
+                let hint = app.hints.after(call, r, cwd, seen)
+                if hint.len() > 0 {
+                    let ob = std.bytes.Bytes.with_capacity(r.output.len() + hint.len() + 2)
+                    ob.push_str(r.output)
+                    if r.output.len() > 0 && r.output.byte(r.output.len() - 1) != '\n' { ob.push_byte('\n') }
+                    ob.push_str(hint)
+                    r.output = ob.into_str() ?? ""
+                }
+            }
+            if r.ok && (n == "read" || n == "write" || n == "edit") {
+                if app.json.text_at(call.args, "path") is .Some(p) {
+                    if p.len() > 0 && !seen.contains(p) { seen.push(p) }
+                }
             }
             flush_step(mut out, stderr_tty)
             call_line(r.label, r.ok, stderr_tty)
