@@ -103,8 +103,7 @@ priv fn scalar(b: [u8], vs: u64, ve: u64) -> str {
 }
 
 @overflow(wrap)
-priv fn parse_front(text: str) -> Option<Front> {
-    let b: [u8] = text
+priv fn parse_front(b: [u8]) -> Option<Front> {
     let n = b.len()
     if n < 4 { return .None }
     let at: u64 = 0
@@ -158,12 +157,38 @@ priv fn parse_front(text: str) -> Option<Front> {
 }
 
 @overflow(wrap)
-priv fn read_head(path: str, mut buf: std.bytes.Bytes) -> Option<str> needs { std.sys.Fs } {
-    let fd = std.sys.Fs.open(path, .ReadNonBlock) ?? return .None
+priv fn fence_end(b: [u8]) -> u64 {
+    let n = b.len()
+    if n == 0 { return 0 }
+    let at: u64 = 0
+    let _ = std.bytes.next_line(b, mut at)
+    while at < n {
+        let ls = at
+        let le = std.bytes.next_line(b, mut at)
+        if le < n && le == ls + 3 && b[ls] == '-' && b[ls + 1] == '-' && b[ls + 2] == '-' { return at }
+    }
+    0
+}
+
+@overflow(wrap)
+priv fn read_head(path: str, mut buf: std.bytes.Bytes) -> bool needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlock) ?? return false
     defer std.sys.Fs.close_quiet(move fd)
     buf.clear()
-    let _ = std.sys.Fs.read_at(fd, 0, HEAD, mut buf) ?? return .None
-    .Some(std.text.from_utf8_lossy(buf.view_of()))
+    let at: u64 = 0
+    while at < HEAD {
+        let want = if HEAD - at < 256 { HEAD - at } else { 256 }
+        let n = std.sys.Fs.read_at(fd, at, want, mut buf) ?? return false
+        if n == 0 { break }
+        at += n
+        let end = fence_end(buf.view_of())
+        if end > 0 {
+            buf.truncate(end)
+            break
+        }
+        if n < want { break }
+    }
+    true
 }
 
 @overflow(wrap)
@@ -172,8 +197,8 @@ priv fn scan_dir(root: str, mut buf: std.bytes.Bytes, mut out: Vec<Skill>) needs
     for e in entries {
         if e.name.starts_with(".") || (!(e.kind is .Dir) && !(e.kind is .Symlink)) { continue }
         let folder = std.path.join(root, e.name)
-        let head = read_head(std.path.join(folder, "SKILL.md"), mut buf) ?? continue
-        let f = parse_front(head) ?? continue
+        if !read_head(std.path.join(folder, "SKILL.md"), mut buf) { continue }
+        let f = parse_front(buf.view_of()) ?? continue
         let dup = false
         for i in 0..out.len() {
             if out[i].name == f.name {
@@ -255,7 +280,8 @@ pub fn index(cwd: str) -> str needs { std.sys.Fs, std.sys.Env } {
 @overflow(wrap)
 priv fn load_one(s: Skill, move label: str) -> app.types.ToolResult needs { std.sys.Fs } {
     let text = std.sys.Fs.read_text(std.path.join(s.folder, "SKILL.md")) ?? ""
-    let .Some(f) = parse_front(text) else {
+    let tb: [u8] = text
+    let .Some(f) = parse_front(tb) else {
         return app.types.ToolResult { ok: false, output: "Could not load skill.", act: .Read, label: label }
     }
     let body = text[text.floor_char_boundary(f.body)..].trim()
