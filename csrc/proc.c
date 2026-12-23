@@ -186,11 +186,10 @@ static void proc_close_fd(Slot *s) {
 }
 
 static const char *proc_shell(void) {
-    const char *s = getenv("SHELL");
-    if (!s || s[0] != '/') return "/bin/sh";
-    const char *base = strrchr(s, '/');
-    base = base ? base + 1 : s;
-    return strcmp(base, "zsh") == 0 || strcmp(base, "bash") == 0 ? s : "/bin/sh";
+    static const char *cached;
+    if (cached) return cached;
+    cached = access("/bin/bash", X_OK) == 0 ? "/bin/bash" : "/bin/sh";
+    return cached;
 }
 
 static char *proc_dup_bytes(const uint8_t *p, size_t n) {
@@ -203,8 +202,8 @@ static char *proc_dup_bytes(const uint8_t *p, size_t n) {
 }
 
 static int proc_env_overridden(const char *e) {
-    static const char *names[] = {"AI_AGENT", "PAGER", "GIT_PAGER", "GIT_TERMINAL_PROMPT", "TERM"};
-    for (int i = 0; i < 5; i++) {
+    static const char *names[] = {"AI_AGENT", "PAGER", "GIT_PAGER", "GIT_TERMINAL_PROMPT", "TERM", "BASH_ENV", "ENV"};
+    for (int i = 0; i < 7; i++) {
         size_t n = strlen(names[i]);
         if (strncmp(e, names[i], n) == 0 && e[n] == '=') return 1;
     }
