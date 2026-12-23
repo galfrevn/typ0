@@ -109,12 +109,65 @@ priv fn read_stdin() -> str needs { std.sys.Stdio } {
 priv fn resolve_session(args: app.cli.Args, cwd: str) -> str
 needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     if !args.resume.is_empty() { return args.resume.clone() }
-    if args.last {
-        let recent = app.session.recent(cwd, 1)
-        if recent.get_view(0) is .Some(info) { return info.id.clone() }
-        return ""
-    }
+    if args.last { return last_id(cwd) }
     app.session.new_id(app.sys.C.unix_ms())
+}
+
+priv fn last_id(cwd: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? "."
+    let dir = std.path.join(std.path.join(home, ".typ0"), "sessions")
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return "" }
+    let best = ""
+    let best_cid = ""
+    let best_ns: i64 = 0
+    let found = false
+    for e in entries {
+        if e.kind != std.sys.FileKind.File { continue }
+        let name = e.name
+        if !name.ends_with(".jsonl") { continue }
+        let cid = name[0..name.len() - 6]
+        if cid.is_empty() || cid.contains("/") || cid.contains("..") { continue }
+        let path = std.path.join(dir, name)
+        let st = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => continue }
+        if found {
+            if st.modified.ns < best_ns { continue }
+            if st.modified.ns == best_ns && !(std.text.cmp(cid, best_cid) is std.Ordering.Greater) { continue }
+        }
+        let id = header_id(path, cwd)
+        if id.is_empty() { continue }
+        best = id
+        best_cid = cid.clone()
+        best_ns = st.modified.ns
+        found = true
+    }
+    best
+}
+
+priv fn header_id(path: str, cwd: str) -> str needs { std.sys.Fs } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Read) ?? return ""
+    let buf = std.bytes.Bytes.with_capacity(512)
+    let scan: u64 = 0
+    let hit: u64 = std.u64.MAX
+    while hit == std.u64.MAX {
+        let got = try { std.sys.Fs.read_some(fd, mut buf)? } catch { std.sys.IoError { .. } => 0 }
+        if got == 0 { break }
+        let view = buf.view_of()
+        while scan < view.len && view[scan] != '\n' { scan += 1 }
+        if scan < view.len { hit = scan }
+        if buf.len() >= 8192 { break }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if hit != std.u64.MAX { buf.truncate(hit) }
+    if buf.is_empty() { return "" }
+    let text = buf.to_str() ?? return ""
+    if !app.json.is_object(text) { return "" }
+    let id = app.json.text_at(text, "id") ?? return ""
+    if id.is_empty() { return "" }
+    if cwd.len() > 0 {
+        let head_cwd = app.json.text_at(text, "cwd") ?? ""
+        if head_cwd != cwd { return "" }
+    }
+    id
 }
 
 priv fn write_out(text: str) needs { app.sys.C } {
