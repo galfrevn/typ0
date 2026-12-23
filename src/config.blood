@@ -7,25 +7,59 @@ pub struct Config {
     pub mode: app.types.Mode = .Auto
     pub base: str = "https://ai-gateway.vercel.sh/v1"
     pub key: str = ""
+    pub theme: str = ""
 }
 
 /// The file, then the environment: AI_GATEWAY_API_KEY, VERCEL_OIDC_TOKEN, TYP0_MODEL, TYP0_BASE_URL.
+@inline(never)
 @overflow(wrap)
-pub fn load() -> Config needs { std.sys.Fs, std.sys.Env } {
-    let cfg: Config = match config_path() {
+priv fn file_config() -> Config needs { std.sys.Fs, std.sys.Env } {
+    match config_path() {
         .Some(path) => match read_file(path) {
             .Some(text) => parse_text(text) ?? Config {},
             .None => Config {},
         },
         .None => Config {},
     }
+}
+
+@overflow(wrap)
+pub fn load() -> Config needs { std.sys.Fs, std.sys.Env } {
+    let cfg = file_config()
     apply_env(mut cfg)
     cfg
 }
 
-/// Writes model, effort and mode, keeping unknown fields. False when it could not write.
+/// Writes model, effort, mode and theme, keeping unknown fields.
 @overflow(wrap)
 pub fn save(c: Config) -> bool needs { std.sys.Fs, std.sys.Env } {
+    write_config(c, false, "")
+}
+
+/// Stores the key with mode 0600.
+@overflow(wrap)
+pub fn save_key(key: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let cfg = file_config()
+    write_config(cfg, true, key)
+}
+
+/// The saved theme name; TYP0_THEME overrides it.
+@overflow(wrap)
+pub fn theme() -> str needs { std.sys.Fs, std.sys.Env } {
+    load().theme
+}
+
+/// Writes only the theme field, keeping every other field.
+@overflow(wrap)
+pub fn save_theme(name: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let cfg = file_config()
+    cfg.theme = name.clone()
+    write_config(cfg, false, "")
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn write_config(c: Config, key_mode: bool, key: str) -> bool needs { std.sys.Fs, std.sys.Env } {
     let path: str = match config_path() {
         .Some(p) => p,
         .None => return false,
@@ -35,72 +69,15 @@ pub fn save(c: Config) -> bool needs { std.sys.Fs, std.sys.Env } {
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(old.len() + 128u64)
     out.push_byte('{')
     let first: bool = true
-    append_str_field(mut out, mut first, "model", c.model)
-    append_str_field(mut out, mut first, "effort", c.effort)
-    append_str_field(mut out, mut first, "mode", mode_file(c.mode))
-    append_old_fields(mut out, mut first, old, true, false, false)
-    out.push_byte('}')
-    out.push_byte('\n')
-    write_private(path, out.view_of())
-}
-
-/// Stores the key with mode 0600.
-@overflow(wrap)
-pub fn save_key(key: str) -> bool needs { std.sys.Fs, std.sys.Env } {
-    let path: str = match config_path() {
-        .Some(p) => p,
-        .None => return false,
+    if key_mode {
+        if !key.is_empty() { append_str_field(mut out, mut first, "api_key", key) }
+    } else {
+        append_str_field(mut out, mut first, "model", c.model)
+        append_str_field(mut out, mut first, "effort", c.effort)
+        append_str_field(mut out, mut first, "mode", mode_file(c.mode))
+        if !c.theme.is_empty() { append_str_field(mut out, mut first, "theme", c.theme) }
     }
-    if !make_parent(path) { return false }
-    let old: str = read_file(path) ?? ""
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(old.len() + 96u64)
-    out.push_byte('{')
-    let first: bool = true
-    if key.len() > 0 {
-        append_str_field(mut out, mut first, "api_key", key)
-    }
-    append_old_fields(mut out, mut first, old, false, true, false)
-    out.push_byte('}')
-    out.push_byte('\n')
-    write_private(path, out.view_of())
-}
-
-/// The saved theme name; TYP0_THEME overrides it.
-@overflow(wrap)
-pub fn theme() -> str needs { std.sys.Fs, std.sys.Env } {
-    if std.sys.Env.var_non_empty("TYP0_THEME") is .Some(v) { return v }
-    let .Some(path) = config_path() else { return "" }
-    let .Some(text) = read_file(path) else { return "" }
-    let bytes: [u8] = text
-    let pos: u64 = 0
-    loop {
-        let step_opt = app.json.next_field(bytes, pos)
-        let .Some(step) = step_opt else { return "" }
-        let .Some(f) = step.0 else { return "" }
-        pos = step.1
-        if app.json.key_is(bytes, f.key_start, f.key_end, "theme") {
-            if app.json.string_span(bytes, f.val_start, f.val_end) is .Some(v) { return v }
-            return ""
-        }
-    }
-}
-
-/// Writes only the theme field, keeping every other field.
-@overflow(wrap)
-pub fn save_theme(name: str) -> bool needs { std.sys.Fs, std.sys.Env } {
-    let path: str = match config_path() {
-        .Some(p) => p,
-        .None => return false,
-    }
-    if !make_parent(path) { return false }
-    let old: str = read_file(path) ?? ""
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(old.len() + 64u64)
-    out.push_byte('{')
-    let first: bool = true
-    if name.len() > 0 {
-        append_str_field(mut out, mut first, "theme", name)
-    }
-    append_old_fields(mut out, mut first, old, false, false, true)
+    append_old_fields(mut out, mut first, old, !key_mode, key_mode)
     out.push_byte('}')
     out.push_byte('\n')
     write_private(path, out.view_of())
@@ -199,7 +176,6 @@ priv fn append_old_fields(
     old: str,
     skip_settings: bool,
     skip_key: bool,
-    skip_theme: bool,
 ) {
     let bytes: [u8] = old
     let pos: u64 = 0
@@ -211,9 +187,9 @@ priv fn append_old_fields(
         let skip: bool = (skip_settings
             && (app.json.key_is(bytes, f.key_start, f.key_end, "model")
                 || app.json.key_is(bytes, f.key_start, f.key_end, "effort")
-                || app.json.key_is(bytes, f.key_start, f.key_end, "mode")))
+                || app.json.key_is(bytes, f.key_start, f.key_end, "mode")
+                || app.json.key_is(bytes, f.key_start, f.key_end, "theme")))
             || (skip_key && app.json.key_is(bytes, f.key_start, f.key_end, "api_key"))
-            || (skip_theme && app.json.key_is(bytes, f.key_start, f.key_end, "theme"))
         if !skip {
             if !first { out.push_byte(',') }
             out.push_bytes(bytes[f.key_start..f.key_end])
@@ -248,6 +224,8 @@ priv fn parse_text(text: str) -> Option<Config> {
             }
         } else if app.json.key_is(bytes, f.key_start, f.key_end, "api_key") {
             if app.json.string_span(bytes, f.val_start, f.val_end) is .Some(v) { cfg.key = v }
+        } else if app.json.key_is(bytes, f.key_start, f.key_end, "theme") {
+            if app.json.string_span(bytes, f.val_start, f.val_end) is .Some(v) { cfg.theme = v }
         }
     }
 }
@@ -272,6 +250,9 @@ priv fn apply_env(mut c: Config) needs { std.sys.Env } {
     }
     if std.sys.Env.var_non_empty("TYP0_BASE_URL") is .Some(v) {
         if normalize_base(v) is .Some(b) { c.base = b }
+    }
+    if std.sys.Env.var_non_empty("TYP0_THEME") is .Some(v) {
+        c.theme = v
     }
 }
 
