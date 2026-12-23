@@ -9,10 +9,11 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <sys/mman.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #define PACK_MAGIC 0x4b434150u
 #define MAX_BLOCKS 64
-#define MAX_THREADS 32
 #define MAX_IMPORTS 1024
 
 struct pack_block {
@@ -25,7 +26,7 @@ struct pack_desc {
     uint32_t magic;
     uint32_t raw_size;
     uint32_t nblocks;
-    uint32_t threads;
+    uint32_t unused;
 };
 
 _Static_assert(sizeof(struct pack_desc) == 16, "pack descriptor size");
@@ -33,7 +34,6 @@ _Static_assert(sizeof(struct pack_block) == 12, "pack block size");
 
 extern const unsigned char payload_start[] __asm("section$start$__TEXT$__payload");
 extern const unsigned char payload_end[] __asm("section$end$__TEXT$__payload");
-extern void _exit(int);
 
 struct tlv_desc {
     void *(*func)(struct tlv_desc *);
@@ -244,6 +244,9 @@ static int apply_fixups(uint8_t *map, size_t maplen, const uint8_t *blob,
     return 1;
 }
 
+/* How far the unpacking is, in the page after the image. */
+enum { STARTED, FIXUPS_READY, READY, FAILED };
+
 struct job {
     uint8_t *map;
     const uint8_t *payload;
@@ -252,6 +255,7 @@ struct job {
     uint32_t nblocks;
     atomic_int next;
     atomic_int fail;
+    atomic_int *state;
 };
 
 /* The packer turns the targets of bl and adrp into absolute ones, which repeat and so compress. This undoes it. */
@@ -269,26 +273,48 @@ static void unfilter(uint8_t *map, uint32_t from, uint32_t len) {
     }
 }
 
-static void work_loop(struct job *j) {
+static int decode(const struct job *j, uint32_t i) {
+    const struct pack_block *b = &j->blocks[i];
+    return compression_decode_buffer(j->map + b->dest, b->raw, j->payload + j->src[i],
+                                     b->comp, NULL, COMPRESSION_BROTLI) == b->raw;
+}
+
+static void *work(void *arg) {
+    struct job *j = arg;
     for (;;) {
-        int i = atomic_fetch_add(&j->next, 1);
-        if (i >= (int)j->nblocks) break;
-        const struct pack_block *b = &j->blocks[i];
-        const uint8_t *src = j->payload + j->src[i];
-        size_t got = compression_decode_buffer(j->map + b->dest, b->raw, src,
-                                               b->comp, NULL, COMPRESSION_BROTLI);
-        if (got != b->raw) {
-            atomic_store(&j->fail, 1);
-        } else {
-            unfilter(j->map, b->dest, b->raw);
-            sys_icache_invalidate(j->map + b->dest, b->raw);
-        }
+        uint32_t i = (uint32_t)atomic_fetch_add(&j->next, 1);
+        if (i >= j->nblocks) return NULL;
+        if (decode(j, i)) unfilter(j->map, j->blocks[i].dest, j->blocks[i].raw);
+        else atomic_store(&j->fail, 1);
     }
 }
 
-static void *worker_main(void *arg) {
-    work_loop(arg);
-    return NULL;
+/* Block 0 holds the fixups; the parent looks its symbols up while the others unpack. */
+static void unpack(struct job *j) {
+    pthread_t tids[MAX_BLOCKS];
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_set_qos_class_np(&attr, QOS_CLASS_USER_INTERACTIVE, 0);
+    uint32_t made = 0;
+    for (uint32_t i = 2; i < j->nblocks; i++) {
+        if (pthread_create(&tids[made], &attr, work, j) == 0) made++;
+    }
+    atomic_store(j->state, decode(j, 0) ? FIXUPS_READY : FAILED);
+    work(j);
+    for (uint32_t i = 0; i < made; i++) pthread_join(tids[i], NULL);
+    if (atomic_load(&j->fail)) atomic_store(j->state, FAILED);
+    else if (atomic_load(j->state) == FIXUPS_READY) atomic_store(j->state, READY);
+}
+
+/* Waits less than a millisecond, so it spins; the child is looked at now and then in case it died. */
+static int wait_for(atomic_int *state, int wanted, pid_t child) {
+    for (uint32_t spins = 1;; spins++) {
+        int now = atomic_load(state);
+        if (now == FAILED) return 0;
+        if (now >= wanted) return 1;
+        if (spins % 65536 == 0 && waitpid(child, NULL, WNOHANG) == child) return atomic_load(state) == READY;
+        __asm__ volatile("yield");
+    }
 }
 
 struct raw_info {
@@ -374,45 +400,22 @@ int main(int argc, char **argv, char **envp) {
     }
     const size_t page = 0x4000;
     size_t maplen = ((size_t)desc->raw_size + page - 1) & ~(page - 1);
-    uint8_t *map = mmap(NULL, maplen, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    uint8_t *map = mmap(NULL, maplen + page, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0);
     if (map == MAP_FAILED) return 127;
 
-    struct job j;
-    j.map = map;
-    j.payload = payload;
-    j.blocks = blocks;
-    j.src = src_off;
-    j.nblocks = nblocks;
-    atomic_init(&j.next, 1);
-    atomic_init(&j.fail, 0);
-
-    uint32_t threads = desc->threads;
-    if (threads == 0) threads = 1;
-    if (threads > MAX_THREADS) threads = MAX_THREADS;
-    if (threads > nblocks) threads = nblocks;
-    pthread_t tids[MAX_THREADS];
-    /* On the fast cores: every one of them is on the way to the first frame. */
-    pthread_attr_t attr;
-    pthread_attr_init(&attr);
-    pthread_attr_set_qos_class_np(&attr, QOS_CLASS_USER_INTERACTIVE, 0);
-    uint32_t made = 0;
-    for (uint32_t i = 1; i < threads; i++) {
-        if (pthread_create(&tids[made], &attr, worker_main, &j) == 0) made++;
-    }
-
+    struct job j = {map, payload, blocks, src_off, nblocks, 1, 0, (atomic_int *)(map + maplen)};
+    /* A child unpacks: the megabyte that the decoders keep goes away with it. The program reaps it. */
+    pid_t child = fork();
+    if (child <= 0) unpack(&j);
+    if (child == 0) _exit(0);
     const struct pack_block *fb = &blocks[0];
-    size_t fgot = compression_decode_buffer(map + fb->dest, fb->raw,
-                                            payload + src_off[0], fb->comp,
-                                            NULL, COMPRESSION_BROTLI);
-    if (fgot != fb->raw) return 127;
     const uint8_t *blob = map + fb->dest;
     void *bound[MAX_IMPORTS];
     uint32_t nimports = 0;
+    if (!wait_for(j.state, FIXUPS_READY, child)) return 127;
     if (!resolve_imports(blob, fb->raw, bound, &nimports)) return 127;
-
-    work_loop(&j);
-    for (uint32_t i = 0; i < made; i++) pthread_join(tids[i], NULL);
-    if (atomic_load(&j.fail)) return 127;
+    if (!wait_for(j.state, READY, child)) return 127;
+    sys_icache_invalidate(map, maplen);
 
     struct raw_info ri = {0};
     if (!parse_macho(map, maplen, &ri)) return 127;

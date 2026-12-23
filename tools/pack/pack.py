@@ -367,8 +367,7 @@ def pack_macos(inp, out, nblocks):
     entries = head + rest
     nblocks = len(entries)
     desc = bytearray(16)
-    threads = min(nblocks, max(1, os.cpu_count() or 1))
-    struct.pack_into("<IIII", desc, 0, PACK_MAGIC, n, nblocks, threads)
+    struct.pack_into("<IIII", desc, 0, PACK_MAGIC, n, nblocks, 0)
     body = bytearray()
     payload_parts = []
     for _dest, clen, rawlen, comp in entries:
