@@ -1488,6 +1488,7 @@ priv fn mcp_poll_http(mut h: Hub, now_ms: u64) needs { app.sys.C } {
         return
     }
     let before_req = h.req_id
+    let conn = h.http_h
     let looping = true
     while looping && h.inbuf.len() > 0 {
         let nl = {
@@ -1506,7 +1507,7 @@ priv fn mcp_poll_http(mut h: Hub, now_ms: u64) needs { app.sys.C } {
                 let data = std.text.from_utf8_lossy(h.sse.view_of())
                 h.sse.clear()
                 mcp_on_message(mut h, data, now_ms)
-                if h.req_id != before_req || h.phase == PH_DONE { break }
+                if h.req_id != before_req || h.phase == PH_DONE || h.http_h != conn { break }
             }
         } else if trimmed.starts_with("data:") {
             let rest: view str = if trimmed.len() > 6 && trimmed.byte(5) == ' ' {
@@ -1520,12 +1521,12 @@ priv fn mcp_poll_http(mut h: Hub, now_ms: u64) needs { app.sys.C } {
             bput(mut h.sse, rest)
         }
     }
-    if eof && h.sse.len() > 0 && h.req_id == before_req && h.phase != PH_DONE && h.phase != PH_IDLE && h.http_h >= 0 {
+    if eof && h.sse.len() > 0 && h.req_id == before_req && h.phase != PH_DONE && h.phase != PH_IDLE && h.http_h == conn {
         let data = std.text.from_utf8_lossy(h.sse.view_of())
         h.sse.clear()
         mcp_on_message(mut h, data, now_ms)
     }
-    if eof && h.req_id == before_req && h.phase != PH_DONE && h.phase != PH_IDLE && h.http_h >= 0 {
+    if eof && h.req_id == before_req && h.phase != PH_DONE && h.phase != PH_IDLE && h.http_h == conn {
         mcp_close_http(mut h)
         if h.phase == PH_PROBE {
             let idx = h.idx
