@@ -1,7 +1,7 @@
 /// The agent loop as a state machine: no blocking calls, driven by `poll` after each `app.sys.C.wait`.
 namespace app.agent
 
-@derive(Copy, Eq) pub enum Phase { Idle, Waiting, Streaming, Tools, Approval, Compacting }
+@derive(Copy, Eq) pub enum Phase { Idle, Waiting, Streaming, Tools, Approval, Question, Compacting }
 
 /// What changed since the last poll, for the TUI and for `ask`.
 pub enum Event {
@@ -16,6 +16,8 @@ pub enum Event {
     StepEnd
     /// Answer with `answer`.
     NeedApproval(app.types.ToolCall)
+    /// Answer the user question batch.
+    Question(app.question.Ask)
     TurnEnd
     Compacted
     Failed(str)
@@ -112,6 +114,8 @@ pub struct Agent {
     session_synced: bool = false
     session_allowed: Vec<str> = []
     approval_pos: i64 = -1
+    ask_pos: i64 = -1
+    ask_result: Option<app.types.ToolResult> = .None
     after_compact: AfterCompact = .Idle
     cancel_pending: bool = false
     fail_key: str = ""
@@ -179,6 +183,7 @@ pub fn Agent.poll(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, std.sys.
         .Streaming => agent_poll_net(mut a, mut out),
         .Tools => agent_poll_tools(mut a, mut out),
         .Approval => {}
+        .Question => {}
         .Compacting => agent_poll_net(mut a, mut out),
     }
 }
@@ -245,6 +250,12 @@ pub fn Agent.answer(mut a: Agent, choice: u64) needs { app.sys.C, std.sys.Fs, st
     a.phase = .Tools
 }
 
+pub fn Agent.question_done(mut a: Agent, move r: app.types.ToolResult) {
+    if a.phase != .Question { return }
+    a.ask_result = .Some(r)
+    a.phase = .Tools
+}
+
 /// Stops the stream or the command. The conversation stays valid.
 pub fn Agent.cancel(mut a: Agent) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     if a.phase == .Idle && !a.cancel_pending && a.net_h < 0 &&
@@ -268,7 +279,7 @@ pub fn Agent.cancel(mut a: Agent) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     }
     a.task_pos = -1
     a.task_used = app.types.Usage {}
-    if phase == .Tools || phase == .Approval {
+    if phase == .Tools || phase == .Approval || phase == .Question {
         agent_interrupt_calls(mut a)
     } else if phase == .Streaming || phase == .Waiting {
         if a.job == .Chat {
@@ -282,6 +293,8 @@ pub fn Agent.cancel(mut a: Agent) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     a.job = .None
     a.has_retry = false
     a.approval_pos = -1
+    a.ask_pos = -1
+    a.ask_result = .None
     a.after_compact = .Idle
     a.pending_fail = ""
     a.queued.clear()
@@ -307,6 +320,7 @@ pub fn Agent.timeout_ms(a: Agent) -> i32 needs { app.sys.C } {
     if a.cancel_pending || a.pending_fail.len() > 0 {
         return 0
     }
+    if a.phase == .Question { return -1 }
     if a.phase == .Tools && a.proc_jobs.len() == 0 && a.fetch_jobs.len() == 0 &&
         a.mcp_pos < 0 && a.task_pos < 0 {
         return 0
@@ -462,6 +476,8 @@ priv fn agent_reset_attempt(mut a: Agent) {
     a.script_approval = false
     a.mcp_pos = -1
     a.mcp_approval = false
+    a.ask_pos = -1
+    a.ask_result = .None
 }
 
 priv fn agent_schedule_retry(mut a: Agent) -> bool needs { app.sys.C } {
@@ -775,6 +791,7 @@ priv fn agent_approval_key(call: app.types.ToolCall) -> str {
 
 priv fn agent_may_run(mut a: Agent, pos: u64, call: app.types.ToolCall) -> bool {
     if pos >= a.calls.len() { return false }
+    if call.name == "ask_user" { a.calls[pos].approved = true; return true }
     if a.calls[pos].approved { return true }
     let key = agent_approval_key(call)
     let ok = a.session_allowed.contains(key) || app.permit.check(a.cfg.mode, call, a.cwd) == .Run
@@ -1310,7 +1327,7 @@ priv fn agent_script_advance(mut a: Agent, mut out: Vec<Event>) needs { app.sys.
         }
         if !a.script_approved {
             let key = agent_approval_key(call.clone())
-            let allowed = a.session_allowed.contains(key) ||
+            let allowed = call.name == "ask_user" || a.session_allowed.contains(key) ||
                 app.permit.check(a.cfg.mode, call.clone(), a.cwd) == .Run
             if !allowed {
                 a.script_approval = true
@@ -1391,6 +1408,15 @@ priv fn agent_script_advance(mut a: Agent, mut out: Vec<Event>) needs { app.sys.
 }
 
 priv fn agent_poll_tools(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    let ar = std.mem.take(mut a.ask_result)
+    if ar is .Some(r0) {
+        let r = r0
+        let pos = a.ask_pos
+        a.ask_pos = -1
+        if pos >= 0 && pos.to_u64() < a.calls.len() {
+            agent_record_result(mut a, pos.to_u64(), mut r, mut out)
+        }
+    }
     let going = true
     while going {
         if a.script is .Some(_) {
@@ -1436,6 +1462,9 @@ priv fn agent_poll_tools(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, s
             if a.phase == .Approval { return }
         } else if call.name == "task" {
             agent_start_task(mut a, pos, call, mut out)
+        } else if call.name == "ask_user" {
+            agent_start_ask(mut a, pos, call, mut out)
+            if a.phase == .Question { return }
         } else {
             let r = app.tools.run(call, a.cwd, mut a.undo)
             agent_record_result(mut a, pos, mut r, mut out)
@@ -1454,6 +1483,25 @@ priv fn agent_poll_tools(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, s
         if all {
             agent_finish_tool_step(mut a, mut out)
         }
+    }
+}
+
+priv fn agent_start_ask(mut a: Agent, pos: u64, call: app.types.ToolCall, mut out: Vec<Event>)
+needs { std.sys.Fs, std.sys.Env } {
+    match app.question.Ask.parse(call.args.clone()) {
+        .Ok(q) => {
+            if !a.calls[pos].begun {
+                a.calls[pos].begun = true
+                out.push(.CallBegan(call.clone()))
+            }
+            a.ask_pos = pos.to_i64()
+            a.phase = .Question
+            out.push(.Question(q))
+        },
+        .Err(e) => {
+            let r = app.types.ToolResult { ok: false, output: e, act: .Other, label: "Bad ask_user" }
+            agent_record_result(mut a, pos, mut r, mut out)
+        },
     }
 }
 
