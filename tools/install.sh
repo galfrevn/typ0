@@ -4,13 +4,6 @@ set -eu
 say() { printf '%s\n' "$*"; }
 die() { printf 'typ0-install: %s\n' "$*" >&2; exit 1; }
 
-suffix=""
-for arg in "$@"; do
-  case "$arg" in
-    --tiny) suffix=-tiny ;;
-    *) die "usage: install.sh [--tiny]" ;;
-  esac
-done
 case "$(uname -sm)" in
   "Darwin arm64") host=macos-arm64 ;;
   "Linux x86_64") host=linux-x86_64 ;;
@@ -34,7 +27,7 @@ else
 fi
 
 fetch() { curl -q -fsSL --proto "$proto" --proto-redir "$proto" --tlsv1.2 --connect-timeout 30 --max-time 300 --retry 3 --retry-delay 2 "$@"; }
-asset="typ0-$host$suffix"
+asset="typ0-$host"
 tmpdir=$(mktemp -d "${TMPDIR:-/tmp}/typ0-install.XXXXXX") || die "could not create temporary directory"
 staged=""
 trap 'rm -rf "$tmpdir" "$staged"' EXIT
