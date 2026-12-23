@@ -4,13 +4,14 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
-#include <spawn.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/types.h>
 #include <sys/wait.h>
-#include <time.h>
 #include <unistd.h>
+#if defined(__APPLE__)
+#include <spawn.h>
+#endif
 
 extern char **environ;
 
@@ -20,132 +21,161 @@ extern char **environ;
 #define PROC_RETIRED 128
 
 typedef struct {
-    int used;
-    int fd;
+    int used, fd, reaped, status, killed, kill_done, eof;
     pid_t pid;
-    int reaped;
-    int status;
-    uint64_t reaped_ms;
-    int eof;
-    int killed;
-    int kill_done;
-    uint64_t kill_ms;
+    uint64_t reaped_ms, kill_ms;
 } Slot;
 
 typedef struct {
-    int used;
     pid_t pid;
-    int reap;
-    int kill_sent;
     uint64_t due;
 } Retired;
 
 static Slot g_slots[PROC_SLOTS];
 static Retired g_retired[PROC_RETIRED];
+static int g_wake_r = -1, g_wake_w = -1;
 
-static uint64_t proc_now_ms(void) {
-    struct timespec ts;
-    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
-    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+static void proc_slot_reset(Slot *s) { memset(s, 0, sizeof(*s)); s->fd = -1; s->pid = -1; }
+
+static int proc_status(int st) {
+    return WIFEXITED(st) ? WEXITSTATUS(st) : WIFSIGNALED(st) ? 128 + WTERMSIG(st) : 0;
 }
 
-static void proc_slot_reset(Slot *s) {
-    s->used = 0;
-    s->fd = -1;
-    s->pid = -1;
-    s->reaped = 0;
-    s->status = 0;
-    s->reaped_ms = 0;
-    s->eof = 0;
-    s->killed = 0;
-    s->kill_done = 0;
-    s->kill_ms = 0;
+static int proc_group_alive(pid_t pid) { return pid > 0 && (kill(-pid, 0) == 0 || errno == EPERM); }
+
+static void proc_sigchld(int sig) {
+    int saved = errno;
+    char b = 0;
+    (void)sig;
+    if (g_wake_w >= 0) (void)write(g_wake_w, &b, 1);
+    errno = saved;
 }
 
-static void proc_capture(Slot *s) {
-    int st = 0;
-    pid_t r = waitpid(s->pid, &st, WNOHANG);
-    if (r > 0) {
-        s->reaped = 1;
-        s->reaped_ms = proc_now_ms();
-        if (WIFEXITED(st)) s->status = WEXITSTATUS(st);
-        else if (WIFSIGNALED(st)) s->status = 128 + WTERMSIG(st);
-        else s->status = 0;
-    } else if (r < 0 && errno == ECHILD) {
-        s->reaped = 1;
-        s->reaped_ms = proc_now_ms();
-        s->status = 127;
+static void proc_shutdown(void) {
+    for (int i = 0; i < PROC_SLOTS; i++) if (g_slots[i].used && g_slots[i].pid > 0) kill(-g_slots[i].pid, SIGKILL);
+    for (int i = 0; i < PROC_RETIRED; i++) if (g_retired[i].pid > 0) kill(-g_retired[i].pid, SIGKILL);
+}
+
+static int proc_wake_init(void) {
+    if (g_wake_r >= 0) return 0;
+    int p[2];
+    if (pipe(p) != 0) return -1;
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = proc_sigchld;
+    sa.sa_flags = SA_NOCLDSTOP;
+    sigemptyset(&sa.sa_mask);
+    if (sys_fd_flags(p[0]) != 0 || sys_fd_flags(p[1]) != 0 ||
+        sigaction(SIGCHLD, &sa, NULL) != 0) {
+        close(p[0]);
+        close(p[1]);
+        return -1;
+    }
+    g_wake_r = p[0];
+    g_wake_w = p[1];
+    (void)atexit(proc_shutdown);
+    return 0;
+}
+
+int32_t sys_proc_wake_fd(void) { return g_wake_r; }
+
+void sys_proc_wake_drain(void) {
+    if (g_wake_r < 0) return;
+    char buf[64];
+    for (;;) {
+        ssize_t n = read(g_wake_r, buf, sizeof(buf));
+        if (n > 0 || (n < 0 && errno == EINTR)) continue;
+        break;
     }
 }
 
-static void proc_retire_remove(int i) {
-    g_retired[i] = g_retired[PROC_RETIRED - 1];
-    g_retired[PROC_RETIRED - 1].used = 0;
-}
-
-static void proc_retire_add(pid_t pid, int reap, uint64_t due) {
-    for (int i = 0; i < PROC_RETIRED; i++) {
-        if (!g_retired[i].used) {
-            g_retired[i].used = 1;
+static void proc_retire(pid_t pid, uint64_t due) {
+    if (due <= sys_now_ms()) {
+        kill(-pid, SIGKILL);
+        return;
+    }
+    for (int i = 0; i < PROC_RETIRED; i++)
+        if (g_retired[i].pid <= 0) {
             g_retired[i].pid = pid;
-            g_retired[i].reap = reap;
-            g_retired[i].kill_sent = 0;
             g_retired[i].due = due;
             return;
         }
-    }
-    // Table is full: finish this one directly so nothing leaks.
-    if (pid > 0) kill(-pid, SIGKILL);
-    if (reap) {
-        int st = 0;
-        while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
-    }
+    kill(-pid, SIGKILL);
 }
 
 static void proc_advance(void) {
-    uint64_t now = proc_now_ms();
+    uint64_t now = sys_now_ms();
+    for (;;) {
+        int st = 0;
+        pid_t p = waitpid(-1, &st, WNOHANG);
+        if (p <= 0) {
+            if (p < 0 && errno == EINTR) continue;
+            break;
+        }
+        for (int i = 0; i < PROC_SLOTS; i++) {
+            Slot *s = &g_slots[i];
+            if (!s->used || s->reaped || s->pid != p) continue;
+            s->reaped = 1;
+            s->reaped_ms = now;
+            s->status = proc_status(st);
+            break;
+        }
+    }
     for (int i = 0; i < PROC_SLOTS; i++) {
         Slot *s = &g_slots[i];
         if (!s->used) continue;
-        if (!s->reaped && s->pid > 0) proc_capture(s);
-        if (s->killed && !s->kill_done && s->pid > 0 && now >= s->kill_ms) {
-            kill(-s->pid, SIGKILL);
-            s->kill_done = 1;
+        if (s->killed && !s->kill_done) {
+            if (!proc_group_alive(s->pid)) s->kill_done = 1;
+            else if (now >= s->kill_ms) { kill(-s->pid, SIGKILL); s->kill_done = 1; }
+        }
+        if (s->reaped && s->fd >= 0 && now >= s->reaped_ms + PROC_GRACE_MS) {
+            close(s->fd); s->fd = -1; s->eof = 1;
         }
     }
     for (int i = 0; i < PROC_RETIRED; i++) {
         Retired *r = &g_retired[i];
-        if (!r->used) continue;
-        if (r->reap && r->pid > 0) {
-            int st = 0;
-            pid_t w = waitpid(r->pid, &st, WNOHANG);
-            if (w > 0 || (w < 0 && errno == ECHILD)) r->reap = 0;
-        }
-        if (!r->kill_sent && now >= r->due) {
-            if (r->pid > 0) kill(-r->pid, SIGKILL);
-            r->kill_sent = 1;
-        }
-        if (!r->reap && r->kill_sent) proc_retire_remove(i--);
+        if (r->pid <= 0) continue;
+        if (!proc_group_alive(r->pid)) r->pid = 0;
+        else if (now >= r->due) { kill(-r->pid, SIGKILL); r->pid = 0; }
     }
+}
+
+void sys_proc_tick(void) { proc_advance(); }
+
+static void proc_due(uint64_t *best, int *has, uint64_t due) {
+    if (!*has || due < *best) { *best = due; *has = 1; }
+}
+
+int32_t sys_proc_timeout_ms(void) {
+    uint64_t now = sys_now_ms(), best = 0;
+    int has = 0;
+    for (int i = 0; i < PROC_SLOTS; i++) {
+        Slot *s = &g_slots[i];
+        if (!s->used) continue;
+        if (s->killed && !s->kill_done) proc_due(&best, &has, s->kill_ms);
+        if (s->reaped && s->fd >= 0) proc_due(&best, &has, s->reaped_ms + PROC_GRACE_MS);
+    }
+    for (int i = 0; i < PROC_RETIRED; i++)
+        if (g_retired[i].pid > 0) proc_due(&best, &has, g_retired[i].due);
+    if (!has) return -1;
+    if (best <= now) return 0;
+    uint64_t rem = best - now;
+    return rem > 0x7fffffffu ? 0x7fffffff : (int32_t)rem;
 }
 
 static Slot *proc_slot(int32_t h) {
-    if (h < 0 || h >= PROC_SLOTS) return NULL;
-    if (!g_slots[h].used) return NULL;
-    return &g_slots[h];
+    return h < 0 || h >= PROC_SLOTS || !g_slots[h].used ? NULL : &g_slots[h];
 }
 
 static int proc_move_high(int fd) {
-    if (fd < 3) {
-        int n = fcntl(fd, F_DUPFD_CLOEXEC, 3);
-        if (n < 0) return -1;
-        close(fd);
-        fd = n;
+    if (fd >= 3) {
+        int fl = fcntl(fd, F_GETFD, 0);
+        return fl < 0 || fcntl(fd, F_SETFD, fl | FD_CLOEXEC) < 0 ? -1 : fd;
     }
-    int fl = fcntl(fd, F_GETFD);
-    if (fl < 0) return -1;
-    if (fcntl(fd, F_SETFD, fl | FD_CLOEXEC) < 0) return -1;
-    return fd;
+    int n = fcntl(fd, F_DUPFD_CLOEXEC, 3);
+    if (n < 0) return -1;
+    close(fd);
+    return n;
 }
 
 static void proc_close_fd(Slot *s) {
@@ -160,11 +190,11 @@ static const char *proc_shell(void) {
     if (!s || s[0] != '/') return "/bin/sh";
     const char *base = strrchr(s, '/');
     base = base ? base + 1 : s;
-    if (strcmp(base, "zsh") == 0 || strcmp(base, "bash") == 0) return s;
-    return "/bin/sh";
+    return strcmp(base, "zsh") == 0 || strcmp(base, "bash") == 0 ? s : "/bin/sh";
 }
 
 static char *proc_dup_bytes(const uint8_t *p, size_t n) {
+    if (n == (size_t)-1) return NULL;
     char *out = (char *)malloc(n + 1);
     if (!out) return NULL;
     if (n > 0) memcpy(out, p, n);
@@ -183,22 +213,18 @@ static int proc_env_overridden(const char *e) {
 
 static char **proc_env_build(void) {
     static const char *add[] = {
-        "AI_AGENT=typ0", "PAGER=cat", "GIT_PAGER=cat", "GIT_TERMINAL_PROMPT=0", "TERM=dumb"
+        "AI_AGENT=1", "PAGER=cat", "GIT_PAGER=cat", "GIT_TERMINAL_PROMPT=0", "TERM=dumb"
     };
     size_t keep = 0;
-    if (environ) {
-        for (char **e = environ; *e; e++) {
+    if (environ)
+        for (char **e = environ; *e; e++)
             if (!proc_env_overridden(*e)) keep++;
-        }
-    }
     char **out = (char **)malloc((keep + 6) * sizeof(char *));
     if (!out) return NULL;
     size_t k = 0;
-    if (environ) {
-        for (char **e = environ; *e; e++) {
+    if (environ)
+        for (char **e = environ; *e; e++)
             if (!proc_env_overridden(*e)) out[k++] = *e;
-        }
-    }
     for (int i = 0; i < 5; i++) out[k++] = (char *)add[i];
     out[k] = NULL;
     return out;
@@ -206,11 +232,7 @@ static char **proc_env_build(void) {
 
 static int proc_spawn_child(const char *shell, char *cmd, char *cwd, char **envp,
                             int rfd, int wfd, pid_t *pid_out) {
-    char *argv[4];
-    argv[0] = (char *)shell;
-    argv[1] = (char *)"-c";
-    argv[2] = cmd;
-    argv[3] = NULL;
+    char *argv[4] = {(char *)shell, (char *)"-c", cmd, NULL};
 #if defined(__APPLE__)
     posix_spawn_file_actions_t fa;
     posix_spawnattr_t attr;
@@ -242,8 +264,7 @@ static int proc_spawn_child(const char *shell, char *cmd, char *cwd, char **envp
     if (!bad) flags |= POSIX_SPAWN_SETSIGDEF;
     if (!bad && posix_spawnattr_setflags(&attr, flags) != 0) bad = 1;
     pid_t pid = -1;
-    int rc = -1;
-    if (!bad) rc = posix_spawn(&pid, shell, &fa, &attr, argv, envp);
+    int rc = bad ? -1 : posix_spawn(&pid, shell, &fa, &attr, argv, envp);
     posix_spawn_file_actions_destroy(&fa);
     posix_spawnattr_destroy(&attr);
     if (bad || rc != 0) return -1;
@@ -256,13 +277,20 @@ static int proc_spawn_child(const char *shell, char *cmd, char *cwd, char **envp
         setsid();
         if (cwd && cwd[0] && chdir(cwd) != 0) _exit(127);
         int dn = open("/dev/null", O_RDONLY);
-        if (dn < 0) _exit(127);
-        if (dup2(dn, 0) < 0) _exit(127);
+        if (dn < 0 || dup2(dn, 0) < 0) _exit(127);
         if (dn > 2) close(dn);
-        if (dup2(wfd, 1) < 0) _exit(127);
-        if (dup2(wfd, 2) < 0) _exit(127);
+        if (dup2(wfd, 1) < 0 || dup2(wfd, 2) < 0) _exit(127);
         if (wfd > 2) close(wfd);
         if (rfd > 2) close(rfd);
+        struct sigaction sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sa_handler = SIG_DFL;
+        sigemptyset(&sa.sa_mask);
+        const int sigs[] = {SIGPIPE, SIGINT, SIGQUIT, SIGTERM, SIGHUP, SIGWINCH, SIGCONT, SIGCHLD};
+        for (size_t i = 0; i < sizeof(sigs) / sizeof(sigs[0]); i++) sigaction(sigs[i], &sa, NULL);
+        sigset_t none;
+        sigemptyset(&none);
+        sigprocmask(SIG_SETMASK, &none, NULL);
         execve(shell, argv, envp);
         _exit(127);
     }
@@ -272,126 +300,76 @@ static int proc_spawn_child(const char *shell, char *cmd, char *cwd, char **envp
 }
 
 int32_t sys_proc_spawn(const uint8_t *cmd, size_t cmd_len, const uint8_t *cwd, size_t cwd_len) {
-    if (!cmd) return -1;
+    if (!cmd || proc_wake_init() != 0) return -1;
     proc_advance();
-    char *cmdz = proc_dup_bytes(cmd, cmd_len);
-    if (!cmdz) return -1;
-    char *cwdz = NULL;
-    if (cwd && cwd_len > 0) {
-        cwdz = proc_dup_bytes(cwd, cwd_len);
-        if (!cwdz) {
-            free(cmdz);
-            return -1;
-        }
-    }
-    char **envp = proc_env_build();
-    if (!envp) {
-        free(cmdz);
-        free(cwdz);
-        return -1;
-    }
     int32_t slot = -1;
-    for (int i = 0; i < PROC_SLOTS; i++) {
-        if (!g_slots[i].used) {
-            slot = i;
-            break;
-        }
-    }
-    if (slot < 0) {
-        free(cmdz);
-        free(cwdz);
-        free(envp);
-        return -1;
-    }
-    int pfd[2];
-    if (pipe(pfd) != 0) {
-        free(cmdz);
-        free(cwdz);
-        free(envp);
-        return -1;
-    }
-    int rfd = proc_move_high(pfd[0]);
-    int wfd = proc_move_high(pfd[1]);
-    if (rfd < 0 || wfd < 0) {
-        if (rfd >= 0) close(rfd);
-        if (wfd >= 0) close(wfd);
-        free(cmdz);
-        free(cwdz);
-        free(envp);
-        return -1;
-    }
-    int fl = fcntl(rfd, F_GETFL);
-    if (fl < 0 || fcntl(rfd, F_SETFL, fl | O_NONBLOCK) < 0) {
-        close(rfd);
-        close(wfd);
-        free(cmdz);
-        free(cwdz);
-        free(envp);
-        return -1;
-    }
+    for (int i = 0; i < PROC_SLOTS; i++)
+        if (!g_slots[i].used) { slot = i; break; }
+    if (slot < 0) return -1;
+    char *cmdz = NULL, *cwdz = NULL;
+    char **envp = NULL;
+    int rfd = -1, wfd = -1;
     pid_t pid = -1;
+    cmdz = proc_dup_bytes(cmd, cmd_len);
+    if (!cmdz) goto fail;
+    if (cwd && cwd_len > 0 && !(cwdz = proc_dup_bytes(cwd, cwd_len))) goto fail;
+    envp = proc_env_build();
+    if (!envp) goto fail;
+    int pfd[2];
+    if (pipe(pfd) != 0) goto fail;
+    rfd = pfd[0];
+    wfd = pfd[1];
+    int nr = proc_move_high(rfd);
+    if (nr < 0) close(rfd);
+    rfd = nr;
+    if (rfd < 0) goto fail;
+    nr = proc_move_high(wfd);
+    if (nr < 0) close(wfd);
+    wfd = nr;
+    if (wfd < 0) goto fail;
+    int fl = fcntl(rfd, F_GETFL, 0);
+    if (fl < 0 || fcntl(rfd, F_SETFL, fl | O_NONBLOCK) < 0) goto fail;
     int rc = proc_spawn_child(proc_shell(), cmdz, cwdz, envp, rfd, wfd, &pid);
     close(wfd);
-    free(cmdz);
-    free(cwdz);
-    free(envp);
-    if (rc != 0 || pid <= 0) {
-        close(rfd);
-        return -1;
-    }
+    wfd = -1;
+    free(cmdz); free(cwdz); free(envp);
+    cmdz = NULL; cwdz = NULL; envp = NULL;
+    if (rc != 0 || pid <= 0) goto fail;
     Slot *s = &g_slots[slot];
     proc_slot_reset(s);
     s->used = 1;
     s->fd = rfd;
     s->pid = pid;
     return slot;
+fail:
+    if (rfd >= 0) close(rfd);
+    if (wfd >= 0) close(wfd);
+    free(cmdz);
+    free(cwdz);
+    free(envp);
+    return -1;
 }
 
 int64_t sys_proc_read(int32_t h, uint8_t *buf, size_t cap) {
     Slot *s = proc_slot(h);
     if (!s) return -1;
     proc_advance();
-    if (s->eof || s->fd < 0) return -1;
-    if (!buf || cap == 0) {
-        if (s->reaped && proc_now_ms() >= s->reaped_ms + PROC_GRACE_MS) {
-            proc_close_fd(s);
-            s->eof = 1;
-            return -1;
-        }
-        return 0;
-    }
-    if (s->reaped && proc_now_ms() >= s->reaped_ms + PROC_GRACE_MS) {
-        proc_close_fd(s);
-        s->eof = 1;
-        return -1;
-    }
+    if (s->reaped && s->eof) return -1;
+    if (s->eof || !buf || cap == 0) return 0;
+    if (s->fd < 0) return -1;
     ssize_t n = read(s->fd, buf, cap);
     if (n > 0) return (int64_t)n;
-    if (n == 0) {
-        proc_close_fd(s);
-        s->eof = 1;
-        return -1;
-    }
-    if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
-        if (s->reaped && proc_now_ms() >= s->reaped_ms + PROC_GRACE_MS) {
-            proc_close_fd(s);
-            s->eof = 1;
-            return -1;
-        }
-        return 0;
-    }
+    if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) return 0;
     proc_close_fd(s);
     s->eof = 1;
-    return -1;
+    return s->reaped ? -1 : 0;
 }
 
 int32_t sys_proc_exit(int32_t h) {
     Slot *s = proc_slot(h);
     if (!s) return -1;
     proc_advance();
-    if (!s->reaped) proc_capture(s);
-    if (!s->reaped) return -1;
-    return s->status;
+    return s->reaped ? s->status : -1;
 }
 
 void sys_proc_kill(int32_t h) {
@@ -399,10 +377,14 @@ void sys_proc_kill(int32_t h) {
     if (!s) return;
     proc_advance();
     if (s->killed) return;
-    if (s->pid > 0) kill(-s->pid, SIGTERM);
     s->killed = 1;
+    if (!proc_group_alive(s->pid)) {
+        s->kill_done = 1;
+        return;
+    }
+    kill(-s->pid, SIGTERM);
     s->kill_done = 0;
-    s->kill_ms = proc_now_ms() + PROC_KILL_MS;
+    s->kill_ms = sys_now_ms() + PROC_KILL_MS;
 }
 
 void sys_proc_close(int32_t h) {
@@ -410,19 +392,14 @@ void sys_proc_close(int32_t h) {
     if (!s) return;
     proc_advance();
     proc_close_fd(s);
-    if (s->pid > 0) {
-        if (!s->reaped) {
-            uint64_t due;
-            if (s->killed) {
-                due = s->kill_ms;
-            } else {
-                kill(-s->pid, SIGTERM);
-                due = proc_now_ms() + PROC_KILL_MS;
-            }
-            proc_retire_add(s->pid, 1, due);
-        } else if (s->killed && !s->kill_done) {
-            proc_retire_add(s->pid, 0, s->kill_ms);
+    pid_t pid = s->pid;
+    if (pid > 0) {
+        if (!s->killed && (!s->reaped || proc_group_alive(pid))) {
+            kill(-pid, SIGTERM);
+            s->killed = 1;
+            s->kill_ms = sys_now_ms() + PROC_KILL_MS;
         }
+        if (s->killed && !s->kill_done && proc_group_alive(pid)) proc_retire(pid, s->kill_ms);
     }
     proc_slot_reset(s);
 }

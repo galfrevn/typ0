@@ -9,6 +9,7 @@ int32_t sys_term_raw(void);      // raw mode, installs SIGWINCH/SIGTERM/SIGHUP h
 void sys_term_restore(void);     // idempotent, async-signal-safe
 uint32_t sys_term_size(void);    // cols << 16 | rows, 80x24 when unknown
 int32_t sys_is_tty(int32_t fd);  // 1 or 0
+int32_t sys_fd_flags(int32_t fd); // nonblocking + close-on-exec, 0 ok
 // Blocks until something is ready or timeout_ms passes (-1 = forever). Returns a bit set of SYS_EV_*.
 uint32_t sys_wait(int32_t timeout_ms);
 int64_t sys_stdin_read(uint8_t *buf, size_t cap);            // >0 bytes, 0 nothing now, -1 end of input
@@ -40,4 +41,8 @@ int32_t sys_proc_exit(int32_t h);   // -1 still running, else exit code (128 + s
 void sys_proc_kill(int32_t h);      // SIGTERM to the group, SIGKILL after 300 ms, never blocks the caller
 void sys_proc_close(int32_t h);     // frees the slot
 int32_t sys_proc_fds(int32_t *fds, int32_t cap);  // open read ends, used by sys_wait
+int32_t sys_proc_wake_fd(void);      // SIGCHLD self-pipe read end, used by sys_wait
+void sys_proc_wake_drain(void);
+void sys_proc_tick(void);            // reaps, escalates kills, finalizes grace
+int32_t sys_proc_timeout_ms(void);   // ms until next proc timer, -1 when none
 #endif
