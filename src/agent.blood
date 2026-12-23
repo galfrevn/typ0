@@ -128,6 +128,10 @@ pub struct Agent {
     script_declined: bool = false
     script_inflight: bool = false
     script_approval: bool = false
+    hub: u64 = 0
+    mcp_pos: i64 = -1
+    mcp_trusted: bool = false
+    mcp_approval: bool = false
 }
 
 pub fn Agent.new(move cfg: app.config.Config, cwd: str, session: str) -> Agent {
@@ -159,6 +163,7 @@ pub fn Agent.poll(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, std.sys.
     }
     agent_poll_procs(mut a, mut out)
     agent_poll_fetches(mut a, mut out)
+    agent_poll_mcp(mut a, mut out)
     match a.phase {
         .Idle => {}
         .Waiting => agent_poll_net(mut a, mut out),
@@ -189,6 +194,20 @@ pub fn Agent.answer(mut a: Agent, choice: u64) needs { app.sys.C, std.sys.Fs, st
             return
         }
         a.script_approval = false
+        a.approval_pos = -1
+        a.phase = .Tools
+        return
+    }
+    if a.mcp_approval {
+        let mpos = a.approval_pos.to_u64()
+        if choice == 0 || choice == 1 {
+            a.mcp_trusted = true
+        } else if choice == 2 {
+            if mpos < a.calls.len() { a.calls[mpos].declined = true }
+        } else {
+            return
+        }
+        a.mcp_approval = false
         a.approval_pos = -1
         a.phase = .Tools
         return
@@ -226,6 +245,15 @@ pub fn Agent.cancel(mut a: Agent) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     let phase = a.phase
     agent_close_net(mut a)
     agent_kill_jobs(mut a)
+    let cnow = app.sys.C.now_ms()
+    if a.mcp_pos >= 0 && a.hub != 0 {
+        agent_mcp_cancel(a.hub, cnow)
+    }
+    if a.hub != 0 {
+        agent_mcp_stop(a.hub, cnow)
+    }
+    a.mcp_pos = -1
+    a.mcp_approval = false
     if phase == .Tools || phase == .Approval {
         agent_interrupt_calls(mut a)
     } else if phase == .Streaming || phase == .Waiting {
@@ -259,7 +287,8 @@ pub fn Agent.timeout_ms(a: Agent) -> i32 needs { app.sys.C } {
     if a.cancel_pending || a.pending_fail.len() > 0 {
         return 0
     }
-    if a.phase == .Tools && a.proc_jobs.len() == 0 && a.fetch_jobs.len() == 0 {
+    if a.phase == .Tools && a.proc_jobs.len() == 0 && a.fetch_jobs.len() == 0 &&
+        a.mcp_pos < 0 {
         return 0
     }
     if (a.phase == .Waiting || a.phase == .Streaming || a.phase == .Compacting) &&
@@ -287,6 +316,16 @@ pub fn Agent.timeout_ms(a: Agent) -> i32 needs { app.sys.C } {
         if !has || rem < best {
             best = rem
             has = true
+        }
+    }
+    if a.mcp_pos >= 0 && a.hub != 0 {
+        let t = agent_mcp_timeout(a.hub, now)
+        if t >= 0 {
+            let rem = t.to_u64()
+            if !has || rem < best {
+                best = rem
+                has = true
+            }
         }
     }
     if !has { return -1 }
@@ -391,6 +430,8 @@ priv fn agent_reset_attempt(mut a: Agent) {
     a.script_declined = false
     a.script_inflight = false
     a.script_approval = false
+    a.mcp_pos = -1
+    a.mcp_approval = false
 }
 
 priv fn agent_schedule_retry(mut a: Agent) -> bool needs { app.sys.C } {
@@ -449,11 +490,25 @@ priv fn agent_open_net(mut a: Agent, job: Job) -> str needs { app.sys.C } {
     for i in 0..a.msgs.len() {
         tmp.push(a.msgs[i].clone())
     }
+    if job == .Chat && a.hub == 0 {
+        a.hub = agent_mcp_new(a.cwd)
+    }
     let tools: str = if job == .Compact {
         tmp.push(app.types.Msg { role: .User, text: app.compact.request() })
         ""
     } else {
-        app.tools.schemas()
+        let base = app.tools.schemas()
+        let extra = if a.hub != 0 && agent_mcp_any(a.hub) { agent_mcp_schema(a.hub) } else { "" }
+        if extra.len() > 0 && base.len() > 1 {
+            let out = std.bytes.Bytes.with_capacity(base.len() + extra.len() + 2)
+            out.push_str_range(base, 0, base.len() - 1)
+            out.push_byte(',')
+            out.push_str(extra)
+            out.push_byte(']')
+            out.into_str() ?? base
+        } else {
+            base
+        }
     }
     let opts = app.request.Options {
         model: a.cfg.model.clone(),
@@ -1312,6 +1367,7 @@ priv fn agent_poll_tools(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, s
             agent_script_advance(mut a, mut out)
             if a.script is .Some(_) { return }
         }
+        if a.mcp_pos >= 0 { break }
         if a.tool_cursor >= a.calls.len() { break }
         let pos = a.tool_cursor
         if a.calls[pos].done {
@@ -1345,13 +1401,17 @@ priv fn agent_poll_tools(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, s
             agent_start_fetch(mut a, pos, call, mut out)
         } else if call.name == "script" {
             agent_script_start(mut a, pos, call, mut out)
+        } else if call.name == "mcp" {
+            agent_start_mcp(mut a, pos, call, mut out)
+            if a.phase == .Approval { return }
         } else {
             let r = app.tools.run(call, a.cwd, mut a.undo)
             agent_record_result(mut a, pos, mut r, mut out)
         }
         a.tool_cursor += 1
     }
-    if a.calls.len() > 0 && a.proc_jobs.len() == 0 && a.fetch_jobs.len() == 0 {
+    if a.calls.len() > 0 && a.proc_jobs.len() == 0 && a.fetch_jobs.len() == 0 &&
+        a.mcp_pos < 0 {
         let all = true
         for i in 0..a.calls.len() {
             if !a.calls[i].done {
@@ -1605,5 +1665,197 @@ priv fn agent_finish_tool_step(mut a: Agent, mut out: Vec<Event>) needs { app.sy
         agent_begin_job(mut a, .Compact, .NextStep)
     } else {
         agent_begin_job(mut a, .Chat, .Idle)
+    }
+}
+
+priv const MCP_NEW: u64 = 0
+priv const MCP_ANY: u64 = 1
+priv const MCP_SCHEMA: u64 = 2
+priv const MCP_UNTRUSTED: u64 = 3
+priv const MCP_START: u64 = 4
+priv const MCP_POLL: u64 = 5
+priv const MCP_TIMEOUT: u64 = 6
+priv const MCP_CANCEL: u64 = 7
+priv const MCP_STOP: u64 = 8
+
+priv fn agent_mcp_new(cwd: str) -> u64 needs { app.sys.C } {
+    let cb: [u8] = cwd
+    app.sys.C.mcp_op(0, MCP_NEW, cb, 0)
+}
+
+priv fn agent_mcp_any(h: u64) -> bool needs { app.sys.C } {
+    if h == 0 { return false }
+    app.sys.C.mcp_op(h, MCP_ANY, b"", 0) != 0
+}
+
+priv fn agent_mcp_schema(h: u64) -> str needs { app.sys.C } {
+    if h == 0 { return "" }
+    let raw = app.sys.C.mcp_op(h, MCP_SCHEMA, b"", 0)
+    if raw == 0 { return "" }
+    match std.hot.try_box_take<str>(raw) {
+        .Some(s) => s,
+        .None => "",
+    }
+}
+
+priv fn agent_mcp_untrusted(h: u64) -> Vec<str> needs { app.sys.C } {
+    if h == 0 { return [] }
+    let raw = app.sys.C.mcp_op(h, MCP_UNTRUSTED, b"", 0)
+    if raw == 0 { return [] }
+    match std.hot.try_box_take<Vec<str>>(raw) {
+        .Some(v) => v,
+        .None => [],
+    }
+}
+
+priv fn agent_mcp_timeout(h: u64, now: u64) -> i32 needs { app.sys.C } {
+    let raw = app.sys.C.mcp_op(h, MCP_TIMEOUT, b"", now)
+    if raw == std.u64.MAX { return -1 }
+    if raw > 2_000_000_000u64 { return 2_000_000_000 }
+    raw.to_i32()
+}
+
+priv fn agent_mcp_start(h: u64, args: str, now: u64) needs { app.sys.C } {
+    let ab: [u8] = args
+    let _ = app.sys.C.mcp_op(h, MCP_START, ab, now)
+}
+
+priv fn agent_mcp_cancel(h: u64, now: u64) needs { app.sys.C } {
+    let _ = app.sys.C.mcp_op(h, MCP_CANCEL, b"", now)
+}
+
+priv fn agent_mcp_stop(h: u64, now: u64) needs { app.sys.C } {
+    let _ = app.sys.C.mcp_op(h, MCP_STOP, b"", now)
+}
+
+priv fn agent_mcp_trust_call(call: app.types.ToolCall, servers: Vec<str>) -> app.types.ToolCall {
+    let cmd = std.bytes.Bytes.new()
+    for i in 0..servers.len() {
+        if i > 0 { cmd.push_byte('\n') }
+        cmd.push_str(servers[i].clone())
+    }
+    let text = cmd.into_str() ?? ""
+    let ab = std.bytes.Bytes.with_capacity(text.len() + 24)
+    ab.push_str("{\"command\":")
+    app.json.quote(mut ab, text)
+    ab.push_byte('}')
+    app.types.ToolCall { id: call.id.clone(), name: "bash", args: ab.into_str() ?? "" }
+}
+
+priv fn agent_start_mcp(mut a: Agent, pos: u64, call: app.types.ToolCall, mut out: Vec<Event>)
+needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    if a.hub == 0 { a.hub = agent_mcp_new(a.cwd) }
+    if a.hub == 0 {
+        let r = app.types.ToolResult { ok: false, output: "Could not load MCP servers", act: .Other, label: "MCP" }
+        agent_record_result(mut a, pos, mut r, mut out)
+        return
+    }
+    let now = app.sys.C.now_ms()
+    if agent_mcp_timeout(a.hub, now) >= 0 {
+        agent_mcp_cancel(a.hub, now)
+        agent_mcp_stop(a.hub, now)
+    }
+    if !a.mcp_trusted {
+        let bad = agent_mcp_untrusted(a.hub)
+        if bad.len() > 0 {
+            let trust = agent_mcp_trust_call(call.clone(), bad)
+            a.mcp_approval = true
+            a.approval_pos = pos.to_i64()
+            a.phase = .Approval
+            out.push(.NeedApproval(trust))
+            return
+        }
+    }
+    if !a.calls[pos].begun {
+        a.calls[pos].begun = true
+        out.push(.CallBegan(call.clone()))
+    }
+    a.mcp_pos = pos.to_i64()
+    agent_mcp_start(a.hub, call.args.clone(), now)
+}
+
+priv fn agent_poll_mcp(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    if a.mcp_pos < 0 || a.hub == 0 { return }
+    let now = app.sys.C.now_ms()
+    let raw = app.sys.C.mcp_op(a.hub, MCP_POLL, b"", now)
+    if raw == 0 { return }
+    let got = std.hot.try_box_take<app.types.ToolResult>(raw)
+    let .Some(r) = got else { return }
+    let pos = a.mcp_pos.to_u64()
+    a.mcp_pos = -1
+    agent_record_result(mut a, pos, mut r, mut out)
+}
+
+priv fn agent_mcp_op(raw: u64, op: u64, args: [u8], now: u64) -> u64
+needs { app.sys.C, app.mcp.P, std.sys.Fs, std.sys.Env } {
+    if op == MCP_NEW {
+        let cwd = std.text.from_utf8_lossy(args)
+        let h = app.mcp.Hub.new(cwd)
+        let handle = match std.hot.try_box_new<app.mcp.Hub>(move h) {
+            .Ok(v) => v,
+            .Err(hh) => { let _ = hh; 0u64 },
+        }
+        return handle
+    }
+    if raw == 0 { return 0 }
+    if op == MCP_ANY {
+        let b = std.hot.with_box_mut<app.mcp.Hub, bool>(raw) { h => app.mcp.Hub.any(h) }
+        if b { 1u64 } else { 0u64 }
+    } else if op == MCP_SCHEMA {
+        let s = std.hot.with_box_mut<app.mcp.Hub, str>(raw) { h => app.mcp.schema(h) }
+        match std.hot.try_box_new<str>(move s) {
+            .Ok(v) => v,
+            .Err(ss) => { let _ = ss; 0u64 },
+        }
+    } else if op == MCP_UNTRUSTED {
+        let v = std.hot.with_box_mut<app.mcp.Hub, Vec<str>>(raw) { h => app.mcp.Hub.untrusted(h) }
+        match std.hot.try_box_new<Vec<str>>(move v) {
+            .Ok(x) => x,
+            .Err(vv) => { let _ = vv; 0u64 },
+        }
+    } else if op == MCP_START {
+        let a = std.text.from_utf8_lossy(args)
+        let armed = std.hot.with_box_mut<app.mcp.Hub, bool>(raw) { h => {
+            let idle = app.mcp.Hub.timeout_ms(h, now) < 0
+            app.mcp.Hub.start(mut h, a, now)
+            idle && app.mcp.Hub.timeout_ms(h, now) >= 0
+        } }
+        if armed { app.sys.C.mcp_watch(1) }
+        0
+    } else if op == MCP_POLL {
+        let res = std.hot.with_box_mut<app.mcp.Hub, Option<app.types.ToolResult>>(raw) { h => app.mcp.Hub.poll(mut h, now) }
+        match res {
+            .Some(r) => {
+                app.sys.C.mcp_watch(-1)
+                match std.hot.try_box_new<app.types.ToolResult>(move r) {
+                    .Ok(x) => x,
+                    .Err(rr) => { let _ = rr; 0u64 },
+                }
+            }
+            .None => 0u64,
+        }
+    } else if op == MCP_TIMEOUT {
+        let t = std.hot.with_box_mut<app.mcp.Hub, i32>(raw) { h => app.mcp.Hub.timeout_ms(h, now) }
+        if t < 0 { std.u64.MAX } else { t.to_u64() }
+    } else if op == MCP_CANCEL {
+        let was = std.hot.with_box_mut<app.mcp.Hub, bool>(raw) { h => {
+            let act = app.mcp.Hub.timeout_ms(h, now) >= 0
+            app.mcp.Hub.cancel(mut h)
+            act
+        } }
+        if was { app.sys.C.mcp_watch(-1) }
+        0
+    } else if op == MCP_STOP {
+        let _ = std.hot.with_box_mut<app.mcp.Hub, bool>(raw) { h => { app.mcp.Hub.stop(mut h); true } }
+        0
+    } else {
+        0
+    }
+}
+
+@export("sys_mcp_op")
+pub fn sys_mcp_op(raw: u64, op: u64, args: [u8], now: u64) -> u64 {
+    provide { std.sys.Host, app.sys.C, app.mcp.P } {
+        agent_mcp_op(raw, op, args, now)
     }
 }

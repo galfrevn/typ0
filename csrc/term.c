@@ -10,6 +10,7 @@
 #endif
 
 #include "sys.h"
+#include "mcp.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -22,6 +23,14 @@
 #include <unistd.h>
 
 #define MAX_PROC_FDS 64
+#define MAX_MCP_FDS 32
+
+static int32_t g_mcp_watch = 0;
+
+void sys_mcp_watch(int32_t delta) {
+    int32_t next = g_mcp_watch + delta;
+    g_mcp_watch = next < 0 ? 0 : next;
+}
 
 static const char RESTORE_SEQ[] = "\x1b[?2004l\x1b[?25h\x1b[?7h\x1b[<u";
 
@@ -231,9 +240,17 @@ uint32_t sys_wait(int32_t timeout_ms) {
         if (proc_avail < 0) proc_avail = 0;
         if (proc_avail > MAX_PROC_FDS) proc_avail = MAX_PROC_FDS;
 
-        struct pollfd pfds[MAX_PROC_FDS + 5];
+        int32_t mcp_fds[MAX_MCP_FDS];
+        int mcp_avail = 0;
+        if (g_mcp_watch > 0) {
+            mcp_avail = sys_mcp_fds(mcp_fds, MAX_MCP_FDS);
+            if (mcp_avail < 0) mcp_avail = 0;
+            if (mcp_avail > MAX_MCP_FDS) mcp_avail = MAX_MCP_FDS;
+        }
+
+        struct pollfd pfds[MAX_PROC_FDS + MAX_MCP_FDS + 5];
         nfds_t nf = 0;
-        int i_stdin = -1, i_net = -1, i_proc = -1, i_wake = -1, i_pwake = -1;
+        int i_stdin = -1, i_net = -1, i_proc = -1, i_mcp = -1, i_wake = -1, i_pwake = -1;
         if (!g_stdin_eof) {
             i_stdin = (int)nf;
             pfds[nf++] = (struct pollfd){STDIN_FILENO, POLLIN, 0};
@@ -249,6 +266,13 @@ uint32_t sys_wait(int32_t timeout_ms) {
             if (proc_fds[i] < 0) continue;
             pfds[nf++] = (struct pollfd){proc_fds[i], POLLIN, 0};
             proc_count++;
+        }
+        i_mcp = (int)nf;
+        int mcp_count = 0;
+        for (int i = 0; i < mcp_avail; i++) {
+            if (mcp_fds[i] < 0) continue;
+            pfds[nf++] = (struct pollfd){mcp_fds[i], POLLIN, 0};
+            mcp_count++;
         }
         if (g_sig_r >= 0) {
             i_wake = (int)nf;
@@ -296,6 +320,14 @@ uint32_t sys_wait(int32_t timeout_ms) {
             if (i_proc >= 0) {
                 for (int i = 0; i < proc_count; i++) {
                     if (pfds[i_proc + i].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) {
+                        ev |= SYS_EV_PROC;
+                        break;
+                    }
+                }
+            }
+            if (i_mcp >= 0) {
+                for (int i = 0; i < mcp_count; i++) {
+                    if (pfds[i_mcp + i].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) {
                         ev |= SYS_EV_PROC;
                         break;
                     }

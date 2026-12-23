@@ -27,8 +27,8 @@ else
     fi
     "$llvm/clang" "${target[@]+"${target[@]}"}" -Oz -Wno-override-module -mllvm -enable-machine-outliner=always \
         -mllvm -machine-outliner-reruns=6 -c "$work/small.bc" -o "$work/small.o"
-    for file in term net proc; do cc "${target[@]+"${target[@]}"}" -std=c11 -Oz -Icsrc -c "csrc/$file.c" -o "$work/$file.o"; done
-    cc "${target[@]+"${target[@]}"}" -o "$out" "$work"/small.o "$work"/{term,net,proc}.o "${link[@]}"
+    for file in term net proc mcp; do cc "${target[@]+"${target[@]}"}" -std=c11 -Oz -Icsrc -c "csrc/$file.c" -o "$work/$file.o"; done
+    cc "${target[@]+"${target[@]}"}" -o "$out" "$work"/small.o "$work"/{term,net,proc,mcp}.o "${link[@]}"
     if [ "$(uname -s)" = Darwin ]; then strip "$out" 2>/dev/null; fi
 fi
 printf '%s bytes\n' "$(wc -c < "$out" | tr -d '[:space:]')"
