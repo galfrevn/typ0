@@ -39,12 +39,15 @@ priv struct App {
     approval_at: u64 = 0
     approval_preview: Vec<str> = []
     stream_md: str = ""
+    stream_block: bool = false
+    stream_done: u64 = 0
     cur_reply: str = ""
     last_reply: str = ""
     commit: Vec<str> = []
     has_committed: bool = false
     turn_results: Vec<app.types.ToolResult> = []
     turn_started_ms: u64 = 0
+    turn_input_tokens: u64 = 0
     step_results: Vec<app.types.ToolResult> = []
     step_calls: Vec<app.types.ToolCall> = []
     queued: Vec<str> = []
@@ -225,6 +228,34 @@ priv fn app_spinner_word(a: App) -> str {
     }
 }
 
+priv fn app_est_tokens(text: str) -> u64 {
+    let total: u64 = 0
+    let span: u64 = 0
+    for i in 0..text.len() {
+        if app_is_space(text.byte(i)) {
+            if span > 0 {
+                total = std.u64.saturating_add(total, (span + 3) / 4)
+                span = 0
+            }
+        } else {
+            span = std.u64.saturating_add(span, 1)
+        }
+    }
+    if span > 0 {
+        total = std.u64.saturating_add(total, (span + 3) / 4)
+    }
+    total
+}
+
+priv fn app_turn_usage(ui: App, used: app.types.Usage) -> app.types.Usage {
+    app.types.Usage {
+        input: ui.turn_input_tokens,
+        output: used.output,
+        cached: used.cached,
+        cost: 0,
+    }
+}
+
 priv fn app_build_frame(mut ui: App, now: u64) -> app.screen.Frame {
     let cols = ui.scr.cols
     let commit: Vec<str> = std.mem.take(mut ui.commit)
@@ -253,7 +284,7 @@ priv fn app_build_frame(mut ui: App, now: u64) -> app.screen.Frame {
         let started = ui.a.started_ms
         let elapsed = app_now_sub(now, started)
         let word = app_spinner_word(ui)
-        live.push(app.activity.spinner(word, elapsed, ui.a.used, now))
+        live.push(app.activity.spinner(word, elapsed, app_turn_usage(ui, ui.a.used), now))
         live.push("")
     }
     if ui.queued.len() > 0 {
@@ -766,6 +797,8 @@ priv fn app_replace_agent(mut ui: App, sid: str, move msgs: Vec<app.types.Msg>) 
     next.msgs = move msgs
     ui.a = next
     ui.stream_md = ""
+    ui.stream_block = false
+    ui.stream_done = 0
     ui.cur_reply = ""
     ui.last_reply = ""
     ui.step_results.clear()
@@ -773,6 +806,7 @@ priv fn app_replace_agent(mut ui: App, sid: str, move msgs: Vec<app.types.Msg>) 
     ui.turn_results.clear()
     ui.queued.clear()
     ui.turn_started_ms = 0
+    ui.turn_input_tokens = 0
     ui.cancel_requested = false
     ui.has_approval = false
     ui.approval_at = 0
@@ -961,6 +995,7 @@ priv fn app_send_prompt(mut ui: App, text: str, now: u64) needs { app.sys.C, std
         app_commit_block(mut ui, rows)
         ui.a.submit(text)
         ui.turn_started_ms = now
+        ui.turn_input_tokens = app_est_tokens(text)
         ui.turn_results.clear()
         ui.spinner_word = "Working"
     }
@@ -1480,12 +1515,30 @@ priv fn app_handle_key(mut ui: App, k: app.keys.Key, now: u64) needs { app.sys.C
     app_handle_composer_key(mut ui, k, now)
 }
 
+priv fn app_commit_stream_rows(mut ui: App, rows: Vec<str>) {
+    let total = rows.len()
+    if total <= ui.stream_done { return }
+    if !ui.stream_block {
+        if ui.has_committed { ui.commit.push("") }
+        ui.stream_block = true
+    }
+    let i = ui.stream_done
+    while i < total {
+        ui.commit.push(rows[i].clone())
+        i += 1
+    }
+    ui.stream_done = total
+    ui.has_committed = true
+}
+
 priv fn app_flush_stream(mut ui: App) {
-    if ui.stream_md.is_empty() { return }
+    if ui.stream_md.is_empty() && ui.cur_reply.is_empty() { return }
     let cols = ui.scr.cols
-    let rows = app.markdown.render(ui.stream_md, cols)
-    app_commit_block(mut ui, rows)
+    let rows = app.markdown.render(ui.cur_reply, cols)
+    app_commit_stream_rows(mut ui, rows)
     ui.stream_md = ""
+    ui.stream_block = false
+    ui.stream_done = 0
 }
 
 priv fn app_text_event(mut ui: App, t: str) {
@@ -1497,10 +1550,12 @@ priv fn app_text_event(mut ui: App, t: str) {
     let k = if k0 > 0 && !ui.stream_md.is_char_boundary(k0) { app_prev_cut(ui.stream_md, k0) } else { k0 }
     if k > 0 {
         let cols = ui.scr.cols
-        let head = ui.stream_md[0..k].clone()
         let tail = ui.stream_md[k..].clone()
+        let keep = app_now_sub(ui.cur_reply.len(), ui.stream_md.len())
+        let upto = keep + k
+        let head = ui.cur_reply[0..upto].clone()
         let rows = app.markdown.render(head, cols)
-        app_commit_block(mut ui, rows)
+        app_commit_stream_rows(mut ui, rows)
         ui.stream_md = tail
     }
     ui.stream_dirty = true
@@ -1515,6 +1570,24 @@ priv fn app_act_for_name(name: str) -> app.types.Act {
     if name == "list" { return .List }
     if name == "fetch" { return .Fetch }
     .Other
+}
+
+priv fn app_fix_result(ui: App, r: app.types.ToolResult) -> app.types.ToolResult {
+    if r.ok && (r.act == .Write || r.act == .Edit) && r.added == 0 && r.removed == 0 && !r.path.is_empty() {
+        let rel = std.path.relative(ui.cwd, r.path)
+        let shown = if rel.is_empty() { r.path.clone() } else { rel }
+        let label = "No changes to $shown; it already contains the requested content"
+        return app.types.ToolResult {
+            ok: true,
+            output: r.output.clone(),
+            act: r.act,
+            label: label,
+            added: 0,
+            removed: 0,
+            path: r.path.clone(),
+        }
+    }
+    r.clone()
 }
 
 priv fn app_model_calls(ui: App) -> Vec<app.types.ToolCall> {
@@ -1571,6 +1644,7 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env } {
             }
             .TextEnd => {
                 app_flush_stream(mut ui)
+                ui.stream_block = false
                 if !ui.cur_reply.trim().is_empty() {
                     ui.last_reply = ui.cur_reply.clone()
                 }
@@ -1582,7 +1656,8 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env } {
                 ui.spinner_word = "Running"
                 ui.paint_dirty = true
             }
-            .CallDone(r) => {
+            .CallDone(r0) => {
+                let r = app_fix_result(ui, r0)
                 ui.spinner_word = "Running"
                 ui.turn_results.push(r.clone())
                 ui.step_results.push(r)
@@ -1652,7 +1727,7 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env } {
         app_commit_block(mut ui, rows)
     } else {
         ui.fail_text = ""
-        let summary = app.activity.turn_summary(ui.turn_results, elapsed, used)
+        let summary = app.activity.turn_summary(ui.turn_results, elapsed, app_turn_usage(ui, used))
         if !summary.is_empty() {
             let rows: Vec<str> = [summary]
             app_commit_block(mut ui, rows)
