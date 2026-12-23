@@ -41,35 +41,35 @@ priv fn skip_ws(b: [u8], from: u64, e: u64) -> u64 {
 @overflow(wrap)
 priv fn trim_end(b: [u8], from: u64, s: u64) -> u64 {
     let i = from
-    while i > s && (b[i - 1] == ' ' || b[i - 1] == '\t' || b[i - 1] == '\r') { i -= 1 }
+    while i > s {
+        let c = b[i - 1]
+        if c != ' ' && c != '\t' && c != '\r' { break }
+        i -= 1
+    }
     i
 }
 
 @overflow(wrap)
-priv fn read_block(b: [u8], mut at: u64) -> str {
+priv fn put_value(b: [u8], vs: u64, ve: u64, mut at: u64, mut out: std.bytes.Bytes) {
     let n = b.len()
-    let out = std.bytes.Bytes.with_capacity(64)
-    while at < n {
-        let ls = at
-        let le = std.bytes.next_line(b, mut at)
-        let s = skip_ws(b, ls, le)
-        if s >= le { continue }
-        if s == ls {
-            at = ls
-            break
+    if vs < ve && (b[vs] == '|' || b[vs] == '>') {
+        while at < n {
+            let ls = at
+            let le = std.bytes.next_line(b, mut at)
+            let s = skip_ws(b, ls, le)
+            if s >= le { continue }
+            if s == ls {
+                at = ls
+                break
+            }
+            if out.len() > 0 { out.push_byte(' ') }
+            out.push_bytes(b[s..le])
         }
-        if out.len() > 0 { out.push_byte(' ') }
-        out.push_bytes(b[s..le])
+        return
     }
-    out.into_str_lossy()
-}
-
-@overflow(wrap)
-priv fn scalar(b: [u8], vs: u64, ve: u64) -> str {
-    if vs >= ve { return "" }
+    if vs >= ve { return }
     let q: u8 = b[vs]
     if q == '\'' || q == '"' {
-        let out = std.bytes.Bytes.with_capacity(ve - vs)
         let i = vs + 1
         let seg = i
         while i < ve {
@@ -85,8 +85,8 @@ priv fn scalar(b: [u8], vs: u64, ve: u64) -> str {
                 }
             } else if q == '"' && c == '\\' && i + 1 < ve {
                 out.push_bytes(b[seg..i])
-                let n: u8 = b[i + 1]
-                let esc: u8 = if n == 'n' { ' ' } else { n }
+                let z: u8 = b[i + 1]
+                let esc: u8 = if z == 'n' { ' ' } else { z }
                 if esc < 128 { out.push_byte(esc) }
                 i += 2
                 seg = i
@@ -95,7 +95,7 @@ priv fn scalar(b: [u8], vs: u64, ve: u64) -> str {
             }
         }
         if i > seg { out.push_bytes(b[seg..i]) }
-        return out.into_str_lossy()
+        return
     }
     let e = ve
     let i = vs
@@ -106,7 +106,7 @@ priv fn scalar(b: [u8], vs: u64, ve: u64) -> str {
         }
         i += 1
     }
-    std.text.from_utf8_lossy(b[vs..trim_end(b, e, vs)])
+    out.push_bytes(b[vs..trim_end(b, e, vs)])
 }
 
 @overflow(wrap)
@@ -116,8 +116,9 @@ priv fn parse_front(b: [u8]) -> Option<Front> {
     let at: u64 = 0
     let first_end = std.bytes.next_line(b, mut at)
     if first_end != 3 || !range_eq(b, 0, 3, b"---") { return .None }
-    let name: str = ""
-    let desc: str = ""
+    let nb = std.bytes.Bytes.with_capacity(64)
+    let db = std.bytes.Bytes.with_capacity(128)
+    let sc = std.bytes.Bytes.with_capacity(64)
     let hidden: bool = false
     let body: u64 = n + 1
     while at < n {
@@ -144,36 +145,25 @@ priv fn parse_front(b: [u8]) -> Option<Front> {
         if what == 0 { continue }
         let vs = skip_ws(b, colon + 1, e)
         let ve = trim_end(b, e, vs)
-        let val: str = if vs < ve && (b[vs] == '|' || b[vs] == '>') {
-            read_block(b, mut at)
-        } else {
-            scalar(b, vs, ve)
-        }
         if what == 1 {
-            name = val
+            nb.clear()
+            put_value(b, vs, ve, mut at, mut nb)
         } else if what == 2 {
-            desc = val
-        } else if std.text.eq_ignore_ascii_case(val, "true") {
-            hidden = true
+            db.clear()
+            put_value(b, vs, ve, mut at, mut db)
+        } else {
+            sc.clear()
+            put_value(b, vs, ve, mut at, mut sc)
+            let hb = sc.view_of()
+            if hb.len == 4 &&
+                (hb[0] | 32) == 't' && (hb[1] | 32) == 'r' && (hb[2] | 32) == 'u' && (hb[3] | 32) == 'e' {
+                hidden = true
+            }
         }
     }
     if body > n { return .None }
-    if name.is_empty() || desc.is_empty() { return .None }
-    .Some(Front { name: name, desc: desc, hidden: hidden, body: body })
-}
-
-@overflow(wrap)
-priv fn fence_end(b: [u8]) -> u64 {
-    let n = b.len()
-    if n == 0 { return 0 }
-    let at: u64 = 0
-    let _ = std.bytes.next_line(b, mut at)
-    while at < n {
-        let ls = at
-        let le = std.bytes.next_line(b, mut at)
-        if le < n && le == ls + 3 && range_eq(b, ls, le, b"---") { return at }
-    }
-    0
+    if nb.len() == 0 || db.len() == 0 { return .None }
+    .Some(Front { name: nb.into_str_lossy(), desc: db.into_str_lossy(), hidden: hidden, body: body })
 }
 
 @overflow(wrap)
@@ -181,19 +171,7 @@ priv fn read_head(path: str, mut buf: std.bytes.Bytes) -> bool needs { std.sys.F
     let fd = std.sys.Fs.open(path, .ReadNonBlock) ?? return false
     defer std.sys.Fs.close_quiet(move fd)
     buf.clear()
-    let at: u64 = 0
-    while at < HEAD {
-        let want = if HEAD - at < 256 { HEAD - at } else { 256 }
-        let n = std.sys.Fs.read_at(fd, at, want, mut buf) ?? return false
-        if n == 0 { break }
-        at += n
-        let end = fence_end(buf.view_of())
-        if end > 0 {
-            buf.truncate(end)
-            break
-        }
-        if n < want { break }
-    }
+    let _ = std.sys.Fs.read_at(fd, 0, HEAD, mut buf) ?? return false
     true
 }
 
