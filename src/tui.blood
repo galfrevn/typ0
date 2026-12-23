@@ -23,6 +23,7 @@ priv const MENU_FILES: u8 = 4
 priv const MENU_EFFORT: u8 = 5
 priv const MENU_MODE: u8 = 6
 priv const MENU_HELP: u8 = 7
+priv const MENU_PROMPTS: u8 = 8
 
 priv struct Mention {
     at: u64 = 0
@@ -67,6 +68,8 @@ priv struct App {
     catalog: Vec<app.types.Model> = []
     cat_buf: std.bytes.Bytes = std.bytes.Bytes.new()
     want_models: bool = false
+    credits_h: i32 = -1
+    credits_buf: std.bytes.Bytes = std.bytes.Bytes.new()
     /// The user's own process: /diff, or a line that starts with "!".
     diff_h: i32 = -1
     diff_buf: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -607,6 +610,21 @@ priv fn app_open_session_menu(mut ui: App) needs { app.sys.C, std.sys.Fs, std.sy
     ui.menu_kind = MENU_SESSIONS
 }
 
+priv fn app_open_prompt_menu(mut ui: App) {
+    let items = app.session.prompts(ui.a.msgs.clone())
+    if items.len() == 0 {
+        app_notice_block(mut ui, "No prompts to fork from", false)
+        return
+    }
+    ui.menu = app.menu.Menu {
+        title: "fork",
+        items: items,
+        hint: "↑↓ navigate     enter fork     esc close",
+        rows: 5,
+    }
+    ui.menu_kind = MENU_PROMPTS
+}
+
 priv fn app_start_catalog(mut ui: App) needs { app.sys.C } {
     if ui.cat_h >= 0 { return }
     let url = ui.a.cfg.base.clone()
@@ -696,6 +714,73 @@ priv fn app_poll_catalog(mut ui: App, now: u64) needs { app.sys.C } {
         }
     }
     let _ = now
+}
+
+priv fn app_start_credits(mut ui: App) needs { app.sys.C } {
+    if ui.credits_h >= 0 {
+        app_set_note(mut ui, "Credits are already loading", false, std.u64.saturating_add(app.sys.C.now_ms(), NOTE_MS))
+        ui.paint_dirty = true
+        return
+    }
+    let url = ui.a.cfg.base.clone()
+    url.push("/credits")
+    let headers = "Accept: application/json\n"
+    let hdrs = if ui.a.cfg.key.is_empty() {
+        headers.clone()
+    } else {
+        let h = "Authorization: Bearer "
+        h.push(ui.a.cfg.key)
+        h.push("\n")
+        h
+    }
+    let body = std.bytes.Bytes.new()
+    ui.credits_buf.clear()
+    ui.credits_h = app.sys.C.net_open(url, hdrs, body)
+    if ui.credits_h < 0 {
+        app_notice_block(mut ui, "Could not read credits", true)
+    }
+}
+
+priv fn app_poll_credits(mut ui: App) needs { app.sys.C } {
+    if ui.credits_h < 0 { return }
+    let h = ui.credits_h
+    let status = app.sys.C.net_status(h)
+    if status == 0 { return }
+    if status < 0 || status != 200 {
+        app.sys.C.net_close(h)
+        ui.credits_h = -1
+        ui.credits_buf.clear()
+        app_notice_block(mut ui, "Could not read credits", true)
+        return
+    }
+    let buf: [u8; 4096] = [0; 4096]
+    let eof = false
+    let going = true
+    while going {
+        let n = app.sys.C.net_read(h, mut buf)
+        if n > 0 {
+            let len = n.to_u64()
+            let take = if len > 4096u64 { 4096u64 } else { len }
+            let room = app_now_sub(4096u64, ui.credits_buf.len())
+            let add = if take > room { room } else { take }
+            if add > 0 { ui.credits_buf.push_bytes(buf[0..add]) }
+        } else if n < 0 {
+            eof = true
+            going = false
+        } else {
+            going = false
+        }
+    }
+    if !eof { return }
+    app.sys.C.net_close(h)
+    ui.credits_h = -1
+    let line = app.credits.text(ui.credits_buf.view_of())
+    ui.credits_buf.clear()
+    if line.is_empty() {
+        app_notice_block(mut ui, "Could not read credits", true)
+    } else {
+        app_notice_block(mut ui, line, false)
+    }
 }
 
 priv fn app_start_diff(mut ui: App) needs { app.sys.C } {
@@ -1001,12 +1086,50 @@ priv fn app_accept_session(mut ui: App, now: u64) needs { app.sys.C, std.sys.Fs,
     }
 }
 
+priv fn app_accept_prompt(mut ui: App, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    let idx_opt: Option<u64> = .None
+    let prompt = ""
+    if ui.menu.selected() is .Some(item) {
+        idx_opt = try {
+            .Some(std.text.parse_u64(item.value)?)
+        } catch {
+            std.Malformed { .. } => .None,
+            std.Overflow { .. } => .None,
+        }
+        if idx_opt is .Some(idx) {
+            if ui.a.msgs.get_view(idx) is .Some(m) {
+                prompt = m.text.clone()
+            }
+        }
+    }
+    app_close_menu(mut ui)
+    let .Some(idx) = idx_opt else { return }
+    let adjust = ui.a.msgs.len() > 0 && ui.a.msgs.get_view(0) is .Some(m) && m.role == .System
+    let keep = if adjust && idx > 0u64 { idx - 1u64 } else { idx }
+    if keep == 0u64 {
+        let nid = app.session.new_id(app.sys.C.unix_ms())
+        let empty: Vec<app.types.Msg> = []
+        app.session.append(nid, ui.cwd, empty)
+        app_load_session(mut ui, nid, now)
+        ui.comp.set(prompt)
+        return
+    }
+    match app.session.fork(ui.a.session, keep, app.sys.C.unix_ms()) {
+        .Some(nid) => {
+            app_load_session(mut ui, nid, now)
+            ui.comp.set(prompt)
+        }
+        .None => app_notice_block(mut ui, "Could not fork the session", true),
+    }
+}
+
 priv fn app_menu_accept(mut ui: App, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     match ui.menu_kind {
         MENU_MODELS => app_accept_models(mut ui, now)
         MENU_SESSIONS => app_accept_session(mut ui, now)
         MENU_EFFORT => app_accept_effort(mut ui, now)
         MENU_MODE => app_accept_mode(mut ui, now)
+        MENU_PROMPTS => app_accept_prompt(mut ui, now)
         MENU_HELP => app_close_menu(mut ui)
         _ => {}
     }
@@ -1218,6 +1341,17 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env } {
                 app_send_prompt(mut ui, text, now)
             }
         }
+        .Type => {
+            let rows = app.bloodtype.card(ui.a.blood_kind(), cols)
+            app_commit_block(mut ui, rows)
+        }
+        .Fork => {
+            app_open_prompt_menu(mut ui)
+        }
+        .Credits => {
+            app_start_credits(mut ui)
+        }
+        .Theme => {}
         .Version => {
             let text = "v"
             text.push(app.VERSION)
@@ -1239,67 +1373,10 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     ui.paint_dirty = true
 }
 
-priv const CMD_WORDS: [str; 21] = [
-    "help", "clear", "new", "resume", "continue", "model", "models",
-    "effort", "mode", "undo", "copy", "compact", "login", "logout",
-    "status", "diff", "init", "version", "quit", "exit", "q",
-]
-
-priv const CMD_IDS: [u8; 21] = [
-    0, 1, 2, 3, 3, 4, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 16, 16,
-]
-
-priv fn app_command_of(code: u8, word: view str) -> app.commands.Command {
-    match code {
-        0 => .Help,
-        1 => .Clear,
-        2 => .New,
-        3 => .Resume,
-        4 => .Model,
-        5 => .Effort,
-        6 => .Mode,
-        7 => .Undo,
-        8 => .Copy,
-        9 => .Compact,
-        10 => .Login,
-        11 => .Logout,
-        12 => .Status,
-        13 => .Diff,
-        14 => .Init,
-        15 => .Version,
-        16 => .Quit,
-        _ => .Unknown(word.to_owned()),
-    }
-}
-
-priv fn app_parse_command(line: str) -> Option<(app.commands.Command, str)> {
-    if line.len() < 2 { return .None }
-    if line.byte(0) != '/' { return .None }
-    if !std.text.is_ascii_alpha(line.byte(1)) { return .None }
-    let end = line.len()
-    for i in 1..line.len() {
-        if std.text.is_ascii_space(line.byte(i)) {
-            end = i
-            break
-        }
-    }
-    let word: view str = line[1..end]
-    if word.contains("/") { return .None }
-    let rest: str = line[end..].trim()
-    let i: u64 = 0
-    while i < CMD_WORDS.len() {
-        if word == CMD_WORDS[i] {
-            return .Some((app_command_of(CMD_IDS[i], word), rest))
-        }
-        i += 1
-    }
-    .Some((.Unknown(word.to_owned()), rest))
-}
-
 priv fn app_run_line(mut ui: App, line: str, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     if line.trim().is_empty() { return }
     if line.byte(0) == '/' {
-        match app_parse_command(line) {
+        match app.commands.parse(line) {
             .Some((cmd, rest)) => app_run_command(mut ui, cmd, rest, now),
             .None => {
                 let text = "Unknown command: $line"
@@ -2012,6 +2089,7 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
         }
         if ui.quit { break }
         app_poll_catalog(mut ui, now2)
+        app_poll_credits(mut ui)
         app_poll_diff(mut ui)
         let prev_used = ui.a.used
         let events: Vec<app.agent.Event> = []
@@ -2032,6 +2110,10 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     if ui.cat_h >= 0 {
         app.sys.C.net_close(ui.cat_h)
         ui.cat_h = -1
+    }
+    if ui.credits_h >= 0 {
+        app.sys.C.net_close(ui.credits_h)
+        ui.credits_h = -1
     }
     if ui.a.phase != .Idle || ui.cancel_requested {
         ui.a.cancel()
