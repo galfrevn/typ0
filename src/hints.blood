@@ -136,7 +136,7 @@ priv fn h_ident(c: u8) -> bool {
 }
 
 priv fn h_def(line: str) -> bool {
-    let t = std.text.trim(line)
+    let t: view str = std.text.trim_view(line)
     let e: u64 = 0
     while e < t.len() && h_ident(t.byte(e)) { e += 1 }
     if e == 0 { return false }
@@ -162,7 +162,7 @@ priv fn h_braces(s: str) -> i64 {
 priv fn h_span(text: str, sp: Vec<(u64, u64)>, mi: u64) -> (u64, u64) {
     if mi >= sp.len() { return (0, 0) }
     let (ma, mb) = sp[mi]
-    let ml = text[ma..mb]
+    let ml: view str = text[ma..mb]
     let md = h_indent(ml)
     let st = u64.MAX
     if h_def(ml) {
@@ -172,7 +172,7 @@ priv fn h_span(text: str, sp: Vec<(u64, u64)>, mi: u64) -> (u64, u64) {
         while j > 0 {
             j -= 1
             let (a, b) = sp[j]
-            let l = text[a..b]
+            let l: view str = text[a..b]
             if h_def(l) && h_indent(l) < md {
                 st = j
                 break
@@ -181,7 +181,7 @@ priv fn h_span(text: str, sp: Vec<(u64, u64)>, mi: u64) -> (u64, u64) {
     }
     if st == u64.MAX { return (0, 0) }
     let (sa, sb) = sp[st]
-    let sl = text[sa..sb]
+    let sl: view str = text[sa..sb]
     let d0 = h_braces(sl)
     let end = st
     if d0 > 0 {
@@ -199,8 +199,8 @@ priv fn h_span(text: str, sp: Vec<(u64, u64)>, mi: u64) -> (u64, u64) {
         let j = st + 1
         while j < sp.len() {
             let (a, b) = sp[j]
-            let l = text[a..b]
-            if std.text.trim(l).len() > 0 {
+            let l: view str = text[a..b]
+            if std.text.trim_view(l).len() > 0 {
                 if h_indent(l) > si { end = j } else { break }
             }
             j += 1
@@ -212,47 +212,75 @@ priv fn h_span(text: str, sp: Vec<(u64, u64)>, mi: u64) -> (u64, u64) {
 priv fn h_grep(result: app.types.ToolResult, base: str, seen: Vec<str>) -> str
 needs { std.sys.Fs, std.sys.Env } {
     if !result.ok { return "" }
-    let paths: Vec<str> = []
-    let nums: Vec<u64> = []
-    let files: Vec<str> = []
-    let ol = h_spans(result.output)
-    for k in 0..ol.len() {
-        let (a, b) = ol[k]
-        let line = result.output[a..b]
-        let i = h_find(line, ":", 0)
-        if i > 0 && i + 1 < line.len() && line.byte(i + 1) >= '0' && line.byte(i + 1) <= '9' {
-            let (n, j) = h_digits(line, i + 1)
-            if j < line.len() && line.byte(j) == ':' {
-                if paths.len() >= 6 { return "" }
-                let p: str = line[0..i].clone()
-                if !files.contains(p) {
-                    if files.len() >= 3 { return "" }
-                    files.push(p.clone())
+    let ob: [u8] = result.output
+    let pst: [u64; 6] = [0; 6]
+    let pen: [u64; 6] = [0; 6]
+    let pnum: [u64; 6] = [0; 6]
+    let fst: [u64; 3] = [0; 3]
+    let fen: [u64; 3] = [0; 3]
+    let np: u64 = 0
+    let nf: u64 = 0
+    let pos: u64 = 0
+    while pos < ob.len {
+        let a = pos
+        while pos < ob.len && ob[pos] != '\n' { pos += 1 }
+        let b = pos
+        if b > a && ob[b - 1] == '\r' { b -= 1 }
+        let i = a
+        while i < b && ob[i] != ':' { i += 1 }
+        if i > a && i + 1 < b && ob[i + 1] >= '0' && ob[i + 1] <= '9' {
+            let (n, j) = h_digits(result.output, i + 1)
+            if j < b && ob[j] == ':' {
+                if np >= 6 { return "" }
+                let fi = nf
+                for k in 0..nf {
+                    if std.slice.eq(ob[fst[k]..fen[k]], ob[a..i]) { fi = k; break }
                 }
-                paths.push(p)
-                nums.push(n)
+                if fi == nf {
+                    if nf >= 3 { return "" }
+                    fst[nf] = a
+                    fen[nf] = i
+                    nf += 1
+                }
+                pst[np] = a
+                pen[np] = i
+                pnum[np] = n
+                np += 1
             }
         }
+        if pos < ob.len { pos += 1 }
     }
     let out = h_start()
-    for f in files {
+    for fi in 0..nf {
+        let f: str = result.output[fst[fi]..fen[fi]].clone()
         let abs = app.files.resolve(f, base)
         if h_usable(abs, base, seen) == 0 { continue }
         let text = h_text(abs, HREAD)
         if text.len() == 0 { continue }
         let sp = h_spans(text)
-        let defs: Vec<(u64, u64)> = []
-        for j in 0..paths.len() {
-            if paths[j] != f || nums[j] == 0 { continue }
-            let r = h_span(text, sp, nums[j] - 1)
+        let ds: [u64; 6] = [0; 6]
+        let de: [u64; 6] = [0; 6]
+        let nd: u64 = 0
+        for j in 0..np {
+            if !std.slice.eq(ob[pst[j]..pen[j]], ob[fst[fi]..fen[fi]]) { continue }
+            if pnum[j] == 0 { continue }
+            let r = h_span(text, sp, pnum[j] - 1)
             let (s, e) = r
-            if s > 0 && !defs.contains(r) { defs.push(r) }
+            if s == 0 { continue }
+            let dup = false
+            for k in 0..nd {
+                if ds[k] == s && de[k] == e { dup = true; break }
+            }
+            if !dup && nd < 6 {
+                ds[nd] = s
+                de[nd] = e
+                nd += 1
+            }
         }
         let rel = h_inside(abs, base)
-        for d in defs {
-            let (s, e) = d
-            h_row(mut out, "${rel}:${s}-${e}")
-            h_putnums(mut out, text, sp, s - 1, e - 1)
+        for d in 0..nd {
+            h_row(mut out, "${rel}:${ds[d]}-${de[d]}")
+            h_putnums(mut out, text, sp, ds[d] - 1, de[d] - 1)
         }
     }
     if out.len() <= HHEAD.len() { "" } else { out }
@@ -262,13 +290,14 @@ priv fn h_bash(output: str, base: str, seen: Vec<str>) -> str
 needs { std.sys.Fs, std.sys.Env } {
     if output.len() == 0 { return "" }
     let out = h_start()
-    let done: Vec<str> = []
-    let ol = h_spans(output)
-    let k = ol.len()
-    while k > 0 && done.len() < 3 {
-        k -= 1
-        let (la, lb) = ol[k]
-        let line = output[la..lb]
+    let done: Vec<str> = Vec.with_capacity(3)
+    let le = output.len()
+    while le > 0 && done.len() < 3 {
+        let e = if output.byte(le - 1) == '\n' { le - 1 } else { le }
+        let ls = e
+        while ls > 0 && output.byte(ls - 1) != '\n' { ls -= 1 }
+        let lb = if e > ls && output.byte(e - 1) == '\r' { e - 1 } else { e }
+        let line: view str = output[ls..lb]
         let i: u64 = 0
         while i < line.len() && done.len() < 3 {
             let b = line.byte(i)
@@ -294,7 +323,7 @@ needs { std.sys.Fs, std.sys.Env } {
                     s -= 1
                 }
                 if s < i {
-                    let tok = line[s..i].clone()
+                    let tok: str = line[s..i].clone()
                     if tok.contains("/") || tok.contains(".") {
                         let (n, de) = h_digits(line, i + 1)
                         raw = tok
@@ -315,11 +344,12 @@ needs { std.sys.Fs, std.sys.Env } {
             let sp = h_spans(text)
             if ln > sp.len() { continue }
             let off = if ln > 6 { ln - 6 } else { 1 }
-            let e = if off + 11 < sp.len() { off + 11 } else { sp.len() }
+            let ee = if off + 11 < sp.len() { off + 11 } else { sp.len() }
             h_row(mut out, hdr)
-            h_putnums(mut out, text, sp, off - 1, e - 1)
-            done.push(hdr.clone())
+            h_putnums(mut out, text, sp, off - 1, ee - 1)
+            done.push(hdr)
         }
+        le = if ls > 0 { ls - 1 } else { 0 }
     }
     if out.len() <= HHEAD.len() { "" } else { out }
 }
@@ -381,7 +411,11 @@ needs { std.sys.Fs, std.sys.Env } {
             if cand != self_abs && h_usable(cand, cwd, seen) > 0 {
                 let rel = h_inside(cand, cwd)
                 if !row.contains(rel) {
-                    row = "${row} ${rel} (${sz} bytes)"
+                    row.push_byte(' ')
+                    row.push(rel)
+                    row.push(" (")
+                    row.push_u64(sz)
+                    row.push(" bytes)")
                 }
             }
             return true
@@ -396,9 +430,19 @@ needs { std.sys.Fs, std.sys.Env } {
     false
 }
 
+priv fn h_norm(dir: str, p: str) -> str {
+    if p.starts_with("/") { std.path.normalize(p) } else { std.path.normalize(std.path.join(dir, p)) }
+}
+
+priv fn h_try(mut row: str, dir: str, tok: str, self_abs: str, base: str, seen: Vec<str>, exts: str) -> bool
+needs { std.sys.Fs, std.sys.Env } {
+    let p = h_norm(dir, tok)
+    h_resolve(mut row, p, self_abs, base, seen, exts)
+}
+
 priv fn h_line(mut row: str, line: str, dir: str, self_abs: str, base: str, seen: Vec<str>)
 needs { std.sys.Fs, std.sys.Env } {
-    let t = std.text.trim(line)
+    let t: view str = std.text.trim_view(line)
     if t.len() == 0 { return }
     if (t.starts_with("from ") || t.starts_with("import ")) && !t.contains("\"") && !t.contains("'") {
         let i: u64 = 0
@@ -409,10 +453,9 @@ needs { std.sys.Fs, std.sys.Env } {
             if i > s {
                 let tok: str = t[s..i].clone()
                 if tok != "from" && tok != "import" && tok != "as" {
-                    let p = std.path.normalize(std.path.join(dir, tok.clone()))
-                    let ok = h_resolve(mut row, p, self_abs, base, seen, HPY)
+                    let ok = h_try(mut row, dir, tok, self_abs, base, seen, HPY)
                     if !ok && dir != base {
-                        let _ = h_resolve(mut row, std.path.normalize(std.path.join(base, tok)), self_abs, base, seen, HPY)
+                        let _ = h_try(mut row, base, tok, self_abs, base, seen, HPY)
                     }
                 }
             }
@@ -426,8 +469,8 @@ needs { std.sys.Fs, std.sys.Env } {
         let e = s
         while e < t.len() && h_ident(t.byte(e)) { e += 1 }
         if e > s {
-            let p = std.path.normalize(std.path.join(dir, t[s..e].clone()))
-            let _ = h_resolve(mut row, p, self_abs, base, seen, HRS)
+            let tok: str = t[s..e].clone()
+            let _ = h_try(mut row, dir, tok, self_abs, base, seen, HRS)
         }
         return
     }
@@ -446,7 +489,7 @@ needs { std.sys.Fs, std.sys.Env } {
         if j >= t.len() { break }
         let q: str = t[s..j].clone()
         if q.len() > 1 && (q.starts_with(".") || q.starts_with("/") || relreq || isinc) {
-            let b = if q.starts_with("/") { std.path.normalize(q) } else { std.path.normalize(std.path.join(dir, q)) }
+            let b = h_norm(dir, q)
             let exts = if isinc { HC } else { HWEB }
             let _ = h_resolve(mut row, b, self_abs, base, seen, exts)
         }
