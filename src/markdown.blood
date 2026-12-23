@@ -1833,6 +1833,65 @@ pub fn Live.take(mut l: Live, cols: u64) -> Vec<str> {
     std.mem.take(mut l.ready)
 }
 
+/// Closes what a growing block has opened, so that no markup shows before its end arrives.
+@overflow(wrap)
+priv fn heal(open: str) -> str {
+    let end = open.len()
+    let line: u64 = 0
+    let start: u64 = 0
+    let rows: u64 = 0
+    for i in 0..end {
+        if open.byte(i) == '\n' {
+            rows += 1
+            if i == line {
+                start = i + 1
+                rows = 0
+            }
+            line = i + 1
+        }
+    }
+    // A fence says nothing until its line is complete, a table until its second one is.
+    if open[line..].starts_with("```") { return open[0..line].clone() }
+    if rows < 2 && open[start..].starts_with("|") { return open[0..start].clone() }
+    while end > start && (open.byte(end - 1) == '*' || open.byte(end - 1) == '`') { end -= 1 }
+    let code = false
+    let bold = false
+    let in_url = false
+    let link: Option<u64> = .None
+    let label = end
+    let i = start
+    while i < end {
+        let b = open.byte(i)
+        if b == '`' { code = !code } else if !code {
+            if b == '*' && i + 1 < end && open.byte(i + 1) == '*' {
+                bold = !bold
+                i += 1
+            } else if b == '[' {
+                link = .Some(i)
+                label = end
+                in_url = false
+            } else if b == ']' && link.is_some() {
+                if i + 1 == end || open.byte(i + 1) == '(' {
+                    label = i
+                    in_url = true
+                } else { link = .None }
+            } else if b == ')' && in_url {
+                link = .None
+                in_url = false
+            }
+        }
+        i += 1
+    }
+    let out = open[0..end].clone()
+    if link is .Some(at) {
+        out = open[0..at].clone()
+        out.push(open[at + 1..label])
+    }
+    if code { out.push("`") }
+    if bold { out.push("**") }
+    out
+}
+
 pub fn Live.tail(l: Live, cols: u64) -> Vec<str> {
     let out: Vec<str> = []
     let n = l.md.len()
@@ -1854,7 +1913,7 @@ pub fn Live.tail(l: Live, cols: u64) -> Vec<str> {
         return out
     }
     if l.pos < n {
-        let rows = render(l.md[l.pos..], cols)
+        let rows = render(heal(l.md[l.pos..]), cols)
         if rows.len() > 0 {
             if l.have { out.push("".clone()) }
             std.Vec.append_move(mut out, move rows)
