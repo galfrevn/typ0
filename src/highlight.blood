@@ -455,46 +455,47 @@ priv fn hl_step(text: str, at: u64, limit: u64) -> u64 {
 }
 
 @inline(never)
+priv fn emit_part(mut out: std.text.Builder, text: str, seg: u64, a: u64, b: u64, base: str, paint: str) {
+    if a > seg { push_styled(mut out, base, text, seg, a) }
+    push_styled(mut out, paint, text, a, b)
+}
+
+@inline(never)
 priv fn emit_string(mut out: std.text.Builder, text: str, a: u64, b: u64, esc: u64, interp: u64, paint: str) {
     let seg = a
     let i = a
     while i < b {
         let c = text.byte(i)
         if (interp & 16) != 0 && c == '\\' && i + 1 < b && text.byte(i + 1) == '(' {
-            if i > seg { push_styled(mut out, paint, text, seg, i) }
             let e = find_paren(text, i + 2, b)
-            push_styled(mut out, app.style.INTERP, text, i, e)
+            emit_part(mut out, text, seg, i, e, paint, app.style.INTERP)
             i = e
             seg = i
             continue
         }
         if esc == 1 && c == '\\' {
-            if i > seg { push_styled(mut out, paint, text, seg, i) }
             let e = if i + 1 < b { hl_step(text, i + 1, b) } else { b }
-            push_styled(mut out, app.style.ESCAPE, text, i, e)
+            emit_part(mut out, text, seg, i, e, paint, app.style.ESCAPE)
             i = e
             seg = i
             continue
         }
         if esc == 2 && (c == '"' || c == '\'') && i + 1 < b && text.byte(i + 1) == c {
-            if i > seg { push_styled(mut out, paint, text, seg, i) }
-            push_styled(mut out, app.style.ESCAPE, text, i, i + 2)
+            emit_part(mut out, text, seg, i, i + 2, paint, app.style.ESCAPE)
             i += 2
             seg = i
             continue
         }
         if (interp & 1) != 0 && c == '#' && i + 1 < b && text.byte(i + 1) == '{' {
-            if i > seg { push_styled(mut out, paint, text, seg, i) }
             let e = find_brace(text, i + 2, b)
-            push_styled(mut out, app.style.INTERP, text, i, e)
+            emit_part(mut out, text, seg, i, e, paint, app.style.INTERP)
             i = e
             seg = i
             continue
         }
         if (interp & 2) != 0 && c == '$' && i + 1 < b && text.byte(i + 1) == '{' {
-            if i > seg { push_styled(mut out, paint, text, seg, i) }
             let e = find_brace(text, i + 2, b)
-            push_styled(mut out, app.style.INTERP, text, i, e)
+            emit_part(mut out, text, seg, i, e, paint, app.style.INTERP)
             i = e
             seg = i
             continue
@@ -502,8 +503,7 @@ priv fn emit_string(mut out: std.text.Builder, text: str, a: u64, b: u64, esc: u
         if (interp & 4) != 0 && c == '$' {
             let e = var_end(text, i, b)
             if e > i {
-                if i > seg { push_styled(mut out, paint, text, seg, i) }
-                push_styled(mut out, app.style.INTERP, text, i, e)
+                emit_part(mut out, text, seg, i, e, paint, app.style.INTERP)
                 i = e
                 seg = i
                 continue
@@ -511,9 +511,8 @@ priv fn emit_string(mut out: std.text.Builder, text: str, a: u64, b: u64, esc: u
         }
         if (interp & 8) != 0 && c == '{' {
             if i + 1 < b && text.byte(i + 1) == '{' { i += 2; continue }
-            if i > seg { push_styled(mut out, paint, text, seg, i) }
             let e = find_brace(text, i + 1, b)
-            push_styled(mut out, app.style.INTERP, text, i, e)
+            emit_part(mut out, text, seg, i, e, paint, app.style.INTERP)
             i = e
             seg = i
             continue
@@ -792,13 +791,7 @@ priv fn diff_line(text: str) -> str {
 @inline(never)
 priv fn markup(mut out: std.text.Builder, text: str, start: u64, n: u64, jsx: bool, mut jx: u64) -> u64 {
     let j0 = start + 1
-    if j0 < n && text.byte(j0) == '!' {
-        let close = find_plain(text, j0 + 1, ">")
-        let end = if close < n { close + 1 } else { n }
-        push_styled(mut out, app.style.ATTRIBUTE, text, start, end)
-        return end
-    }
-    if j0 < n && text.byte(j0) == '?' {
+    if j0 < n && (text.byte(j0) == '!' || text.byte(j0) == '?') {
         let close = find_plain(text, j0 + 1, ">")
         let end = if close < n { close + 1 } else { n }
         push_styled(mut out, app.style.ATTRIBUTE, text, start, end)
@@ -914,6 +907,33 @@ priv fn hl_clean(s: str) -> str {
     out.into_str_lossy()
 }
 
+@inline(never)
+priv fn plain_state(mut out: std.text.Builder, text: str, run: u64, i: u64, n: u64, needle: str, plen: u64, paint: str) -> (u64, bool) {
+    let close = find_plain(text, i, needle)
+    let end = if close < n { close + plen } else { n }
+    tok(mut out, text, run, i, end, paint)
+    (end, close < n)
+}
+
+@inline(never)
+priv fn triple_str(mut out: std.text.Builder, text: str, run: u64, start: u64, body: u64, n: u64, q: u8, esc: u64, im: u64) -> (u64, bool) {
+    let needle = if q == '\'' { "'''" } else { "\"\"\"" }
+    let close = if esc == 0 { find_plain(text, body, needle) } else { find_unescaped(text, body, needle) }
+    let end = if close + 3 <= n { close + 3 } else { n }
+    if start > run { out.push_str_range(text, run, start - run) }
+    emit_string(mut out, text, start, end, esc, im, app.style.STRING)
+    (end, close + 3 <= n)
+}
+
+@inline(never)
+priv fn tick_str(mut out: std.text.Builder, text: str, run: u64, start: u64, body: u64, n: u64, esc: u64, im: u64) -> (u64, bool) {
+    let close = find_str(text, body, '`', esc)
+    let end = if close < n { close + 1 } else { n }
+    if start > run { out.push_str_range(text, run, start - run) }
+    emit_string(mut out, text, start, end, esc, im, app.style.STRING)
+    (end, close < n)
+}
+
 /// Colors one line. `state` carries an open block comment or string between lines; start with 0.
 @inline(never)
 pub fn line(text: str, lang: str, mut state: u64) -> str {
@@ -932,8 +952,7 @@ priv fn line_raw(text: str, lang: str, mut state: u64) -> str {
     let kmask = KM[id.to_u64()]
     let fold = (fl & F_FOLD) != 0
     let is_py = id == 16
-    let is_rust = id == 1
-    let is_blood = id == 2
+    let is_rb = id == 1 || id == 2
     let is_ruby = id == 17
     let is_php = id == 18
     let is_shell = (fl & F_SHELL) != 0
@@ -961,55 +980,24 @@ priv fn line_raw(text: str, lang: str, mut state: u64) -> str {
         if state != 0 {
             let kind = state & 15
             let par = state >> 4
-            if kind == 1 {
-                let paint = if (par & 1) != 0 { app.style.DOC } else { app.style.COMMENT }
-                let close = find_plain(text, i, "*/")
-                if close < n {
-                    tok(mut out, text, run, i, close + 2, paint)
-                    i = close + 2
-                    state = 0
-                    run = i
-                    continue
-                }
-                tok(mut out, text, run, i, n, paint)
-                i = n
-                run = n
-                break
-            } else if kind == 2 {
-                let close = find_plain(text, i, "-->")
-                if close < n {
-                    tok(mut out, text, run, i, close + 3, app.style.COMMENT)
-                    i = close + 3
-                    state = 0
-                    run = i
-                    continue
-                }
-                tok(mut out, text, run, i, n, app.style.COMMENT)
-                i = n
-                run = n
-                break
-            } else if kind == 3 || kind == 4 {
-                let needle = if kind == 3 { "'''" } else { "\"\"\"" }
-                let im = par & 255
-                let es = (par >> 8) & 3
-                let close = if es == 0 { find_plain(text, i, needle) } else { find_unescaped(text, i, needle) }
-                let end = if close + 3 <= n { close + 3 } else { n }
-                if i > run { out.push_str_range(text, run, i - run) }
-                emit_string(mut out, text, i, end, es, im, app.style.STRING)
+            if kind == 3 {
+                let (end, closed) = triple_str(mut out, text, run, i, i, n, '\'', (par >> 8) & 3, par & 255)
                 i = end
                 run = i
-                if close + 3 <= n { state = 0; continue }
+                if closed { state = 0; continue }
+                break
+            } else if kind == 4 {
+                let (end, closed) = triple_str(mut out, text, run, i, i, n, '"', (par >> 8) & 3, par & 255)
+                i = end
+                run = i
+                if closed { state = 0; continue }
                 break
             } else if kind == 5 {
-                let esc: u64 = if (fl & F_TMPL) != 0 { 1 } else { 0 }
-                let im: u64 = if (fl & F_TMPL) != 0 { 2 } else { 0 }
-                let close = find_str(text, i, '`', esc)
-                let end = if close < n { close + 1 } else { n }
-                if i > run { out.push_str_range(text, run, i - run) }
-                emit_string(mut out, text, i, end, esc, im, app.style.STRING)
+                let tmpl = (fl & F_TMPL) != 0
+                let (end, closed) = tick_str(mut out, text, run, i, i, n, if tmpl { 1 } else { 0 }, if tmpl { 2 } else { 0 })
                 i = end
                 run = i
-                if close < n { state = 0; continue }
+                if closed { state = 0; continue }
                 break
             } else if kind == 6 {
                 let hashes = par & 255
@@ -1055,33 +1043,16 @@ priv fn line_raw(text: str, lang: str, mut state: u64) -> str {
                 i = n
                 run = n
                 break
-            } else if kind == 8 {
-                let close = find_plain(text, i, "-}")
-                let paint = if (par & 1) != 0 { app.style.DOC } else { app.style.COMMENT }
-                if close < n {
-                    tok(mut out, text, run, i, close + 2, paint)
-                    i = close + 2
-                    state = 0
-                    run = i
-                    continue
-                }
-                tok(mut out, text, run, i, n, paint)
-                i = n
-                run = n
-                break
-            } else if kind == 9 || kind == 10 {
-                let close = find_plain(text, i, "]]")
-                let paint = if kind == 9 { app.style.COMMENT } else { app.style.STRING }
-                if close < n {
-                    tok(mut out, text, run, i, close + 2, paint)
-                    i = close + 2
-                    state = 0
-                    run = i
-                    continue
-                }
-                tok(mut out, text, run, i, n, paint)
-                i = n
-                run = n
+            } else if kind == 1 || kind == 2 || kind == 8 || kind == 9 || kind == 10 {
+                let needle = if kind == 1 { "*/" } else if kind == 2 { "-->" } else if kind == 8 { "-}" } else { "]]" }
+                let plen: u64 = if kind == 2 { 3 } else { 2 }
+                let paint = if kind == 1 || kind == 8 {
+                    if (par & 1) != 0 { app.style.DOC } else { app.style.COMMENT }
+                } else if kind == 2 || kind == 9 { app.style.COMMENT } else { app.style.STRING }
+                let (end, closed) = plain_state(mut out, text, run, i, n, needle, plen, paint)
+                i = end
+                run = i
+                if closed { state = 0; continue }
                 break
             } else {
                 state = 0
@@ -1270,7 +1241,7 @@ priv fn line_raw(text: str, lang: str, mut state: u64) -> str {
         }
 
         if (fl & F_HASHBR) != 0 && b == '#' {
-            if (is_rust || is_blood) && ((i + 1 < n && text.byte(i + 1) == '[') || (i + 2 < n && text.byte(i + 1) == '!' && text.byte(i + 2) == '[')) {
+            if (is_rb) && ((i + 1 < n && text.byte(i + 1) == '[') || (i + 2 < n && text.byte(i + 1) == '!' && text.byte(i + 2) == '[')) {
                 let j = i + 1
                 while j < n && text.byte(j) != '[' { j += 1 }
                 let mut_close = j
@@ -1434,7 +1405,7 @@ priv fn line_raw(text: str, lang: str, mut state: u64) -> str {
             continue
         }
 
-        if (fl & F_RAW) != 0 && (is_rust || is_blood) && b == 'r' && (i == 0 || !is_ident_continue(text.byte(i - 1))) {
+        if (fl & F_RAW) != 0 && is_rb && b == 'r' && (i == 0 || !is_ident_continue(text.byte(i - 1))) {
             let j = i + 1
             let hashes_s = j
             while j < n && text.byte(j) == '#' && j - hashes_s < 32 { j += 1 }
@@ -1473,14 +1444,10 @@ priv fn line_raw(text: str, lang: str, mut state: u64) -> str {
                 let esc: u64 = if raw { 0 } else { 1 }
                 let im: u64 = if fmt { 8 } else { 0 }
                 if triple {
-                    let needle = if q == '"' { "\"\"\"" } else { "'''" }
-                    let close = find_unescaped(text, j + 3, needle)
-                    let end = if close + 3 <= n { close + 3 } else { n }
-                    if i > run { out.push_str_range(text, run, i - run) }
-                    emit_string(mut out, text, i, end, esc, im, app.style.STRING)
+                    let (end, closed) = triple_str(mut out, text, run, i, j + 3, n, q, esc, im)
                     i = end
                     run = i
-                    if close + 3 <= n { continue }
+                    if closed { continue }
                     state = (if q == '\'' { 3 } else { 4 }) | ((im | (esc << 8)) << 4)
                     i = n
                     run = n
@@ -1496,42 +1463,24 @@ priv fn line_raw(text: str, lang: str, mut state: u64) -> str {
             }
         }
 
-        if (fl & F_TMPL) != 0 && b == '`' {
-            let close = find_str(text, i + 1, '`', 1)
-            let end = if close < n { close + 1 } else { n }
-            if i > run { out.push_str_range(text, run, i - run) }
-            emit_string(mut out, text, i, end, 1, 2, app.style.STRING)
+        let tmpl_tick = (fl & F_TMPL) != 0
+        if (tmpl_tick || (fl & F_BTICK) != 0) && b == '`' {
+            let (end, closed) = tick_str(mut out, text, run, i, i + 1, n, if tmpl_tick { 1 } else { 0 }, if tmpl_tick { 2 } else { 0 })
             i = end
             run = i
-            if close < n { continue }
-            state = 5
-            break
-        }
-        if (fl & F_BTICK) != 0 && b == '`' {
-            let close = find_plain(text, i + 1, "`")
-            let end = if close < n { close + 1 } else { n }
-            if i > run { out.push_str_range(text, run, i - run) }
-            emit_string(mut out, text, i, end, 0, 0, app.style.STRING)
-            i = end
-            run = i
-            if close < n { continue }
+            if closed { continue }
             state = 5
             break
         }
 
         if (fl & F_TRIPLE) != 0 && (b == '\'' || b == '"') && i + 2 < n && text.byte(i + 1) == b && text.byte(i + 2) == b {
-            let needle = if b == '\'' { "'''" } else { "\"\"\"" }
             let esc: u64 = if (is_toml && b == '\'') || id == 9 { 0 } else { 1 }
             let im: u64 = if id == 20 || id == 34 { 1 } else if id == 9 { 6 } else if id == 10 { 16 } else { 0 }
-            let close = if esc == 0 { find_plain(text, i + 3, needle) } else { find_unescaped(text, i + 3, needle) }
-            let end = if close + 3 <= n { close + 3 } else { n }
-            if i > run { out.push_str_range(text, run, i - run) }
-            emit_string(mut out, text, i, end, esc, im, app.style.STRING)
+            let (end, closed) = triple_str(mut out, text, run, i, i + 3, n, b, esc, im)
             i = end
             run = i
-            if close + 3 <= n { continue }
-            state = (if b == '\'' { 3 } else { 4 }) | ((im | (esc << 8)) << 4)
-            break
+            if !closed { state = (if b == '\'' { 3 } else { 4 }) | ((im | (esc << 8)) << 4); break }
+            continue
         }
         if id == 7 && b == '$' && i + 1 < n && text.byte(i + 1) == '"' {
             let close = find_str(text, i + 2, '"', 1)
@@ -1544,7 +1493,7 @@ priv fn line_raw(text: str, lang: str, mut state: u64) -> str {
         }
         if (b == '"' && (fl & F_DQUOTE) != 0) || (b == '\'' && (fl & F_SQUOTE) != 0) {
             let q = b
-            if q == '\'' && (is_rust || is_blood) {
+            if q == '\'' && is_rb {
                 let j = i + 1
                 if j < n && is_ident_start(text.byte(j)) {
                     let k = j + 1
