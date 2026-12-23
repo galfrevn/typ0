@@ -55,7 +55,8 @@ priv const BAD_NAME: str = "as assert await catch delete do else for function if
 priv const KMOD: [str; 17] = ["", RUST_MODS, ZIG_MODS, C_MODS, "", JS_MODS, JAVA_MODS, KT_MODS, SWIFT_MODS, "async", RUBY_MODS, PHP_MODS, CS_MODS, "", "", "", ""]
 priv const KDEF: [str; 17] = ["", RUST_DEFS, ZIG_DEFS, C_DEFS, "const func type var", JS_DEFS, JAVA_DEFS, KT_DEFS, SWIFT_DEFS, "class def", "class def module", PHP_DEFS, CS_DEFS, "", "", "", ""]
 priv const KFUN: [str; 17] = ["", "fn test", "fn test", "", "func", "function", "", "fun", "deinit func init subscript", "def", "", "function", "", "", "", "", ""]
-priv const IMP: [str; 17] = ["", "", "", "", "import", "import", "import", "import", "import", "from import", "load require require_relative", "include include_once require require_once use", "", "", "", "", ""]
+priv const IMP: [str; 17] = ["", "use", "const", "import include", "import", "import", "import", "import", "import", "from import", "load require require_relative", "include include_once require require_once use", "using", "source", "", "forward import use", ""]
+priv const IF: [u8; 17] = b"\x00\x08\x10\x01\x00\x00\x00\x00\x00\x00\x00\x00\x04\x02\x00\x01\x00"
 priv const KTYP: [str; 17] = ["", "class enum interface struct trait", "", "class enum namespace struct union", "type", JS_TYPES, JAVA_DEFS, "class interface object", SWIFT_TYPES, "class", "", "class enum interface namespace trait", CS_DEFS, "", "", "", ""]
 
 @overflow(wrap)
@@ -674,39 +675,28 @@ priv fn is_import(lang: u8, b: [u8]) -> bool {
     let n: u64 = b.len()
     let s: u64 = skip_ws(b, 0, n)
     if s >= n { return false }
+    let li: u64 = if lang < 17u8 { lang.to_u64() } else { 0 }
+    let sf: u8 = IF[li]
+    if (sf & 16) != 0 && s != 0 { return false }
     let c: u8 = at(b, s)
-    if lang == L_C {
-        if c != '#' { return false }
-        let p: u64 = skip_ws(b, s + 1, n)
-        return in_words(b, p, tok_end(b, p, n), "import include", false)
+    if (sf & 2) != 0 && c == '.' && s + 1 < n && is_ws(at(b, s + 1)) { return true }
+    let p: u64 = s
+    if (sf & 24) != 0 && word(b, p, "pub") {
+        p = skip_ws(b, p + 3, n)
+        if (sf & 8) != 0 && p < n && at(b, p) == '(' { p = skip_ws(b, skip_group(b, p, n, '(', ')'), n) }
     }
-    if lang == L_CSS {
-        return c == '@' && in_words(b, s + 1, tok_end(b, s + 1, n), "forward import use", false)
+    if (sf & 1) != 0 {
+        if c != (if lang == L_C { '#' } else { '@' }) { return false }
+        p = skip_ws(b, s + 1, n)
     }
-    if lang == L_ZIG {
-        if s != 0 { return false }
-        let p: u64 = if word(b, s, "pub") { skip_ws(b, s + 3, n) } else { s }
-        return word(b, p, "const") && has_seq(b, "@import")
-    }
-    if lang == L_SH {
-        return word(b, s, "source") || (c == '.' && s + 1 < n && is_ws(at(b, s + 1)))
-    }
-    if lang == L_CS {
-        if !word(b, s, "using") { return false }
-        let q: u64 = skip_ws(b, s + 5, n)
+    let ok: bool = in_words(b, p, tok_end(b, p, n), IMP[li], false)
+    if !ok && (sf & 8) != 0 { return word(b, p, "extern") && word(b, skip_ws(b, p + 6, n), "crate") }
+    if ok && (sf & 4) != 0 {
+        let q: u64 = skip_ws(b, p + 5, n)
         return q < n && at(b, q) != '(' && !word(b, q, "var")
     }
-    if lang == L_RUST {
-        let p: u64 = s
-        if word(b, p, "pub") {
-            p = skip_ws(b, p + 3, n)
-            if p < n && at(b, p) == '(' { p = skip_ws(b, skip_group(b, p, n, '(', ')'), n) }
-        }
-        if word(b, p, "use") { return true }
-        return word(b, p, "extern") && word(b, skip_ws(b, p + 6, n), "crate")
-    }
-    if lang >= 17u8 { return false }
-    in_words(b, s, tok_end(b, s, n), IMP[lang.to_u64()], false)
+    if ok && (sf & 16) != 0 { return has_seq(b, "@import") }
+    ok
 }
 
 @overflow(wrap)
