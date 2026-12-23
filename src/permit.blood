@@ -645,7 +645,15 @@ priv fn jump_cmd(argv: [str], from: u64, ws: str) -> Jump {
     let had_xargs = false
     while j < n {
         let wb: [u8] = argv[j]
-        if is_assignment(wb) || in_list(wb, RESERVED, 0) {
+        if is_assignment(wb) {
+            if b_starts(wb, b"CDPATH=") {
+                bad = true
+                break
+            }
+            j += 1
+            continue
+        }
+        if in_list(wb, RESERVED, 0) {
             j += 1
             continue
         }
@@ -2199,6 +2207,32 @@ priv fn inline_risky(prog: [u8], argv: [str], from: u64) -> bool {
     false
 }
 
+priv fn cd_risky(argv: [str], from: u64, ws: str) -> bool {
+    let n = argv.len()
+    let j = from
+    let any = false
+    while j < n {
+        let wb: [u8] = argv[j]
+        if b_eq(wb, b"--") {
+            j += 1
+            continue
+        }
+        if b_eq(wb, b"-L") || b_eq(wb, b"-P") || b_eq(wb, b"-e") {
+            j += 1
+            continue
+        }
+        if wb.len() > 0 && (wb[0] == '-' || wb[0] == '+') {
+            return true
+        }
+        any = true
+        if !under_workspace(argv[j], ws) {
+            return true
+        }
+        j += 1
+    }
+    !any
+}
+
 @inline(never) priv fn analyze_at(argv: [str], start: u64, ws: str, depth: u64) -> bool {
     if depth > MAX_NEST_DEPTH {
         return true
@@ -2229,6 +2263,12 @@ priv fn inline_risky(prog: [u8], argv: [str], from: u64) -> bool {
         }
         let ab: [u8] = argv[i + 1]
         return !b_starts(ab, b"-")
+    }
+    if b_eq(prog, b"popd") {
+        return true
+    }
+    if (b_eq(prog, b"cd") || b_eq(prog, b"pushd")) && cd_risky(argv, i + 1, ws) {
+        return true
     }
     if b_eq(prog, b"find") && find_risky(argv, i + 1) {
         return true
