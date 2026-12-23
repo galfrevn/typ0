@@ -29,7 +29,14 @@ priv fn ensure_dir(path: str, mode: u32) -> bool needs { std.sys.Fs } {
     } catch {
         std.sys.IoError { .. } => false,
     }
-    ok || (std.sys.Fs.exists(path) ?? false)
+    if ok { return true }
+    let made: bool = try {
+        std.sys.Fs.make_dir_all(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    made || (std.sys.Fs.exists(path) ?? false)
 }
 
 @overflow(wrap)
@@ -143,6 +150,177 @@ priv fn push_line(mut out: std.bytes.Bytes, cwd: str, text: str) {
     out.push_bytes(b",\"text\":")
     app.json.quote(mut out, text)
     out.push_bytes(b"}\n")
+}
+
+priv const SEARCH_ROWS: u64 = 8u64
+
+pub struct Search {
+    pub items: Vec<str> = []
+    pub query: str = ""
+    pub matches: Vec<u64> = []
+    pub at: u64 = 0
+}
+
+@overflow(wrap)
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+@overflow(wrap)
+priv fn find_ci(s: str, q: str, from: u64) -> Option<u64> {
+    if q.len() == 0 || q.len() > s.len() { return .None }
+    let i = from
+    while i + q.len() <= s.len() {
+        let ok = true
+        let j: u64 = 0
+        while j < q.len() {
+            if ascii_lower(s.byte(i + j)) != ascii_lower(q.byte(j)) { ok = false; break }
+            j += 1
+        }
+        if ok { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+@overflow(wrap)
+priv fn Search.refill(mut s: Search) {
+    s.matches.clear()
+    if s.query.len() == 0 {
+        let n = s.items.len()
+        let i: u64 = 0
+        while i < n {
+            s.matches.push(n - 1 - i)
+            i += 1
+        }
+    } else {
+        let i = s.items.len()
+        while i > 0 {
+            i -= 1
+            if find_ci(s.items[i], s.query, 0) is .Some(_) { s.matches.push(i) }
+        }
+    }
+    if s.at >= s.matches.len() { s.at = if s.matches.len() > 0 { s.matches.len() - 1 } else { 0 } }
+}
+
+@overflow(wrap)
+pub fn Search.new(items: [str]) -> Search {
+    let s = Search {}
+    for x in items { s.items.push(x.clone()) }
+    s.refill()
+    s
+}
+
+@overflow(wrap)
+pub fn Search.key(mut s: Search, k: app.keys.Key) -> Option<str> {
+    match k {
+        .Text(t) => {
+            if t.len() > 0 {
+                s.query.push(t.replace("\n", " "))
+                s.at = 0
+                s.refill()
+            }
+        },
+        .Paste(t) => {
+            if t.len() > 0 {
+                s.query.push(t.replace("\n", " ").replace("\r", " "))
+                s.at = 0
+                s.refill()
+            }
+        },
+        .Backspace => {
+            if s.query.len() > 0 {
+                let at = std.text.floor_char_boundary(s.query, s.query.len() - 1)
+                let q = s.query[0..at].clone()
+                s.query = q
+                s.at = 0
+                s.refill()
+            }
+        },
+        .DeleteWord | .Ctrl('w') => {
+            let q = s.query.trim_end().clone()
+            let at = q.len()
+            while at > 0 && q.byte(at - 1) != ' ' { at -= 1 }
+            let nq = q[0..at].clone()
+            s.query = nq
+            s.at = 0
+            s.refill()
+        },
+        .Ctrl('u') => {
+            s.query = ""
+            s.at = 0
+            s.refill()
+        },
+        .Up | .CtrlUp | .ShiftUp => {
+            if s.at > 0 { s.at -= 1 }
+        },
+        .Down | .CtrlDown | .ShiftDown => {
+            if s.at + 1 < s.matches.len() { s.at += 1 }
+        },
+        .Enter => {
+            if s.at < s.matches.len() {
+                let idx = s.matches[s.at]
+                if idx < s.items.len() { return .Some(s.items[idx].clone()) }
+            }
+        },
+        _ => {}
+    }
+    .None
+}
+
+@overflow(wrap)
+priv fn Search.flat_line(s: Search, idx: u64) -> str {
+    let out: str = ""
+    if idx >= s.items.len() { return out }
+    let item = s.items[idx]
+    let i: u64 = 0
+    while i < item.len() {
+        let d = std.text.decode_char(item, i)
+        let n = if d.len == 0 { 1 } else { d.len }
+        let b = item.byte(i)
+        if b == '\n' || b == '\r' || b == '\t' { out.push(" ") } else { out.push(item[i..i + n]) }
+        i += n
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn Search.highlight(s: Search, text: str) -> str {
+    let out: str = ""
+    if s.query.len() == 0 { return text.clone() }
+    let pos: u64 = 0
+    loop {
+        let hit = find_ci(text, s.query, pos)
+        let .Some(h) = hit else { break }
+        if h > pos { out.push(text[pos..h]) }
+        out.push(app.style.BOLD)
+        out.push(text[h..h + s.query.len()])
+        out.push(app.style.RESET)
+        pos = h + s.query.len()
+    }
+    if pos < text.len() { out.push(text[pos..text.len()]) }
+    out
+}
+
+@overflow(wrap)
+pub fn Search.view(s: Search, cols: u64) -> Vec<str> {
+    let rows: Vec<str> = []
+    let head = "  "
+    head.push(s.query)
+    rows.push(app.width.fit(head, cols))
+    if s.matches.len() == 0 { return rows }
+    let first = if s.at >= SEARCH_ROWS { s.at - SEARCH_ROWS + 1 } else { 0 }
+    let last = if first + SEARCH_ROWS < s.matches.len() { first + SEARCH_ROWS } else { s.matches.len() }
+    for k in first..last {
+        let idx = s.matches[k]
+        let line = if k == s.at { "> " } else { "  " }
+        if k == s.at { line.push(app.style.BRIGHT) }
+        let flat = s.flat_line(idx)
+        line.push(s.highlight(flat))
+        if k == s.at { line.push(app.style.RESET) }
+        rows.push(app.width.fit(line, cols))
+    }
+    rows
 }
 
 @overflow(wrap)
