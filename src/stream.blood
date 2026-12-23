@@ -19,6 +19,13 @@ pub struct Decoder {
     priv has_last: bool = false
 }
 
+@derive(Copy)
+priv struct Scan {
+    src: [u8]
+    at: u64
+    priv bad: bool = false
+}
+
 pub fn Decoder.new() -> Decoder { Decoder { buf: std.bytes.Bytes.new() } }
 
 /// Feeds any slice of the response body and appends the events it completes.
@@ -110,35 +117,209 @@ priv fn is_done(payload: [u8]) -> bool {
     payload[lo] == '[' && payload[lo + 1] == 'D' && payload[lo + 2] == 'O' && payload[lo + 3] == 'N' && payload[lo + 4] == 'E' && payload[lo + 5] == ']'
 }
 
-priv fn str_or_empty(c: std.json.Cursor) -> str {
-    c.as_str() catch { std.json.Bad { .. } => "" }
+priv fn ws_at(src: [u8], from: u64) -> u64 {
+    let n: u64 = src.len()
+    let i: u64 = from
+    while i < n && is_ws(src[i]) { i += 1 }
+    i
 }
 
-priv fn uint_or_zero(c: std.json.Cursor) -> u64 {
-    c.as_u64() catch { std.json.Bad { .. } => 0 }
+priv fn Scan.start(src: [u8]) -> Scan {
+    Scan { src: src, at: ws_at(src, 0) }
 }
 
-priv fn u64_opt(c: std.json.Cursor) -> Option<u64> {
-    let v: Option<u64> = try { .Some(c.as_u64()?) } catch { std.json.Bad { .. } => .None }
+priv fn Scan.ws(mut s: Scan) {
+    s.at = ws_at(s.src, s.at)
+}
+
+priv fn quote_end(src: [u8], from: u64, n: u64) -> u64 {
+    let i: u64 = from
+    while i < n {
+        let j: u64 = std.bytes.find_byte2(src, i, n, '"', '\\')
+        if j >= n { return n }
+        if src[j] == '"' { return j }
+        if n - j < 2 { return n }
+        i = j + 2
+    }
+    n
+}
+
+priv fn key_is(src: [u8], start: u64, end: u64, want: str) -> bool {
+    let w: [u8] = want
+    let n: u64 = w.len()
+    if end < start || end > src.len() || end - start != n { return false }
+    let i: u64 = 0
+    while i < n {
+        if src[start + i] != w[i] { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn Scan.next_key(mut s: Scan) -> Option<(u64, u64)> {
+    let src: [u8] = s.src
+    let n: u64 = src.len()
+    let at: u64 = ws_at(src, s.at)
+    if at >= n {
+        s.bad = true
+        s.at = n
+        return .None
+    }
+    let first: u8 = src[at]
+    if first == '}' {
+        s.at = at + 1
+        return .None
+    }
+    let i: u64 = if first == ',' { ws_at(src, at + 1) } else { at }
+    if i >= n || src[i] != '"' {
+        s.bad = true
+        s.at = n
+        return .None
+    }
+    let ks: u64 = i + 1
+    let ke: u64 = quote_end(src, ks, n)
+    if ke >= n {
+        s.bad = true
+        s.at = n
+        return .None
+    }
+    let v: u64 = ws_at(src, ke + 1)
+    if v >= n || src[v] != ':' {
+        s.bad = true
+        s.at = n
+        return .None
+    }
+    s.at = ws_at(src, v + 1)
+    .Some((ks, ke))
+}
+
+priv fn Scan.enter(mut s: Scan, open: u8) -> bool {
+    if s.at < s.src.len() && s.src[s.at] == open {
+        s.at += 1
+        return true
+    }
+    s.skip()
+    false
+}
+
+priv fn Scan.skip(mut s: Scan) {
+    let src: [u8] = s.src
+    let n: u64 = src.len()
+    if s.at >= n { return }
+    let c: u8 = src[s.at]
+    if c == '"' {
+        let end: u64 = quote_end(src, s.at + 1, n)
+        if end >= n { s.bad = true }
+        s.at = if end < n { end + 1 } else { n }
+        return
+    }
+    if c != '{' && c != '[' {
+        let i: u64 = s.at
+        while i < n {
+            let x: u8 = src[i]
+            if is_ws(x) || x == ',' || x == '}' || x == ']' { break }
+            i += 1
+        }
+        s.at = i
+        return
+    }
+    let i: u64 = s.at
+    let depth: u64 = 0
+    while i < n {
+        let x: u8 = src[i]
+        if x == '"' {
+            let end: u64 = quote_end(src, i + 1, n)
+            if end >= n {
+                s.at = n
+                return
+            }
+            i = end + 1
+            continue
+        }
+        if x == '{' || x == '[' {
+            depth += 1
+            i += 1
+        } else if x == '}' || x == ']' {
+            if depth <= 1 {
+                s.at = i + 1
+                return
+            }
+            depth -= 1
+            i += 1
+        } else {
+            i += 1
+        }
+    }
+    s.at = n
+}
+
+priv fn Scan.str(mut s: Scan) -> str {
+    let src: [u8] = s.src
+    let n: u64 = src.len()
+    if s.at >= n || src[s.at] != '"' {
+        s.bad = true
+        s.at = n
+        return ""
+    }
+    let start: u64 = s.at
+    let p: u64 = s.at
+    let out: str = std.json.get_str(src, mut p) catch { std.json.Bad { .. } => "" }
+    if p <= start || p > n {
+        s.bad = true
+        s.at = n
+        return ""
+    }
+    s.at = p
+    out
+}
+
+priv fn Scan.value_str(mut s: Scan) -> str {
+    if s.at < s.src.len() && s.src[s.at] == '"' { return s.str() }
+    s.skip()
+    ""
+}
+
+priv fn Scan.uint(mut s: Scan) -> u64 {
+    let src: [u8] = s.src
+    let n: u64 = src.len()
+    let i: u64 = s.at
+    let v: u64 = 0
+    while i < n {
+        let c: u8 = src[i]
+        if c < '0' || c > '9' { break }
+        let d: u64 = (c - '0').to_u64()
+        if v > (std.u64.MAX - d) / 10 { v = std.u64.MAX } else { v = v * 10 + d }
+        i += 1
+    }
+    s.at = i
     v
 }
 
-priv fn cost_micros(src: [u8]) -> u64 {
+priv fn Scan.value_uint(mut s: Scan) -> u64 {
+    if s.at < s.src.len() && s.src[s.at] >= '0' && s.src[s.at] <= '9' { return s.uint() }
+    s.skip()
+    0
+}
+
+priv fn Scan.cost_micros(mut s: Scan) -> u64 {
+    let src: [u8] = s.src
     let n: u64 = src.len()
-    let i: u64 = 0
-    let neg: bool = i < n && src[i] == '-'
+    let i: u64 = s.at
+    if i >= n || (src[i] != '-' && (src[i] < '0' || src[i] > '9')) {
+        s.skip()
+        return 0
+    }
+    let neg: bool = src[i] == '-'
     if neg { i += 1 }
     let mant: u64 = 0
-    let nd: u64 = 0
-    let e: i64 = 0
+    let scale: i64 = 0
     while i < n && src[i] >= '0' && src[i] <= '9' {
         let d: u64 = (src[i] - '0').to_u64()
         if !(mant == 0 && d == 0) {
-            if nd < 19 {
+            if mant < 1000000000000000000 {
                 mant = mant * 10 + d
-                nd += 1
-            } else if e < 1000 {
-                e += 1
+            } else if scale < 1000 {
+                scale += 1
             }
         }
         i += 1
@@ -147,16 +328,11 @@ priv fn cost_micros(src: [u8]) -> u64 {
         i += 1
         while i < n && src[i] >= '0' && src[i] <= '9' {
             let d: u64 = (src[i] - '0').to_u64()
-            if nd == 0 {
-                if e > -1000 { e -= 1 }
-                if d != 0 {
-                    mant = d
-                    nd = 1
-                }
-            } else if nd < 19 {
+            if mant == 0 && d == 0 {
+                if scale > -1000 { scale -= 1 }
+            } else if mant < 1000000000000000000 {
                 mant = mant * 10 + d
-                nd += 1
-                if e > -1000 { e -= 1 }
+                if scale > -1000 { scale -= 1 }
             }
             i += 1
         }
@@ -174,13 +350,14 @@ priv fn cost_micros(src: [u8]) -> u64 {
             i += 1
         }
         if eneg {
-            if e > -2000 { e -= ex.to_i64() }
+            if scale > -2000 { scale -= ex.to_i64() }
         } else {
-            if e < 2000 { e += ex.to_i64() }
+            if scale < 2000 { scale += ex.to_i64() }
         }
     }
+    s.at = i
     if neg || mant == 0 { return 0 }
-    let p: i64 = e + 6
+    let p: i64 = scale + 6
     if p >= 0 {
         let lim: u64 = 10000000000000000000
         let v: u64 = mant
@@ -212,90 +389,155 @@ priv fn cost_micros(src: [u8]) -> u64 {
 }
 
 priv fn parse_event(mut d: Decoder, src: [u8], mut out: Vec<app.types.StreamEvent>) {
-    parse_event_inner(mut d, src, mut out) catch { std.json.Bad { .. } => return }
-}
-
-priv fn parse_event_inner(
-    mut d: Decoder, src: [u8], mut out: Vec<app.types.StreamEvent>,
-) fails { std.json.Bad } {
-    let root: std.json.Cursor = std.json.Cursor.new(src)
-    if root.opt_field("choices")? is .Some(c) {
-        parse_choices(mut c, mut d, mut out)?
-    }
-    if root.opt_field("usage")? is .Some(u) {
-        parse_usage(mut u, mut out)?
-    }
-    if root.opt_field("error")? is .Some(e) {
-        parse_stream_error(mut e, mut out)?
+    let s: Scan = Scan.start(src)
+    let n: u64 = src.len()
+    if s.at >= n || src[s.at] != '{' { return }
+    s.at += 1
+    loop {
+        let .Some(k) = s.next_key() else { break }
+        if key_is(src, k.0, k.1, "choices") {
+            parse_choices(mut s, src, mut d, mut out)
+        } else if key_is(src, k.0, k.1, "usage") {
+            parse_usage(mut s, src, mut out)
+        } else if key_is(src, k.0, k.1, "error") {
+            parse_stream_error(mut s, src, mut out)
+        } else {
+            s.skip()
+        }
     }
 }
 
 priv fn parse_choices(
-    mut arr: std.json.Cursor, mut d: Decoder, mut out: Vec<app.types.StreamEvent>,
-) fails { std.json.Bad } {
-    let .Some(first) = arr.next_elem()? else { return }
-    parse_choice(mut first, mut d, mut out)?
+    mut s: Scan, src: [u8], mut d: Decoder, mut out: Vec<app.types.StreamEvent>,
+) {
+    if !s.enter('[') { return }
+    let n: u64 = src.len()
+    let first: bool = true
+    loop {
+        s.ws()
+        if s.at >= n { break }
+        let c: u8 = src[s.at]
+        if c == ']' {
+            s.at += 1
+            break
+        }
+        if c == ',' {
+            s.at += 1
+            continue
+        }
+        let before: u64 = s.at
+        if first && c == '{' {
+            first = false
+            parse_choice(mut s, src, mut d, mut out)
+        } else {
+            s.skip()
+        }
+        if s.at <= before { s.at = before + 1 }
+    }
 }
 
 priv fn parse_choice(
-    mut obj: std.json.Cursor, mut d: Decoder, mut out: Vec<app.types.StreamEvent>,
-) fails { std.json.Bad } {
-    if obj.opt_field("delta")? is .Some(delta) {
-        parse_delta(mut delta, mut d, mut out)?
-    }
-    if obj.opt_field("finish_reason")? is .Some(fr) {
-        let reason: str = str_or_empty(fr)
-        if reason.len() > 0 { out.push(.Finish(reason)) }
+    mut s: Scan, src: [u8], mut d: Decoder, mut out: Vec<app.types.StreamEvent>,
+) {
+    if !s.enter('{') { return }
+    loop {
+        let .Some(k) = s.next_key() else { break }
+        if key_is(src, k.0, k.1, "delta") {
+            parse_delta(mut s, src, mut d, mut out)
+        } else if key_is(src, k.0, k.1, "finish_reason") {
+            let reason: str = s.value_str()
+            if reason.len() > 0 { out.push(.Finish(reason)) }
+        } else {
+            s.skip()
+        }
     }
 }
 
 priv fn parse_delta(
-    mut obj: std.json.Cursor, mut d: Decoder, mut out: Vec<app.types.StreamEvent>,
-) fails { std.json.Bad } {
-    if obj.opt_field("content")? is .Some(c) {
-        let text: str = str_or_empty(c)
-        if text.len() > 0 { out.push(.Text(text)) }
-    }
-    if obj.opt_field("reasoning")? is .Some(c) {
-        let text: str = str_or_empty(c)
-        if text.len() > 0 { out.push(.Reasoning(text)) }
-    }
-    if obj.opt_field("reasoning_content")? is .Some(c) {
-        let text: str = str_or_empty(c)
-        if text.len() > 0 { out.push(.Reasoning(text)) }
-    }
-    if obj.opt_field("tool_calls")? is .Some(tc) {
-        parse_tool_calls(mut tc, mut d, mut out)?
+    mut s: Scan, src: [u8], mut d: Decoder, mut out: Vec<app.types.StreamEvent>,
+) {
+    if !s.enter('{') { return }
+    loop {
+        let .Some(k) = s.next_key() else { break }
+        if key_is(src, k.0, k.1, "content") {
+            let text: str = s.value_str()
+            if text.len() > 0 { out.push(.Text(text)) }
+        } else if key_is(src, k.0, k.1, "reasoning") || key_is(src, k.0, k.1, "reasoning_content") {
+            let text: str = s.value_str()
+            if text.len() > 0 { out.push(.Reasoning(text)) }
+        } else if key_is(src, k.0, k.1, "tool_calls") {
+            parse_tool_calls(mut s, src, mut d, mut out)
+        } else {
+            s.skip()
+        }
     }
 }
 
 priv fn parse_tool_calls(
-    mut arr: std.json.Cursor, mut d: Decoder, mut out: Vec<app.types.StreamEvent>,
-) fails { std.json.Bad } {
+    mut s: Scan, src: [u8], mut d: Decoder, mut out: Vec<app.types.StreamEvent>,
+) {
+    if !s.enter('[') { return }
+    let n: u64 = src.len()
     let ordinal: u64 = 0
     loop {
-        let .Some(el) = arr.next_elem()? else { break }
-        parse_tool_call(mut el, mut d, ordinal, mut out)?
-        ordinal += 1
+        s.ws()
+        if s.at >= n { break }
+        let c: u8 = src[s.at]
+        if c == ']' {
+            s.at += 1
+            break
+        }
+        if c == ',' {
+            s.at += 1
+            continue
+        }
+        let before: u64 = s.at
+        if c == '{' {
+            parse_tool_call(mut s, src, mut d, ordinal, mut out)
+            ordinal += 1
+        } else {
+            s.skip()
+        }
+        if s.at <= before { s.at = before + 1 }
     }
 }
 
 priv fn parse_tool_call(
-    mut obj: std.json.Cursor, mut d: Decoder, ordinal: u64, mut out: Vec<app.types.StreamEvent>,
-) fails { std.json.Bad } {
-    let index: Option<u64> = obj.opt_u64("index")?
+    mut s: Scan, src: [u8], mut d: Decoder, ordinal: u64, mut out: Vec<app.types.StreamEvent>,
+) {
+    if !s.enter('{') { return }
+    let n: u64 = src.len()
+    let index: Option<u64> = .None
     let id: str = ""
-    if obj.opt_str("id")? is .Some(s) {
-        if s.len() > 0 { id = s }
-    }
     let name: str = ""
     let args: str = ""
-    if obj.opt_field("function")? is .Some(fnobj) {
-        if fnobj.opt_str("name")? is .Some(s) {
-            if s.len() > 0 { name = s }
-        }
-        if fnobj.opt_str("arguments")? is .Some(s) {
-            if s.len() > 0 { args = s }
+    loop {
+        let .Some(k) = s.next_key() else { break }
+        if key_is(src, k.0, k.1, "index") {
+            if s.at < n && src[s.at] >= '0' && src[s.at] <= '9' {
+                index = .Some(s.uint())
+            } else { s.skip() }
+        } else if key_is(src, k.0, k.1, "id") {
+            let raw: str = s.value_str()
+            if raw.len() > 0 { id = raw }
+        } else if key_is(src, k.0, k.1, "function") {
+            if s.at < n && src[s.at] == '{' {
+                s.at += 1
+                loop {
+                    let .Some(fk) = s.next_key() else { break }
+                    if key_is(src, fk.0, fk.1, "name") {
+                        let raw: str = s.value_str()
+                        if raw.len() > 0 { name = raw }
+                    } else if key_is(src, fk.0, fk.1, "arguments") {
+                        let raw: str = s.value_str()
+                        if raw.len() > 0 { args = raw }
+                    } else {
+                        s.skip()
+                    }
+                }
+            } else { s.skip() }
+        } else {
+            s.skip()
         }
     }
     let call_index: u64 = note_call(mut d, index, move id, move name, ordinal, mut out)
@@ -311,13 +553,21 @@ priv fn note_call(
     let chosen: u64 = 0
     let pos: u64 = 0
     let found: bool = false
-    let has_key: bool = id.len() > 0 || name.len() > 0
-    let keyed: bool = has_key && explicit.is_none()
     if explicit is .Some(want) {
         chosen = want
-    } else if keyed {
+        loop (i: u64 = 0) {
+            if i >= d.calls.len() { break }
+            if d.calls[i].index == want {
+                pos = i
+                found = true
+                break
+            }
+            continue(i + 1)
+        }
+    } else if id.len() > 0 || name.len() > 0 {
         let by_id: bool = id.len() > 0
-        for i in 0..d.calls.len() {
+        loop (i: u64 = 0) {
+            if i >= d.calls.len() { break }
             let same: bool = if by_id { d.calls[i].id == id } else { d.calls[i].name == name }
             if same {
                 chosen = d.calls[i].index
@@ -325,6 +575,7 @@ priv fn note_call(
                 found = true
                 break
             }
+            continue(i + 1)
         }
         if !found {
             chosen = d.next_auto
@@ -336,14 +587,14 @@ priv fn note_call(
         }
     } else {
         chosen = if ordinal > 0 { ordinal } else if d.has_last { d.last_index } else { 0 }
-    }
-    if !found && !keyed {
-        for i in 0..d.calls.len() {
+        loop (i: u64 = 0) {
+            if i >= d.calls.len() { break }
             if d.calls[i].index == chosen {
                 pos = i
                 found = true
                 break
             }
+            continue(i + 1)
         }
     }
     if !found {
@@ -370,34 +621,50 @@ priv fn index_used(d: Decoder, idx: u64) -> bool {
     false
 }
 
-priv fn parse_usage(
-    mut obj: std.json.Cursor, mut out: Vec<app.types.StreamEvent>,
-) fails { std.json.Bad } {
-    let input: u64 = obj.opt_u64("prompt_tokens")? ?? 0
-    let output: u64 = obj.opt_u64("completion_tokens")? ?? 0
+priv fn parse_usage(mut s: Scan, src: [u8], mut out: Vec<app.types.StreamEvent>) {
+    if !s.enter('{') { return }
+    let input: u64 = 0
+    let output: u64 = 0
     let cached: u64 = 0
-    if obj.opt_field("prompt_tokens_details")? is .Some(d) {
-        cached = d.opt_u64("cached_tokens")? ?? 0
-    }
     let cost: u64 = 0
-    if obj.opt_field("cost")? is .Some(c) {
-        cost = cost_micros(c.raw()?)
+    loop {
+        let .Some(k) = s.next_key() else { break }
+        if key_is(src, k.0, k.1, "prompt_tokens") {
+            input = s.value_uint()
+        } else if key_is(src, k.0, k.1, "completion_tokens") {
+            output = s.value_uint()
+        } else if key_is(src, k.0, k.1, "cost") {
+            cost = s.cost_micros()
+        } else if key_is(src, k.0, k.1, "prompt_tokens_details") {
+            if s.enter('{') {
+                loop {
+                    let .Some(dk) = s.next_key() else { break }
+                    if key_is(src, dk.0, dk.1, "cached_tokens") {
+                        cached = s.value_uint()
+                    } else { s.skip() }
+                }
+            }
+        } else { s.skip() }
     }
     out.push(.Used(app.types.Usage { input: input, output: output, cached: cached, cost: cost }))
 }
 
-priv fn parse_stream_error(
-    mut val: std.json.Cursor, mut out: Vec<app.types.StreamEvent>,
-) fails { std.json.Bad } {
-    if val.kind()? == .Str {
-        let msg: str = str_or_empty(val)
+priv fn parse_stream_error(mut s: Scan, src: [u8], mut out: Vec<app.types.StreamEvent>) {
+    let n: u64 = src.len()
+    if s.at >= n { return }
+    if src[s.at] == '"' {
+        let msg: str = s.str()
         if msg.len() > 0 { out.push(.Failed(msg)) }
         return
     }
+    if !s.enter('{') { return }
     let msg: str = ""
-    if val.opt_field("message")? is .Some(f) {
-        let m: str = str_or_empty(f)
-        if m.len() > 0 { msg = m }
+    loop {
+        let .Some(k) = s.next_key() else { break }
+        if key_is(src, k.0, k.1, "message") {
+            let m: str = s.value_str()
+            if m.len() > 0 { msg = m }
+        } else { s.skip() }
     }
     if msg.len() > 0 { out.push(.Failed(msg)) }
 }
@@ -437,25 +704,35 @@ priv fn error_detail(body: [u8]) -> str {
 }
 
 priv fn extract_message(src: [u8]) -> Option<str> {
-    extract_message_inner(src) catch { std.json.Bad { .. } => .None }
-}
-
-priv fn extract_message_inner(src: [u8]) -> Option<str> fails { std.json.Bad } {
-    let root: std.json.Cursor = std.json.Cursor.new(src)
-    let top_opt: Option<str> = root.opt_str("message")?
+    let s: Scan = Scan.start(src)
+    let n: u64 = src.len()
+    if s.at >= n || src[s.at] != '{' { return .None }
+    s.at += 1
     let err_msg: Option<str> = .None
+    let top_msg: Option<str> = .None
     let err_str: Option<str> = .None
-    if root.opt_field("error")? is .Some(ec) {
-        if ec.kind()? == .Str {
-            err_str = .Some(ec.as_str()?)
-        } else if ec.opt_str("message")? is .Some(m) {
-            if m.len() > 0 { err_msg = .Some(m) }
-        }
+    loop {
+        let .Some(k) = s.next_key() else { break }
+        if key_is(src, k.0, k.1, "error") {
+            if s.at < n && src[s.at] == '"' {
+                err_str = .Some(s.str())
+            } else if s.enter('{') {
+                loop {
+                    let .Some(ek) = s.next_key() else { break }
+                    if key_is(src, ek.0, ek.1, "message") {
+                        let m: str = s.value_str()
+                        if m.len() > 0 { err_msg = .Some(m) }
+                    } else { s.skip() }
+                }
+            }
+        } else if key_is(src, k.0, k.1, "message") {
+            let m: str = s.value_str()
+            if m.len() > 0 { top_msg = .Some(m) }
+        } else { s.skip() }
     }
+    if s.bad { return .None }
     if err_msg.is_some() { return err_msg }
-    if top_opt is .Some(m) {
-        if m.len() > 0 { return top_opt }
-    }
+    if top_msg.is_some() { return top_msg }
     err_str
 }
 
