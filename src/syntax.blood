@@ -146,6 +146,20 @@ priv fn skip_quote(b: [u8], i: u64, q: u8, nl: bool) -> u64 {
     u64.MAX
 }
 
+@inline(never)
+@overflow(wrap)
+priv fn skip_str(b: [u8], i: u64, c: u8, kind: u8) -> u64 {
+    if (kind == 6 || kind == 7) && (c == '"' || kind == 6) && i + 2 < b.len && b[i + 1] == c && b[i + 2] == c {
+        return skip_triple(b, i, c, kind != 7)
+    }
+    if kind == 0 && c == '\'' && cpp_sep(b, i) { return i + 1 }
+    if kind == 2 && c == '\'' {
+        let ch = rust_char(b, i)
+        return if ch == u64.MAX { i + 1 } else { ch }
+    }
+    skip_quote(b, i, c, kind == 2)
+}
+
 @overflow(wrap)
 priv fn skip_plain(b: [u8], i: u64, q: u8) -> u64 {
     let n = b.len
@@ -251,16 +265,28 @@ priv fn id_char(c: u8) -> bool {
     (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '$' || c >= 0x80
 }
 
+@inline(never)
 @overflow(wrap)
 priv fn js_kw(b: [u8], s: u64, e: u64) -> bool {
-    let w = b[s..e]
-    std.slice.eq(w, b"return") || std.slice.eq(w, b"typeof") || std.slice.eq(w, b"instanceof") ||
-        std.slice.eq(w, b"case") || std.slice.eq(w, b"in") || std.slice.eq(w, b"of") ||
-        std.slice.eq(w, b"new") || std.slice.eq(w, b"delete") || std.slice.eq(w, b"void") ||
-        std.slice.eq(w, b"throw") || std.slice.eq(w, b"yield") || std.slice.eq(w, b"await") ||
-        std.slice.eq(w, b"else") || std.slice.eq(w, b"do")
+    let t: [u8] = b" return typeof instanceof case in of new delete void throw yield await else do "
+    let m = e - s
+    let i: u64 = 0
+    while i < t.len {
+        while i < t.len && t[i] == ' ' { i += 1 }
+        let a = i
+        while i < t.len && t[i] != ' ' { i += 1 }
+        if i - a == m {
+            let ok = true
+            for k in 0..m {
+                if b[s + k] != t[a + k] { ok = false; break }
+            }
+            if ok { return true }
+        }
+    }
+    false
 }
 
+@inline(never)
 @overflow(wrap)
 priv fn js_re(b: [u8], i: u64) -> u64 {
     let n = b.len
@@ -508,31 +534,8 @@ priv fn brace(b: [u8], kind: u8) -> u64 {
             ctx = true
             continue
         }
-        if c == '"' || (kind == 6 && c == '\'' && i + 2 < n && b[i + 1] == '\'' && b[i + 2] == '\'') {
-            let q = c
-            if (kind == 6 || kind == 7) && i + 2 < n && b[i + 1] == q && b[i + 2] == q {
-                let end = skip_triple(b, i, q, kind != 7)
-                if end == u64.MAX { return (line_of(b, i) << 8) | 5 }
-                i = end
-                ctx = false
-                continue
-            }
-        }
         if c == '"' || c == '\'' {
-            if kind == 0 && c == '\'' && cpp_sep(b, i) { i += 1; continue }
-            if kind == 2 && c == '\'' {
-                let ch = rust_char(b, i)
-                if ch != u64.MAX {
-                    i = ch
-                    ctx = false
-                    continue
-                }
-                i += 1
-                ctx = false
-                continue
-            }
-            let nl = kind == 2
-            let end = skip_quote(b, i, c, nl)
+            let end = skip_str(b, i, c, kind)
             if end == u64.MAX { return (line_of(b, i) << 8) | 5 }
             i = end
             ctx = false
