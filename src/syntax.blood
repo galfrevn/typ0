@@ -29,7 +29,7 @@ priv fn open_code(c: u8) -> u64 {
 }
 
 priv fn open_msg(code: u64) -> str {
-    if code == 0 { "unclosed (" } else if code == 1 { "unclosed [" } else if code == 2 { "unclosed {" } else if code == 3 { "unclosed $${" } else { "unclosed string" }
+    if code == 0 { "unclosed (" } else if code == 1 { "unclosed [" } else if code == 2 { "unclosed {" } else if code == 3 || code == 7 { "unclosed $${" } else { "unclosed string" }
 }
 
 priv fn left_open(b: [u8], st: Vec<u64>) -> Option<(u64, str)> {
@@ -82,9 +82,14 @@ priv fn skip_plain(b: [u8], i: u64, q: u8) -> Option<u64> {
 
 priv fn skip_triple(b: [u8], i: u64, q: u8, esc: bool) -> Option<u64> {
     let n = b.len
-    let first: u64 = 0
-    while i + first < n && b[i + first] == q { first += 1 }
-    if first < 3 { return .None }
+    let first: u64 = if esc {
+        3
+    } else {
+        let k = i
+        while k < n && b[k] == q { k += 1 }
+        k - i
+    }
+    if i + 3 > n || first < 3 { return .None }
     let j = i + first
     while j < n {
         if esc && b[j] == '\\' { j += 2; continue }
@@ -194,23 +199,58 @@ priv fn brace(b: [u8], kind: u8) -> Option<(u64, str)> {
     let st: Vec<u64> = Vec.with_capacity(16)
     let i: u64 = 0
     let ctx = true
-    let tpl = false
+    let smode: u8 = 0
     while i < n {
         let c = b[i]
-        if tpl {
+        if smode != 0 {
             if c == '\\' { i += 2; continue }
-            if c == '`' {
-                if st.len() > 0 { let _ = st.pop() ?? 0 }
-                tpl = false
-                ctx = false
+            if smode == 1 {
+                if c == '`' {
+                    let _ = st.pop() ?? 0
+                    smode = 0
+                    ctx = false
+                    i += 1
+                    continue
+                }
+                if c == '$' && i + 1 < n && b[i + 1] == '{' {
+                    st.push((i << 3) | 3)
+                    smode = 0
+                    ctx = true
+                    i += 2
+                    continue
+                }
                 i += 1
                 continue
             }
-            if c == '$' && i + 1 < n && b[i + 1] == '{' {
-                st.push((i << 3) | 3)
-                i += 2
-                tpl = false
-                ctx = true
+            if (smode == 2 || smode == 3) && c == '$' {
+                if i + 1 < n && b[i + 1] == '$' {
+                    i += 2
+                    continue
+                }
+                if i + 1 < n && b[i + 1] == '{' {
+                    st.push((i << 3) | 7)
+                    smode = 0
+                    ctx = true
+                    i += 2
+                    continue
+                }
+            }
+            if c == '"' {
+                if smode == 3 || smode == 5 {
+                    let run: u64 = 0
+                    while i + run < n && b[i + run] == '"' { run += 1 }
+                    if run >= 3 {
+                        let _ = st.pop() ?? 0
+                        smode = 0
+                        ctx = false
+                    }
+                    i += run
+                    continue
+                }
+                let _ = st.pop() ?? 0
+                smode = 0
+                ctx = false
+                i += 1
                 continue
             }
             i += 1
@@ -338,7 +378,7 @@ priv fn brace(b: [u8], kind: u8) -> Option<(u64, str)> {
         if c == '`' {
             if kind == 1 {
                 st.push((i << 3) | 4)
-                tpl = true
+                smode = 1
                 ctx = true
                 i += 1
                 continue
@@ -352,9 +392,35 @@ priv fn brace(b: [u8], kind: u8) -> Option<(u64, str)> {
                 continue
             }
         }
+        if kind == 4 && c == 'b' && i + 1 < n && b[i + 1] == '"' {
+            if i + 3 < n && b[i + 2] == '"' && b[i + 3] == '"' {
+                st.push(((i + 1) << 3) | 6)
+                smode = 5
+                i += 4
+            } else {
+                st.push(((i + 1) << 3) | 5)
+                smode = 4
+                i += 2
+            }
+            ctx = true
+            continue
+        }
+        if kind == 4 && c == '"' {
+            if i + 2 < n && b[i + 1] == '"' && b[i + 2] == '"' {
+                st.push((i << 3) | 6)
+                smode = 3
+                i += 3
+            } else {
+                st.push((i << 3) | 5)
+                smode = 2
+                i += 1
+            }
+            ctx = true
+            continue
+        }
         if c == '"' || (kind == 6 && c == '\'' && i + 2 < n && b[i + 1] == '\'' && b[i + 2] == '\'') {
             let q = c
-            if (kind == 4 || kind == 6 || kind == 7) && i + 2 < n && b[i + 1] == q && b[i + 2] == q {
+            if (kind == 6 || kind == 7) && i + 2 < n && b[i + 1] == q && b[i + 2] == q {
                 let end = skip_triple(b, i, q, kind != 7)
                 if end is .None { return .Some((line_of(b, i), "unclosed string")) }
                 i = end ?? i + 3
@@ -366,8 +432,8 @@ priv fn brace(b: [u8], kind: u8) -> Option<(u64, str)> {
             if kind == 0 && c == '\'' && cpp_sep(b, i) { i += 1; continue }
             if kind == 2 && c == '\'' {
                 let ch = rust_char(b, i)
-                if ch is .Some(e) {
-                    i = e ?? i + 1
+                if ch is .Some(end) {
+                    i = end
                     ctx = false
                     continue
                 }
@@ -389,11 +455,23 @@ priv fn brace(b: [u8], kind: u8) -> Option<(u64, str)> {
             continue
         }
         if c == ')' || c == ']' || c == '}' {
-            if kind == 1 && c == '}' && st.len() > 0 && (st[st.len() - 1] & 7) == 3 {
-                let _ = st.pop() ?? 0
-                i += 1
-                tpl = true
-                continue
+            if c == '}' && st.len() > 0 {
+                let t = st[st.len() - 1] & 7
+                if t == 3 || t == 7 {
+                    let _ = st.pop() ?? 0
+                    let nt = if st.len() > 0 { st[st.len() - 1] & 7 } else { 0 }
+                    if nt == 4 {
+                        smode = 1
+                    } else if nt == 5 {
+                        smode = 2
+                    } else if nt == 6 {
+                        smode = 3
+                    } else {
+                        smode = 0
+                    }
+                    i += 1
+                    continue
+                }
             }
             if !close_ok(mut st, open_code(if c == ')' { '(' } else if c == ']' { '[' } else { '{' })) {
                 return .Some((line_of(b, i), close_msg(c)))
@@ -403,7 +481,7 @@ priv fn brace(b: [u8], kind: u8) -> Option<(u64, str)> {
             continue
         }
         if kind == 1 {
-            if c == '.' { ctx = false } else { ctx = true }
+            if c == '.' || (c >= '0' && c <= '9') { ctx = false } else { ctx = true }
         }
         i += 1
     }
@@ -481,7 +559,7 @@ priv fn jval(b: [u8], from: u64, d: u64) -> u64 fails { JErr } {
     let n = b.len
     if i >= n { fail JErr { at: i, msg: "expected a value" } }
     let c = b[i]
-    if c == '"' { return jstr(b, i) }
+    if c == '"' { return jstr(b, i)? }
     if c == '{' {
         if d >= 200 { fail JErr { at: i, msg: "too deeply nested" } }
         let k = jws(b, i + 1)
@@ -490,9 +568,9 @@ priv fn jval(b: [u8], from: u64, d: u64) -> u64 fails { JErr } {
         let going = true
         while going {
             if k >= n || b[k] != '"' { fail JErr { at: k, msg: "expected a key" } }
-            k = jws(b, jstr(b, k))
+            k = jws(b, jstr(b, k)?)
             if k >= n || b[k] != ':' { fail JErr { at: k, msg: "expected a colon" } }
-            k = jws(b, jval(b, k + 1, d + 1))
+            k = jws(b, jval(b, k + 1, d + 1)?)
             if k >= n { fail JErr { at: k, msg: "expected }" } }
             if b[k] == '}' { return k + 1 }
             if b[k] != ',' { fail JErr { at: k, msg: "expected a comma" } }
@@ -506,7 +584,7 @@ priv fn jval(b: [u8], from: u64, d: u64) -> u64 fails { JErr } {
         if b[k] == ']' { return k + 1 }
         let going = true
         while going {
-            k = jws(b, jval(b, k, d + 1))
+            k = jws(b, jval(b, k, d + 1)?)
             if k >= n { fail JErr { at: k, msg: "expected ]" } }
             if b[k] == ']' { return k + 1 }
             if b[k] != ',' { fail JErr { at: k, msg: "expected a comma" } }
@@ -525,7 +603,7 @@ priv fn jval(b: [u8], from: u64, d: u64) -> u64 fails { JErr } {
         if n - i >= 4 && b[i + 1] == 'u' && b[i + 2] == 'l' && b[i + 3] == 'l' { return i + 4 }
         fail JErr { at: i, msg: "expected a value" }
     }
-    if c == '-' || (c >= '0' && c <= '9') { return jnum(b, i) }
+    if c == '-' || (c >= '0' && c <= '9') { return jnum(b, i)? }
     fail JErr { at: i, msg: "expected a value" }
 }
 
@@ -554,7 +632,7 @@ priv fn py(b: [u8]) -> Option<(u64, str)> {
                 if b[j] == ' ' { sp = true } else { tb = true }
                 j += 1
             }
-            if sp && tb && j < n && b[j] != '\n' && b[j] != '\r' {
+            if sp && tb && j < n && b[j] != '\n' && b[j] != '\r' && b[j] != '#' {
                 return .Some((line_of(b, i), "mixed tabs and spaces"))
             }
         }
@@ -587,10 +665,13 @@ priv fn py(b: [u8]) -> Option<(u64, str)> {
 
 priv fn yaml_qstart(b: [u8], pos: u64, ls: u64) -> bool {
     let k = pos
-    while k > ls && b[k - 1] == ' ' { k -= 1 }
+    while k > ls && (b[k - 1] == ' ' || b[k - 1] == '\t') { k -= 1 }
     if k == ls { return true }
     let p = b[k - 1]
-    p == ':' || p == '-' || p == '[' || p == '{' || p == ',' || p == '?'
+    if p == ':' || p == '-' || p == '[' || p == '{' || p == ',' || p == '?' { return true }
+    let t = k
+    while t > ls && b[t - 1] != ' ' && b[t - 1] != '\t' { t -= 1 }
+    t < k && (b[t] == '!' || b[t] == '&')
 }
 
 priv fn yaml_block(b: [u8], pos: u64, le: u64, ls: u64) -> bool {
@@ -736,7 +817,8 @@ priv fn toml(b: [u8]) -> Option<(u64, str)> {
                     line_skip = true
                     i += 3
                 } else {
-                    i += 2
+                    i += 1
+                    if i < n { i += 1 }
                 }
                 continue
             }
