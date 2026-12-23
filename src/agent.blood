@@ -132,6 +132,9 @@ pub struct Agent {
     mcp_pos: i64 = -1
     mcp_trusted: bool = false
     mcp_approval: bool = false
+    pool: u64 = 0
+    task_pos: i64 = -1
+    task_used: app.types.Usage = app.types.Usage {}
 }
 
 pub fn Agent.new(move cfg: app.config.Config, cwd: str, session: str) -> Agent {
@@ -164,6 +167,7 @@ pub fn Agent.poll(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, std.sys.
     agent_poll_procs(mut a, mut out)
     agent_poll_fetches(mut a, mut out)
     agent_poll_mcp(mut a, mut out)
+    agent_poll_tasks(mut a, mut out)
     match a.phase {
         .Idle => {}
         .Waiting => agent_poll_net(mut a, mut out),
@@ -254,6 +258,11 @@ pub fn Agent.cancel(mut a: Agent) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     }
     a.mcp_pos = -1
     a.mcp_approval = false
+    if a.task_pos >= 0 && a.pool != 0 {
+        let _ = std.hot.with_box_mut<app.subagent.Pool, bool>(a.pool) { p => { app.subagent.Pool.cancel(mut p); true } }
+    }
+    a.task_pos = -1
+    a.task_used = app.types.Usage {}
     if phase == .Tools || phase == .Approval {
         agent_interrupt_calls(mut a)
     } else if phase == .Streaming || phase == .Waiting {
@@ -282,13 +291,19 @@ pub fn Agent.compact(mut a: Agent) needs { app.sys.C, std.sys.Fs, std.sys.Env } 
     agent_begin_job(mut a, .Compact, .Idle)
 }
 
+/// Rows for the subagents running inside this agent.
+pub fn Agent.task_rows(a: Agent, cols: u64) -> Vec<str> needs { app.sys.C } {
+    if a.pool == 0 || a.task_pos < 0 { return [] }
+    std.hot.with_box_mut<app.subagent.Pool, Vec<str>>(a.pool) { p => app.subagent.Pool.rows(p, cols) }
+}
+
 /// How long `wait` may sleep: -1 when only an event can change anything.
 pub fn Agent.timeout_ms(a: Agent) -> i32 needs { app.sys.C } {
     if a.cancel_pending || a.pending_fail.len() > 0 {
         return 0
     }
     if a.phase == .Tools && a.proc_jobs.len() == 0 && a.fetch_jobs.len() == 0 &&
-        a.mcp_pos < 0 {
+        a.mcp_pos < 0 && a.task_pos < 0 {
         return 0
     }
     if (a.phase == .Waiting || a.phase == .Streaming || a.phase == .Compacting) &&
@@ -320,6 +335,16 @@ pub fn Agent.timeout_ms(a: Agent) -> i32 needs { app.sys.C } {
     }
     if a.mcp_pos >= 0 && a.hub != 0 {
         let t = agent_mcp_timeout(a.hub, now)
+        if t >= 0 {
+            let rem = t.to_u64()
+            if !has || rem < best {
+                best = rem
+                has = true
+            }
+        }
+    }
+    if a.task_pos >= 0 && a.pool != 0 {
+        let t = std.hot.with_box_mut<app.subagent.Pool, i32>(a.pool) { p => app.subagent.Pool.timeout_ms(p) }
         if t >= 0 {
             let rem = t.to_u64()
             if !has || rem < best {
@@ -1367,7 +1392,7 @@ priv fn agent_poll_tools(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, s
             agent_script_advance(mut a, mut out)
             if a.script is .Some(_) { return }
         }
-        if a.mcp_pos >= 0 { break }
+        if a.mcp_pos >= 0 || a.task_pos >= 0 { break }
         if a.tool_cursor >= a.calls.len() { break }
         let pos = a.tool_cursor
         if a.calls[pos].done {
@@ -1404,6 +1429,8 @@ priv fn agent_poll_tools(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, s
         } else if call.name == "mcp" {
             agent_start_mcp(mut a, pos, call, mut out)
             if a.phase == .Approval { return }
+        } else if call.name == "task" {
+            agent_start_task(mut a, pos, call, mut out)
         } else {
             let r = app.tools.run(call, a.cwd, mut a.undo)
             agent_record_result(mut a, pos, mut r, mut out)
@@ -1411,7 +1438,7 @@ priv fn agent_poll_tools(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, s
         a.tool_cursor += 1
     }
     if a.calls.len() > 0 && a.proc_jobs.len() == 0 && a.fetch_jobs.len() == 0 &&
-        a.mcp_pos < 0 {
+        a.mcp_pos < 0 && a.task_pos < 0 {
         let all = true
         for i in 0..a.calls.len() {
             if !a.calls[i].done {
@@ -1783,6 +1810,64 @@ priv fn agent_poll_mcp(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, std
     let .Some(r) = got else { return }
     let pos = a.mcp_pos.to_u64()
     a.mcp_pos = -1
+    agent_record_result(mut a, pos, mut r, mut out)
+}
+
+priv fn agent_start_task(mut a: Agent, pos: u64, call: app.types.ToolCall, mut out: Vec<Event>)
+needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    let cfg = app.config.Config {
+        model: a.cfg.model.clone(),
+        effort: a.cfg.effort.clone(),
+        mode: a.cfg.mode,
+        base: a.cfg.base.clone(),
+        key: a.cfg.key.clone(),
+    }
+    if a.pool == 0 {
+        let fresh = app.subagent.Pool.new()
+        a.pool = match std.hot.try_box_new<app.subagent.Pool>(move fresh) {
+            .Ok(v) => v,
+            .Err(pp) => { let _ = pp; 0u64 },
+        }
+    }
+    if a.pool == 0 {
+        let r = app.types.ToolResult { ok: false, output: "Could not start agents", act: .Other, label: "Tasks not started" }
+        agent_record_result(mut a, pos, mut r, mut out)
+        return
+    }
+    let why = std.hot.with_box_mut<app.subagent.Pool, Option<str>>(a.pool) { p => app.subagent.Pool.start(mut p, call.args.clone(), cfg, a.cwd.clone()) }
+    if why is .Some(err) {
+        let r = app.types.ToolResult { ok: false, output: err, act: .Other, label: "Tasks not started" }
+        agent_record_result(mut a, pos, mut r, mut out)
+        return
+    }
+    if !a.calls[pos].begun {
+        a.calls[pos].begun = true
+        out.push(.CallBegan(call.clone()))
+    }
+    a.task_pos = pos.to_i64()
+    a.task_used = app.types.Usage {}
+}
+
+priv fn agent_sync_task_usage(mut a: Agent) {
+    if a.pool == 0 { return }
+    let cur = std.hot.with_box_mut<app.subagent.Pool, app.types.Usage>(a.pool) { p => app.subagent.Pool.used(p) }
+    let d = app.types.Usage {
+        input: std.u64.saturating_sub(cur.input, a.task_used.input),
+        output: std.u64.saturating_sub(cur.output, a.task_used.output),
+        cached: std.u64.saturating_sub(cur.cached, a.task_used.cached),
+        cost: std.u64.saturating_sub(cur.cost, a.task_used.cost),
+    }
+    a.task_used = cur
+    agent_add_usage(mut a, d)
+}
+
+priv fn agent_poll_tasks(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    if a.task_pos < 0 || a.pool == 0 { return }
+    let res = std.hot.with_box_mut<app.subagent.Pool, Option<app.types.ToolResult>>(a.pool) { p => app.subagent.Pool.poll(mut p) }
+    agent_sync_task_usage(mut a)
+    let .Some(r) = res else { return }
+    let pos = a.task_pos.to_u64()
+    a.task_pos = -1
     agent_record_result(mut a, pos, mut r, mut out)
 }
 
