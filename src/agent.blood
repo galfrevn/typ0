@@ -371,7 +371,10 @@ priv fn agent_clamp_len(n: i64, cap: u64) -> u64 {
 
 priv fn agent_prepare_turn(mut a: Agent) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     if a.msgs.len() == 0 || a.msgs[0].role != .System {
-        a.msgs.push(app.types.Msg { role: .System, text: app.prompt.system(a.cwd, a.cfg.model) })
+        let sys = app.types.Msg { role: .System, text: app.prompt.system(a.cwd, a.cfg.model) }
+        let old = std.mem.take(mut a.msgs)
+        a.msgs.push(sys)
+        std.Vec.append_move(mut a.msgs, move old)
     }
     a.step = 0
     a.used = app.types.Usage {}
@@ -388,6 +391,7 @@ priv fn agent_save_new(mut a: Agent) needs { std.sys.Fs, std.sys.Env } {
             let existing: Vec<app.types.Msg> = app.session.load(a.session) ?? []
             if existing.len() <= a.msgs.len() {
                 a.saved = existing.len()
+                if a.msgs.len() > 0u64 && a.msgs[0].role == .System { a.saved += 1u64 }
             }
         }
     }
