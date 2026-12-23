@@ -141,6 +141,8 @@ int32_t sys_term_raw(void) {
              set_handler(SIGINT, on_wake_signal) == 0 &&
              set_handler(SIGCONT, on_wake_signal) == 0 &&
              set_handler(SIGSEGV, on_fatal_signal) == 0 &&
+             set_handler(SIGTRAP, on_fatal_signal) == 0 &&
+             set_handler(SIGILL, on_fatal_signal) == 0 &&
              set_handler(SIGABRT, on_fatal_signal) == 0 &&
              set_handler(SIGBUS, on_fatal_signal) == 0;
     if (!ok) {

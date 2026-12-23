@@ -1,27 +1,34 @@
 #!/usr/bin/env bash
-# Release build of the agent binary, printing its final size in bytes.
+# Smallest release build. With LLVM 21+ (LLVM_BIN, Homebrew or PATH) the IR goes through tools/shrink.py; without it, a plain build.
 set -euo pipefail
-
-root="$(cd "$(dirname "$0")/.." && pwd)"
-cd "$root"
+cd "$(dirname "$0")/.."
 export PATH="$HOME/.blood/bin:$PATH"
-
+out=build/typ0
 mkdir -p build
-out="build/typ0"
-blood build --release --opt z --lto full -o "$out"
-
-# Blood already strips and ad-hoc signs Mach-O output; re-stripping there breaks the
-# signature and re-signing grows the file. On Linux the link already strips too, but
-# an external strip is deterministic and shrinks any remaining non-allocated symbols.
-if [ "$(uname -s)" = "Linux" ] && command -v strip >/dev/null 2>&1; then
-    tmp="$out.strip"
-    cp -p "$out" "$tmp"
-    if strip --strip-all "$tmp" 2>/dev/null && [ "$(wc -c < "$tmp")" -lt "$(wc -c < "$out")" ]; then
-        mv "$tmp" "$out"
+llvm="${LLVM_BIN:-}"
+for dir in /opt/homebrew/opt/llvm/bin /usr/lib/llvm-23/bin /usr/lib/llvm-22/bin /usr/lib/llvm-21/bin; do
+    [ -z "$llvm" ] && [ -x "$dir/opt" ] && llvm="$dir"
+done
+if [ -z "$llvm" ]; then
+    blood build --release --opt z --lto full -o "$out"
+else
+    work="$(mktemp -d)"
+    trap 'rm -rf "$work"' EXIT
+    blood build --emit ir -o "$work/ir" >/dev/null
+    "$llvm/llvm-link" "$work"/ir/*.ll -S -o "$work/all.ll" 2>/dev/null
+    python3 tools/shrink.py "$work/all.ll" "$work/small.ll"
+    "$llvm/opt" -internalize-public-api-list=main -passes='internalize,default<O2>,mergefunc,globaldce' "$work/small.ll" -o "$work/small.bc"
+    if [ "$(uname -s)" = Darwin ]; then
+        target=(--target=arm64-apple-macosx15.0 -mcpu=apple-m1)
+        link=(-Wl,-dead_strip -Wl,-x -Wl,-S -Wl,-no_data_const -Wl,-no_function_starts)
     else
-        rm -f "$tmp"
+        target=()
+        link=(-Wl,--gc-sections -Wl,-s -Wl,-z,norelro -Wl,--build-id=none -lm -ldl -pthread)
     fi
+    "$llvm/clang" "${target[@]+"${target[@]}"}" -Oz -Wno-override-module -mllvm -enable-machine-outliner=always \
+        -mllvm -machine-outliner-reruns=6 -c "$work/small.bc" -o "$work/small.o"
+    for file in term net proc; do cc "${target[@]+"${target[@]}"}" -std=c11 -Oz -Icsrc -c "csrc/$file.c" -o "$work/$file.o"; done
+    cc "${target[@]+"${target[@]}"}" -o "$out" "$work"/small.o "$work"/{term,net,proc}.o "${link[@]}"
+    if [ "$(uname -s)" = Darwin ]; then strip "$out" 2>/dev/null; fi
 fi
-
-size="$(wc -c < "$out" | tr -d '[:space:]')"
-printf '%s bytes\n' "$size"
+printf '%s bytes\n' "$(wc -c < "$out" | tr -d '[:space:]')"
