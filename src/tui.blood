@@ -12,6 +12,9 @@ priv const FUZZY_CAP: u64 = 20
 priv const MAX_BODY_BYTES: u64 = 4_194_304
 priv const HINT_TEXT: str = "interactive mode needs a terminal; use `ask` for a single request"
 
+priv const SKILL: str = "Skill"
+priv const BANG_ROWS: u64 = 40
+priv const BANG_BYTES: u64 = 1_000_000
 priv const MENU_NONE: u8 = 0
 priv const MENU_SLASH: u8 = 1
 priv const MENU_MODELS: u8 = 2
@@ -60,8 +63,13 @@ priv struct App {
     catalog: Vec<app.types.Model> = []
     cat_buf: std.bytes.Bytes = std.bytes.Bytes.new()
     want_models: bool = false
+    /// The user's own process: /diff, or a line that starts with "!".
     diff_h: i32 = -1
     diff_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// The "!" command, or "" for /diff.
+    bang: str = ""
+    /// What "!" commands printed; joins the next prompt so that the model knows it.
+    bang_notes: str = ""
     file_paths: Vec<str> = []
     files_built: bool = false
     mention: Mention = Mention {}
@@ -177,7 +185,11 @@ priv fn app_key_notice(mut ui: App) {
 
 priv fn app_composer_view(mut ui: App, cols: u64) -> app.composer.View {
     if !ui.login {
-        return ui.comp.view(cols, 6)
+        let v = ui.comp.view(cols, 6)
+        if ui.comp.text.starts_with("!") {
+            for row in mut v.rows { row = row.replace(app.style.BRIGHT, app.style.BLOOD) }
+        }
+        return v
     }
     let src = ui.comp.text
     let masked = std.bytes.Bytes.with_capacity(src.len())
@@ -371,8 +383,11 @@ priv fn app_find_mention(a: App) -> Option<Mention> {
     Option.None
 }
 
-priv fn app_open_slash(mut ui: App) {
+priv fn app_open_slash(mut ui: App) needs { std.sys.Fs, std.sys.Env } {
     let items = app.commands.items()
+    for s in app.skills.items(ui.cwd) {
+        items.push(app.menu.Item { name: "/${s.value}", about: s.about.clone(), tail: SKILL, value: "/${s.value}" })
+    }
     ui.menu = app.menu.Menu {
         title: "commands",
         items: items,
@@ -414,7 +429,7 @@ priv fn app_close_menu(mut ui: App) {
     ui.paint_dirty = true
 }
 
-priv fn app_sync_menu(mut ui: App) needs { std.sys.Fs } {
+priv fn app_sync_menu(mut ui: App) needs { std.sys.Fs, std.sys.Env } {
     if ui.login {
         if ui.menu_kind != MENU_NONE { app_close_menu(mut ui) }
         return
@@ -665,6 +680,41 @@ priv fn app_start_diff(mut ui: App) needs { app.sys.C } {
     ui.diff_buf.clear()
 }
 
+priv fn app_start_bang(mut ui: App, command: str) needs { app.sys.C } {
+    if command.is_empty() { return }
+    if ui.diff_h >= 0 {
+        app_notice_block(mut ui, "A command is still running. Esc stops it.", true)
+        return
+    }
+    app_commit_block(mut ui, app.activity.prompt_card("!$command", ui.scr.cols))
+    ui.diff_h = app.sys.C.proc_spawn(command, ui.cwd)
+    if ui.diff_h < 0 {
+        app_notice_block(mut ui, "Could not run the command", true)
+        return
+    }
+    ui.diff_buf.clear()
+    ui.bang = command.clone()
+}
+
+priv fn app_finish_bang(mut ui: App, code: i32) {
+    let o = app.shell.Output.new()
+    o.push(ui.diff_buf)
+    ui.diff_buf.clear()
+    let command = std.mem.take(mut ui.bang)
+    let r = app.shell.finish(move o, command, code, "")
+    let rows: Vec<str> = []
+    let left: u64 = 0
+    for line in r.output.split("\n") {
+        if rows.len() < BANG_ROWS {
+            rows.push(app.width.fit("  ${app.style.paint(app.style.DIM, line.replace("\t", "    "))}", ui.scr.cols))
+        } else { left += 1 }
+    }
+    if left > 0 { rows.push(app.style.paint(app.style.DIM, "  … $left more lines")) }
+    app_commit_block(mut ui, rows)
+    ui.bang_notes.push("<user-command>\n$$ $command\n${r.output}\n</user-command>\n")
+    ui.paint_dirty = true
+}
+
 priv fn app_poll_diff(mut ui: App) needs { app.sys.C } {
     if ui.diff_h < 0 { return }
     let h = ui.diff_h
@@ -677,6 +727,10 @@ priv fn app_poll_diff(mut ui: App) needs { app.sys.C } {
             let len = n.to_u64()
             let take = if len > 8192u64 { 8192u64 } else { len }
             ui.diff_buf.push_bytes(buf[0..take])
+            if ui.diff_buf.len() > BANG_BYTES {
+                app.sys.C.proc_kill(h)
+                going = false
+            }
         } else if n < 0 {
             eof = true
             going = false
@@ -688,6 +742,10 @@ priv fn app_poll_diff(mut ui: App) needs { app.sys.C } {
     if !(eof || code != -1) { return }
     app.sys.C.proc_close(h)
     ui.diff_h = -1
+    if !ui.bang.is_empty() {
+        app_finish_bang(mut ui, code)
+        return
+    }
     let text = std.text.from_utf8_lossy(ui.diff_buf.view_of())
     ui.diff_buf.clear()
     let cols = ui.scr.cols
@@ -723,6 +781,7 @@ priv fn app_accept_files(mut ui: App) {
         if start <= cur {
             let built = text[0..start].clone()
             built.push(path)
+            built.push(" ")
             built.push(text[cur..])
             ui.comp.set(built)
         }
@@ -734,6 +793,12 @@ priv fn app_accept_files(mut ui: App) {
 priv fn app_accept_slash(mut ui: App, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     if ui.menu.selected() is .Some(item) {
         let name = if item.value.is_empty() { item.name.clone() } else { item.value.clone() }
+        if item.tail == SKILL {
+            // The user may add to it; the next Enter sends it.
+            ui.comp.set("$name ")
+            app_close_menu(mut ui)
+            return
+        }
         app_open_slash_command(mut ui, name, now)
         return
     }
@@ -951,13 +1016,14 @@ priv fn app_send_prompt(mut ui: App, text: str, now: u64) needs { app.sys.C, std
     if text.trim().is_empty() { return }
     let cols = ui.scr.cols
     let busy = ui.a.phase != .Idle
+    let notes = std.mem.take(mut ui.bang_notes)
     if busy {
-        ui.a.submit(text)
+        ui.a.submit("$notes$text")
         ui.queued.push(text.clone())
     } else {
         let rows = app.activity.prompt_card(text, cols)
         app_commit_block(mut ui, rows)
-        ui.a.submit(text)
+        ui.a.submit("$notes$text")
         ui.turn_started_ms = now
         ui.turn_results.clear()
         ui.spinner_word = "Working"
@@ -1124,6 +1190,10 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env } {
             ui.exit_code = 0
         }
         .Unknown(word) => {
+            if app.skills.items(ui.cwd).any({ s => s.value == word }) {
+                app_send_prompt(mut ui, "Use the skill `$word`. $rest", now)
+                return
+            }
             let text = "Unknown command: /$word"
             app_notice_block(mut ui, text, true)
         }
@@ -1200,6 +1270,10 @@ priv fn app_run_line(mut ui: App, line: str, now: u64) needs { app.sys.C, std.sy
         }
         return
     }
+    if line.byte(0) == '!' {
+        app_start_bang(mut ui, line[1..].trim().clone())
+        return
+    }
     if !app_has_key(ui) {
         app_key_notice(mut ui)
         return
@@ -1208,6 +1282,10 @@ priv fn app_run_line(mut ui: App, line: str, now: u64) needs { app.sys.C, std.sy
 }
 
 priv fn app_cancel_turn(mut ui: App, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    if ui.diff_h >= 0 {
+        app.sys.C.proc_kill(ui.diff_h)
+        return
+    }
     if ui.a.phase == .Idle && !ui.cancel_requested {
         return
     }
@@ -1394,7 +1472,7 @@ priv fn app_handle_menu_key(mut ui: App, k: app.keys.Key, now: u64) needs { app.
 priv fn app_handle_composer_key(mut ui: App, k: app.keys.Key, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     match k {
         .Esc => {
-            if app_busy(ui) {
+            if app_busy(ui) || ui.diff_h >= 0 {
                 app_cancel_turn(mut ui, now)
             }
             return
@@ -1404,7 +1482,7 @@ priv fn app_handle_composer_key(mut ui: App, k: app.keys.Key, now: u64) needs { 
     if ui.comp.key(k) == .Submit {
         let line = ui.comp.text.clone()
         if line.trim().is_empty() { return }
-        if line.byte(0) != '/' && !app_has_key(ui) {
+        if line.byte(0) != '/' && line.byte(0) != '!' && !app_has_key(ui) {
             app_key_notice(mut ui)
             ui.paint_dirty = true
             return
@@ -1436,7 +1514,7 @@ priv fn app_handle_key(mut ui: App, k: app.keys.Key, now: u64) needs { app.sys.C
                     ui.comp.set("")
                     ui.mention = Mention {}
                     app_sync_menu(mut ui)
-                } else if app_busy(ui) {
+                } else if app_busy(ui) || ui.diff_h >= 0 {
                     app_cancel_turn(mut ui, now)
                 } else {
                     app_close_menu(mut ui)
