@@ -3,13 +3,20 @@ namespace app.prompt
 
 @overflow(wrap)
 priv fn join_path(base: str, child: str) -> str {
-    if child.is_empty() { return base.clone() }
-    if base.is_empty() || child.byte(0) == '/' { return child.clone() }
-    let out = std.text.with_capacity(base.len() + child.len() + 1)
+    let out = std.text.with_capacity(base.len() + child.len() + 1u64)
     out.push(base)
-    if base.byte(base.len() - 1) != '/' { out.push("/") }
+    if base.len() > 0u64 && base.byte(base.len() - 1u64) != '/' { out.push_byte('/') }
     out.push(child)
     out
+}
+
+@overflow(wrap)
+priv fn cut_at(s: str, at: u64) -> u64 {
+    let n = s.len()
+    if at >= n { return n }
+    let i = at
+    while i > 0u64 && (s.byte(i) & 0xC0u8) == 0x80u8 { i -= 1u64 }
+    i
 }
 
 @overflow(wrap)
@@ -108,12 +115,12 @@ How to answer:
 @overflow(wrap)
 pub fn system(cwd: str, model: str) -> str needs { std.sys.Fs, std.sys.Env } {
     let dir = normalize_path(cwd)
-    let root = repo_root(dir)
+    let dirs = context_dirs(dir)
+    let root = dirs[0].clone()
     let out = std.bytes.Bytes.with_capacity(4096)
     out.push_str(INSTRUCTIONS)
     out.push_str("\n# Project instructions\n\n")
     append_home_rules(mut out)
-    let dirs = dirs_from_root(dir, root)
     for d in dirs {
         append_dir_rules(mut out, d)
     }
@@ -122,25 +129,17 @@ pub fn system(cwd: str, model: str) -> str needs { std.sys.Fs, std.sys.Env } {
 }
 
 @overflow(wrap)
-priv fn repo_root(cwd: str) -> str needs { std.sys.Fs } {
-    loop (dir: str = cwd.clone()) {
-        if std.sys.Fs.exists(join_path(dir, ".git")) ?? false { break dir }
-        let parent = parent_path(dir) ?? ""
-        if parent.is_empty() || parent == dir { break cwd.clone() }
-        continue(parent)
-    }
-}
-
-@overflow(wrap)
-priv fn dirs_from_root(cwd: str, root: str) -> Vec<str> {
+priv fn context_dirs(cwd: str) -> Vec<str> needs { std.sys.Fs } {
     let dirs: Vec<str> = []
+    let found = false
     loop (dir: str = cwd.clone()) {
         dirs.push(dir.clone())
-        if dir == root { break }
+        if std.sys.Fs.exists(join_path(dir, ".git")) ?? false { found = true; break }
         let parent = parent_path(dir) ?? ""
         if parent.is_empty() || parent == dir { break }
         continue(parent)
     }
+    if !found && dirs.len() > 1u64 { dirs.truncate(1u64) }
     dirs.reverse()
     dirs
 }
@@ -178,9 +177,9 @@ priv fn read_rules(path: str) -> str needs { std.sys.Fs } {
 @overflow(wrap)
 priv fn append_rules_file(mut out: std.bytes.Bytes, path: str) needs { std.sys.Fs } {
     let text = read_rules(path)
-    if text.trim().is_empty() { return }
+    if std.text.trim_view(text).is_empty() { return }
     let body: view str = if text.len() > MAX_FILE_BYTES {
-        text[0..text.floor_char_boundary(MAX_FILE_BYTES)]
+        text[0..cut_at(text, MAX_FILE_BYTES)]
     } else {
         text
     }
@@ -199,14 +198,15 @@ priv fn git_branch(root: str) -> str needs { std.sys.Fs } {
     let direct = std.sys.Fs.read_text(join_path(dot_git, "HEAD")) ?? ""
     if !direct.is_empty() { return branch_from_head(direct) }
     let pointer = std.sys.Fs.read_text(dot_git) ?? ""
-    let trimmed = pointer.trim()
-    if !trimmed.starts_with("gitdir:") { return "none" }
-    let raw = trimmed[7..].trim()
+    let trimmed = std.text.trim_view(pointer)
+    if trimmed.len() < 7u64 || !trimmed.starts_with("gitdir:") { return "none" }
+    let raw = std.text.trim_view(trimmed[7..])
     if raw.is_empty() { return "none" }
-    let git_dir = if raw.starts_with("/") {
-        normalize_path(raw)
+    let raw_owned = raw.to_owned()
+    let git_dir = if raw_owned.starts_with("/") {
+        normalize_path(raw_owned)
     } else {
-        normalize_path(join_path(root, raw))
+        normalize_path(join_path(root, raw_owned))
     }
     let head = std.sys.Fs.read_text(join_path(git_dir, "HEAD")) ?? ""
     if head.is_empty() { "none" } else { branch_from_head(head) }
@@ -214,19 +214,19 @@ priv fn git_branch(root: str) -> str needs { std.sys.Fs } {
 
 @overflow(wrap)
 priv fn branch_from_head(head: str) -> str {
-    let text = head.trim()
+    let text = std.text.trim_view(head)
     if text.is_empty() { return "none" }
     if text.starts_with("ref: refs/heads/") {
-        let tail: view str = text[16..].trim()
+        let tail = std.text.trim_view(text[16..])
         if tail.is_empty() { return "none" }
         return tail.to_owned()
     }
     if text.starts_with("ref: ") {
-        let tail: view str = text[5..].trim()
+        let tail = std.text.trim_view(text[5..])
         if tail.is_empty() { return "none" }
         return tail.to_owned()
     }
-    let short: view str = text[0..text.floor_char_boundary(12)]
+    let short: view str = text[0..cut_at(text, 12u64)]
     "detached at $short"
 }
 
