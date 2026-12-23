@@ -1581,10 +1581,7 @@ priv fn settle_quote(md: str, start: u64, n: u64) -> u64 {
     let active = false
     let have = false
     loop {
-        if mut_cur >= n {
-            if have && !active { return n }
-            return 0
-        }
+        if mut_cur >= n { return 0 }
         let e = line_end(md, mut_cur)
         let line = trim_cr(md[mut_cur..e])
         let closed = e < n
@@ -1645,7 +1642,11 @@ priv fn settle_paragraph(md: str, start: u64, first_end: u64, n: u64) -> u64 {
         let line = trim_cr(md[mut_cur..e])
         if e >= n { return 0 }
         if is_blank(line) { return e + 1 }
-        if block_kind(md, mut_cur, e, n) != 0 { return mut_cur }
+        let k = block_kind(md, mut_cur, e, n)
+        if k != 0 {
+            if k == 6 && line_end(md, e + 1) >= n { return 0 }
+            return mut_cur
+        }
         mut_cur = e + 1
     }
 }
@@ -1666,6 +1667,10 @@ pub struct Live {
     fcur: u64 = 0
     fstate: u64 = 0
     fheader: bool = false
+    table: bool = false
+    tstart: u64 = 0
+    thend: u64 = 0
+    tcur: u64 = 0
 }
 
 pub fn Live.new() -> Live { Live {} }
@@ -1698,7 +1703,7 @@ priv fn live_advance(mut l: Live) {
             if !l.fheader {
                 let hdr = code_header(g.clone(), l.flang, pw)
                 if l.have { l.ready.push("".clone()) }
-                l.ready.push(hdr)
+                l.ready.push(if app.width.cells(hdr.clone()) > cols { app.width.fit(hdr, cols) } else { hdr })
                 l.have = true
                 l.fheader = true
             }
@@ -1747,6 +1752,7 @@ priv fn live_advance(mut l: Live) {
         let e = line_end(l.md, mut_pos)
         let closed = e < n
         let kind = block_kind(l.md, mut_pos, e, n)
+        if l.table && kind != 6 { l.table = false }
         if kind == 1 {
             if !closed || cols == 0 { break }
             let line = trim_cr(l.md[mut_pos..e])
@@ -1758,6 +1764,43 @@ priv fn live_advance(mut l: Live) {
             l.fcur = next_line_start(l.md, e, n)
             l.fstate = 0
             l.fheader = false
+            continue
+        }
+        if kind == 6 {
+            if cols == 0 { break }
+            if !l.table {
+                l.table = true
+                l.tstart = mut_pos
+                l.thend = e
+                l.tcur = 0
+            }
+            let ds = next_line_start(l.md, l.thend, n)
+            let de = line_end(l.md, ds)
+            if de >= n { break }
+            let mut_c = if l.tcur == 0 { de + 1 } else { l.tcur }
+            let mut_done: u64 = 0
+            while mut_c < n {
+                let ce = line_end(l.md, mut_c)
+                let line = trim_cr(l.md[mut_c..ce])
+                let closed = ce < n
+                if is_blank(line) {
+                    if closed { mut_done = ce + 1 }
+                    break
+                }
+                if !has_pipe(line) {
+                    if closed { mut_done = mut_c }
+                    break
+                }
+                if !closed { break }
+                mut_c = ce + 1
+            }
+            l.tcur = mut_c
+            if mut_done == 0 { break }
+            let rows = render(l.md[l.tstart..mut_done], cols)
+            live_add(mut l, move rows)
+            l.table = false
+            l.pos = mut_done
+            l.rendered = mut_done
             continue
         }
         let mut_r: u64 = 0
@@ -1781,7 +1824,7 @@ priv fn live_advance(mut l: Live) {
 
 pub fn Live.push(mut l: Live, text: str) {
     l.md.push(text)
-    live_advance(mut l)
+    if l.cols > 0 && (l.fenced || l.table) { live_advance(mut l) }
 }
 
 pub fn Live.take(mut l: Live, cols: u64) -> Vec<str> {
