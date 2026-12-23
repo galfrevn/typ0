@@ -162,14 +162,8 @@ priv fn is_blank(s: str) -> bool {
 }
 
 @overflow(wrap)
-priv fn trim_cr(s: str) -> str {
-    let out = ""
-    if s.len() > 0 && s.byte(s.len() - 1) == '\r' {
-        out.push(s[0..s.len() - 1])
-    } else {
-        out.push(s)
-    }
-    out
+priv fn trim_cr(s: view str) -> view str {
+    if s.len() > 0 && s.byte(s.len() - 1) == '\r' { s[0..s.len() - 1] } else { s }
 }
 
 @inline(never)
@@ -254,10 +248,11 @@ priv fn fence_info(line: str) -> str {
     let run = fence_run(line)
     let start = leading_spaces(line) + run
     if start >= line.len() { return "" }
-    let rest = std.text.trim(line[start..])
+    let rest = std.text.trim_view(line[start..])
     let i: u64 = 0
     while i < rest.len() && !is_ws(rest.byte(i)) { i += 1 }
-    rest[0..i].clone()
+    let part: view str = rest[0..i]
+    part.to_owned()
 }
 
 @overflow(wrap)
@@ -294,17 +289,17 @@ priv fn heading_level(line: str) -> u64 {
 }
 
 @overflow(wrap)
-priv fn heading_text(line: str) -> str {
+priv fn heading_text(line: str) -> view str {
     let i = leading_spaces(line)
     while i < line.len() && line.byte(i) == '#' { i += 1 }
     if i < line.len() { i += 1 }
-    let rest = trim_cr(std.text.trim(line[i..]))
+    let rest = trim_cr(std.text.trim_view(line[i..]))
     let mut_end = rest.len()
     while mut_end > 0 && rest.byte(mut_end - 1) == '#' { mut_end -= 1 }
     if mut_end < rest.len() {
         if mut_end == 0 { return "" }
         if rest.byte(mut_end - 1) == ' ' {
-            return std.text.trim_end(rest[0..mut_end]).clone()
+            return std.text.trim_end_view(rest[0..mut_end])
         }
     }
     rest
@@ -343,12 +338,12 @@ priv fn has_pipe(line: str) -> bool {
 @overflow(wrap)
 priv fn is_table_delimiter(line: str) -> bool {
     let s = trim_cr(line)
-    let trimmed = std.text.trim(s)
+    let trimmed = std.text.trim_view(s)
     if trimmed.len() == 0 { return false }
-    let cells = split_cells(trimmed)
+    let cells = split_cells(trimmed, 0)
     if cells.len() == 0 { return false }
     for cell in cells {
-        let t = std.text.trim(cell)
+        let t = std.text.trim_view(cell)
         if t.len() == 0 { return false }
         let a: u64 = if t.byte(0) == ':' { 1 } else { 0 }
         let b: u64 = if t.len() > 0 && t.byte(t.len() - 1) == ':' { 1 } else { 0 }
@@ -363,26 +358,24 @@ priv fn is_table_delimiter(line: str) -> bool {
 }
 
 @overflow(wrap)
-priv fn split_cells(line: str) -> Vec<str> {
+priv fn split_cells(line: str, mask: u64) -> Vec<str> {
     let out: Vec<str> = []
-    let s = std.text.trim(trim_cr(line))
-    let mut_s = if s.len() > 0 && s.byte(0) == '|' { s[1..].clone() } else { s }
-    if mut_s.len() > 0 && mut_s.byte(mut_s.len() - 1) == '|' {
-        mut_s = mut_s[0..mut_s.len() - 1].clone()
-    }
-    let start: u64 = 0
-    let i: u64 = 0
-    while i <= mut_s.len() {
-        let at_end = i == mut_s.len()
+    let s = std.text.trim_view(trim_cr(line))
+    let a: u64 = if s.len() > 0 && s.byte(0) == '|' { 1 } else { 0 }
+    let b: u64 = if s.len() > a && s.byte(s.len() - 1) == '|' { s.len() - 1 } else { s.len() }
+    let start: u64 = a
+    let i: u64 = a
+    while i <= b {
+        let at_end = i == b
         let mut_sep = false
-        if !at_end && mut_s.byte(i) == '|' {
+        if !at_end && s.byte(i) == '|' {
             let mut_bs: u64 = 0
             let mut_k = i
-            while mut_k > 0 && mut_s.byte(mut_k - 1) == '\\' { mut_bs += 1; mut_k -= 1 }
+            while mut_k > a && s.byte(mut_k - 1) == '\\' { mut_bs += 1; mut_k -= 1 }
             mut_sep = mut_bs % 2 == 0
         }
         if at_end || mut_sep {
-            out.push(std.text.trim(mut_s[start..i]).clone())
+            out.push(inline_emit(std.text.trim_view(s[start..i]), mask))
             start = i + 1
         }
         i += 1
@@ -440,28 +433,15 @@ priv fn list_shift(indent: u64, mut cols: Vec<u64>, mut shifts: Vec<u64>) -> u64
 priv struct ListItem {
     indent: u64
     ordered: bool
-    marker: str
     task: u64
-    text: str
+    mark_start: u64
+    mark_len: u64
+    text_start: u64
 }
 
 @overflow(wrap)
 priv fn list_like(line: str) -> bool {
-    let i = leading_spaces(line)
-    if i >= line.len() { return false }
-    let c = line.byte(i)
-    if c == '-' || c == '*' || c == '+' {
-        return i + 1 < line.len() && is_ws(line.byte(i + 1))
-    }
-    if is_digit(c) {
-        let j = i
-        while j < line.len() && is_digit(line.byte(j)) && j - i < 10 { j += 1 }
-        if j == i || j - i > 9 { return false }
-        if j + 1 >= line.len() { return false }
-        if line.byte(j) != '.' && line.byte(j) != ')' { return false }
-        return is_ws(line.byte(j + 1))
-    }
-    false
+    parse_list_line(line) is .Some(_)
 }
 
 @overflow(wrap)
@@ -471,7 +451,8 @@ priv fn parse_list_line(line: str) -> Option<ListItem> {
     let indent = i
     let c = line.byte(i)
     let ordered = false
-    let marker = ""
+    let mark_start: u64 = 0
+    let mark_len: u64 = 0
     let mut_i = i
     if c == '-' || c == '*' || c == '+' {
         if i + 1 >= line.len() || !is_ws(line.byte(i + 1)) { return .None }
@@ -483,31 +464,27 @@ priv fn parse_list_line(line: str) -> Option<ListItem> {
         if line.byte(i) != '.' && line.byte(i) != ')' { return .None }
         if !is_ws(line.byte(i + 1)) { return .None }
         ordered = true
-        marker = line[ds..i + 1].clone()
+        mark_start = ds
+        mark_len = i + 1 - ds
         mut_i = i + 2
     } else {
         return .None
     }
-    let content = line[mut_i..]
+    let mut_ts = mut_i
     let task: u64 = 0
-    let mut_text = trim_cr(content).clone()
-    if content.len() >= 3 && content.byte(0) == '[' && content.byte(2) == ']' {
-        let t = content.byte(1)
+    if line.len() >= mut_i + 3 && line.byte(mut_i) == '[' && line.byte(mut_i + 2) == ']' {
+        let t = line.byte(mut_i + 1)
         if t == ' ' || t == 'x' || t == 'X' {
-            let mut_done = false
-            if content.len() == 3 {
+            if line.len() == mut_i + 3 {
                 task = if t == ' ' { 1 } else { 2 }
-                mut_text = ""
-                mut_done = true
-            } else if content.byte(3) == ' ' {
+                mut_ts = line.len()
+            } else if line.byte(mut_i + 3) == ' ' {
                 task = if t == ' ' { 1 } else { 2 }
-                mut_text = trim_cr(content[4..]).clone()
-                mut_done = true
+                mut_ts = mut_i + 4
             }
-            let _ = mut_done
         }
     }
-    .Some(ListItem { indent: indent, ordered: ordered, marker: marker, task: task, text: mut_text })
+    .Some(ListItem { indent: indent, ordered: ordered, task: task, mark_start: mark_start, mark_len: mark_len, text_start: mut_ts })
 }
 
 @overflow(wrap)
@@ -561,11 +538,13 @@ priv fn last_space_after(s: str, from: u64) -> u64 {
     while mut_i < s.len() {
         let b = s.byte(mut_i)
         if b == 0x1b { mut_i = esc_skip(s, mut_i); continue }
-        if b == ' ' { mut_last = mut_i }
-        else if b > 0x20 { mut_seen = true }
+        if b == ' ' {
+            if mut_seen { mut_last = mut_i }
+        } else if b > 0x20 {
+            mut_seen = true
+        }
         mut_i += 1
     }
-    if !mut_seen || mut_last == 0 { return 0 }
     mut_last
 }
 
@@ -594,19 +573,7 @@ priv fn orphan_fix(mut rows: Vec<str>, first: str, rest: str) {
     if prev.len() <= pfrom { return }
     let cut = last_space_after(prev, pfrom)
     if cut <= pfrom { return }
-    let mut_before = pfrom
-    let mut_have = false
-    while mut_before < cut {
-        let b = prev.byte(mut_before)
-        if b == 0x1b { mut_before = esc_skip(prev, mut_before); continue }
-        if b != ' ' { mut_have = true; break }
-        mut_before += 1
-    }
-    if !mut_have { return }
-    let nl = rest.clone()
-    nl.push(prev[cut + 1..])
-    nl.push(" ")
-    nl.push(last[lfrom..])
+    let nl = cat(cat(cat(rest, prev[cut + 1..]), " "), last[lfrom..])
     rows[n - 2] = prev[0..cut].clone()
     rows[n - 1] = nl
 }
@@ -616,25 +583,30 @@ priv fn orphan_fix(mut rows: Vec<str>, first: str, rest: str) {
 priv fn emit_wrapped(s: str, cols: u64, first: str, rest: str, mut out: Vec<str>) {
     let rows = app.width.wrap(s, max1(cols), first, rest)
     orphan_fix(mut rows, first, rest)
-    for row in move rows { out.push(row) }
+    out.append_cloned(rows)
 }
 
 @overflow(wrap)
-priv fn ordered_pad(marker: str) -> u64 {
-    let digits = if marker.len() > 1 { marker.len() - 1 } else { 0 }
+priv fn ordered_pad(mark_len: u64) -> u64 {
+    let digits = if mark_len > 1 { mark_len - 1 } else { 0 }
     if digits < 3 { 3 - digits } else { 0 }
 }
 
 @overflow(wrap)
-priv fn list_marker(it: ListItem) -> str {
+priv fn list_marker(it: ListItem, line: str) -> str {
     let s = ""
-    if it.ordered { s.push(it.marker); s.push(" ") }
+    if it.ordered {
+        let m = line[it.mark_start..it.mark_start + it.mark_len].clone()
+        s = cat(m, " ")
+    }
     if it.task == 1 {
-        s.push("☐ ")
-    } else if it.task == 2 {
-        s.push("✓ ")
-    } else if !it.ordered {
-        s.push("• ")
+        return cat(s, "☐ ")
+    }
+    if it.task == 2 {
+        return cat(s, "✓ ")
+    }
+    if !it.ordered {
+        return cat(s, "• ")
     }
     s
 }
@@ -655,16 +627,15 @@ priv fn render_list(md: str, start: u64, n: u64, cols: u64, mut out: Vec<str>) -
         let item = parse_list_line(line)
         if item is .Some(it) {
             let shift = list_shift(it.indent, mut cols_stack, mut shifts_stack)
-            let pad = if it.ordered { ordered_pad(it.marker) } else { 0 }
-            let marker = list_marker(it)
+            let pad = if it.ordered { ordered_pad(it.mark_len) } else { 0 }
+            let marker = list_marker(it, line)
             let pre = spaces(gutter + shift + it.indent + pad)
-            let first = pre.clone()
-            first.push(marker)
+            let first = cat(pre, marker)
             let rest = spaces(gutter + shift + it.indent + pad + app.width.cells(marker))
-            let styled = inline_emit(it.text, 0)
+            let styled = inline_emit(line[it.text_start..], 0)
             emit_wrapped(styled, cols, first, rest, mut out)
             if it.ordered {
-                cols_stack.push(it.indent + it.marker.len() + 1)
+                cols_stack.push(it.indent + it.mark_len + 1)
                 shifts_stack.push(shift + pad)
             }
             any = true
@@ -674,7 +645,7 @@ priv fn render_list(md: str, start: u64, n: u64, cols: u64, mut out: Vec<str>) -
             let shift = list_shift(indent, mut cols_stack, mut shifts_stack)
             let pre = spaces(gutter + shift)
             let styled = inline_emit(line, 0)
-            emit_wrapped(styled, cols, pre.clone(), pre, mut out)
+            emit_wrapped(styled, cols, pre, pre, mut out)
             pos = next_line_start(md, e, n)
         } else {
             break
@@ -705,22 +676,21 @@ priv fn quote_row(content: str, prefix: str, cols: u64, mut out: Vec<str>) {
     if heading_level(content) > 0 {
         let text = heading_text(content)
         let styled = inline_emit(text, 1)
-        emit_wrapped(styled, cols, prefix.clone(), prefix.clone(), mut out)
+        emit_wrapped(styled, cols, prefix, prefix, mut out)
         return
     }
     let item = parse_list_line(content)
     if item is .Some(it) {
-        let marker = list_marker(it)
-        let pre = cat(prefix.clone(), spaces(it.indent))
-        let first = pre.clone()
-        first.push(marker)
+        let marker = list_marker(it, content)
+        let pre = cat(prefix, spaces(it.indent))
+        let first = cat(pre, marker)
         let rest = spaces(app.width.cells(prefix) + it.indent + app.width.cells(marker))
-        let styled = inline_emit(it.text, 0)
+        let styled = inline_emit(content[it.text_start..], 0)
         emit_wrapped(styled, cols, first, rest, mut out)
         return
     }
     let styled = inline_emit(content, 0)
-    emit_wrapped(styled, cols, prefix.clone(), prefix.clone(), mut out)
+    emit_wrapped(styled, cols, prefix, prefix, mut out)
 }
 
 @inline(never)
@@ -775,7 +745,7 @@ priv fn render_paragraph(md: str, start: u64, first_end: u64, n: u64, cols: u64,
         }
         let styled = inline_emit(line[0..mut_end], 0)
         let g = spaces(gutter)
-        emit_wrapped(styled, cols, g.clone(), g, mut out)
+        emit_wrapped(styled, cols, g, g, mut out)
         first = false
         pos = next_line_start(md, e, n)
     }
@@ -787,16 +757,14 @@ priv fn render_heading(line: str, cols: u64, mut out: Vec<str>) {
     let text = heading_text(line)
     let styled = inline_emit(text, 1)
     let g = spaces(gutter_for(cols))
-    emit_wrapped(styled, cols, g.clone(), g, mut out)
+    emit_wrapped(styled, cols, g, g, mut out)
 }
 
 @overflow(wrap)
 priv fn render_hr(cols: u64, mut out: Vec<str>) {
     let gutter = gutter_for(cols)
     let w = if cols > gutter { cols - gutter } else { 0 }
-    let row = spaces(gutter)
-    row.push(repeat("─", w))
-    out.push(row)
+    out.push(cat(spaces(gutter), repeat("─", w)))
 }
 
 @inline(never)
@@ -851,20 +819,15 @@ priv fn render_code_panel(code: Vec<str>, lang: str, cols: u64, mut out: Vec<str
         let label = app.width.fit(lang, limit)
         let lw = app.width.cells(label)
         let edge = if pw > 3 + lw { pw - 3 - lw } else { 0 }
-        let hdr = g.clone(); hdr.push("─ "); hdr.push(label); hdr.push(" "); hdr.push(repeat("─", edge)); out.push(hdr)
+        let hdr = cat(cat(cat(cat(g.clone(), "─ "), label), " "), repeat("─", edge)); out.push(hdr)
     } else {
-        out.push(cat(g.clone(), repeat("─", pw)))
+        out.push(cat(g, repeat("─", pw)))
     }
     let mut_state: u64 = 0
     for raw in code {
         let hl = app.highlight.line(raw, lang, mut mut_state)
-        let cw = app.width.cells(hl)
-        if cw <= pw {
-            if cw == 0 { out.push("".clone()) } else { out.push(cat(g.clone(), hl)) }
-        } else {
-            let rows = app.width.wrap(hl, pw, g.clone(), g.clone())
-            for row in move rows { out.push(row) }
-        }
+        let rows = app.width.wrap(hl, pw + gutter, g, g)
+        out.append_cloned(rows)
     }
     out.push(cat(g, repeat("─", pw)))
 }
@@ -874,7 +837,7 @@ priv fn min_u64(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
 
 @overflow(wrap)
 priv fn parse_align(cell: str) -> u64 {
-    let t = std.text.trim(cell)
+    let t = std.text.trim_view(cell)
     if t.len() >= 2 && t.byte(0) == ':' && t.byte(t.len() - 1) == ':' { return 2 }
     if t.len() >= 1 && t.byte(t.len() - 1) == ':' { return 1 }
     0
@@ -905,29 +868,28 @@ priv fn table_border(widths: Vec<u64>, left: str, mid: str, right: str) -> str {
     let s = left.clone()
     let i: u64 = 0
     for w in widths {
-        if i > 0 { s.push(mid) }
-        s.push(repeat("─", w + 2))
+        if i > 0 { s = cat(s, mid) }
+        s = cat(s, repeat("─", w + 2))
         i += 1
     }
-    s.push(right)
-    s
+    cat(s, right)
 }
 
 @inline(never)
 @overflow(wrap)
 priv fn render_table_block(md: str, start: u64, header_end: u64, n: u64, cols: u64, mut out: Vec<str>) -> u64 {
     let rows: Vec<Vec<str>> = []
-    rows.push(split_cells(md[start..header_end]))
+    rows.push(split_cells(md[start..header_end], 1))
     let delim_start = next_line_start(md, header_end, n)
     let delim_end = line_end(md, delim_start)
-    let delim = split_cells(md[delim_start..delim_end])
+    let delim = split_cells(md[delim_start..delim_end], 0)
     let cur = next_line_start(md, delim_end, n)
     let pos = cur
     while pos < n {
         let e = line_end(md, pos)
         let line = trim_cr(md[pos..e])
         if is_blank(line) || !has_pipe(line) { break }
-        rows.push(split_cells(line))
+        rows.push(split_cells(line, 0))
         pos = next_line_start(md, e, n)
     }
     let nc: u64 = 0
@@ -939,38 +901,29 @@ priv fn render_table_block(md: str, start: u64, header_end: u64, n: u64, cols: u
     for c in 0..nc {
         if c < delim.len() { align.push(parse_align(delim[c])) } else { align.push(0) }
     }
-    let ri: u64 = 0
-    while ri < rows.len() {
-        while rows[ri].len() < nc { rows[ri].push("".clone()) }
-        let hdr = ri == 0
-        let c: u64 = 0
-        while c < nc {
-            rows[ri][c] = inline_emit(rows[ri][c], if hdr { 1 } else { 0 })
-            c += 1
-        }
-        ri += 1
-    }
     let nat: Vec<u64> = []
-    let word: Vec<u64> = []
     let need: Vec<u64> = []
     for _ in 0..nc {
         nat.push(0)
-        word.push(0)
-        need.push(3)
+        need.push(0)
     }
     for row in rows {
-        for c in 0..nc {
-            let w = app.width.cells(row[c])
-            if w > nat[c] { nat[c] = w }
-            let mw = max_word(row[c])
-            if mw > word[c] { word[c] = mw }
+        let c: u64 = 0
+        for cell in row {
+            if c < nc {
+                let w = app.width.cells(cell)
+                if w > nat[c] { nat[c] = w }
+                let mw = max_word(cell)
+                if mw > need[c] { need[c] = mw }
+            }
+            c += 1
         }
     }
     let mut_nat_total: u64 = 0
     let mut_need_total: u64 = 0
     let c: u64 = 0
     while c < nc {
-        let k = if word[c] < 16 { word[c] } else { 16 }
+        let k = if need[c] < 16 { need[c] } else { 16 }
         let nd0 = if k < 3 { 3 } else { k }
         let nd = if nd0 < nat[c] { nd0 } else { nat[c] }
         need[c] = nd
@@ -1034,7 +987,7 @@ priv fn render_table_block(md: str, start: u64, header_end: u64, n: u64, cols: u
         }
     }
     let g = spaces(gutter)
-    out.push(cat(g.clone(), table_border(widths, "┌", "┬", "┐")))
+    out.push(cat(g, table_border(widths, "┌", "┬", "┐")))
     let ri2: u64 = 0
     while ri2 < rows.len() {
         let row = rows[ri2]
@@ -1042,33 +995,24 @@ priv fn render_table_block(md: str, start: u64, header_end: u64, n: u64, cols: u
         let cell_lines: Vec<Vec<str>> = []
         let height: u64 = 1
         for c in 0..nc {
-            let rs0 = app.width.wrap(row[c], widths[c], "", "")
-            let rs: Vec<str> = []
-            if rs0.len() == 0 {
-                rs.push("".clone())
-            } else {
-                for x in move rs0 { rs.push(x) }
-            }
+            let cell = if c < row.len() { row[c] } else { "" }
+            let rs = app.width.wrap(cell, widths[c], "", "")
             if rs.len() > height { height = rs.len() }
             cell_lines.push(rs)
         }
         let li: u64 = 0
         while li < height {
-            let line = g.clone()
-            line.push("│")
+            let line = cat(g, "│")
             for c in 0..nc {
                 let cl = if li < cell_lines[c].len() { cell_lines[c][li] } else { "" }
                 let a = if hdr { 0 } else { align[c] }
-                line.push(" ")
-                line.push(align_cell(cl, widths[c], a))
-                line.push(" ")
-                line.push("│")
+                line = cat(cat(cat(cat(line, " "), align_cell(cl, widths[c], a)), " "), "│")
             }
             out.push(line)
             li += 1
         }
         if ri2 + 1 < rows.len() || ri2 == 0 {
-            out.push(cat(g.clone(), table_border(widths, "├", "┼", "┤")))
+            out.push(cat(g, table_border(widths, "├", "┼", "┤")))
         }
         ri2 += 1
     }
@@ -1158,14 +1102,16 @@ priv fn push_link(mut out: std.bytes.Bytes, s: str, from: u64, to: u64, mask: u6
 }
 
 @overflow(wrap)
-priv fn find_from_str(s: str, needle: str, from: u64) -> u64 {
-    if from >= s.len() { return s.len() + 1 }
+priv fn find_run(s: str, c: u8, count: u64, from: u64) -> u64 {
+    let n = s.len()
     let i = from
-    while i + needle.len() <= s.len() {
-        if std.text.matches_at(s, i, needle) { return i }
+    while i + count <= n {
+        let k: u64 = 0
+        while k < count && s.byte(i + k) == c { k += 1 }
+        if k == count { return i }
         i += 1
     }
-    s.len() + 1
+    n + 1
 }
 
 @overflow(wrap)
@@ -1236,7 +1182,7 @@ priv fn inline_into(mut out: std.bytes.Bytes, s: str, from: u64, to: u64, mask: 
         }
         if c == '`' {
             let run = backtick_run(s, i)
-            let close = find_from_str(s, repeat("`", run), i + run)
+            let close = find_run(s, '`', run, i + run)
             if close <= n {
                 push_styled(mut out, s, seg, i, mask)
                 let a = i + run
@@ -1289,7 +1235,7 @@ priv fn inline_into(mut out: std.bytes.Bytes, s: str, from: u64, to: u64, mask: 
             }
         }
         if c == '~' && i + 1 < n && s.byte(i + 1) == '~' {
-            let close = find_from_str(s, "~~", i + 2)
+            let close = find_run(s, '~', 2, i + 2)
             if close < n && close > i + 2 {
                 push_styled(mut out, s, seg, i, mask)
                 inline_into(mut out, s, i + 2, close, mask | 4)
@@ -1309,13 +1255,7 @@ priv fn inline_into(mut out: std.bytes.Bytes, s: str, from: u64, to: u64, mask: 
                     1
                 }
                 let close = if c == '*' {
-                    if count == 3 {
-                        find_from_str(s, "***", i + 3)
-                    } else if count == 2 {
-                        find_from_str(s, "**", i + 2)
-                    } else {
-                        find_byte(s, '*', i + 1)
-                    }
+                    find_run(s, '*', count, i + count)
                 } else {
                     find_under(s, count, i + count)
                 }
