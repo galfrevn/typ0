@@ -11,11 +11,23 @@ priv const SUFFIX_MOD: u64 = 195112u64
 priv const TITLE_CHARS: u64 = 60u64
 priv const HEAD_LIMIT: u64 = 8192u64
 
+@overflow(wrap)
+priv fn join_path(base: str, child: str) -> str {
+    if child.is_empty() { return base.clone() }
+    if base.is_empty() || child.byte(0) == '/' { return child.clone() }
+    let out = std.text.with_capacity(base.len() + child.len() + 1)
+    out.push(base)
+    if base.byte(base.len() - 1) != '/' { out.push("/") }
+    out.push(child)
+    out
+}
+
 priv struct Candidate {
-    id: str
+    name: str
     mtime_ns: i64 = 0i64
 }
 
+@overflow(wrap)
 pub fn new_id(now_ms: u64) -> str {
     let t: u64 = if now_ms < TIME_MOD { now_ms } else { TIME_MOD - 1u64 }
     let pid: u64 = std.os.current_pid().to_u64()
@@ -27,6 +39,7 @@ pub fn new_id(now_ms: u64) -> str {
     out
 }
 
+@overflow(wrap)
 priv fn push_b58(mut out: str, value: u64, digits: u64) {
     let i: u64 = 0u64
     while i < digits {
@@ -43,14 +56,15 @@ priv fn push_b58(mut out: str, value: u64, digits: u64) {
     }
 }
 
+@overflow(wrap)
 pub fn append(id: str, cwd: str, msgs: Vec<app.types.Msg>) needs { std.sys.Fs, std.sys.Env } {
     if bad_id(id) { return }
     let .Some(home) = std.sys.home_dir() else { return }
-    let base: str = std.path.join(home, ".typ0")
-    let dir: str = std.path.join(base, "sessions")
+    let base: str = join_path(home, ".typ0")
+    let dir: str = join_path(base, "sessions")
     if !ensure_dir(base, 448u32) { return }
     if !ensure_dir(dir, 448u32) { return }
-    let lock_path: str = std.path.join(dir, ".lock")
+    let lock_path: str = join_path(dir, ".lock")
     let lfd: std.os.Fd = try {
         std.sys.Fs.open_mode_os(std.path.OsPath.from_str(lock_path), std.sys.OpenHow.ReadWriteCreate, 384u32)?
     } catch {
@@ -67,8 +81,9 @@ pub fn append(id: str, cwd: str, msgs: Vec<app.types.Msg>) needs { std.sys.Fs, s
     append_locked(dir, id, cwd, msgs)
 }
 
+@overflow(wrap)
 priv fn append_locked(dir: str, id: str, cwd: str, msgs: Vec<app.types.Msg>) needs { std.sys.Fs } {
-    let path: str = std.path.join(dir, file_name(id))
+    let path: str = join_path(dir, file_name(id))
     let fd: std.os.Fd = try {
         std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.ReadWriteCreate, 384u32)?
     } catch {
@@ -78,8 +93,9 @@ priv fn append_locked(dir: str, id: str, cwd: str, msgs: Vec<app.types.Msg>) nee
     let st: std.sys.Stat = try { std.sys.Fs.stat_fd(fd)? } catch { std.sys.IoError { .. } => return }
     let len: u64 = st.len
     if len == 0u64 {
+        let at_ms: u64 = if st.modified.ns <= 0i64 { 0u64 } else { (st.modified.ns / 1000000i64).to_u64() }
         let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
-        write_header(mut body, id, cwd, now_ms_from_fd(fd), title_of(msgs))
+        write_header(mut body, id, cwd, at_ms, title_of(msgs))
         push_messages(mut body, msgs)
         let _ = write_at_body(fd, 0u64, body.view_of())
         return
@@ -98,6 +114,7 @@ priv fn append_locked(dir: str, id: str, cwd: str, msgs: Vec<app.types.Msg>) nee
     let _ = write_at_body(fd, len, out.view_of())
 }
 
+@overflow(wrap)
 priv fn write_at_body(fd: std.os.Fd, at: u64, bytes: [u8]) -> bool needs { std.sys.Fs } {
     try {
         std.sys.Fs.write_at(fd, at, bytes)?
@@ -107,6 +124,7 @@ priv fn write_at_body(fd: std.os.Fd, at: u64, bytes: [u8]) -> bool needs { std.s
     }
 }
 
+@overflow(wrap)
 priv fn write_header(mut out: std.bytes.Bytes, id: str, cwd: str, at_ms: u64, title: str) {
     out.push_bytes(b"{\"id\":")
     app.json.quote(mut out, id)
@@ -120,6 +138,7 @@ priv fn write_header(mut out: std.bytes.Bytes, id: str, cwd: str, at_ms: u64, ti
     out.push_byte('\n')
 }
 
+@overflow(wrap)
 pub fn load(id: str) -> Option<Vec<app.types.Msg>> needs { std.sys.Fs, std.sys.Env } {
     if bad_id(id) { return .None }
     let .Some(path) = file_path(id) else { return .None }
@@ -134,7 +153,7 @@ pub fn load(id: str) -> Option<Vec<app.types.Msg>> needs { std.sys.Fs, std.sys.E
         let start: u64 = pos
         while pos < n && data[pos] != '\n' { pos = pos + 1u64 }
         if pos > start {
-            if parse_bytes_line(data[start..pos]) is .Some(m) { msgs.push(m) }
+            if parse_line(data[start..pos]) is .Some(m) { msgs.push(m) }
         }
         if pos >= n { break }
         pos = pos + 1u64
@@ -142,8 +161,8 @@ pub fn load(id: str) -> Option<Vec<app.types.Msg>> needs { std.sys.Fs, std.sys.E
     loop {
         let n: u64 = msgs.len()
         if n == 0u64 { break }
-        let last: app.types.Msg = msgs[n - 1u64].clone()
-        if last.role == app.types.Role.Assistant && last.calls.len() > 0u64 && !calls_answered(msgs, n - 1u64, last.calls) {
+        let last = msgs[n - 1u64]
+        if last.role == app.types.Role.Assistant && last.calls.len() > 0u64 && !calls_answered(msgs, n - 1u64) {
             msgs.truncate(n - 1u64)
         } else {
             break
@@ -153,6 +172,7 @@ pub fn load(id: str) -> Option<Vec<app.types.Msg>> needs { std.sys.Fs, std.sys.E
 }
 
 /// Newest first. An empty `cwd` lists every folder.
+@overflow(wrap)
 pub fn recent(cwd: str, cap: u64) -> Vec<Info> needs { std.sys.Fs, std.sys.Env } {
     let out: Vec<Info> = []
     if cap == 0u64 { return out }
@@ -161,18 +181,35 @@ pub fn recent(cwd: str, cap: u64) -> Vec<Info> needs { std.sys.Fs, std.sys.Env }
     let cands: Vec<Candidate> = []
     for e in entries {
         if e.kind != std.sys.FileKind.File { continue }
-        let name: str = e.name
+        let name: str = e.name.clone()
         if !name.ends_with(".jsonl") { continue }
-        let id: str = name[0..name.len() - 6u64].clone()
-        if bad_id(id) { continue }
-        let path: str = std.path.join(dir, name)
+        if bad_id(name[0..name.len() - 6u64]) { continue }
+        let path: str = join_path(dir, name)
         let st: std.sys.Stat = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => continue }
-        cands.push(Candidate { id, mtime_ns: st.modified.ns })
+        cands.push(Candidate { name, mtime_ns: st.modified.ns })
     }
-    cands.sort_by { a: Candidate, b: Candidate => sort_candidates(a, b) }
-    for c in cands {
+    let order: Vec<u64> = Vec.with_capacity<u64>(cands.len())
+    for i in 0..cands.len() { order.push(i) }
+    let oi: u64 = 1
+    while oi < order.len() {
+        let j = oi
+        while j > 0 {
+            let a = order[j]
+            let b = order[j - 1]
+            let ca = cands[a]
+            let cb = cands[b]
+            let ahead = if ca.mtime_ns != cb.mtime_ns { ca.mtime_ns > cb.mtime_ns } else { ca.name > cb.name }
+            if !ahead { break }
+            order[j] = b
+            order[j - 1] = a
+            j -= 1
+        }
+        oi += 1
+    }
+    for k in order {
         if out.len() >= cap { break }
-        let path: str = std.path.join(dir, file_name(c.id))
+        let c = cands[k]
+        let path: str = join_path(dir, c.name)
         let h: Info = read_head(path) ?? continue
         if h.id.is_empty() { continue }
         if cwd.len() > 0u64 && h.cwd != cwd { continue }
@@ -182,6 +219,7 @@ pub fn recent(cwd: str, cap: u64) -> Vec<Info> needs { std.sys.Fs, std.sys.Env }
 }
 
 /// "3m ago"
+@overflow(wrap)
 pub fn ago(at_ms: u64, now_ms: u64) -> str {
     let diff: u64 = if now_ms > at_ms { now_ms - at_ms } else { 0u64 }
     let minutes: u64 = diff / 60000u64
@@ -192,24 +230,23 @@ pub fn ago(at_ms: u64, now_ms: u64) -> str {
     "${hours / 24u64}d ago"
 }
 
-priv fn sort_candidates(a: Candidate, b: Candidate) -> std.Ordering {
-    let by_time: std.Ordering = b.mtime_ns.cmp(a.mtime_ns)
-    if by_time is std.Ordering.Equal { b.id.cmp(a.id) } else { by_time }
-}
-
+@overflow(wrap)
+@overflow(wrap)
 priv fn bad_id(id: str) -> bool {
     if id.is_empty() { return true }
     if id.contains("/") || id.contains("..") { return true }
     false
 }
 
+@overflow(wrap)
 priv fn sessions_dir() -> Option<str> needs { std.sys.Env } {
     match std.sys.home_dir() {
-        .Some(home) => .Some(std.path.join(std.path.join(home, ".typ0"), "sessions")),
+        .Some(home) => .Some(join_path(join_path(home, ".typ0"), "sessions")),
         .None => .None,
     }
 }
 
+@overflow(wrap)
 priv fn file_name(id: str) -> str {
     let name: str = std.text.with_capacity(id.len() + 6u64)
     name.push(id)
@@ -217,13 +254,15 @@ priv fn file_name(id: str) -> str {
     name
 }
 
+@overflow(wrap)
 priv fn file_path(id: str) -> Option<str> needs { std.sys.Env } {
     match sessions_dir() {
-        .Some(dir) => .Some(std.path.join(dir, file_name(id))),
+        .Some(dir) => .Some(join_path(dir, file_name(id))),
         .None => .None,
     }
 }
 
+@overflow(wrap)
 priv fn ensure_dir(path: str, mode: u32) -> bool needs { std.sys.Fs } {
     let created: bool = try {
         std.sys.Fs.create_dir_mode(path, mode)?
@@ -234,12 +273,8 @@ priv fn ensure_dir(path: str, mode: u32) -> bool needs { std.sys.Fs } {
     created || (std.sys.Fs.exists(path) ?? false)
 }
 
-priv fn now_ms_from_fd(fd: std.os.Fd) -> u64 needs { std.sys.Fs } {
-    let st: std.sys.Stat = try { std.sys.Fs.stat_fd(fd)? } catch { std.sys.IoError { .. } => return 0u64 }
-    let ns: i64 = st.modified.ns
-    if ns <= 0i64 { 0u64 } else { (ns / 1000000i64).to_u64() }
-}
-
+@overflow(wrap)
+@overflow(wrap)
 priv fn title_of(msgs: Vec<app.types.Msg>) -> str {
     for m in msgs {
         if m.role == app.types.Role.User {
@@ -249,6 +284,7 @@ priv fn title_of(msgs: Vec<app.types.Msg>) -> str {
     ""
 }
 
+@overflow(wrap)
 priv fn first_line_cut(text: str) -> str {
     let n: u64 = text.len()
     let end: u64 = 0u64
@@ -268,6 +304,7 @@ priv fn first_line_cut(text: str) -> str {
     cut_chars(line, TITLE_CHARS)
 }
 
+@overflow(wrap)
 priv fn cut_chars(s: str, limit: u64) -> str {
     let n: u64 = s.len()
     let at: u64 = 0u64
@@ -282,6 +319,7 @@ priv fn cut_chars(s: str, limit: u64) -> str {
     part
 }
 
+@overflow(wrap)
 priv fn role_name(r: app.types.Role) -> str {
     match r {
         app.types.Role.System => "system",
@@ -291,6 +329,7 @@ priv fn role_name(r: app.types.Role) -> str {
     }
 }
 
+@overflow(wrap)
 priv fn parse_role_span(line: [u8], s: u64, e: u64) -> Option<app.types.Role> {
     if app.json.key_is(line, s, e, "user") { .Some(app.types.Role.User) }
     else if app.json.key_is(line, s, e, "assistant") { .Some(app.types.Role.Assistant) }
@@ -298,6 +337,7 @@ priv fn parse_role_span(line: [u8], s: u64, e: u64) -> Option<app.types.Role> {
     else { .None }
 }
 
+@overflow(wrap)
 priv fn push_messages(mut out: std.bytes.Bytes, msgs: Vec<app.types.Msg>) {
     for m in msgs {
         if m.role != app.types.Role.System {
@@ -327,10 +367,8 @@ priv fn push_messages(mut out: std.bytes.Bytes, msgs: Vec<app.types.Msg>) {
     }
 }
 
-priv fn parse_bytes_line(line: [u8]) -> Option<app.types.Msg> {
-    parse_line(line)
-}
-
+@overflow(wrap)
+@overflow(wrap)
 priv fn parse_line(line: [u8]) -> Option<app.types.Msg> {
     let role_opt: Option<app.types.Role> = .None
     let text: str = ""
@@ -361,6 +399,7 @@ priv fn parse_line(line: [u8]) -> Option<app.types.Msg> {
     .Some(app.types.Msg { role, text, reasoning, calls, call_id })
 }
 
+@overflow(wrap)
 priv fn parse_calls(line: [u8], items: Vec<(u64, u64)>) -> Vec<app.types.ToolCall> {
     let out: Vec<app.types.ToolCall> = Vec.with_capacity<app.types.ToolCall>(items.len())
     for item in items {
@@ -372,6 +411,7 @@ priv fn parse_calls(line: [u8], items: Vec<(u64, u64)>) -> Vec<app.types.ToolCal
     out
 }
 
+@overflow(wrap)
 priv fn parse_call(raw: [u8]) -> Option<app.types.ToolCall> {
     let id: str = ""
     let name: str = ""
@@ -393,20 +433,22 @@ priv fn parse_call(raw: [u8]) -> Option<app.types.ToolCall> {
     .Some(app.types.ToolCall { id, name, args })
 }
 
-priv fn calls_answered(msgs: Vec<app.types.Msg>, at: u64, calls: Vec<app.types.ToolCall>) -> bool {
-    let all: bool = true
+@overflow(wrap)
+priv fn calls_answered(msgs: Vec<app.types.Msg>, at: u64) -> bool {
     let i: u64 = at + 1u64
+    let calls = msgs[at].calls
     while i < msgs.len() {
         if msgs[i].role == app.types.Role.Tool {
             for c in calls {
                 if c.id == msgs[i].call_id { return true }
             }
         }
-        i = i + 1u64
+        i += 1
     }
-    !all
+    false
 }
 
+@overflow(wrap)
 priv fn read_head(path: str) -> Option<Info> needs { std.sys.Fs } {
     let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Read) ?? return .None
     defer std.sys.Fs.close_quiet(move fd)
@@ -448,6 +490,7 @@ priv fn read_head(path: str) -> Option<Info> needs { std.sys.Fs } {
     .Some(Info { id, title, cwd, at_ms })
 }
 
+@overflow(wrap)
 priv fn find_nl(bytes: [u8], from: u64) -> u64 {
     let n: u64 = bytes.len()
     let i: u64 = from

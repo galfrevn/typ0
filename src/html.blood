@@ -3,6 +3,9 @@ namespace app.html
 
 const TRUNC_NOTE: str = "\n[truncated]"
 
+priv const ENT_NAMES: str = "amp lt gt quot apos nbsp copy reg trade hellip mdash ndash lsquo rsquo ldquo rdquo bull middot times divide laquo raquo euro pound yen cent deg plusmn sect para frac12 sup2 check cross"
+priv const ENT_CP: [u32; 34] = [38, 60, 62, 34, 39, 32, 169, 174, 8482, 8230, 8212, 8211, 8216, 8217, 8220, 8221, 8226, 183, 215, 247, 171, 187, 8364, 163, 165, 162, 176, 177, 167, 182, 189, 178, 10003, 10007]
+
 struct Parser {
     out: std.bytes.Bytes
     href: std.bytes.Bytes
@@ -491,8 +494,6 @@ priv fn skip_raw_close(page: [u8], from: u64, name: [u8]) -> u64 {
 
 priv fn extract_attr(page: [u8], from: u64, to: u64, key: str, mut out: std.bytes.Bytes) -> bool {
     out.clear()
-    let kb = std.bytes.of_str(key)
-    let klen = kb.len()
     let at = from
     while at < to {
         let c = page[at]
@@ -515,7 +516,7 @@ priv fn extract_attr(page: [u8], from: u64, to: u64, key: str, mut out: std.byte
             at += 1
             at = skip_ws_fwd(page, at, to)
         }
-        if eq_ci_range(page, ns, ne, kb) {
+        if eq_ci_range(page, ns, ne, key) {
             if !has_eq || at >= to {
                 return true
             }
@@ -636,40 +637,17 @@ priv fn parse_entity(page: [u8], at: u64, to: u64) -> (u32, u64) {
 }
 
 priv fn named_entity(page: [u8], from: u64, to: u64) -> u32 {
-    if eq_ci_range(page, from, to, "amp") { return 38 }
-    if eq_ci_range(page, from, to, "lt") { return 60 }
-    if eq_ci_range(page, from, to, "gt") { return 62 }
-    if eq_ci_range(page, from, to, "quot") { return 34 }
-    if eq_ci_range(page, from, to, "apos") { return 39 }
-    if eq_ci_range(page, from, to, "nbsp") { return 32 }
-    if eq_ci_range(page, from, to, "copy") { return 169 }
-    if eq_ci_range(page, from, to, "reg") { return 174 }
-    if eq_ci_range(page, from, to, "trade") { return 8482 }
-    if eq_ci_range(page, from, to, "hellip") { return 8230 }
-    if eq_ci_range(page, from, to, "mdash") { return 8212 }
-    if eq_ci_range(page, from, to, "ndash") { return 8211 }
-    if eq_ci_range(page, from, to, "lsquo") { return 8216 }
-    if eq_ci_range(page, from, to, "rsquo") { return 8217 }
-    if eq_ci_range(page, from, to, "ldquo") { return 8220 }
-    if eq_ci_range(page, from, to, "rdquo") { return 8221 }
-    if eq_ci_range(page, from, to, "bull") { return 8226 }
-    if eq_ci_range(page, from, to, "middot") { return 183 }
-    if eq_ci_range(page, from, to, "times") { return 215 }
-    if eq_ci_range(page, from, to, "divide") { return 247 }
-    if eq_ci_range(page, from, to, "laquo") { return 171 }
-    if eq_ci_range(page, from, to, "raquo") { return 187 }
-    if eq_ci_range(page, from, to, "euro") { return 8364 }
-    if eq_ci_range(page, from, to, "pound") { return 163 }
-    if eq_ci_range(page, from, to, "yen") { return 165 }
-    if eq_ci_range(page, from, to, "cent") { return 162 }
-    if eq_ci_range(page, from, to, "deg") { return 176 }
-    if eq_ci_range(page, from, to, "plusmn") { return 177 }
-    if eq_ci_range(page, from, to, "sect") { return 167 }
-    if eq_ci_range(page, from, to, "para") { return 182 }
-    if eq_ci_range(page, from, to, "frac12") { return 189 }
-    if eq_ci_range(page, from, to, "sup2") { return 178 }
-    if eq_ci_range(page, from, to, "check") { return 10003 }
-    if eq_ci_range(page, from, to, "cross") { return 10007 }
+    let names = ENT_NAMES
+    let i: u64 = 0
+    let n = names.len()
+    let k: u64 = 0
+    while i < n {
+        let start = i
+        while i < n && names.byte(i) != ' ' { i += 1 }
+        if eq_ci_range(page, from, to, names[start..i]) { return ENT_CP[k] }
+        k += 1
+        i += 1
+    }
     0
 }
 
