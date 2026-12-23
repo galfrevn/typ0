@@ -38,7 +38,7 @@ pub fn save(c: Config) -> bool needs { std.sys.Fs, std.sys.Env } {
     append_str_field(mut out, mut first, "model", c.model)
     append_str_field(mut out, mut first, "effort", c.effort)
     append_str_field(mut out, mut first, "mode", mode_file(c.mode))
-    append_old_fields(mut out, mut first, old, true, false)
+    append_old_fields(mut out, mut first, old, true, false, false)
     out.push_byte('}')
     out.push_byte('\n')
     write_private(path, out.view_of())
@@ -59,7 +59,48 @@ pub fn save_key(key: str) -> bool needs { std.sys.Fs, std.sys.Env } {
     if key.len() > 0 {
         append_str_field(mut out, mut first, "api_key", key)
     }
-    append_old_fields(mut out, mut first, old, false, true)
+    append_old_fields(mut out, mut first, old, false, true, false)
+    out.push_byte('}')
+    out.push_byte('\n')
+    write_private(path, out.view_of())
+}
+
+/// The saved theme name; TYP0_THEME overrides it.
+@overflow(wrap)
+pub fn theme() -> str needs { std.sys.Fs, std.sys.Env } {
+    if std.sys.Env.var_non_empty("TYP0_THEME") is .Some(v) { return v }
+    let .Some(path) = config_path() else { return "" }
+    let .Some(text) = read_file(path) else { return "" }
+    let bytes: [u8] = text
+    let pos: u64 = 0
+    loop {
+        let step_opt = app.json.next_field(bytes, pos)
+        let .Some(step) = step_opt else { return "" }
+        let .Some(f) = step.0 else { return "" }
+        pos = step.1
+        if app.json.key_is(bytes, f.key_start, f.key_end, "theme") {
+            if app.json.string_span(bytes, f.val_start, f.val_end) is .Some(v) { return v }
+            return ""
+        }
+    }
+}
+
+/// Writes only the theme field, keeping every other field.
+@overflow(wrap)
+pub fn save_theme(name: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let path: str = match config_path() {
+        .Some(p) => p,
+        .None => return false,
+    }
+    if !make_parent(path) { return false }
+    let old: str = read_file(path) ?? ""
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(old.len() + 64u64)
+    out.push_byte('{')
+    let first: bool = true
+    if name.len() > 0 {
+        append_str_field(mut out, mut first, "theme", name)
+    }
+    append_old_fields(mut out, mut first, old, false, false, true)
     out.push_byte('}')
     out.push_byte('\n')
     write_private(path, out.view_of())
@@ -158,6 +199,7 @@ priv fn append_old_fields(
     old: str,
     skip_settings: bool,
     skip_key: bool,
+    skip_theme: bool,
 ) {
     let bytes: [u8] = old
     let pos: u64 = 0
@@ -171,6 +213,7 @@ priv fn append_old_fields(
                 || app.json.key_is(bytes, f.key_start, f.key_end, "effort")
                 || app.json.key_is(bytes, f.key_start, f.key_end, "mode")))
             || (skip_key && app.json.key_is(bytes, f.key_start, f.key_end, "api_key"))
+            || (skip_theme && app.json.key_is(bytes, f.key_start, f.key_end, "theme"))
         if !skip {
             if !first { out.push_byte(',') }
             out.push_bytes(bytes[f.key_start..f.key_end])

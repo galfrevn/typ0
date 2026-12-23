@@ -24,9 +24,11 @@ pub enum Key {
     DeleteWord
     /// Lower-case letter pressed with Ctrl.
     Ctrl(u8)
+    FocusIn
+    FocusOut
 }
 
-pub struct Parser { pub buf: std.bytes.Bytes, pub pasting: bool = false, priv scan: u64 = 0 }
+pub struct Parser { pub buf: std.bytes.Bytes, pub pasting: bool = false, priv scan: u64 = 0, pub reply: str = "" }
 
 pub fn Parser.new() -> Parser { Parser { buf: std.bytes.Bytes.new() } }
 
@@ -262,6 +264,9 @@ priv fn key_escape(mut p: Parser, mut out: Vec<Key>) -> u64 {
     if c == ']' {
         let e = key_string_end(b, 2, true)
         if e == 0 { return 0 }
+        if e >= 5 && b[2] == '1' && b[3] == '1' && b[4] == ';' {
+            p.reply = p.buf.to_str_range(0, e) ?? ""
+        }
         return e
     }
     if c == 'P' || c == '_' || c == '^' || c == 'X' {
@@ -352,6 +357,8 @@ priv fn key_csi_done(mut p: Parser, mut out: Vec<Key>, b: [u8], end: u64) -> u64
     if !key_event_ok(a) { return used }
     let last = b[end]
     let mods = key_mods(a.p1)
+    if last == 'I' { out.push(Key.FocusIn); return used }
+    if last == 'O' { out.push(Key.FocusOut); return used }
     if last == 'u' {
         key_kitty(mut out, a.p0, mods)
         return used
