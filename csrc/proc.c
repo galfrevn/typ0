@@ -6,6 +6,7 @@
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -186,11 +187,81 @@ static void proc_close_fd(Slot *s) {
 }
 
 static const char *proc_shell(void) {
-    const char *s = getenv("SHELL");
-    if (!s || s[0] != '/') return "/bin/sh";
-    const char *base = strrchr(s, '/');
-    base = base ? base + 1 : s;
-    return strcmp(base, "zsh") == 0 || strcmp(base, "bash") == 0 ? s : "/bin/sh";
+    static const char *cached;
+    if (cached) return cached;
+    cached = access("/bin/bash", X_OK) == 0 ? "/bin/bash" : "/bin/sh";
+    return cached;
+}
+
+#define PROC_ARGS 32
+static char g_dcmd[1024], g_dpath[4096];
+static char *g_dargv[PROC_ARGS + 1];
+static const char *g_dpath_name;
+
+static int proc_exec_ok(const char *path) {
+    struct stat st;
+    return stat(path, &st) == 0 && S_ISREG(st.st_mode) && access(path, X_OK) == 0;
+}
+
+static int proc_builtin(const char *w) {
+    static const char tbl[] =
+        " echo printf test pwd true false kill time cd alias umask type command hash jobs read ";
+    for (const char *p = tbl; *p;) {
+        const char *s = ++p;
+        while (*p && *p != ' ') p++;
+        if (strlen(w) == (size_t)(p - s) && memcmp(s, w, (size_t)(p - s)) == 0) return 1;
+    }
+    return 0;
+}
+
+static int proc_direct(const uint8_t *cmd, size_t n, char **envp) {
+    if (!cmd || n == 0 || n >= sizeof g_dcmd) return 0;
+    memcpy(g_dcmd, cmd, n);
+    g_dcmd[n] = '\0';
+    size_t a = 0;
+    for (size_t i = 0; i <= n;) {
+        while (g_dcmd[i] == ' ' || g_dcmd[i] == '\t') i++;
+        if (i >= n) break;
+        if (a >= PROC_ARGS) return 0;
+        size_t ws = i;
+        while (i < n && g_dcmd[i] != ' ' && g_dcmd[i] != '\t') {
+            unsigned char c = (unsigned char)g_dcmd[i];
+            if (c < 0x20 || c == 0x7f || strchr("\"'\\$`*?[]~{}#!&;|<>()", c)) return 0;
+            i++;
+        }
+        g_dargv[a++] = g_dcmd + ws;
+        if (i < n) g_dcmd[i++] = '\0';
+    }
+    g_dargv[a] = NULL;
+    if (a == 0 || strchr(g_dargv[0], '=')) return 0;
+    const char *dirs = NULL;
+    for (char **e = envp; *e; e++) {
+        if (strncmp(*e, "BASH_FUNC_", 10) == 0) return 0;
+        if (strncmp(*e, "PATH=", 5) == 0) dirs = *e + 5;
+    }
+    const char *name = g_dargv[0];
+    if (strchr(name, '/')) {
+        if (name[0] != '/' || !proc_exec_ok(name)) return 0;
+        g_dpath_name = name;
+        return 1;
+    }
+    if (!dirs || proc_builtin(name)) return 0;
+    size_t fn = strlen(name);
+    for (const char *p = dirs; *p;) {
+        const char *c = strchr(p, ':');
+        size_t d = c ? (size_t)(c - p) : strlen(p);
+        if (p[0] != '/' || d + 1 + fn >= sizeof g_dpath) return 0;
+        memcpy(g_dpath, p, d);
+        g_dpath[d] = '/';
+        memcpy(g_dpath + d + 1, name, fn + 1);
+        if (proc_exec_ok(g_dpath)) {
+            g_dpath_name = g_dpath;
+            return 1;
+        }
+        if (!c) break;
+        p = c + 1;
+    }
+    return 0;
 }
 
 static char *proc_dup_bytes(const uint8_t *p, size_t n) {
@@ -203,8 +274,8 @@ static char *proc_dup_bytes(const uint8_t *p, size_t n) {
 }
 
 static int proc_env_overridden(const char *e) {
-    static const char *names[] = {"AI_AGENT", "PAGER", "GIT_PAGER", "GIT_TERMINAL_PROMPT", "TERM"};
-    for (int i = 0; i < 5; i++) {
+    static const char *names[] = {"AI_AGENT", "PAGER", "GIT_PAGER", "GIT_TERMINAL_PROMPT", "TERM", "BASH_ENV", "ENV"};
+    for (int i = 0; i < 7; i++) {
         size_t n = strlen(names[i]);
         if (strncmp(e, names[i], n) == 0 && e[n] == '=') return 1;
     }
@@ -230,10 +301,14 @@ static char **proc_env_build(void) {
     return out;
 }
 
-static int proc_spawn_child(const char *shell, char *cmd, char *cwd, char **envp,
+static int g_devnull = -1;
+
+static int proc_spawn_child(const char *path, char **argv, char *cwd, char **envp,
                             int rfd, int wfd, pid_t *pid_out) {
-    char *argv[4] = {(char *)shell, (char *)"-c", cmd, NULL};
 #if defined(__APPLE__)
+    (void)rfd;
+    if (g_devnull < 0) g_devnull = open("/dev/null", O_RDONLY | O_CLOEXEC);
+    if (g_devnull < 0) return -1;
     posix_spawn_file_actions_t fa;
     posix_spawnattr_t attr;
     if (posix_spawn_file_actions_init(&fa) != 0) return -1;
@@ -246,12 +321,10 @@ static int proc_spawn_child(const char *shell, char *cmd, char *cwd, char **envp
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
     if (cwd && cwd[0] && posix_spawn_file_actions_addchdir_np(&fa, cwd) != 0) bad = 1;
 #pragma clang diagnostic pop
-    if (!bad && posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", O_RDONLY, 0) != 0) bad = 1;
+    if (!bad && posix_spawn_file_actions_adddup2(&fa, g_devnull, 0) != 0) bad = 1;
     if (!bad && posix_spawn_file_actions_adddup2(&fa, wfd, 1) != 0) bad = 1;
     if (!bad && posix_spawn_file_actions_adddup2(&fa, wfd, 2) != 0) bad = 1;
-    if (!bad && posix_spawn_file_actions_addclose(&fa, rfd) != 0) bad = 1;
-    if (!bad && posix_spawn_file_actions_addclose(&fa, wfd) != 0) bad = 1;
-    short flags = POSIX_SPAWN_SETSID;
+    short flags = POSIX_SPAWN_SETSID | POSIX_SPAWN_CLOEXEC_DEFAULT;
     sigset_t defs;
     sigemptyset(&defs);
     sigaddset(&defs, SIGPIPE);
@@ -264,7 +337,7 @@ static int proc_spawn_child(const char *shell, char *cmd, char *cwd, char **envp
     if (!bad) flags |= POSIX_SPAWN_SETSIGDEF;
     if (!bad && posix_spawnattr_setflags(&attr, flags) != 0) bad = 1;
     pid_t pid = -1;
-    int rc = bad ? -1 : posix_spawn(&pid, shell, &fa, &attr, argv, envp);
+    int rc = bad ? -1 : posix_spawn(&pid, path, &fa, &attr, argv, envp);
     posix_spawn_file_actions_destroy(&fa);
     posix_spawnattr_destroy(&attr);
     if (bad || rc != 0) return -1;
@@ -291,7 +364,7 @@ static int proc_spawn_child(const char *shell, char *cmd, char *cwd, char **envp
         sigset_t none;
         sigemptyset(&none);
         sigprocmask(SIG_SETMASK, &none, NULL);
-        execve(shell, argv, envp);
+        execve(path, argv, envp);
         _exit(127);
     }
     *pid_out = pid;
@@ -329,7 +402,13 @@ int32_t sys_proc_spawn(const uint8_t *cmd, size_t cmd_len, const uint8_t *cwd, s
     if (wfd < 0) goto fail;
     int fl = fcntl(rfd, F_GETFL, 0);
     if (fl < 0 || fcntl(rfd, F_SETFL, fl | O_NONBLOCK) < 0) goto fail;
-    int rc = proc_spawn_child(proc_shell(), cmdz, cwdz, envp, rfd, wfd, &pid);
+    int rc = -1;
+    if (proc_direct(cmd, cmd_len, envp)) rc = proc_spawn_child(g_dpath_name, g_dargv, cwdz, envp, rfd, wfd, &pid);
+    if (rc != 0) {
+        char *shell = (char *)proc_shell();
+        char *argv[4] = {shell, (char *)"-c", cmdz, NULL};
+        rc = proc_spawn_child(shell, argv, cwdz, envp, rfd, wfd, &pid);
+    }
     close(wfd);
     wfd = -1;
     free(cmdz); free(cwdz); free(envp);
