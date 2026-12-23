@@ -25,6 +25,13 @@ priv fn cat(mut s: str, x: str) {
 }
 
 @overflow(wrap)
+@inline(never)
+priv fn range_eq(b: [u8], s: u64, e: u64, want: [u8]) -> bool {
+    if s > e || e > b.len { return false }
+    std.bytes.eq(b[s..e], want)
+}
+
+@overflow(wrap)
 priv fn skip_ws(b: [u8], from: u64, e: u64) -> u64 {
     let i = from
     while i < e && (b[i] == ' ' || b[i] == '\t') { i += 1 }
@@ -34,34 +41,34 @@ priv fn skip_ws(b: [u8], from: u64, e: u64) -> u64 {
 @overflow(wrap)
 priv fn trim_end(b: [u8], from: u64, s: u64) -> u64 {
     let i = from
-    while i > s && (b[i - 1] == ' ' || b[i - 1] == '\t' || b[i - 1] == '\r') { i -= 1 }
+    while i > s {
+        let c = b[i - 1]
+        if c != ' ' && c != '\t' && c != '\r' { break }
+        i -= 1
+    }
     i
 }
 
 @overflow(wrap)
-priv fn read_block(text: str, b: [u8], mut at: u64) -> str {
+priv fn put_value(b: [u8], vs: u64, ve: u64, mut at: u64, mut out: std.bytes.Bytes) {
     let n = b.len()
-    let out: str = ""
-    while at < n {
-        let ls = at
-        let le = std.bytes.next_line(b, mut at)
-        let s = skip_ws(b, ls, le)
-        if s >= le { continue }
-        if s == ls {
-            at = ls
-            break
+    if vs < ve && (b[vs] == '|' || b[vs] == '>') {
+        while at < n {
+            let ls = at
+            let le = std.bytes.next_line(b, mut at)
+            let s = skip_ws(b, ls, le)
+            if s >= le { continue }
+            if s == ls {
+                at = ls
+                break
+            }
+            if out.len() > 0 { out.push_byte(' ') }
+            out.push_bytes(b[s..le])
         }
-        if !out.is_empty() { out.push(" ") }
-        out.push(text[s..le])
+        return
     }
-    out
-}
-
-@overflow(wrap)
-priv fn scalar(text: str, b: [u8], vs: u64, ve: u64) -> str {
-    if vs >= ve { return "" }
+    if vs >= ve { return }
     let q: u8 = b[vs]
-    let out: str = ""
     if q == '\'' || q == '"' {
         let i = vs + 1
         let seg = i
@@ -69,17 +76,17 @@ priv fn scalar(text: str, b: [u8], vs: u64, ve: u64) -> str {
             let c: u8 = b[i]
             if c == q {
                 if q == '\'' && i + 1 < ve && b[i + 1] == '\'' {
-                    cat(mut out, text[seg..i])
-                    cat(mut out, "'")
+                    out.push_bytes(b[seg..i])
+                    out.push_byte('\'')
                     i += 2
                     seg = i
                 } else {
                     break
                 }
             } else if q == '"' && c == '\\' && i + 1 < ve {
-                cat(mut out, text[seg..i])
-                let n: u8 = b[i + 1]
-                let esc = if n == 'n' { ' ' } else { n }
+                out.push_bytes(b[seg..i])
+                let z: u8 = b[i + 1]
+                let esc: u8 = if z == 'n' { ' ' } else { z }
                 if esc < 128 { out.push_byte(esc) }
                 i += 2
                 seg = i
@@ -87,8 +94,8 @@ priv fn scalar(text: str, b: [u8], vs: u64, ve: u64) -> str {
                 i += 1
             }
         }
-        if i > seg { cat(mut out, text[seg..i]) }
-        return out
+        if i > seg { out.push_bytes(b[seg..i]) }
+        return
     }
     let e = ve
     let i = vs
@@ -99,40 +106,38 @@ priv fn scalar(text: str, b: [u8], vs: u64, ve: u64) -> str {
         }
         i += 1
     }
-    cat(mut out, text[vs..trim_end(b, e, vs)])
-    out
+    out.push_bytes(b[vs..trim_end(b, e, vs)])
 }
 
 @overflow(wrap)
-priv fn parse_front(text: str) -> Option<Front> {
-    let b: [u8] = text
+priv fn parse_front(b: [u8]) -> Option<Front> {
     let n = b.len()
     if n < 4 { return .None }
     let at: u64 = 0
     let first_end = std.bytes.next_line(b, mut at)
-    if !(first_end == 3 && b[0] == '-' && b[1] == '-' && b[2] == '-') { return .None }
-    let name: str = ""
-    let desc: str = ""
+    if first_end != 3 || !range_eq(b, 0, 3, b"---") { return .None }
+    let nb = std.bytes.Bytes.with_capacity(64)
+    let db = std.bytes.Bytes.with_capacity(128)
+    let sc = std.bytes.Bytes.with_capacity(64)
     let hidden: bool = false
     let body: u64 = n + 1
     while at < n {
         let ls = at
         let le = std.bytes.next_line(b, mut at)
-        if le == ls + 3 && b[ls] == '-' && b[ls + 1] == '-' && b[ls + 2] == '-' {
+        if le == ls + 3 && range_eq(b, ls, le, b"---") {
             body = at
             break
         }
         let e = trim_end(b, le, ls)
         if e <= ls { continue }
-        let colon = ls
-        while colon < e && b[colon] != ':' { colon += 1 }
+        let colon = std.bytes.find_byte(b, ls, e, ':')
         if colon >= e { continue }
-        let key = b[ls..trim_end(b, colon, ls)]
-        let what: u8 = if std.bytes.eq(key, b"name") {
+        let ke = trim_end(b, colon, ls)
+        let what: u8 = if range_eq(b, ls, ke, b"name") {
             1
-        } else if std.bytes.eq(key, b"description") {
+        } else if range_eq(b, ls, ke, b"description") {
             2
-        } else if std.bytes.eq(key, b"disable-model-invocation") {
+        } else if range_eq(b, ls, ke, b"disable-model-invocation") {
             3
         } else {
             0
@@ -140,31 +145,34 @@ priv fn parse_front(text: str) -> Option<Front> {
         if what == 0 { continue }
         let vs = skip_ws(b, colon + 1, e)
         let ve = trim_end(b, e, vs)
-        let val: str = if vs < ve && (b[vs] == '|' || b[vs] == '>') {
-            read_block(text, b, mut at)
-        } else {
-            scalar(text, b, vs, ve)
-        }
         if what == 1 {
-            name = val
+            nb.clear()
+            put_value(b, vs, ve, mut at, mut nb)
         } else if what == 2 {
-            desc = val
-        } else if std.text.eq_ignore_ascii_case(val, "true") {
-            hidden = true
+            db.clear()
+            put_value(b, vs, ve, mut at, mut db)
+        } else {
+            sc.clear()
+            put_value(b, vs, ve, mut at, mut sc)
+            let hb = sc.view_of()
+            if hb.len == 4 &&
+                (hb[0] | 32) == 't' && (hb[1] | 32) == 'r' && (hb[2] | 32) == 'u' && (hb[3] | 32) == 'e' {
+                hidden = true
+            }
         }
     }
     if body > n { return .None }
-    if name.is_empty() || desc.is_empty() { return .None }
-    .Some(Front { name: name, desc: desc, hidden: hidden, body: body })
+    if nb.len() == 0 || db.len() == 0 { return .None }
+    .Some(Front { name: nb.into_str_lossy(), desc: db.into_str_lossy(), hidden: hidden, body: body })
 }
 
 @overflow(wrap)
-priv fn read_head(path: str, mut buf: std.bytes.Bytes) -> Option<str> needs { std.sys.Fs } {
-    let fd = std.sys.Fs.open(path, .ReadNonBlock) ?? return .None
+priv fn read_head(path: str, mut buf: std.bytes.Bytes) -> bool needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlock) ?? return false
     defer std.sys.Fs.close_quiet(move fd)
     buf.clear()
-    let _ = std.sys.Fs.read_at(fd, 0, HEAD, mut buf) ?? return .None
-    .Some(std.text.from_utf8_lossy(buf.view_of()))
+    let _ = std.sys.Fs.read_at(fd, 0, HEAD, mut buf) ?? return false
+    true
 }
 
 @overflow(wrap)
@@ -173,8 +181,8 @@ priv fn scan_dir(root: str, mut buf: std.bytes.Bytes, mut out: Vec<Skill>) needs
     for e in entries {
         if e.name.starts_with(".") || (!(e.kind is .Dir) && !(e.kind is .Symlink)) { continue }
         let folder = std.path.join(root, e.name)
-        let head = read_head(std.path.join(folder, "SKILL.md"), mut buf) ?? continue
-        let f = parse_front(head) ?? continue
+        if !read_head(std.path.join(folder, "SKILL.md"), mut buf) { continue }
+        let f = parse_front(buf.view_of()) ?? continue
         let dup = false
         for i in 0..out.len() {
             if out[i].name == f.name {
@@ -256,7 +264,8 @@ pub fn index(cwd: str) -> str needs { std.sys.Fs, std.sys.Env } {
 @overflow(wrap)
 priv fn load_one(s: Skill, move label: str) -> app.types.ToolResult needs { std.sys.Fs } {
     let text = std.sys.Fs.read_text(std.path.join(s.folder, "SKILL.md")) ?? ""
-    let .Some(f) = parse_front(text) else {
+    let tb: [u8] = text
+    let .Some(f) = parse_front(tb) else {
         return app.types.ToolResult { ok: false, output: "Could not load skill.", act: .Read, label: label }
     }
     let body = text[text.floor_char_boundary(f.body)..].trim()

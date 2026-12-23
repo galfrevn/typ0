@@ -32,53 +32,51 @@ priv struct Action {
 }
 
 @overflow(wrap)
+@inline(never)
 priv fn kind_of(name: str) -> u8 {
-    if name == "read" {
-        K_READ
-    } else if name == "write" {
+    let b: [u8] = name
+    let n = b.len
+    if n == 4 {
+        if std.bytes.eq(b, b"read") { K_READ }
+        else if std.bytes.eq(b, b"edit") { K_EDIT }
+        else if std.bytes.eq(b, b"bash") { K_BASH }
+        else if std.bytes.eq(b, b"grep") || std.bytes.eq(b, b"glob") || std.bytes.eq(b, b"list") { K_SEARCH }
+        else { 0 }
+    } else if n == 5 && std.bytes.eq(b, b"write") {
         K_WRITE
-    } else if name == "edit" {
-        K_EDIT
-    } else if name == "bash" {
-        K_BASH
-    } else if name == "grep" || name == "glob" || name == "list" {
-        K_SEARCH
     } else {
         0
     }
 }
 
 @overflow(wrap)
+@inline(never)
 priv fn call_ok(kind: u8, t: str) -> bool {
     if kind == 0 { return false }
-    if t == "Interrupted by the user" || t == "The user declined this call" {
-        return false
-    }
+    if t == "Interrupted by the user" || t == "The user declined this call" { return false }
+    let b: [u8] = t
+    let n = b.len
     if kind == K_READ {
-        return t == "(empty file)" || (t.len() > 0 && t.byte(0) >= '0' && t.byte(0) <= '9')
+        return (n == 12 && std.bytes.eq(b, b"(empty file)")) ||
+            (n > 0 && b[0] >= '0' && b[0] <= '9')
     }
-    if kind == K_WRITE { return t.starts_with("Wrote ") }
-    if kind == K_EDIT { return t.starts_with("Edited ") }
-    if kind == K_BASH {
-        if t.len() == 0 { return false }
-        return t.byte(t.len() - 1) != ']'
-    }
-    if kind == K_SEARCH {
-        if (t.starts_with("grep") || t.starts_with("glob") || t.starts_with("list")) &&
-            t.len() >= 5 && (t.byte(4) == ':' || t.byte(4) == ' ') {
-            return false
-        }
-        return true
+    if kind == K_WRITE { return n >= 6 && std.bytes.eq(b[0..6], b"Wrote ") }
+    if kind == K_EDIT { return n >= 7 && std.bytes.eq(b[0..7], b"Edited ") }
+    if kind == K_BASH { return n > 0 && b[n - 1] != ']' }
+    if n >= 5 && (b[4] == ':' || b[4] == ' ') {
+        if std.bytes.starts_with(b, b"grep") || std.bytes.starts_with(b, b"glob") || std.bytes.starts_with(b, b"list") { return false }
     }
     true
 }
 
 @overflow(wrap)
+@inline(never)
 priv fn is_pruned(t: str) -> bool {
     t.starts_with("[older output of `")
 }
 
 @overflow(wrap)
+@inline(never)
 priv fn marker(kind: u8, name: str, args: str, size: u64) -> str {
     let s = std.bytes.Bytes.with_capacity(160)
     s.push_str("[older output of `")
@@ -110,6 +108,7 @@ priv fn marker(kind: u8, name: str, args: str, size: u64) -> str {
 }
 
 @overflow(wrap)
+@inline(never)
 priv fn failed_trim(text: str) -> Option<str> {
     let b: [u8] = text
     let n = b.len()
@@ -139,6 +138,7 @@ priv fn failed_trim(text: str) -> Option<str> {
 }
 
 @overflow(wrap)
+@inline(never)
 priv fn add_action(mut plan: Vec<Action>, msg: u64, old_len: u64, move value: str) -> u64 {
     let new_len = value.len()
     if new_len >= old_len { return 0 }
@@ -177,9 +177,12 @@ pub fn run(mut msgs: Vec<app.types.Msg>, context: u64, idle_ms: u64) -> u64 {
             let k = calls.len()
             while k > 0 {
                 k -= 1
-                if calls[k].result == u64.MAX && msgs[calls[k].msg].calls[calls[k].idx].id == m.call_id {
+                let cm = calls[k].msg
+                let ci = calls[k].idx
+                if calls[k].result == u64.MAX && msgs[cm].calls[ci].id == m.call_id {
+                    let ck = calls[k].kind
                     calls[k].result = i
-                    calls[k].ok = call_ok(calls[k].kind, m.text)
+                    calls[k].ok = call_ok(ck, m.text)
                     calls[k].pruned = is_pruned(m.text)
                     break
                 }
@@ -190,48 +193,41 @@ pub fn run(mut msgs: Vec<app.types.Msg>, context: u64, idle_ms: u64) -> u64 {
     let saved: u64 = 0
     for order in 0..calls.len() {
         let c = calls[order]
-        if c.result == u64.MAX { continue }
+        if c.result == u64.MAX || c.pruned { continue }
         let age = steps - 1 - c.step
         if age < KEEP_STEPS { continue }
-        if c.pruned { continue }
         let text = msgs[c.result].text
-        let action_kind: u8 = 0
-        let repeated: bool = false
-        let newer_path: bool = false
-        for k in order + 1..calls.len() {
-            let d = calls[k]
-            if !d.ok || d.pruned { continue }
-            let dc = msgs[d.msg].calls[d.idx]
+        let action: u8 = 0
+        if !c.ok {
+            if c.kind == K_BASH && age > OLD_STEPS { action = 2 }
+        } else if c.kind == K_WRITE || c.kind == K_EDIT {
+            action = 1
+        } else if c.kind == K_SEARCH && age > OLD_STEPS {
+            action = 1
+        } else if c.kind == K_BASH && age > OLD_STEPS && text.len() > MIN_BYTES {
+            action = 1
+        } else {
             let cc = msgs[c.msg].calls[c.idx]
-            if dc.name == cc.name && dc.args == cc.args {
-                repeated = true
-                break
-            }
-            if c.kind == K_READ && c.path.len() > 0 && d.path == c.path &&
-                (d.kind == K_READ || d.kind == K_WRITE || d.kind == K_EDIT) {
-                newer_path = true
-                break
-            }
-        }
-        if action_kind == 0 && c.ok && repeated { action_kind = 1 }
-        if action_kind == 0 && c.kind == K_READ && c.ok && newer_path { action_kind = 1 }
-        if action_kind == 0 && c.kind == K_SEARCH && c.ok && age > OLD_STEPS { action_kind = 1 }
-        if action_kind == 0 && c.kind == K_BASH && age > OLD_STEPS {
-            if c.ok {
-                if text.len() > MIN_BYTES { action_kind = 1 }
-            } else {
-                action_kind = 2
+            for k in order + 1..calls.len() {
+                let d = calls[k]
+                if !d.ok || d.pruned { continue }
+                let dc = msgs[d.msg].calls[d.idx]
+                if dc.name == cc.name && dc.args == cc.args {
+                    action = 1
+                    break
+                }
+                if c.kind == K_READ && c.path.len() > 0 && d.path == c.path &&
+                    (d.kind == K_READ || d.kind == K_WRITE || d.kind == K_EDIT) {
+                    action = 1
+                    break
+                }
             }
         }
-        if action_kind == 0 && (c.kind == K_WRITE || c.kind == K_EDIT) && c.ok {
-            action_kind = 1
-        }
-        if action_kind == 1 {
-            let call = msgs[c.msg].calls[c.idx]
-            let row = marker(c.kind, call.name, call.args, text.len())
+        if action == 1 {
+            let cc = msgs[c.msg].calls[c.idx]
+            let row = marker(c.kind, cc.name, cc.args, text.len())
             saved += add_action(mut plan, c.result, text.len(), move row)
-        } else if action_kind == 2 {
-            let call = msgs[c.msg].calls[c.idx]
+        } else if action == 2 {
             if failed_trim(text) is .Some(row) {
                 saved += add_action(mut plan, c.result, text.len(), move row)
             }
