@@ -26,6 +26,7 @@ priv const MENU_MODE: u8 = 6
 priv const MENU_HELP: u8 = 7
 priv const MENU_PROMPTS: u8 = 8
 priv const MENU_THEME: u8 = 9
+priv const MENU_JOBS: u8 = 10
 
 priv struct Mention {
     at: u64 = 0
@@ -230,6 +231,21 @@ priv fn app_composer_view(mut ui: App, cols: u64) -> app.composer.View {
     let v = ui.comp.view(cols, 6)
     ui.comp.text = real
     v
+}
+
+priv fn app_job_note_rows(notes: Vec<str>, cols: u64) -> Vec<str> {
+    let rows: Vec<str> = []
+    for note in notes {
+        let lines = note.split("\n")
+        for line in lines {
+            let clean = line.trim_end()
+            let raw = "  "
+            raw.push(clean)
+            let styled = app.style.paint(app.style.DIM, raw)
+            rows.push(app.width.fit(styled, cols))
+        }
+    }
+    rows
 }
 
 priv fn app_spinner_word(a: App) -> str {
@@ -668,6 +684,22 @@ priv fn app_open_help_menu(mut ui: App) {
     app_show_menu(mut ui, "commands", move items, "↑↓ navigate     enter close     esc close", 12, MENU_HELP)
 }
 
+priv fn app_open_monitor_menu(mut ui: App) {
+    let items = ui.a.jobs_items()
+    if items.len() == 0 {
+        app_notice_block(mut ui, "No background jobs", false)
+        return
+    }
+    ui.menu = app.menu.Menu {
+        title: "jobs",
+        items: items,
+        hint: "↑↓ navigate     enter stop     esc close",
+        rows: 6,
+    }
+    ui.menu_kind = MENU_JOBS
+    ui.paint_dirty = true
+}
+
 @inline(never)
 priv fn app_open_session_menu(mut ui: App) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     let recent = app.session.recent(ui.cwd, 20)
@@ -983,6 +1015,7 @@ priv fn app_replace_agent(mut ui: App, sid: str, move msgs: Vec<app.types.Msg>) 
     }
     let next = app.agent.Agent.new(cfg, ui.cwd, sid)
     next.msgs = move msgs
+    app.agent.Agent.move_jobs_to(mut ui.a, mut next)
     ui.a = next
     ui.stream_md = ""
     ui.stream_block = false
@@ -1141,6 +1174,10 @@ priv fn app_menu_accept(mut ui: App, now: u64) needs { app.sys.C, std.sys.Fs, st
             }
         }
         MENU_PROMPTS => { app_fork_prompt(mut ui, value, now) }
+        MENU_JOBS => {
+            let id = std.text.parse_u64(value) ?? 0
+            if ui.a.jobs_stop(id) { app_open_monitor_menu(mut ui) } else { app_notice_block(mut ui, "Could not stop job", true) }
+        }
         _ => {}
     }
 }
@@ -1373,6 +1410,9 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env } {
         }
         .Version => {
             app_notice_block(mut ui, "v${app.VERSION}", false)
+        }
+        .Monitor => {
+            app_open_monitor_menu(mut ui)
         }
         .Quit => {
             ui.quit = true
@@ -1739,7 +1779,7 @@ priv fn app_act_for_name(name: str) -> app.types.Act {
     if name == "bash" || name == "shell" { return .Run }
     if name == "grep" || name == "glob" { return .Search }
     if name == "list" { return .List }
-    if name == "fetch" { return .Fetch }
+    if name == "fetch" || name == "search_web" { return .Fetch }
     .Other
 }
 
@@ -2119,6 +2159,13 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
         app_poll_catalog(mut ui, mut io_buf)
         app_poll_credits(mut ui, mut io_buf)
         app_poll_diff(mut ui, mut io_buf)
+        if ui.a.jobs_count() > 0 {
+            let notes = ui.a.poll_jobs()
+            if notes.len() > 0 {
+                app_commit_block(mut ui, app_job_note_rows(notes, ui.scr.cols))
+                ui.paint_dirty = true
+            }
+        }
         let prev_used = ui.a.used
         let events: Vec<app.agent.Event> = []
         ui.a.poll(mut events)
@@ -2143,6 +2190,7 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     if ui.a.phase != .Idle || ui.cancel_requested {
         ui.a.cancel()
     }
+    ui.a.jobs_stop_all()
     let had_messages = ui.a.msgs.len() > 0 && !ui.a.session.is_empty()
     let session_id = ui.a.session.clone()
     ui.out.clear()
