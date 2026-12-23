@@ -1,115 +1,209 @@
+/// Web search through the gateway language-model worker.
 namespace app.websearch
-priv const EP:str="/v4/ai/language-model"
-priv const MAX:u64=8
-priv const OUT:u64=6144
-priv const KEYS:[str;4]=["\"results\"","\"sources\"","\"data\"","\"response\""]
+
+priv const ENDPOINT: str = "/v4/ai/language-model"
+priv const MAX_RESULTS: u64 = 8
+priv const MAX_OUTPUT: u64 = 6144
+priv const MAX_TITLE: u64 = 180
+priv const MAX_SNIPPET: u64 = 300
+priv const MAX_ERROR: u64 = 400
+priv const REQUEST_CAP: u64 = 1024
+priv const RESULT_CAP: u64 = 2048
+priv const ERROR_CAP: u64 = 128
+priv const KEYS: [str; 4] = ["\"results\"", "\"sources\"", "\"data\"", "\"response\""]
+
 /// Extra headers of the gateway's own protocol, which carries the search tool.
 pub fn headers(model: str) -> str {
     "ai-gateway-protocol-version: 0.0.1\nai-language-model-specification-version: 4\nai-language-model-streaming: true\nai-language-model-id: $model\n"
 }
 
-pub fn request(args:str,base:str)->Result<(str,std.bytes.Bytes),str>{let q=(app.json.text_at(args,"query")??"").trim()
-if q.is_empty(){return .Err("missing query")}
-let bn=base.len()
-let bc=if bn>=3&&base.ends_with("/v1"){bn-3}else{bn}
-if bc==0{return .Err("bad base url")}
-let url=std.text.concat(base[0..bc],EP)
-let m=app.json.num_at(args,"max")??MAX
-let n=std.num.min(std.num.max(m,1),MAX)
-let rec=app.json.text_at(args,"recent")??""
-let b=std.bytes.Bytes.with_capacity(1024)
-b.push_str(r#"{"prompt":[{"role":"system","content":"Search the web."},{"role":"user","content":[{"type":"text","text":"#)
-app.json.quote(mut b,q)
-b.push_str(r#"}]}],"tools":[{"type":"provider","id":"gateway.perplexity_search","name":"perplexity_search","args":{"maxResults":"#)
-b.push_u64(n)
-dom(mut b,args)
-if rec=="day"||rec=="week"||rec=="month"||rec=="year"{b.push_str(",\"searchRecencyFilter\":\"")
-b.push_str(rec)
-b.push_byte('"')}
-b.push_str(r#","maxTokens":4096}}],"toolChoice":{"type":"required"},"maxOutputTokens":4096}"#)
-.Ok((url,b))}
-priv fn dom(mut b:std.bytes.Bytes,a:str){
-let v:[u8]=a
-let k=std.bytes.find(v,0,v.len,b"\"domains\"")
-if k>=v.len{return}
-let c=ws(v,k+9)
-if c>=v.len||v[c]!=':'{return}
-let x=ws(v,c+1)
-if x>=v.len||v[x]!='['{return}
-let z=span(v,x)
-if z<=x||z>v.len{return}
-b.push_str(r#","searchDomainFilter":"#)
-b.push_bytes(v[x..z])
+pub fn request(args: str, base: str) -> Result<(str, std.bytes.Bytes), str> {
+    let q = (app.json.text_at(args, "query") ?? "").trim()
+    if q.is_empty() {
+        return .Err("missing query")
+    }
+    let bn = base.len()
+    let bc = if bn >= 3 && base.ends_with("/v1") {
+        bn - 3
+    } else {
+        bn
+    }
+    if bc == 0 {
+        return .Err("bad base url")
+    }
+    let url = std.text.concat(base[0..bc], ENDPOINT)
+    let m = app.json.num_at(args, "max") ?? MAX_RESULTS
+    let n = std.num.min(std.num.max(m, 1), MAX_RESULTS)
+    let rec = app.json.text_at(args, "recent") ?? ""
+    let b = std.bytes.Bytes.with_capacity(REQUEST_CAP)
+    b.push_str(r#"{"prompt":[{"role":"system","content":"Search the web."},{"role":"user","content":[{"type":"text","text":"#)
+    app.json.quote(mut b, q)
+    b.push_str(r#"}]}],"tools":[{"type":"provider","id":"gateway.perplexity_search","name":"perplexity_search","args":{"maxResults":"#)
+    b.push_u64(n)
+    add_domains(mut b, args)
+    if rec == "day" || rec == "week" || rec == "month" || rec == "year" {
+        b.push_str(",\"searchRecencyFilter\":\"")
+        b.push_str(rec)
+        b.push_byte('"')
+    }
+    b.push_str(r#","maxTokens":4096}}],"toolChoice":{"type":"required"},"maxOutputTokens":4096}"#)
+    .Ok((url, b))
 }
-priv fn ws(b:[u8],i:u64)->u64{
-let k=i
-while k<b.len&&b[k]<=0x20{k+=1}
-k
+
+pub fn result(args: str, status: i32, body: [u8]) -> app.types.ToolResult {
+    let q = app.json.text_at(args, "query") ?? ""
+    let lab = std.text.concat("Searched: ", q)
+    if status < 200 || status >= 300 {
+        return make_result(false, error_message(status, body), lab)
+    }
+    let out = std.bytes.Bytes.with_capacity(RESULT_CAP)
+    let count: u64 = 0
+    let found = scan_body(body, mut out, mut count)
+    if count > 0 {
+        return make_result(true, out.to_str() ?? "Search failed", lab)
+    }
+    if found {
+        return make_result(true, "No web results found.".clone(), lab)
+    }
+    make_result(false, error_message(status, body), lab)
 }
-priv fn tr(ok:bool,out:str,lab:str)->app.types.ToolResult{app.types.ToolResult{ok:ok,output:out.clone(),act:.Fetch,label:lab.clone()}}
-pub fn result(args:str,status:i32,body:[u8])->app.types.ToolResult{let q=app.json.text_at(args,"query")??""
-let lab=std.text.concat("Searched: ",q)
-if status<200||status>=300{return tr(false,werr(status,body),lab)}
-let out=std.bytes.Bytes.with_capacity(2048)
-let count:u64=0
-let found=scan(body,mut out,mut count)
-if count>0{return tr(true,out.to_str()??"Search failed",lab)}
-if found{return tr(true,"No web results found.".clone(),lab)}
-tr(false,werr(status,body),lab)}
-priv fn werr(status:i32,body:[u8])->str{let out=std.bytes.Bytes.with_capacity(128)
-out.push_str("Search failed: ")
-out.push_i64(status.to_i64())
-out.push_str(cut(std.text.from_utf8_lossy(body),400))
-out.to_str()??"Search failed"}
-priv fn cut(s:str,n:u64)->str{
-if s.len()<=n{s.clone()}else{s[0..s.floor_char_boundary(n)].clone()}
+
+pub fn schema() -> str {
+    r#"{"type":"function","function":{"name":"search_web","description":"Search the web.","parameters":{"type":"object","properties":{"query":{"type":"string"},"max":{"type":"integer"},"domains":{"type":"array"},"recent":{"enum":["day","week","month","year"]}},"required":["query"]}}}"#
 }
-priv fn span(b:[u8],open:u64)->u64{
-let d=0u64
-let q=false
-let e=false
-for i in open..b.len{
-let c=b[i]
-if q{
-if e{e=false}else if c=='\\'{e=true}else if c=='"'{q=false}
-}else if c=='"'{q=true}else if c=='['||c=='{'{d+=1}else if c==']'||c=='}'{
-if d>0{d-=1}
-if d==0{return i+1}
+
+priv fn skip_ws(b: [u8], i: u64) -> u64 {
+    let k = i
+    while k < b.len && b[k] <= 0x20 {
+        k += 1
+    }
+    k
 }
+
+priv fn close_span(b: [u8], open: u64) -> u64 {
+    let d = 0u64
+    let q = false
+    let e = false
+    for i in open..b.len {
+        let c = b[i]
+        if q {
+            if e {
+                e = false
+            } else if c == '\\' {
+                e = true
+            } else if c == '"' {
+                q = false
+            }
+        } else if c == '"' {
+            q = true
+        } else if c == '[' || c == '{' {
+            d += 1
+        } else if c == ']' || c == '}' {
+            if d > 0 {
+                d -= 1
+            }
+            if d == 0 {
+                return i + 1
+            }
+        }
+    }
+    b.len()
 }
-b.len()
+
+priv fn add_domains(mut b: std.bytes.Bytes, a: str) {
+    let v: [u8] = a
+    let k = std.bytes.find(v, 0, v.len, b"\"domains\"")
+    if k >= v.len {
+        return
+    }
+    let c = skip_ws(v, k + 9)
+    if c >= v.len || v[c] != ':' {
+        return
+    }
+    let x = skip_ws(v, c + 1)
+    if x >= v.len || v[x] != '[' {
+        return
+    }
+    let z = close_span(v, x)
+    if z <= x || z > v.len {
+        return
+    }
+    b.push_str(r#","searchDomainFilter":"#)
+    b.push_bytes(v[x..z])
 }
-priv fn item(b:[u8],s:u64,e:u64,mut out:std.bytes.Bytes,mut count:u64){
-let o=std.text.from_utf8_lossy(b[s..e])
-let url=app.json.text_at(o,"url")??""
-if!(url.starts_with("http://")||url.starts_with("https://")){return}
-out.push_u64(count+1)
-out.push_str(". ")
-out.push_str(cut(app.json.text_at(o,"title")??url,180))
-out.push_str("\n   URL: ")
-out.push_str(url)
-let sn=app.json.text_at(o,"snippet")??""
-if!sn.is_empty(){
-out.push_str("\n   ")
-out.push_str(cut(sn,300))
+
+priv fn make_result(ok: bool, out: str, lab: str) -> app.types.ToolResult {
+    app.types.ToolResult {
+        ok: ok, output: out.clone(), act: .Fetch, label: lab.clone()
+    }
 }
-out.push_byte('\n')
-count+=1
+
+priv fn error_message(status: i32, body: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(ERROR_CAP)
+    out.push_str("Search failed: ")
+    out.push_i64(status.to_i64())
+    out.push_str(clip(std.text.from_utf8_lossy(body), MAX_ERROR))
+    out.to_str() ?? "Search failed"
 }
-priv fn scan(body:[u8],mut out:std.bytes.Bytes,mut count:u64)->bool{let n=body.len()
-if n==0{return false}
-for key in KEYS{let kb:[u8]=key
-let k=std.bytes.find(body,0,n,kb)
-if k>=n{continue}
-let c=ws(body,k+kb.len())
-if c>=n||body[c]!=':'{continue}
-let a=ws(body,c+1)
-if a>=n||body[a]!='['{continue}
-let end=span(body,a)
-let items=app.json.array_items(body,a,end)??[]
-for sp in items{if count>=MAX||out.len()>=OUT{break}
-if sp.1>sp.0&&body[sp.0]=='{'{item(body,sp.0,sp.1,mut out,mut count)}}
-return true}
-false}
-pub fn schema()->str{r#"{"type":"function","function":{"name":"search_web","description":"Search the web.","parameters":{"type":"object","properties":{"query":{"type":"string"},"max":{"type":"integer"},"domains":{"type":"array"},"recent":{"enum":["day","week","month","year"]}},"required":["query"]}}}"#
+
+priv fn clip(s: str, n: u64) -> str {
+    if s.len() <= n {
+        s.clone()
+    } else {
+        s[0..s.floor_char_boundary(n)].clone()
+    }
+}
+
+priv fn emit_item(b: [u8], s: u64, e: u64, mut out: std.bytes.Bytes, mut count: u64) {
+    let o = std.text.from_utf8_lossy(b[s..e])
+    let url = app.json.text_at(o, "url") ?? ""
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return
+    }
+    out.push_u64(count + 1)
+    out.push_str(". ")
+    out.push_str(clip(app.json.text_at(o, "title") ?? url, MAX_TITLE))
+    out.push_str("\n   URL: ")
+    out.push_str(url)
+    let sn = app.json.text_at(o, "snippet") ?? ""
+    if !sn.is_empty() {
+        out.push_str("\n   ")
+        out.push_str(clip(sn, MAX_SNIPPET))
+    }
+    out.push_byte('\n')
+    count += 1
+}
+
+priv fn scan_body(body: [u8], mut out: std.bytes.Bytes, mut count: u64) -> bool {
+    let n = body.len()
+    if n == 0 {
+        return false
+    }
+    for key in KEYS {
+        let kb: [u8] = key
+        let k = std.bytes.find(body, 0, n, kb)
+        if k >= n {
+            continue
+        }
+        let c = skip_ws(body, k + kb.len())
+        if c >= n || body[c] != ':' {
+            continue
+        }
+        let a = skip_ws(body, c + 1)
+        if a >= n || body[a] != '[' {
+            continue
+        }
+        let end = close_span(body, a)
+        let items = app.json.array_items(body, a, end) ?? []
+        for sp in items {
+            if count >= MAX_RESULTS || out.len() >= MAX_OUTPUT {
+                break
+            }
+            if sp.1 > sp.0 && body[sp.0] == '{' {
+                emit_item(body, sp.0, sp.1, mut out, mut count)
+            }
+        }
+        return true
+    }
+    false
 }
