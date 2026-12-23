@@ -136,6 +136,8 @@ pub struct Agent {
     mcp_pos: i64 = -1
     mcp_trusted: bool = false
     mcp_approval: bool = false
+    jobs: app.monitor.Jobs = app.monitor.Jobs.new()
+    job_notes: Vec<str> = []
     pool: u64 = 0
     task_pos: i64 = -1
     task_used: app.types.Usage = app.types.Usage {}
@@ -157,6 +159,7 @@ pub fn Agent.submit(mut a: Agent, prompt: str) needs { app.sys.C, std.sys.Fs, st
         return
     }
     agent_prepare_turn(mut a)
+    agent_flush_job_notes(mut a)
     a.msgs.push(app.types.Msg { role: .User, text: prompt.clone() })
     agent_save_new(mut a)
     agent_begin_job(mut a, .Chat, .Idle)
@@ -302,6 +305,67 @@ pub fn Agent.cancel(mut a: Agent) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     a.cancel_pending = true
 }
 
+priv fn agent_flush_job_notes(mut a: Agent) {
+    if a.job_notes.len() == 0 { return }
+    let notes = std.mem.take(mut a.job_notes)
+    let b = std.bytes.Bytes.with_capacity(128)
+    b.push_str("Background job update:\n")
+    for n in notes {
+        b.push_str(n)
+        b.push_byte('\n')
+    }
+    a.msgs.push(app.types.Msg { role: .User, text: b.into_str() ?? "" })
+}
+
+priv fn agent_job_id(s: str) -> u64 {
+    let b: [u8] = s
+    let i: u64 = 4
+    let n: u64 = 0
+    while i < b.len && b[i] >= '0' && b[i] <= '9' {
+        n = std.u64.saturating_add(std.u64.saturating_mul(n, 10), (b[i] - '0').to_u64())
+        i += 1
+    }
+    n
+}
+
+pub fn Agent.jobs_count(a: Agent) -> u64 { app.monitor.Jobs.count(a.jobs) }
+
+pub fn Agent.poll_jobs(mut a: Agent) -> Vec<str> needs { app.sys.C } {
+    let notes = app.monitor.Jobs.poll(mut a.jobs)
+    for n in notes { a.job_notes.push(n.clone()) }
+    notes
+}
+
+pub fn Agent.jobs_items(a: Agent) -> Vec<app.menu.Item> {
+    let rows = app.monitor.Jobs.rows(a.jobs, 1000u64)
+    let items: Vec<app.menu.Item> = []
+    for r in rows {
+        let id = agent_job_id(r)
+        if id > 0 {
+            items.push(app.menu.Item { name: r.clone(), about: "", tail: "", value: "${id}" })
+        }
+    }
+    items
+}
+
+pub fn Agent.jobs_stop(mut a: Agent, id: u64) -> bool needs { app.sys.C } {
+    let b = std.bytes.Bytes.with_capacity(40)
+    b.push_str("{\"action\":\"stop\",\"id\":")
+    b.push_u64(id)
+    b.push_byte('}')
+    let r = app.monitor.Jobs.call(mut a.jobs, b.into_str() ?? "")
+    r.ok
+}
+
+pub fn Agent.jobs_stop_all(mut a: Agent) needs { app.sys.C } {
+    app.monitor.Jobs.stop_all(mut a.jobs)
+}
+
+pub fn Agent.move_jobs_to(mut a: Agent, mut dst: Agent) {
+    std.mem.swap(mut a.jobs, mut dst.jobs)
+    std.mem.swap(mut a.job_notes, mut dst.job_notes)
+}
+
 pub fn Agent.compact(mut a: Agent) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     if a.phase != .Idle || a.msgs.len() == 0 {
         return
@@ -370,6 +434,12 @@ pub fn Agent.timeout_ms(a: Agent) -> i32 needs { app.sys.C } {
                 best = rem
                 has = true
             }
+        }
+    }
+    if a.jobs.count() > 0 {
+        if !has || POLL_SOON_MS < best {
+            best = POLL_SOON_MS
+            has = true
         }
     }
     if !has { return -1 }
@@ -585,6 +655,7 @@ priv fn agent_finish_turn(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, 
 
 priv fn agent_start_queued_turn(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     agent_prepare_turn(mut a)
+    agent_flush_job_notes(mut a)
     agent_append_queued(mut a)
     agent_save_new(mut a)
     agent_begin_job(mut a, .Chat, .Idle)
@@ -732,6 +803,7 @@ priv fn agent_act_of(name: str) -> app.types.Act {
     if name == "grep" || name == "glob" { return .Search }
     if name == "list" { return .List }
     if name == "fetch" { return .Fetch }
+    if name == "job" { return .Run }
     return .Other
 }
 
@@ -772,7 +844,26 @@ priv fn agent_needs_async(call: app.types.ToolCall) -> bool {
     return call.name == "bash" || call.name == "fetch"
 }
 
+priv fn agent_gate_call(call: app.types.ToolCall) -> app.types.ToolCall {
+    if call.name == "job" {
+        let act = app.json.text_at(call.args, "action") ?? ""
+        if act == "start" {
+            let cmd = app.json.text_at(call.args, "command") ?? ""
+            let b = std.bytes.Bytes.with_capacity(cmd.len() + 24)
+            b.push_str("{\"command\":")
+            app.json.quote(mut b, cmd)
+            b.push_byte('}')
+            return app.types.ToolCall { id: call.id.clone(), name: "bash", args: b.into_str() ?? "" }
+        }
+        return app.types.ToolCall { id: call.id.clone(), name: "read", args: "{}".clone() }
+    }
+    call.clone()
+}
+
 priv fn agent_approval_key(call: app.types.ToolCall) -> str {
+    if call.name == "job" {
+        return agent_approval_key(agent_gate_call(call))
+    }
     if call.name == "bash" {
         let parsed = app.shell.parse(call.args)
         if parsed is .Some(spec) {
@@ -793,8 +884,9 @@ priv fn agent_may_run(mut a: Agent, pos: u64, call: app.types.ToolCall) -> bool 
     if pos >= a.calls.len() { return false }
     if call.name == "ask_user" { a.calls[pos].approved = true; return true }
     if a.calls[pos].approved { return true }
-    let key = agent_approval_key(call)
-    let ok = a.session_allowed.contains(key) || app.permit.check(a.cfg.mode, call, a.cwd) == .Run
+    let key = agent_approval_key(call.clone())
+    let gate = agent_gate_call(call)
+    let ok = a.session_allowed.contains(key) || app.permit.check(a.cfg.mode, gate, a.cwd) == .Run
     if ok {
         a.calls[pos].approved = true
     }
@@ -1327,13 +1419,14 @@ priv fn agent_script_advance(mut a: Agent, mut out: Vec<Event>) needs { app.sys.
         }
         if !a.script_approved {
             let key = agent_approval_key(call.clone())
+            let gate = agent_gate_call(call.clone())
             let allowed = call.name == "ask_user" || a.session_allowed.contains(key) ||
-                app.permit.check(a.cfg.mode, call.clone(), a.cwd) == .Run
+                app.permit.check(a.cfg.mode, gate.clone(), a.cwd) == .Run
             if !allowed {
                 a.script_approval = true
                 a.approval_pos = a.script_outer.to_i64()
                 a.phase = .Approval
-                out.push(.NeedApproval(call))
+                out.push(.NeedApproval(gate))
                 return
             }
             a.script_approved = true
@@ -1402,6 +1495,16 @@ priv fn agent_script_advance(mut a: Agent, mut out: Vec<Event>) needs { app.sys.
             a.script_inflight = true
             return
         }
+        if call.name == "job" {
+            let act = app.json.text_at(call.args, "action") ?? ""
+            let r = if act == "start" {
+                app.monitor.Jobs.start(mut a.jobs, call.args, a.cwd.clone())
+            } else {
+                app.monitor.Jobs.call(mut a.jobs, call.args)
+            }
+            agent_script_deliver(mut a, mut r, mut out)
+            continue
+        }
         let r = app.tools.run(call, a.cwd, mut a.undo)
         agent_script_deliver(mut a, mut r, mut out)
     }
@@ -1444,10 +1547,10 @@ priv fn agent_poll_tools(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, s
         if active_total > 0 && !parallel { break }
         if parallel && active_total >= MAX_PARALLEL && agent_needs_async(call) { break }
         if !a.calls[pos].approved {
-            if !agent_may_run(mut a, pos, call) {
+            if !agent_may_run(mut a, pos, call.clone()) {
                 a.approval_pos = pos.to_i64()
                 a.phase = .Approval
-                out.push(.NeedApproval(call))
+                out.push(.NeedApproval(agent_gate_call(call)))
                 return
             }
         }
@@ -1462,6 +1565,14 @@ priv fn agent_poll_tools(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, s
             if a.phase == .Approval { return }
         } else if call.name == "task" {
             agent_start_task(mut a, pos, call, mut out)
+        } else if call.name == "job" {
+            let act = app.json.text_at(call.args, "action") ?? ""
+            let r = if act == "start" {
+                app.monitor.Jobs.start(mut a.jobs, call.args, a.cwd.clone())
+            } else {
+                app.monitor.Jobs.call(mut a.jobs, call.args)
+            }
+            agent_record_result(mut a, pos, mut r, mut out)
         } else if call.name == "ask_user" {
             agent_start_ask(mut a, pos, call, mut out)
             if a.phase == .Question { return }
@@ -1732,6 +1843,7 @@ priv fn agent_poll_fetches(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C,
 
 priv fn agent_finish_tool_step(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     agent_append_tool_results(mut a)
+    agent_flush_job_notes(mut a)
     agent_save_new(mut a)
     out.push(.StepEnd)
     if a.step >= MAX_STEPS {

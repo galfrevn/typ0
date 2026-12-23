@@ -25,6 +25,7 @@ priv const MENU_MODE: u8 = 6
 priv const MENU_HELP: u8 = 7
 priv const MENU_PROMPTS: u8 = 8
 priv const MENU_THEME: u8 = 9
+priv const MENU_JOBS: u8 = 10
 
 priv struct Mention {
     at: u64 = 0
@@ -229,6 +230,21 @@ priv fn app_composer_view(mut ui: App, cols: u64) -> app.composer.View {
     let v = ui.comp.view(cols, 6)
     ui.comp.text = real
     v
+}
+
+priv fn app_job_note_rows(notes: Vec<str>, cols: u64) -> Vec<str> {
+    let rows: Vec<str> = []
+    for note in notes {
+        let lines = note.split("\n")
+        for line in lines {
+            let clean = line.trim_end()
+            let raw = "  "
+            raw.push(clean)
+            let styled = app.style.paint(app.style.DIM, raw)
+            rows.push(app.width.fit(styled, cols))
+        }
+    }
+    rows
 }
 
 priv fn app_queued_rows(text: str, cols: u64) -> Vec<str> {
@@ -672,6 +688,22 @@ priv fn app_open_help_menu(mut ui: App) {
     ui.menu_kind = MENU_HELP
 }
 
+priv fn app_open_monitor_menu(mut ui: App) {
+    let items = ui.a.jobs_items()
+    if items.len() == 0 {
+        app_notice_block(mut ui, "No background jobs", false)
+        return
+    }
+    ui.menu = app.menu.Menu {
+        title: "jobs",
+        items: items,
+        hint: "↑↓ navigate     enter stop     esc close",
+        rows: 6,
+    }
+    ui.menu_kind = MENU_JOBS
+    ui.paint_dirty = true
+}
+
 priv fn app_open_session_menu(mut ui: App) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     let recent = app.session.recent(ui.cwd, 20)
     if recent.len() == 0 {
@@ -1033,6 +1065,7 @@ priv fn app_replace_agent(mut ui: App, sid: str, move msgs: Vec<app.types.Msg>) 
     }
     let next = app.agent.Agent.new(cfg, ui.cwd.clone(), sid.clone())
     next.msgs = move msgs
+    app.agent.Agent.move_jobs_to(mut ui.a, mut next)
     ui.a = next
     ui.stream_md = ""
     ui.stream_block = false
@@ -1228,6 +1261,27 @@ priv fn app_accept_theme(mut ui: App, now: u64) needs { std.sys.Fs, std.sys.Env 
     app_close_menu(mut ui)
 }
 
+priv fn app_accept_jobs(mut ui: App) needs { app.sys.C } {
+    let id_opt: Option<u64> = .None
+    if ui.menu.selected() is .Some(item) {
+        id_opt = try {
+            .Some(std.text.parse_u64(item.value)?)
+        } catch {
+            std.Malformed { .. } => .None,
+            std.Overflow { .. } => .None,
+        }
+    }
+    app_close_menu(mut ui)
+    if id_opt is .Some(id) {
+        let ok = ui.a.jobs_stop(id)
+        if !ok {
+            app_notice_block(mut ui, "Could not stop job", true)
+            return
+        }
+        app_open_monitor_menu(mut ui)
+    }
+}
+
 priv fn app_menu_accept(mut ui: App, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     match ui.menu_kind {
         MENU_MODELS => app_accept_models(mut ui, now)
@@ -1237,6 +1291,7 @@ priv fn app_menu_accept(mut ui: App, now: u64) needs { app.sys.C, std.sys.Fs, st
         MENU_PROMPTS => app_accept_prompt(mut ui, now)
         MENU_THEME => app_accept_theme(mut ui, now)
         MENU_HELP => app_close_menu(mut ui)
+        MENU_JOBS => app_accept_jobs(mut ui)
         _ => {}
     }
 }
@@ -1464,6 +1519,9 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env } {
             let text = "v"
             text.push(app.VERSION)
             app_notice_block(mut ui, text, false)
+        }
+        .Monitor => {
+            app_open_monitor_menu(mut ui)
         }
         .Quit => {
             ui.quit = true
@@ -2292,6 +2350,14 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
         app_poll_catalog(mut ui, now2)
         app_poll_credits(mut ui)
         app_poll_diff(mut ui)
+        if ui.a.jobs_count() > 0 {
+            let notes = ui.a.poll_jobs()
+            if notes.len() > 0 {
+                let rows = app_job_note_rows(notes, ui.scr.cols)
+                app_commit_block(mut ui, rows)
+                ui.paint_dirty = true
+            }
+        }
         let prev_used = ui.a.used
         let events: Vec<app.agent.Event> = []
         ui.a.poll(mut events)
@@ -2319,6 +2385,7 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     if ui.a.phase != .Idle || ui.cancel_requested {
         ui.a.cancel()
     }
+    ui.a.jobs_stop_all()
     let had_messages = ui.a.msgs.len() > 0 && !ui.a.session.is_empty()
     let session_id = ui.a.session.clone()
     ui.out.clear()
