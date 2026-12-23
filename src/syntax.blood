@@ -63,8 +63,8 @@ priv fn line_of(b: [u8], off: u64) -> u64 {
 }
 
 @overflow(wrap)
-priv fn open_code(c: u8) -> u64 {
-    if c == '(' { 0 } else if c == '[' { 1 } else { 2 }
+priv fn pair_code(c: u8) -> u64 {
+    if c == '(' || c == ')' { 0 } else if c == '[' || c == ']' { 1 } else { 2 }
 }
 
 @overflow(wrap)
@@ -97,11 +97,6 @@ priv fn close_ok(mut st: Stk, code: u64) -> bool {
     if (peekv(st) & 7) != code { return false }
     let _ = popv(mut st)
     true
-}
-
-@overflow(wrap)
-priv fn close_code(c: u8) -> u16 {
-    if c == ')' { 6 } else if c == ']' { 7 } else { 8 }
 }
 
 @inline(never)
@@ -149,7 +144,7 @@ priv fn skip_quote(b: [u8], i: u64, q: u8, nl: bool) -> u64 {
 @inline(never)
 @overflow(wrap)
 priv fn skip_str(b: [u8], i: u64, c: u8, kind: u8) -> u64 {
-    if (kind == 6 || kind == 7) && (c == '"' || kind == 6) && i + 2 < b.len && b[i + 1] == c && b[i + 2] == c {
+    if kind >= 6 && (kind != 7 || c == '"') && i + 2 < b.len && b[i + 1] == c && b[i + 2] == c {
         return skip_triple(b, i, c, kind != 7)
     }
     if kind == 0 && c == '\'' && cpp_sep(b, i) { return i + 1 }
@@ -317,6 +312,20 @@ priv fn brace(b: [u8], kind: u8) -> u64 {
     let smode: u8 = 0
     while i < n {
         let c = b[i]
+        if kind == 8 && (i == 0 || b[i - 1] == '\n') && (c == ' ' || c == '\t') {
+            let j = i
+            let sp = false
+            let tb = false
+            while j < n && (b[j] == ' ' || b[j] == '\t') {
+                if b[j] == ' ' { sp = true } else { tb = true }
+                j += 1
+            }
+            if sp && tb && j < n && b[j] != '\n' && b[j] != '\r' && b[j] != '#' { return (line_of(b, i) << 8) | 10 }
+        }
+        if kind == 8 && c == '#' {
+            while i < n && b[i] != '\n' { i += 1 }
+            continue
+        }
         if smode != 0 {
             if c == '\\' { i += 2; continue }
             if smode == 1 {
@@ -351,7 +360,7 @@ priv fn brace(b: [u8], kind: u8) -> u64 {
                 }
             }
             if c == '"' {
-                if smode == 3 || smode == 5 {
+                if smode == 3 {
                     let run: u64 = 0
                     while i + run < n && b[i + run] == '"' { run += 1 }
                     if run >= 3 {
@@ -372,7 +381,7 @@ priv fn brace(b: [u8], kind: u8) -> u64 {
             continue
         }
         if c == ' ' || c == '\t' || c == '\n' || c == '\r' { i += 1; continue }
-        if c == '/' && i + 1 < n {
+        if c == '/' && i + 1 < n && kind != 8 {
             let d = b[i + 1]
             if d == '/' {
                 i += 2
@@ -451,18 +460,10 @@ priv fn brace(b: [u8], kind: u8) -> u64 {
                 let k = op + 1
                 let found = false
                 while k + dlen + 2 <= n {
-                    if b[k] == ')' {
-                        let m: u64 = 0
-                        let ok = true
-                        while m < dlen {
-                            if b[k + 1 + m] != b[i + 2 + m] { ok = false; break }
-                            m += 1
-                        }
-                        if ok && b[k + 1 + dlen] == '"' {
-                            i = k + dlen + 2
-                            found = true
-                            break
-                        }
+                    if b[k] == ')' && b[k + 1 + dlen] == '"' && std.bytes.eq(b[i + 2..i + 2 + dlen], b[k + 1..k + 1 + dlen]) {
+                        i = k + dlen + 2
+                        found = true
+                        break
                     }
                     k += 1
                 }
@@ -500,8 +501,7 @@ priv fn brace(b: [u8], kind: u8) -> u64 {
                 continue
             }
             if kind == 0 {
-                let j = i + 1
-                while j < n && b[j] != '`' { j += 1 }
+                let j = std.bytes.find_byte(b, i + 1, n, '`')
                 if j >= n { return (line_of(b, i) << 8) | 5 }
                 i = j + 1
                 ctx = false
@@ -509,16 +509,14 @@ priv fn brace(b: [u8], kind: u8) -> u64 {
             }
         }
         if kind == 4 && c == 'b' && i + 1 < n && b[i + 1] == '"' {
-            if i + 3 < n && b[i + 2] == '"' && b[i + 3] == '"' {
-                pushv(mut st, ((i + 1) << 3) | 6)
-                smode = 5
-                i += 4
+            let end = if i + 3 < n && b[i + 2] == '"' && b[i + 3] == '"' {
+                skip_triple(b, i + 1, '"', true)
             } else {
-                pushv(mut st, ((i + 1) << 3) | 5)
-                smode = 4
-                i += 2
+                skip_quote(b, i + 1, '"', true)
             }
-            ctx = true
+            if end == u64.MAX { return (line_of(b, i) << 8) | 5 }
+            i = end
+            ctx = false
             continue
         }
         if kind == 4 && c == '"' {
@@ -542,7 +540,7 @@ priv fn brace(b: [u8], kind: u8) -> u64 {
             continue
         }
         if c == '(' || c == '[' || c == '{' {
-            pushv(mut st, (i << 3) | open_code(c))
+            pushv(mut st, (i << 3) | pair_code(c))
             i += 1
             ctx = true
             continue
@@ -566,61 +564,14 @@ priv fn brace(b: [u8], kind: u8) -> u64 {
                     continue
                 }
             }
-            if !close_ok(mut st, open_code(if c == ')' { '(' } else if c == ']' { '[' } else { '{' })) {
-                return (line_of(b, i) << 8) | close_code(c).to_u64()
-            }
+            let code = pair_code(c)
+            if !close_ok(mut st, code) { return (line_of(b, i) << 8) | (code + 6) }
             i += 1
             ctx = false
             continue
         }
         if kind == 1 {
             if c == '.' || (c >= '0' && c <= '9') { ctx = false } else { ctx = true }
-        }
-        i += 1
-    }
-    left_open(b, st)
-}
-
-@overflow(wrap)
-priv fn py(b: [u8]) -> u64 {
-    let n = b.len
-    let st = Stk { a: [0; 512], n: 0 }
-    let i: u64 = 0
-    while i < n {
-        let c = b[i]
-        if (i == 0 || b[i - 1] == '\n') && (c == ' ' || c == '\t') {
-            let j = i
-            let sp = false
-            let tb = false
-            while j < n && (b[j] == ' ' || b[j] == '\t') {
-                if b[j] == ' ' { sp = true } else { tb = true }
-                j += 1
-            }
-            if sp && tb && j < n && b[j] != '\n' && b[j] != '\r' && b[j] != '#' {
-                return (line_of(b, i) << 8) | 10
-            }
-        }
-        if c == '#' {
-            while i < n && b[i] != '\n' { i += 1 }
-            continue
-        }
-        if c == '\'' || c == '"' {
-            let triple = i + 2 < n && b[i + 1] == c && b[i + 2] == c
-            let end = if triple { skip_triple(b, i, c, true) } else { skip_quote(b, i, c, false) }
-            if end == u64.MAX { return (line_of(b, i) << 8) | 5 }
-            i = end
-            continue
-        }
-        if c == '(' || c == '[' || c == '{' {
-            pushv(mut st, (i << 3) | open_code(c))
-            i += 1
-            continue
-        }
-        if c == ')' || c == ']' || c == '}' {
-            let code = open_code(if c == ')' { '(' } else if c == ']' { '[' } else { '{' })
-            if !close_ok(mut st, code) { return (line_of(b, i) << 8) | close_code(c).to_u64() }
-            i += 1
-            continue
         }
         i += 1
     }
@@ -710,13 +661,13 @@ priv fn yaml(b: [u8]) -> u64 {
                 continue
             }
             if c == '[' || c == '{' {
-                pushv(mut st, ((ls + pos) << 3) | open_code(c))
+                pushv(mut st, ((ls + pos) << 3) | pair_code(c))
                 pos += 1
                 continue
             }
             if c == ']' || c == '}' {
-                let code = open_code(if c == ']' { '[' } else { '{' })
-                if !close_ok(mut st, code) { return (ln << 8) | close_code(c).to_u64() }
+                let code = pair_code(c)
+                if !close_ok(mut st, code) { return (ln << 8) | (code + 6) }
                 pos += 1
                 continue
             }
@@ -831,7 +782,7 @@ priv fn toml(b: [u8]) -> u64 {
             if c == '[' && !line_skip { header = true }
         }
         if c == '[' || c == '{' {
-            pushv(mut st, (i << 3) | open_code(c))
+            pushv(mut st, (i << 3) | pair_code(c))
             seen = true
             if has_eq { tail = true }
             lastc = c
@@ -839,8 +790,8 @@ priv fn toml(b: [u8]) -> u64 {
             continue
         }
         if c == ']' || c == '}' {
-            let code = open_code(if c == ']' { '[' } else { '{' })
-            if !close_ok(mut st, code) { return (line_of(b, i) << 8) | close_code(c).to_u64() }
+            let code = pair_code(c)
+            if !close_ok(mut st, code) { return (line_of(b, i) << 8) | (code + 6) }
             if has_eq { tail = true }
             lastc = c
             i += 1
@@ -884,13 +835,10 @@ priv fn conflict(b: [u8]) -> u64 {
     let ln: u64 = 1
     while i < n {
         let c = b[i]
-        if (c == '<' || c == '>' || c == '|') && n - i >= 7 {
-            let ok = for k in 0..7 {
-                if b[i + k] != c { break false }
-            } else {
-                true
-            }
-            if ok {
+        if (c == '<' || c == '>' || c == '|') && i + 7 <= n {
+            let k: u64 = 1
+            while k < 7 && b[i + k] == c { k += 1 }
+            if k == 7 {
                 let j = i + 7
                 if j >= n || b[j] == ' ' || b[j] == '\t' || b[j] == '\r' || b[j] == '\n' { return (ln << 8) | 16 }
             }
@@ -913,7 +861,7 @@ priv fn check(path: str, text: str) -> u64 {
             let .Some(e) = app.json.validate(text) else { return 0 }
             (e.0 << 8) | e.1.to_u64()
         },
-        'p' => py(b),
+        'p' => brace(b, 8),
         'y' => yaml(b),
         't' => toml(b),
         's' => brace(b, 1),
