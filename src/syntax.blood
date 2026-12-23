@@ -522,136 +522,6 @@ priv fn brace(b: [u8], kind: u8) -> Option<(u64, str)> {
     left_open(b, st)
 }
 
-priv struct JErr { at: u64, msg: str }
-
-priv fn jws(b: [u8], from: u64) -> u64 {
-    let i = from
-    let n = b.len
-    while i < n && (b[i] == ' ' || b[i] == '\t' || b[i] == '\n' || b[i] == '\r') { i += 1 }
-    i
-}
-
-priv fn jstr(b: [u8], i: u64) -> u64 fails { JErr } {
-    let n = b.len
-    let j = i + 1
-    while j < n {
-        let c = b[j]
-        if c == '"' { return j + 1 }
-        if c == '\\' {
-            if n - j < 2 { fail JErr { at: j, msg: "unterminated string" } }
-            let e = b[j + 1]
-            if e == '"' || e == '\\' || e == '/' || e == 'b' || e == 'f' || e == 'n' || e == 'r' || e == 't' {
-                j += 2
-            } else if e == 'u' {
-                if n - j < 6 { fail JErr { at: j, msg: "bad escape" } }
-                for k in 0..4 {
-                    if !is_hex(b[j + 2 + k]) { fail JErr { at: j, msg: "bad escape" } }
-                }
-                j += 6
-            } else {
-                fail JErr { at: j, msg: "bad escape" }
-            }
-            continue
-        }
-        if c < 0x20 { fail JErr { at: j, msg: "control character in string" } }
-        j += 1
-    }
-    fail JErr { at: i, msg: "unterminated string" }
-}
-
-priv fn jnum(b: [u8], i: u64) -> u64 fails { JErr } {
-    let n = b.len
-    let j = i
-    if b[j] == '-' {
-        j += 1
-        if j >= n { fail JErr { at: i, msg: "bad number" } }
-    }
-    if b[j] == '0' {
-        j += 1
-    } else if b[j] >= '1' && b[j] <= '9' {
-        j += 1
-        while j < n && b[j] >= '0' && b[j] <= '9' { j += 1 }
-    } else {
-        fail JErr { at: i, msg: "bad number" }
-    }
-    if j < n && b[j] == '.' {
-        j += 1
-        if j >= n || b[j] < '0' || b[j] > '9' { fail JErr { at: j, msg: "bad number" } }
-        while j < n && b[j] >= '0' && b[j] <= '9' { j += 1 }
-    }
-    if j < n && (b[j] == 'e' || b[j] == 'E') {
-        j += 1
-        if j < n && (b[j] == '+' || b[j] == '-') { j += 1 }
-        if j >= n || b[j] < '0' || b[j] > '9' { fail JErr { at: j, msg: "bad number" } }
-        while j < n && b[j] >= '0' && b[j] <= '9' { j += 1 }
-    }
-    j
-}
-
-priv fn jval(b: [u8], from: u64, d: u64) -> u64 fails { JErr } {
-    let i = jws(b, from)
-    let n = b.len
-    if i >= n { fail JErr { at: i, msg: "expected a value" } }
-    let c = b[i]
-    if c == '"' { return jstr(b, i)? }
-    if c == '{' {
-        if d >= 200 { fail JErr { at: i, msg: "too deeply nested" } }
-        let k = jws(b, i + 1)
-        if k >= n { fail JErr { at: k, msg: "expected }" } }
-        if b[k] == '}' { return k + 1 }
-        let going = true
-        while going {
-            if k >= n || b[k] != '"' { fail JErr { at: k, msg: "expected a key" } }
-            k = jws(b, jstr(b, k)?)
-            if k >= n || b[k] != ':' { fail JErr { at: k, msg: "expected a colon" } }
-            k = jws(b, jval(b, k + 1, d + 1)?)
-            if k >= n { fail JErr { at: k, msg: "expected }" } }
-            if b[k] == '}' { return k + 1 }
-            if b[k] != ',' { fail JErr { at: k, msg: "expected a comma" } }
-            k = jws(b, k + 1)
-        }
-    }
-    if c == '[' {
-        if d >= 200 { fail JErr { at: i, msg: "too deeply nested" } }
-        let k = jws(b, i + 1)
-        if k >= n { fail JErr { at: k, msg: "expected ]" } }
-        if b[k] == ']' { return k + 1 }
-        let going = true
-        while going {
-            k = jws(b, jval(b, k, d + 1)?)
-            if k >= n { fail JErr { at: k, msg: "expected ]" } }
-            if b[k] == ']' { return k + 1 }
-            if b[k] != ',' { fail JErr { at: k, msg: "expected a comma" } }
-            k = jws(b, k + 1)
-        }
-    }
-    if c == 't' {
-        if n - i >= 4 && b[i + 1] == 'r' && b[i + 2] == 'u' && b[i + 3] == 'e' { return i + 4 }
-        fail JErr { at: i, msg: "expected a value" }
-    }
-    if c == 'f' {
-        if n - i >= 5 && b[i + 1] == 'a' && b[i + 2] == 'l' && b[i + 3] == 's' && b[i + 4] == 'e' { return i + 5 }
-        fail JErr { at: i, msg: "expected a value" }
-    }
-    if c == 'n' {
-        if n - i >= 4 && b[i + 1] == 'u' && b[i + 2] == 'l' && b[i + 3] == 'l' { return i + 4 }
-        fail JErr { at: i, msg: "expected a value" }
-    }
-    if c == '-' || (c >= '0' && c <= '9') { return jnum(b, i)? }
-    fail JErr { at: i, msg: "expected a value" }
-}
-
-priv fn json(b: [u8]) -> Option<(u64, str)> {
-    let n = b.len
-    let start: u64 = if n >= 3 && b[0] == 0xEF && b[1] == 0xBB && b[2] == 0xBF { 3 } else { 0 }
-    let end: u64 = try { jval(b, start, 0)? } catch {
-        JErr { at, msg } => return .Some((line_of(b, at), msg)),
-    }
-    let t = jws(b, end)
-    if t != n { return .Some((line_of(b, t), "trailing text")) }
-    .None
-}
-
 priv fn py(b: [u8]) -> Option<(u64, str)> {
     let n = b.len
     let st: Vec<u64> = Vec.with_capacity(8)
@@ -972,7 +842,7 @@ priv fn check(path: str, text: str) -> Option<(u64, str)> {
     if b.len == 0 { return .None }
     if conflict(b) is .Some(l) { return .Some((l, "conflict marker")) }
     match ext_kind(path) {
-        'j' => json(b),
+        'j' => app.json.validate(text),
         'p' => py(b),
         'y' => yaml(b),
         't' => toml(b),
