@@ -69,6 +69,47 @@ pub fn append(id: str, cwd: str, msgs: Vec<app.types.Msg>) needs { std.sys.Fs, s
     append_locked(dir, id, cwd, msgs)
 }
 
+/// Rewrites the whole log, used after compaction replaces old messages.
+@overflow(wrap)
+pub fn replace(id: str, cwd: str, msgs: Vec<app.types.Msg>) needs { std.sys.Fs, std.sys.Env } {
+    if bad_id(id) { return }
+    let .Some(home) = std.sys.home_dir() else { return }
+    let base: str = std.path.join(home, ".typ0")
+    let dir: str = std.path.join(base, "sessions")
+    if !ensure_dir(base, 448u32) { return }
+    if !ensure_dir(dir, 448u32) { return }
+    let lock_path: str = std.path.join(dir, ".lock")
+    let lfd: std.os.Fd = try {
+        std.sys.Fs.open_mode_os(std.path.OsPath.from_str(lock_path), std.sys.OpenHow.ReadWriteCreate, 384u32)?
+    } catch {
+        std.sys.IoError { .. } => return,
+    }
+    defer std.sys.Fs.close_quiet(move lfd)
+    let locked: bool = try {
+        std.sys.Fs.lock(lfd, std.os.FlockMode.Exclusive)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !locked { return }
+    let path: str = std.path.join(dir, file_name(id))
+    let at_ms: u64 = 0u64
+    let title: str = title_of(msgs)
+    if read_head(path) is .Some(old) {
+        at_ms = old.at_ms
+        title = old.title.clone()
+    }
+    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    write_header(mut body, id, cwd, at_ms, title)
+    push_messages(mut body, msgs)
+    let _ = try {
+        std.sys.Fs.write_atomic(path, body.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
 @overflow(wrap)
 priv fn append_locked(dir: str, id: str, cwd: str, msgs: Vec<app.types.Msg>) needs { std.sys.Fs } {
     let path: str = std.path.join(dir, file_name(id))
