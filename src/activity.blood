@@ -398,25 +398,10 @@ priv fn activity_extra(r: app.types.ToolResult, cols: u64, limit: u64) -> Vec<st
     } else if r.ok && (r.act == .Write || r.act == .Edit) {
         let nl = r.output.find("\n") ?? r.output.len()
         if nl >= r.output.len() { return out }
-        let max = if limit > 0 { limit - 1 } else { 1_000_000u64 }
-        let kept: u64 = 0
-        let more: u64 = 0
-        let diff = r.output[nl + 1..].clone()
-        for line in diff.split("\n") {
-            if line.starts_with("--- ") || line.starts_with("+++ ") || line.is_empty() { continue }
-            if kept < max {
-                let style = if line.starts_with("+") { app.style.GREEN } else if line.starts_with("-") { app.style.RED } else { app.style.DIM }
-                let b = std.bytes.Bytes.with_capacity(line.len() + 24)
-                b.push_str(style); b.push_str("    "); b.push_str(app.width.fit(line, cols - 4)); b.push_str(app.style.RESET)
-                out.push(app.width.fit(b.into_str_lossy(), cols))
-                kept += 1
-            } else { more += 1 }
-        }
-        if more > 0 {
-            let b = std.bytes.Bytes.with_capacity(40)
-            b.push_str(app.style.DIM); b.push_str("    … "); b.push_u64(more); b.push_str(" more lines"); b.push_str(app.style.RESET)
-            out.push(app.width.fit(b.into_str_lossy(), cols))
-        }
+        let diff = r.output[nl + 1..]
+        let max = if limit > 0 { limit } else { 1_000_000u64 }
+        let painted = app.diff.paint(diff, r.path, cols, max)
+        std.Vec.append_move(mut out, move painted)
     }
     out
 }
