@@ -202,6 +202,14 @@ priv fn in_list(w: [u8], list: [u8], mode: u64) -> bool {
     false
 }
 
+priv fn http_read(v: [u8]) -> bool {
+    b_eq(v, b"GET") || b_eq(v, b"HEAD")
+}
+
+priv fn b_path_ok(b: [u8], ws: str) -> bool {
+    under_workspace(std.text.from_utf8_lossy(b), ws)
+}
+
 priv fn component_secret(c: [u8]) -> bool {
     if in_list(c, SECRET_NAMES, 0) { return true }
     if in_list(c, SECRET_SUFFIXES, 4) { return true }
@@ -475,14 +483,14 @@ priv fn eq_value(w: str) -> str {
     empty
 }
 
-priv fn xargs_start(argv: [str], from: u64) -> u64 {
+@inline(never) priv fn xargs_start(argv: [str], from: u64) -> u64 {
     let n = argv.len()
     let j = from
     while j < n {
         let wb: [u8] = argv[j]
         if b_eq(wb, b"--") { j += 1; break }
         if wb.len() > 0 && wb[0] == '-' {
-            let takes = b_eq(wb, b"-I") || b_eq(wb, b"-n") || b_eq(wb, b"-P") || b_eq(wb, b"-L") || b_eq(wb, b"-s") || b_eq(wb, b"-d") || b_eq(wb, b"-E") || b_eq(wb, b"-a")
+            let takes = in_list(wb, b"-I -n -P -L -s -d -E -a", 0)
             j += 1
             if takes && j < n { j += 1 }
             continue
@@ -525,14 +533,12 @@ priv fn jump_cmd(argv: [str], from: u64, ws: str) -> Jump {
                         continue
                     }
                     if b_starts(ab, b"-C") && ab.len() > 2 {
-                        let pth = std.text.from_utf8_lossy(ab[2..ab.len()])
-                        if !under_workspace(pth, ws) { bad = true }
+                        if !b_path_ok(ab[2..ab.len()], ws) { bad = true }
                         j += 1
                         continue
                     }
                     if b_starts(ab, b"--chdir=") {
-                        let pth = std.text.from_utf8_lossy(ab[eq_off(ab)..ab.len()])
-                        if !under_workspace(pth, ws) { bad = true }
+                        if !b_path_ok(ab[eq_off(ab)..ab.len()], ws) { bad = true }
                         j += 1
                         continue
                     }
@@ -555,11 +561,8 @@ priv fn jump_cmd(argv: [str], from: u64, ws: str) -> Jump {
             while j < n {
                 let ab: [u8] = argv[j]
                 if ab.len() == 0 || ab[0] != '-' { break }
-                if (b_eq(p, b"time") && (b_eq(ab, b"-f") || b_eq(ab, b"-o") || b_eq(ab, b"--format") || b_eq(ab, b"--output"))) || (b_eq(p, b"exec") && b_eq(ab, b"-a")) {
-                    j += 2
-                } else {
-                    j += 1
-                }
+                let takes = (b_eq(p, b"time") && in_list(ab, b"-f -o --format --output", 0)) || (b_eq(p, b"exec") && b_eq(ab, b"-a"))
+                j += if takes { 2 } else { 1 }
             }
             continue
         }
@@ -1011,7 +1014,7 @@ priv fn find_risky(argv: [str], from: u64) -> bool {
     let j = from
     while j < argv.len() {
         let wb: [u8] = argv[j]
-        if b_eq(wb, b"-delete") || b_starts(wb, b"-exec") || b_starts(wb, b"-ok") || b_starts(wb, b"-fprint") || b_starts(wb, b"-fls") { return true }
+        if b_eq(wb, b"-delete") || in_list(wb, b"-exec -ok -fprint -fls", 1) { return true }
         j += 1
     }
     false
@@ -1026,12 +1029,11 @@ priv fn shell_risky(argv: [str], from: u64, ws: str, depth: u64) -> bool {
         if b_eq(wb, b"--") { j += 1; break }
         if wb.len() > 1 && (wb[0] == '-' || wb[0] == '+') {
             if b_starts(wb, b"--") {
-                if b_eq(wb, b"--rcfile") || b_eq(wb, b"--init-file") { j += 2 } else { j += 1 }
+                j += if in_list(wb, b"--rcfile --init-file", 0) { 2 } else { 1 }
                 continue
             }
             if has_short(wb, 'c') { cflag = true }
-            if has_short(wb, 'o') || has_short(wb, 'O') { j += 2; continue }
-            j += 1
+            j += if has_short(wb, 'o') || has_short(wb, 'O') { 2 } else { 1 }
             continue
         }
         break
@@ -1057,8 +1059,7 @@ priv fn git_config_risky(argv: [str], from: u64) -> bool {
         if in_list(wb, GIT_CFG_READ, 1) || has_short(wb, 'l') { read = true }
         if in_list(wb, GIT_CFG_WRITE, 1) || has_short(wb, 'e') { return true }
         if b_starts(wb, b"-") {
-            if in_list(wb, GIT_CFG_VALUE, 0) { k += 2; continue }
-            k += 1
+            k += if in_list(wb, GIT_CFG_VALUE, 0) { 2 } else { 1 }
             continue
         }
         pos += 1
@@ -1073,38 +1074,33 @@ priv fn git_risky(argv: [str], from: u64, ws: str) -> bool {
     while j < n {
         let wb: [u8] = argv[j]
         if b_eq(wb, b"--") { j += 1; break }
-        if b_starts(wb, b"-") {
-            if b_eq(wb, b"-C") {
-                if j + 1 < n && !under_workspace(argv[j + 1], ws) { return true }
-                j += 2
-                continue
-            }
-            if wb.len() > 2 && b_starts(wb, b"-C") {
-                let pth = std.text.from_utf8_lossy(wb[2..wb.len()])
-                if !under_workspace(pth, ws) { return true }
+        if !b_starts(wb, b"-") { break }
+        if b_starts(wb, b"-C") {
+            if wb.len() > 2 {
+                if !b_path_ok(wb[2..wb.len()], ws) { return true }
                 j += 1
                 continue
             }
-            if has_short(wb, 'c') || in_list(wb, GIT_RISK, 1) { return true }
-            if in_list(wb, GIT_PATH, 0) {
-                if j + 1 < n && !under_workspace(argv[j + 1], ws) { return true }
-                j += 2
-                continue
-            }
-            if in_list(wb, GIT_PATH_EQ, 1) {
-                let pth = std.text.from_utf8_lossy(wb[eq_off(wb)..wb.len()])
-                if !under_workspace(pth, ws) { return true }
-                j += 1
-                continue
-            }
+            if j + 1 < n && !under_workspace(argv[j + 1], ws) { return true }
+            j += 2
+            continue
+        }
+        if has_short(wb, 'c') || in_list(wb, GIT_RISK, 1) { return true }
+        if in_list(wb, GIT_PATH, 0) {
+            if j + 1 < n && !under_workspace(argv[j + 1], ws) { return true }
+            j += 2
+            continue
+        }
+        if in_list(wb, GIT_PATH_EQ, 1) {
+            if !b_path_ok(wb[eq_off(wb)..wb.len()], ws) { return true }
             j += 1
             continue
         }
-        break
+        j += 1
     }
     if j >= n { return false }
     let sb: [u8] = argv[j]
-    if b_eq(sb, b"push") || b_eq(sb, b"clean") { return true }
+    if in_list(sb, b"push clean", 0) { return true }
     if b_eq(sb, b"reset") {
         let k = j + 1
         while k < n {
@@ -1124,10 +1120,10 @@ priv fn kill_risky(argv: [str], from: u64) -> bool {
     let target = false
     while j < n {
         let wb: [u8] = argv[j]
-        if b_eq(wb, b"-9") || b_eq(wb, b"-KILL") || b_eq(wb, b"-SIGKILL") { sig = true }
+        if in_list(wb, b"-9 -KILL -SIGKILL", 0) { sig = true }
         if b_eq(wb, b"-s") && j + 1 < n {
             let sb: [u8] = argv[j + 1]
-            if b_eq(sb, b"9") || b_eq(sb, b"KILL") || b_eq(sb, b"SIGKILL") { sig = true }
+            if in_list(sb, b"9 KILL SIGKILL", 0) { sig = true }
         }
         if b_eq(wb, b"1") { target = true }
         j += 1
@@ -1159,12 +1155,8 @@ priv fn sed_risky(argv: [str], from: u64, ws: str) -> bool {
                 continue
             }
             if b_starts(wb, b"--in-place") { inplace = true; j += 1; continue }
-            if b_starts(wb, b"--expression") || b_starts(wb, b"--file") {
-                have_script = true
-                j += if b_has(wb, '=') { 1 } else { 2 }
-                continue
-            }
-            if b_starts(wb, b"--line-length") {
+            if in_list(wb, b"--expression --file --line-length", 1) {
+                if !b_starts(wb, b"--line-length") { have_script = true }
                 j += if b_has(wb, '=') { 1 } else { 2 }
                 continue
             }
@@ -1184,8 +1176,7 @@ priv fn sed_risky(argv: [str], from: u64, ws: str) -> bool {
         j += 1
     }
     if !inplace { return false }
-    let startop: u64 = if have_script { 0 } else { 1 }
-    let k = startop
+    let k: u64 = if have_script { 0 } else { 1 }
     while k < ops.len() {
         let idx = ops.get_cloned(k) ?? 0
         let tb: [u8] = argv[idx]
@@ -1202,30 +1193,30 @@ priv fn net_risky(prog: [u8], argv: [str], from: u64, ws: str) -> bool {
     while j < n {
         let wb: [u8] = argv[j]
         if in_list(wb, NET_RISK, 1) { return true }
-        if b_eq(wb, b"--method") || b_eq(wb, b"--request") || b_eq(wb, b"-X") {
+        if b_eq(wb, b"-X") || in_list(wb, b"--method --request", 0) {
             if j + 1 < n {
                 let nb: [u8] = argv[j + 1]
-                if !b_eq(nb, b"GET") && !b_eq(nb, b"HEAD") { return true }
+                if !http_read(nb) { return true }
             }
             j += 2
             continue
         }
         if in_list(wb, b"--method= --request=", 1) {
-            let mb = wb[eq_off(wb)..wb.len()]
-            if !b_eq(mb, b"GET") && !b_eq(mb, b"HEAD") { return true }
+            if !http_read(wb[eq_off(wb)..wb.len()]) { return true }
             j += 1
             continue
         }
         if in_list(wb, NET_OUT, 1) {
-            if b_has(wb, '=') {
-                if !write_target_safe(wb[eq_off(wb)..wb.len()], ws) { return true }
+            let safe = if b_has(wb, '=') {
+                write_target_safe(wb[eq_off(wb)..wb.len()], ws)
+            } else if j + 1 < n {
+                j += 1
+                let nb: [u8] = argv[j]
+                write_target_safe(nb, ws)
             } else {
-                if j + 1 < n {
-                    j += 1
-                    let nb: [u8] = argv[j]
-                    if !write_target_safe(nb, ws) { return true }
-                } else if !write_target_safe(b"", ws) { return true }
+                write_target_safe(b"", ws)
             }
+            if !safe { return true }
             j += 1
             continue
         }
@@ -1234,35 +1225,25 @@ priv fn net_risky(prog: [u8], argv: [str], from: u64, ws: str) -> bool {
             let consumed = false
             while k < wb.len() {
                 let ch = wb[k]
-                let handled = if curl {
-                    ch == 'd' || ch == 'F' || ch == 'T' || ch == 'K'
-                } else {
-                    ch == 'e'
-                }
-                if handled { return true }
+                if (curl && letter_in(ch, b"dFTK")) || (!curl && ch == 'e') { return true }
                 let find = curl && ch == 'X'
-                let out = if curl { ch == 'o' || ch == 'D' || ch == 'c' } else { ch == 'O' || ch == 'o' || ch == 'P' || ch == 'a' }
+                let out = if curl { letter_in(ch, b"oDc") } else { letter_in(ch, b"OoPa") }
                 if find || out {
                     if k + 1 < wb.len() {
                         let v = wb[k + 1..wb.len()]
-                        if find && !b_eq(v, b"GET") && !b_eq(v, b"HEAD") { return true }
+                        if find && !http_read(v) { return true }
                         if out && !write_target_safe(v, ws) { return true }
                     } else if j + 1 < n {
                         consumed = true
                         let nb: [u8] = argv[j + 1]
-                        if find && !b_eq(nb, b"GET") && !b_eq(nb, b"HEAD") { return true }
+                        if find && !http_read(nb) { return true }
                         if out && !write_target_safe(nb, ws) { return true }
                     } else if find {
                         return true
                     }
                     break
                 }
-                let takes = if curl {
-                    letter_in(ch, b"AbCeEHmPrQtuUwxyYz")
-                } else {
-                    letter_in(ch, b"UTtwQlARDIiXB")
-                }
-                if takes {
+                if (curl && letter_in(ch, b"AbCeEHmPrQtuUwxyYz")) || (!curl && letter_in(ch, b"UTtwQlARDIiXB")) {
                     if k + 1 >= wb.len() && j + 1 < n { consumed = true }
                     break
                 }
@@ -1282,7 +1263,7 @@ priv fn gh_api_risky(argv: [str], from: u64) -> bool {
     let k = from
     while k < n {
         let wb: [u8] = argv[k]
-        if b_eq(wb, b"-X") || b_eq(wb, b"--method") || b_eq(wb, b"--request") {
+        if b_eq(wb, b"-X") || in_list(wb, b"--method --request", 0) {
             if k + 1 < n {
                 let nb: [u8] = argv[k + 1]
                 if !b_eq(nb, b"GET") { return true }
@@ -1291,14 +1272,12 @@ priv fn gh_api_risky(argv: [str], from: u64) -> bool {
             continue
         }
         if b_starts(wb, b"-X") && wb.len() > 2 {
-            let vb = wb[2..wb.len()]
-            if !b_eq(vb, b"GET") { return true }
+            if !b_eq(wb[2..wb.len()], b"GET") { return true }
             k += 1
             continue
         }
         if in_list(wb, b"--method= --request=", 1) {
-            let vb = wb[eq_off(wb)..wb.len()]
-            if !b_eq(vb, b"GET") { return true }
+            if !b_eq(wb[eq_off(wb)..wb.len()], b"GET") { return true }
             k += 1
             continue
         }
@@ -1313,13 +1292,10 @@ priv fn gh_risky(argv: [str], from: u64) -> bool {
     let j = from
     while j < n {
         let wb: [u8] = argv[j]
-        if b_starts(wb, b"-") {
-            let takes = b_eq(wb, b"-R") || b_eq(wb, b"--repo") || b_eq(wb, b"-H") || b_eq(wb, b"--hostname")
-            j += 1
-            if takes && j < n { j += 1 }
-            continue
-        }
-        break
+        if !b_starts(wb, b"-") { break }
+        let takes = in_list(wb, b"-R --repo -H --hostname", 0)
+        j += 1
+        if takes && j < n { j += 1 }
     }
     if j >= n { return false }
     let tb: [u8] = argv[j]
@@ -1333,10 +1309,10 @@ priv fn gh_risky(argv: [str], from: u64) -> bool {
     if j + 1 >= n { return !b_eq(tb, b"status") }
     let sb: [u8] = argv[j + 1]
     if in_list(sb, GH_READ_SUB, 0) { return false }
-    if b_eq(sb, b"search") || b_eq(sb, b"checkout") { return !in_list(tb, GH_GROUP, 0) }
-    if b_eq(sb, b"status") { return !(b_eq(tb, b"pr") || b_eq(tb, b"issue")) }
-    if b_eq(sb, b"get") { return !(b_eq(tb, b"config") || b_eq(tb, b"alias")) }
-    if b_eq(sb, b"field-list") || b_eq(sb, b"item-list") { return !b_eq(tb, b"project") }
+    if in_list(sb, b"search checkout", 0) { return !in_list(tb, GH_GROUP, 0) }
+    if b_eq(sb, b"status") { return !in_list(tb, b"pr issue", 0) }
+    if b_eq(sb, b"get") { return !in_list(tb, b"config alias", 0) }
+    if in_list(sb, b"field-list item-list", 0) { return !b_eq(tb, b"project") }
     true
 }
 
@@ -1359,7 +1335,7 @@ priv fn inline_risky(prog: [u8], argv: [str], from: u64) -> bool {
         let wb: [u8] = argv[j]
         return b_eq(wb, b"eval")
     }
-    if b_eq(prog, b"awk") || b_eq(prog, b"gawk") || b_eq(prog, b"mawk") || b_eq(prog, b"nawk") {
+    if in_list(prog, b"awk gawk mawk nawk", 0) {
         while j < n {
             let wb: [u8] = argv[j]
             if b_contains(wb, b"system") || b_has(wb, '>') || b_has(wb, '|') { return true }
@@ -1367,7 +1343,7 @@ priv fn inline_risky(prog: [u8], argv: [str], from: u64) -> bool {
         }
         return false
     }
-    let code: [u8] = if b_starts(prog, b"python") { b"c" } else if b_eq(prog, b"perl") || b_eq(prog, b"ruby") { b"eE" } else if b_eq(prog, b"node") || b_eq(prog, b"nodejs") || b_eq(prog, b"bun") { b"ep" } else if b_eq(prog, b"php") { b"r" } else if b_eq(prog, b"lua") { b"e" } else { b"" }
+    let code: [u8] = if b_starts(prog, b"python") { b"c" } else if in_list(prog, b"perl ruby", 0) { b"eE" } else if in_list(prog, b"node nodejs bun", 0) { b"ep" } else if b_eq(prog, b"php") { b"r" } else if b_eq(prog, b"lua") { b"e" } else { b"" }
     if code.len() == 0 { return false }
     while j < n {
         let wb: [u8] = argv[j]
