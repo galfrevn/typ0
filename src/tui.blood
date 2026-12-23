@@ -66,6 +66,7 @@ priv struct App {
     cancel_requested: bool = false
     fail_text: str = ""
     cat_h: i32 = -1
+    warmed: bool = false
     catalog: Vec<app.types.Model> = []
     cat_buf: std.bytes.Bytes = std.bytes.Bytes.new()
     want_models: bool = false
@@ -1719,6 +1720,12 @@ priv fn app_handle_key(mut ui: App, k: app.keys.Key, now: u64) needs { app.sys.C
         .FocusOut => { ui.focused = false; return }
         _ => {}
     }
+    if !ui.warmed {
+        // libcurl costs 9 MB: load it and connect while the user types, not at start.
+        ui.warmed = true
+        app.sys.C.net_warm("${ui.a.cfg.base}/models")
+        app_start_catalog(mut ui)
+    }
     if ui.login {
         app_handle_login_key(mut ui, k, now)
         return
@@ -2114,9 +2121,6 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     app_flush_out(mut ui)
     // First frame is on screen; start network and load the session after it.
     let warm = ui.a.cfg.base.clone()
-    warm.push("/models")
-    app.sys.C.net_warm(warm)
-    app_start_catalog(mut ui)
     if !args.resume.is_empty() {
         match app.session.load(args.resume) {
             .Some(msgs) => {
