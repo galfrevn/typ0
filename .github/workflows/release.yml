@@ -29,6 +29,8 @@ jobs:
     runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -87,27 +89,35 @@ jobs:
           [ -x "$tmp/toolchain/blood" ] && [ -s "$tmp/toolchain/std-store/sysroot.k2" ] || { echo "incomplete blood archive" >&2; exit 1; }
           echo "$tmp/toolchain" >> "$GITHUB_PATH"
       - name: Build
-        run: tools/build.sh
+        run: |
+          tools/build.sh
+          tools/build.sh --tiny
       - name: Package
         env:
           PACKAGE_OS: ${{ matrix.os }}
           PACKAGE_ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
-          stage=$(mktemp -d)
-          trap 'rm -rf "$stage"' EXIT
-          cp build/typ0 "$stage/typ0"
-          chmod 0755 "$stage/typ0"
-          cp LICENSE "$stage/LICENSE"
           mkdir -p dist
-          archive="typ0-$PACKAGE_OS-$PACKAGE_ARCH.tar.gz"
-          tar -czf "dist/$archive" -C "$stage" typ0 LICENSE
-          tar -tzf "dist/$archive"
-      - name: Upload archive
+          plain="dist/typ0-$PACKAGE_OS-$PACKAGE_ARCH"
+          tiny="dist/typ0-$PACKAGE_OS-$PACKAGE_ARCH-tiny"
+          cp build/typ0 "$plain"
+          cp build/typ0-tiny "$tiny"
+          chmod 0755 "$plain" "$tiny"
+          ls -l "$plain" "$tiny"
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/typ0-${{ matrix.os }}-${{ matrix.arch }}
+            dist/typ0-${{ matrix.os }}-${{ matrix.arch }}-tiny
+      - name: Upload binaries
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: typ0-${{ matrix.os }}-${{ matrix.arch }}
-          path: dist/typ0-${{ matrix.os }}-${{ matrix.arch }}.tar.gz
+          path: |
+            dist/typ0-${{ matrix.os }}-${{ matrix.arch }}
+            dist/typ0-${{ matrix.os }}-${{ matrix.arch }}-tiny
           if-no-files-found: error
 
   publish:
@@ -116,7 +126,10 @@ jobs:
     permissions:
       contents: write
     steps:
-      - name: Download archives
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Download binaries
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: dist
@@ -125,7 +138,45 @@ jobs:
         run: |
           set -euo pipefail
           cd dist
-          sha256sum typ0-macos-arm64.tar.gz typ0-linux-x86_64.tar.gz typ0-linux-arm64.tar.gz > SHA256SUMS
+          sha256sum \
+            typ0-macos-arm64 \
+            typ0-macos-arm64-tiny \
+            typ0-linux-x86_64 \
+            typ0-linux-x86_64-tiny \
+            typ0-linux-arm64 \
+            typ0-linux-arm64-tiny > SHA256SUMS
+          cat SHA256SUMS
+      - name: Render Homebrew formula
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          version=${TAG#v}
+          case "$version" in
+            ""|*[!0-9A-Za-z.+-]*) echo "invalid release version: $TAG" >&2; exit 1 ;;
+          esac
+          checksum() { awk -v f="$1" '$2 == f { print $1 }' dist/SHA256SUMS; }
+          macos_arm64=$(checksum typ0-macos-arm64)
+          linux_x86_64=$(checksum typ0-linux-x86_64)
+          linux_arm64=$(checksum typ0-linux-arm64)
+          for sum in "$macos_arm64" "$linux_x86_64" "$linux_arm64"; do
+            case "$sum" in
+              ""|*[!0-9a-f]*) echo "missing checksum for Homebrew formula" >&2; exit 1 ;;
+            esac
+            [ "${#sum}" -eq 64 ] || { echo "invalid checksum for Homebrew formula" >&2; exit 1; }
+          done
+          sed \
+            -e "s/__VERSION__/$version/g" \
+            -e "s/__SHA256_MACOS_ARM64__/$macos_arm64/g" \
+            -e "s/__SHA256_LINUX_X86_64__/$linux_x86_64/g" \
+            -e "s/__SHA256_LINUX_ARM64__/$linux_arm64/g" \
+            tools/homebrew/typ0.rb > dist/typ0.rb
+          cat dist/typ0.rb
+      - name: Finish SHA256SUMS
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum typ0.rb >> SHA256SUMS
           cat SHA256SUMS
       - name: Publish GitHub release
         env:
@@ -134,10 +185,14 @@ jobs:
         run: |
           set -euo pipefail
           gh release create "$TAG" \
-            dist/typ0-macos-arm64.tar.gz \
-            dist/typ0-linux-x86_64.tar.gz \
-            dist/typ0-linux-arm64.tar.gz \
+            dist/typ0-macos-arm64 \
+            dist/typ0-macos-arm64-tiny \
+            dist/typ0-linux-x86_64 \
+            dist/typ0-linux-x86_64-tiny \
+            dist/typ0-linux-arm64 \
+            dist/typ0-linux-arm64-tiny \
             dist/SHA256SUMS \
+            dist/typ0.rb \
             --repo "$GITHUB_REPOSITORY" \
             --title "$TAG" \
             --verify-tag \
