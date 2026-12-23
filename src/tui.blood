@@ -1130,10 +1130,67 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     ui.paint_dirty = true
 }
 
+priv const CMD_WORDS: [str; 21] = [
+    "help", "clear", "new", "resume", "continue", "model", "models",
+    "effort", "mode", "undo", "copy", "compact", "login", "logout",
+    "status", "diff", "init", "version", "quit", "exit", "q",
+]
+
+priv const CMD_IDS: [u8; 21] = [
+    0, 1, 2, 3, 3, 4, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 16, 16,
+]
+
+priv fn app_command_of(code: u8, word: view str) -> app.commands.Command {
+    match code {
+        0 => .Help,
+        1 => .Clear,
+        2 => .New,
+        3 => .Resume,
+        4 => .Model,
+        5 => .Effort,
+        6 => .Mode,
+        7 => .Undo,
+        8 => .Copy,
+        9 => .Compact,
+        10 => .Login,
+        11 => .Logout,
+        12 => .Status,
+        13 => .Diff,
+        14 => .Init,
+        15 => .Version,
+        16 => .Quit,
+        _ => .Unknown(word.to_owned()),
+    }
+}
+
+priv fn app_parse_command(line: str) -> Option<(app.commands.Command, str)> {
+    if line.len() < 2 { return .None }
+    if line.byte(0) != '/' { return .None }
+    if !std.text.is_ascii_alpha(line.byte(1)) { return .None }
+    let end = line.len()
+    for i in 1..line.len() {
+        if std.text.is_ascii_space(line.byte(i)) {
+            end = i
+            break
+        }
+    }
+    let word: view str = line[1..end]
+    if word.contains("/") { return .None }
+    let rest: str = line[end..].trim()
+    let i: u64 = 0
+    while i < CMD_WORDS.len() {
+        if word == CMD_WORDS[i] {
+            return .Some((app_command_of(CMD_IDS[i], word), rest))
+        }
+        i += 1
+    }
+    .Some((.Unknown(word.to_owned()), rest))
+}
+
 priv fn app_run_line(mut ui: App, line: str, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     if line.trim().is_empty() { return }
     if line.byte(0) == '/' {
-        match app.commands.parse(line) {
+        match app_parse_command(line) {
             .Some((cmd, rest)) => app_run_command(mut ui, cmd, rest, now),
             .None => {
                 let text = "Unknown command: $line"
