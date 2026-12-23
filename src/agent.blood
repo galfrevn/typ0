@@ -802,7 +802,7 @@ priv fn agent_append_tool_results(mut a: Agent) {
     for i in 0..a.calls.len() {
         let res = std.mem.take(mut a.calls[i].result)
         let output = if res is .Some(r) {
-            r.output
+            agent_model_output(r)
         } else {
             "Interrupted by the user".clone()
         }
@@ -812,6 +812,21 @@ priv fn agent_append_tool_results(mut a: Agent) {
             call_id: a.calls[i].id.clone(),
         })
     }
+}
+
+/// The diff of a written file is for the screen: the model has just sent that text.
+priv fn agent_model_output(r: app.types.ToolResult) -> str {
+    if !r.ok || r.act != .Write { return r.output.clone() }
+    let from = r.output.find("\n--- ") ?? return r.output.clone()
+    let out = "${r.output[0..from]} (+${r.added} -${r.removed})"
+    // A syntax warning comes after the diff, and no line of a diff starts with a letter.
+    let end = r.output.len() - (if r.output.ends_with("\n") { 1 } else { 0 })
+    let last: view str = r.output[(r.output[0..end].rfind("\n") ?? 0) + 1..end]
+    if last.len() > 0 && last.byte(0) >= 'A' {
+        out.push("\n")
+        out.push(last)
+    }
+    out
 }
 
 priv fn agent_interrupt_open_stream(mut a: Agent) needs { std.sys.Fs, std.sys.Env } {

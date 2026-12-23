@@ -20,63 +20,6 @@ LZMA = 0x306
 LZFSE = 0x801
 
 
-class _lzma_options(ctypes.Structure):
-    _fields_ = [
-        ("dict_size", ctypes.c_uint32), ("pad", ctypes.c_uint32),
-        ("preset_dict", ctypes.c_void_p), ("preset_dict_size", ctypes.c_uint32),
-        ("lc", ctypes.c_uint32), ("lp", ctypes.c_uint32), ("pb", ctypes.c_uint32),
-        ("mode", ctypes.c_int), ("nice_len", ctypes.c_uint32), ("mf", ctypes.c_int),
-        ("depth", ctypes.c_uint32), ("ext_flags", ctypes.c_uint32),
-        ("ext_size_low", ctypes.c_uint32), ("ext_size_high", ctypes.c_uint32),
-        ("reserved_int4", ctypes.c_uint32), ("reserved_int5", ctypes.c_uint32),
-        ("reserved_int6", ctypes.c_uint32), ("reserved_int7", ctypes.c_uint32),
-        ("reserved_int8", ctypes.c_uint32), ("reserved_enum1", ctypes.c_int),
-        ("reserved_enum2", ctypes.c_int), ("reserved_enum3", ctypes.c_int),
-        ("reserved_enum4", ctypes.c_int), ("reserved_ptr1", ctypes.c_void_p),
-        ("reserved_ptr2", ctypes.c_void_p),
-    ]
-
-
-class _lzma_filter(ctypes.Structure):
-    _fields_ = [("id", ctypes.c_uint64), ("options", ctypes.c_void_p)]
-
-
-def compress_lzma2_arm64(data):
-    try:
-        lib = ctypes.CDLL(ctypes.util.find_library("lzma") or "liblzma.5.dylib")
-        lib.lzma_lzma_preset.argtypes = [ctypes.POINTER(_lzma_options), ctypes.c_uint32]
-        lib.lzma_lzma_preset.restype = ctypes.c_uint8
-        lib.lzma_stream_buffer_encode.argtypes = [
-            ctypes.POINTER(_lzma_filter), ctypes.c_int, ctypes.c_void_p,
-            ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p,
-            ctypes.POINTER(ctypes.c_size_t), ctypes.c_size_t,
-        ]
-        lib.lzma_stream_buffer_encode.restype = ctypes.c_int
-        opts = _lzma_options()
-        if lib.lzma_lzma_preset(ctypes.byref(opts), 9 | 0x80000000):
-            raise ValueError
-        opts.lc, opts.lp, opts.pb, opts.mf = int(os.environ.get("LC","2")), 2, 2, int(os.environ.get("MF","0x12"),0)
-        opts.nice_len = int(os.environ.get("NICE","32"))
-        opts.dict_size = 1 << 20
-        filters = (_lzma_filter * 3)()
-        filters[0].id, filters[0].options = 0x0A, None
-        filters[1].id = 0x21
-        filters[1].options = ctypes.cast(ctypes.byref(opts), ctypes.c_void_p)
-        filters[2].id = 0xFFFFFFFFFFFFFFFF
-        out = ctypes.create_string_buffer(len(data) + 65536)
-        pos = ctypes.c_size_t(0)
-        ret = lib.lzma_stream_buffer_encode(
-            filters, 0, None, data, len(data), out, ctypes.byref(pos), len(out))
-        if ret:
-            raise ValueError
-        return out.raw[:pos.value]
-    except Exception:
-        filt = [{"id": lzma.FILTER_LZMA2, "preset": 9 | lzma.PRESET_EXTREME,
-                 "dict_size": 1 << 20, "lc": 2, "lp": 2, "pb": 2,
-                 "mf": lzma.MF_BT2, "nice_len": 32}]
-        return lzma.compress(data, format=lzma.FORMAT_XZ, check=lzma.CHECK_NONE, filters=filt)
-
-
 def macos_memory_image(data):
     """Return the Mach-O memory image (vm offsets from __TEXT) with zero-fill."""
     if len(data) < 32:
@@ -233,34 +176,14 @@ def filter_arm64(image, a, b):
     return bytes(out)
 
 
-def compress_macos(data, algo):
-    if algo == "lzma":
-        return compress_lzma2_arm64(data)
-    if algo == "brotli":
-        import brotli
-        return min((brotli.compress(data, mode=m, quality=11, lgwin=18) for m in (0, 1)), key=len)
-    lib = ctypes.CDLL("libcompression.dylib")
-    lib.compression_encode_scratch_buffer_size.argtypes = [ctypes.c_int]
-    lib.compression_encode_scratch_buffer_size.restype = ctypes.c_size_t
-    lib.compression_encode_buffer.argtypes = [
-        ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_int
-    ]
-    lib.compression_encode_buffer.restype = ctypes.c_size_t
-    src = ctypes.create_string_buffer(data, len(data))
-    cap = len(data) + 65536
-    dst = ctypes.create_string_buffer(cap)
-    scratch_size = lib.compression_encode_scratch_buffer_size(LZFSE)
-    scratch = ctypes.create_string_buffer(scratch_size) if scratch_size else None
-    n = lib.compression_encode_buffer(dst, cap, src, len(data), scratch, LZFSE)
-    if not n:
-        raise SystemExit("compression failed")
-    return dst.raw[:n]
+def compress_macos(data):
+    import brotli
+    return min((brotli.compress(data, mode=m, quality=11, lgwin=18) for m in (0, 1)), key=len)
 
 
 MAC_PAGE = 0x4000
 PACK_MAGIC = 0x4b434150
-PACK_MAX_BLOCKS = 64
-PACK_BLOCKS = 8
+PACK_BLOCKS = range(5, 9)
 
 
 def strip_macos_data(data):
@@ -427,7 +350,7 @@ def sign_macos(path):
         f.write(data)
 
 
-def pack_macos(inp, out, algo):
+def pack_macos(inp, out, nblocks):
     with open(inp, "rb") as f:
         data = f.read()
     if data[:4] != b"\xcf\xfa\xed\xfe":
@@ -435,15 +358,12 @@ def pack_macos(inp, out, algo):
     image = macos_memory_image(data)
     n = len(image)
     ranges, fix = macos_pack_ranges(data, image)
-    nblocks = min(PACK_MAX_BLOCKS, int(os.environ.get("TYP0_PACK_BLOCKS", PACK_BLOCKS)))
-    if nblocks < 3:
-        raise SystemExit("too few blocks")
     blocks_raw = [(fix[0], fix[1])]
     blocks_raw += macos_split_ranges(ranges, nblocks - 1)
     entries = []
     for a, b in blocks_raw:
         first = (a, b) == blocks_raw[0]
-        comp = compress_macos(image[a:b] if first else filter_arm64(image, a, b), algo)
+        comp = compress_macos(image[a:b] if first else filter_arm64(image, a, b))
         entries.append((a, len(comp), b - a, comp))
     # Longest compressed blocks first so the tail is short.
     head, rest = entries[:1], entries[1:]
@@ -476,7 +396,6 @@ def pack_macos(inp, out, algo):
             "-Wl,-sectcreate,__TEXT,__payload," + payload,
             os.path.join(HERE, "macos.c"), "-lcompression", "-o", launcher,
         ]
-        cmd.insert(3, "-DPACK_ALGO=COMPRESSION_" + algo.upper())
         subprocess.run(cmd, check=True)
         subprocess.run(["strip", launcher], check=False)
         with open(launcher, "rb") as f:
@@ -490,7 +409,8 @@ def pack_macos(inp, out, algo):
         shutil.copyfile(launcher, tmp_out)
         os.chmod(tmp_out, 0o755)
         os.replace(tmp_out, out)
-    print(f"{os.path.basename(out)}: {os.path.getsize(out)} bytes ({algo}, payload {len(payload_bytes)} bytes)")
+    return os.path.getsize(out)
+
 
 def find_lld():
     env = os.environ.get("LD_LLD") or os.environ.get("BLOOD_LLD")
@@ -511,18 +431,31 @@ def find_lld():
 
 
 def bcj_x86(data):
+    """Store offsets as big-endian targets; bcj_x86 in linux.c undoes it."""
     b = bytearray(data)
     n = len(b)
+    limit = n + 0x10000
+    swap = lambda v: int.from_bytes(v.to_bytes(4, "little"), "big")
     i = 0
-    while i + 4 < n:
-        if (b[i] & 0xFE) == 0xE8:
-            u = int.from_bytes(b[i + 1:i + 5], "little")
-            t = (u + i + 5) & 0xFFFFFFFF
-            if ((u >> 24) in (0, 0xFF)) and ((t >> 24) in (0, 0xFF)):
-                b[i + 1:i + 5] = t.to_bytes(4, "little")
-            i += 5
+    while i + 7 < n:
+        if b[i] & 0xFE == 0xE8:
+            k = 1
+        elif b[i] == 0x0F and b[i + 1] & 0xF0 == 0x80:
+            k = 2
+        elif b[i] & 0xF0 == 0x40 and b[i + 2] & 0xC7 == 5 and b[i + 1] in (0x8D, 0x8B, 0x89, 0x3B):
+            k = 3
         else:
             i += 1
+            continue
+        end = i + k + 4
+        v = int.from_bytes(b[i + k:end], "little")
+        if (v + end) & 0xFFFFFFFF < limit:
+            v = swap((v + end) & 0xFFFFFFFF)
+        else:
+            while swap(v) < limit:
+                v = (swap(v) - end) & 0xFFFFFFFF
+        b[i + k:end] = v.to_bytes(4, "little")
+        i = end
     return bytes(b)
 
 
@@ -640,14 +573,16 @@ def main():
     mac = sub.add_parser("macos")
     mac.add_argument("--in", dest="inp", required=True)
     mac.add_argument("--out", dest="out", required=True)
-    mac.add_argument("--algo", choices=["lzma", "lzfse", "brotli"], default="brotli")
     lin = sub.add_parser("linux")
     lin.add_argument("--in", dest="inp", required=True)
     lin.add_argument("--out", required=True)
     lin.add_argument("--arch", choices=["x86_64", "arm64"], required=True)
     args = ap.parse_args()
     if args.cmd == "macos":
-        pack_macos(args.inp, args.out, args.algo)
+        # More blocks unpack faster but pack worse, and the file grows a page at a time: the most blocks that cost no page.
+        sizes = {n: pack_macos(args.inp, args.out, n) for n in PACK_BLOCKS}
+        best = max(n for n in PACK_BLOCKS if sizes[n] == min(sizes.values()))
+        print(f"{pack_macos(args.inp, args.out, best)} bytes, {best} blocks")
     elif args.cmd == "linux":
         pack_linux(args.inp, args.out, args.arch)
 

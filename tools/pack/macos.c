@@ -14,9 +14,6 @@
 #define MAX_BLOCKS 64
 #define MAX_THREADS 32
 #define MAX_IMPORTS 1024
-#ifndef PACK_ALGO
-#define PACK_ALGO COMPRESSION_BROTLI
-#endif
 
 struct pack_block {
     uint32_t comp;
@@ -279,7 +276,7 @@ static void work_loop(struct job *j) {
         const struct pack_block *b = &j->blocks[i];
         const uint8_t *src = j->payload + j->src[i];
         size_t got = compression_decode_buffer(j->map + b->dest, b->raw, src,
-                                               b->comp, NULL, PACK_ALGO);
+                                               b->comp, NULL, COMPRESSION_BROTLI);
         if (got != b->raw) {
             atomic_store(&j->fail, 1);
         } else {
@@ -406,7 +403,7 @@ int main(int argc, char **argv, char **envp) {
     const struct pack_block *fb = &blocks[0];
     size_t fgot = compression_decode_buffer(map + fb->dest, fb->raw,
                                             payload + src_off[0], fb->comp,
-                                            NULL, PACK_ALGO);
+                                            NULL, COMPRESSION_BROTLI);
     if (fgot != fb->raw) return 127;
     const uint8_t *blob = map + fb->dest;
     void *bound[MAX_IMPORTS];

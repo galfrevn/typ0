@@ -320,20 +320,34 @@ static inline void st32le(u8 *p, u32 v) {
 }
 
 #if defined(__x86_64__)
+/* Bytes of the opcode before a 32-bit offset from the next instruction: call, jmp, jcc, and mov, lea and cmp on globals. */
+static u32 rel_at(const u8 *p) {
+    if ((p[0] & 0xFE) == 0xE8) return 1;
+    if (p[0] == 0x0F && (p[1] & 0xF0) == 0x80) return 2;
+    if ((p[0] & 0xF0) == 0x40 && (p[2] & 0xC7) == 5 &&
+        (p[1] == 0x8D || p[1] == 0x8B || p[1] == 0x89 || p[1] == 0x3B)) return 3;
+    return 0;
+}
+
+/* The packer stores offsets as big-endian targets, which repeat and so compress. `end` is the position the offset counts from.
+   A value that only looks like a target was moved out of the way by the packer, along the chain that the loop walks back. */
 static void bcj_x86(u8 *b, u32 n) {
-    u32 i = 0;
-    while (i + 4 < n) {
-        if ((b[i] & 0xFE) == 0xE8) {
-            u32 t = ld32le(b + i + 1);
-            u32 u = t - i - 5;
-            if ((((t >> 24) == 0) || ((t >> 24) == 0xFF)) &&
-                (((u >> 24) == 0) || ((u >> 24) == 0xFF))) {
-                st32le(b + i + 1, u);
-            }
-            i += 5;
-        } else {
+    u32 limit = n + 0x10000;
+    for (u32 i = 0; i + 7 < n;) {
+        u32 k = rel_at(b + i);
+        if (!k) {
             i++;
+            continue;
         }
+        u32 end = i + k + 4;
+        u32 v = ld32le(b + i + k);
+        if (__builtin_bswap32(v) < limit) {
+            v = __builtin_bswap32(v) - end;
+        } else {
+            while (v + end < limit) v = __builtin_bswap32(v + end);
+        }
+        st32le(b + i + k, v);
+        i = end;
     }
 }
 #else

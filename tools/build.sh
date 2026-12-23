@@ -25,18 +25,24 @@ else
     "$llvm/opt" -passes='function(simplifycfg,dce,adce,simplifycfg),mergefunc,globaldce' "$work/late.ll" -o "$work/small.bc"
     if [ "$(uname -s)" = Darwin ]; then
         target=(--target=arm64-apple-macosx15.0 -mcpu=apple-m1)
+        cc=cc
         link=(-Wl,-dead_strip -Wl,-x -Wl,-S -Wl,-no_data_const -Wl,-no_function_starts)
     else
-        target=()
-        link=(-Wl,--gc-sections -Wl,-s -Wl,-z,norelro -Wl,--build-id=none -lm -ldl -pthread)
+        cc="$llvm/clang"
+        target=(-ffunction-sections -fdata-sections -fPIE -fno-ident -fno-asynchronous-unwind-tables)
+        [ "$(uname -m)" = x86_64 ] && target+=(-mllvm -x86-cmov-converter=false)
+        link=(-pie "--ld-path=$llvm/ld.lld" -Wl,--gc-sections -Wl,--icf=all -Wl,-O2 -Wl,-s -Wl,-z,norelro -Wl,--build-id=none -lm -ldl -pthread)
     fi
-    "$llvm/clang" "${target[@]+"${target[@]}"}" -Oz -Wno-override-module -mllvm -disable-lsr -mllvm -enable-machine-outliner=never -c "$work/small.bc" -o "$work/small.o"
-    for file in term net proc mcp search; do cc "${target[@]+"${target[@]}"}" -std=c11 -Oz -Icsrc -c "csrc/$file.c" -o "$work/$file.o"; done
+    "$llvm/clang" "${target[@]}" -Oz -Wno-override-module -mllvm -disable-lsr -mllvm -enable-machine-outliner=never -c "$work/small.bc" -o "$work/small.o"
+    for file in term net proc mcp search; do "$cc" "${target[@]}" -std=c11 -Oz -Icsrc -c "csrc/$file.c" -o "$work/$file.o"; done
     if [ "$(uname -s)" = Darwin ]; then
         python3 tools/order.py "$work/small.o" "$work/order.txt"
         link+=("-Wl,-order_file,$work/order.txt")
+    else
+        python3 tools/order.py "$work/small.o" "$work/order.txt" "$llvm/llvm-readelf"
+        link+=("-Wl,--symbol-ordering-file,$work/order.txt" -Wl,--no-warn-symbol-ordering)
     fi
-    cc "${target[@]+"${target[@]}"}" -o "$out" "$work"/small.o "$work"/{term,net,proc,mcp,search}.o "${link[@]}"
+    "$cc" "${target[@]}" -o "$out" "$work"/small.o "$work"/{term,net,proc,mcp,search}.o "${link[@]}"
     if [ "$(uname -s)" = Darwin ]; then strip "$out" 2>/dev/null; fi
 fi
 python=python3
@@ -51,5 +57,5 @@ fi
 [ -x "$llvm/ld.lld" ] && export LD_LLD="$llvm/ld.lld"
 cc="$llvm/clang"
 [ -x "$cc" ] || cc=clang
-CC="$cc" "$python" tools/pack/pack.py "${pack[@]}" --in "$out" --out build/typ0 >/dev/null
+CC="$cc" "$python" tools/pack/pack.py "${pack[@]}" --in "$out" --out build/typ0 >&2
 printf '%s bytes\n' "$(wc -c < build/typ0 | tr -d '[:space:]')"
