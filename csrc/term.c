@@ -145,7 +145,6 @@ static void drain_signal_pipe(void) {
 
 int32_t sys_term_raw(void) {
     (void)set_handler(SIGPIPE, SIG_IGN);
-    (void)waitpid(-1, NULL, WNOHANG);  // the child that unpacked the program
     if (!isatty(STDIN_FILENO)) return -1;
     if (g_raw_on) return 0;
     if (g_sig_r < 0) {
