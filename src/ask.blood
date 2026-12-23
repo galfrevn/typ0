@@ -47,8 +47,20 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
         let ev = app.sys.C.wait(app.agent.Agent.timeout_ms(agent))
         if (ev & app.sys.EV_QUIT) != 0 {
             agent.cancel()
+            agent.jobs_stop_all()
             if !args.json { write_out(std.text.from_utf8_lossy(out.view_of())) }
             return 130
+        }
+        if agent.jobs_count() > 0 {
+            let notes = agent.poll_jobs()
+            if notes.len() > 0 {
+                let nb = std.bytes.Bytes.with_capacity(64)
+                for n in notes {
+                    nb.push_str(n)
+                    nb.push_byte('\n')
+                }
+                flush_step(mut nb, stderr_tty)
+            }
         }
         agent.poll(mut events)
         let evs = std.mem.take(mut events)
@@ -76,6 +88,7 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
             }
         }
     }
+    agent.jobs_stop_all()
     let now = app.sys.C.now_ms()
     let duration = if now >= start_ms { now - start_ms } else { 0 }
     let final_text = std.text.from_utf8_lossy(out.view_of())
