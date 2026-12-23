@@ -1,396 +1,168 @@
-/// Background jobs: commands that keep running while the agent goes on.
 namespace app.monitor
-
-priv const RING: u64 = 16384
-priv const MAX_JOBS: u64 = 6
-priv const UNTIL_MS: u64 = 10_000
-priv const UNTIL_MAX: u64 = 256
-priv const LABEL_MAX: u64 = 48
-priv const TAIL_MAX: u64 = 1200
-priv const READ_ROUNDS: u64 = 16
-
-priv struct Job {
-    id: u64 = 0
-    handle: i32 = -1
-    name: str = ""
-    ring: std.bytes.Bytes = std.bytes.Bytes.new()
-    total: u64 = 0
-    read: u64 = 0
-    until: str = ""
-    deadline: u64 = 0
+priv const CAP:u64=16384
+priv const MAXJ:u64=6
+priv struct Job{i:u64=0
+h:i32=-1
+n:str=""
+b:std.bytes.Bytes=std.bytes.Bytes.new()
+t:u64=0
+r:u64=0
+u:str=""
+d:u64=0}
+pub struct Jobs{j:[Job;6]=[Job{},Job{},Job{},Job{},Job{},Job{}]
+next:u64=1}
+pub fn Jobs.new()->Jobs{Jobs{}}
+pub fn Jobs.count(j:Jobs)->u64{let n=0u64
+for k in 0..MAXJ{if j.j[k].h>=0{n+=1}}
+n}
+pub fn schema()->str{r#"{"type":"function","function":{"name":"job","description":"Background jobs.","parameters":{"type":"object","properties":{"action":{"type":"string","enum":["start","list","read","stop"]},"command":{"type":"string"},"name":{"type":"string"},"until":{"type":"string"},"id":{"type":"integer"}},"required":["action"]}}}"#
 }
-
-pub struct Jobs {
-    jobs: [Job; 6] = [Job {}, Job {}, Job {}, Job {}, Job {}, Job {}]
-    next_id: u64 = 1
+priv fn bad(move m:str)->app.types.ToolResult{tr(false,m,.Other,"Job error")}
+priv fn tr(ok:bool,out:str,a:app.types.Act,l:str)->app.types.ToolResult{
+app.types.ToolResult{ok:ok,output:out.clone(),act:a,label:l.clone()}
 }
-
-pub fn Jobs.new() -> Jobs { Jobs {} }
-
-pub fn Jobs.count(j: Jobs) -> u64 {
-    let n: u64 = 0
-    for i in 0..MAX_JOBS {
-        if j.jobs[i].handle >= 0 { n += 1 }
-    }
-    n
+priv fn tag(id:u64,n:str)->str{
+let o=std.text.with_capacity(64)
+o.push("job ")
+o.push_u64(id)
+o.push(" (")
+o.push(n)
+o.push(")")
+o
 }
-
-pub fn schema() -> str {
-    r#"{"type":"function","function":{"name":"job","description":"Start and manage background jobs such as dev servers, watchers and builds.","parameters":{"type":"object","properties":{"action":{"type":"string","enum":["start","list","read","stop"]},"command":{"type":"string"},"name":{"type":"string"},"until":{"type":"string","description":"Output text to wait for"},"id":{"type":"integer"}},"required":["action"]}}}"#
+priv fn mk(id:u64,n:str,s:str)->str{
+let o=tag(id,n)
+o.push(s)
+o
 }
-
-priv fn job_fail(move msg: str) -> app.types.ToolResult {
-    app.types.ToolResult { ok: false, output: msg, act: .Other, label: "Job error" }
+priv fn lbl(jb:Job)->str{
+mk(jb.i,jb.n,if jb.d==0{" running"}else{" waiting for until"})
 }
-
-@inline(never)
-priv fn arg_text(args: str, key: str) -> str {
-    app.json.text_at(args, key) ?? ""
+priv fn put(mut jb:Job,c:[u8]){
+jb.t=std.u64.saturating_add(jb.t,c.len)
+jb.b.push_bytes(c)
+if jb.b.len()>CAP{jb.b.consume(jb.b.len()-CAP)}
 }
-
-@inline(never)
-priv fn arg_id(args: str) -> Option<u64> {
-    app.json.num_at(args, "id")
+priv fn text(jb:Job,f:u64,t:u64)->str{
+let base=jb.t-jb.b.len()
+let s=if f<base{base}else{f}
+let e=if t>jb.t{jb.t}else{t}
+if s>=e{return ""}
+let v=jb.b.view_of()
+std.text.from_utf8_lossy(v[s-base..e-base])
 }
-
-@inline(never)
-priv fn arg_object(args: str) -> bool {
-    app.json.is_object(args)
+pub fn Jobs.start(mut j:Jobs,args:str,cwd:str)->app.types.ToolResult needs{app.sys.C}{
+if !app.json.is_object(args){return bad("bad job args")}
+let s=MAXJ
+for k in 0..MAXJ{if s==MAXJ&&j.j[k].h<0{s=k}}
+if s==MAXJ{return bad("job limit reached")}
+let cmd=app.json.text_at(args,"command")??""
+let t=cmd.trim_view()
+if t.is_empty(){return bad("missing command")}
+let uv=(app.json.text_at(args,"until")??"").trim_view()
+if uv.len()>256{return bad("until too long")}
+let d=if uv.len()>0{std.u64.saturating_add(app.sys.C.now_ms(),10000)}else{0}
+let nm=(app.json.text_at(args,"name")??"").trim_view()
+let name=if nm.is_empty(){t.to_owned()}else{nm.to_owned()}
+let h=app.sys.C.proc_spawn(cmd,cwd)
+if h<0{return bad("spawn failed")}
+let id=j.next
+j.next=std.u64.saturating_add(id,1)
+j.j[s]=Job{i:id,h:h,n:name,u:if uv.len()>0{uv.to_owned()}else{""},d:d}
+tr(true,mk(id,j.j[s].n," started"),.Run,"Started job")
 }
-
-priv fn job_label(id: u64, name: str) -> str {
-    let out: str = std.text.with_capacity(64 + name.len)
-    out.push("job ")
-    out.push_u64(id)
-    out.push(" (")
-    out.push(name)
-    out.push(")")
-    out
+priv fn stop(mut j:Jobs,k:u64)->app.types.ToolResult needs{app.sys.C}{
+let o=tag(j.j[k].i,j.j[k].n)
+o.push(" stopped")
+app.sys.C.proc_kill(j.j[k].h)
+app.sys.C.proc_close(j.j[k].h)
+j.j[k]=Job{}
+tr(true,o,.Run,"Stopped job")
 }
-
-/// Drops control bytes; keeps the first `max` bytes.
-priv fn clean_bytes(raw: [u8], max: u64, keep_nl: bool) -> str {
-    let out = std.bytes.Bytes.zeroed(max)
-    let dst = out.slice_mut(0, max)
-    let n = raw.len
-    let i: u64 = 0
-    let k: u64 = 0
-    while i < n && k < max {
-        let c = raw[i]
-        i += 1
-        if c >= 0x20 && c != 0x7f {
-            dst[k] = c
-        } else if c == '\n' && keep_nl {
-            dst[k] = '\n'
-        } else {
-            dst[k] = ' '
-        }
-        k += 1
-    }
-    out.truncate(k)
-    std.bytes.Bytes.into_str_lossy(move out)
+pub fn Jobs.call(mut j:Jobs,args:str)->app.types.ToolResult needs{app.sys.C}{
+if !app.json.is_object(args){return bad("bad job args")}
+let a=app.json.text_at(args,"action")??""
+if a=="list"{
+let o=std.text.with_capacity(512)
+let any=false
+for k in 0..MAXJ{
+if j.j[k].h<0{continue}
+if any{o.push("\n")}
+any=true
+o.push(lbl(j.j[k]))
 }
-
-priv fn ring_put(mut job: Job, chunk: [u8]) {
-    let n = chunk.len
-    if n == 0 { return }
-    let from = if n > RING { n - RING } else { 0 }
-    let count = std.num.min(n, RING)
-    let end_seq = std.u64.saturating_add(job.total, n)
-    let start_seq = end_seq - count
-    let at = start_seq % RING
-    let ring = job.ring.slice_mut(0, RING)
-    let first = std.num.min(count, RING - at)
-    let k: u64 = 0
-    while k < first {
-        ring[at + k] = chunk[from + k]
-        k += 1
-    }
-    let m: u64 = 0
-    while m < count - first {
-        ring[m] = chunk[from + first + m]
-        m += 1
-    }
-    job.total = end_seq
+if !any{o.push("No jobs running.")}
+return tr(true,o,.List,"Listed jobs")
 }
-
-priv fn ring_text(job: Job, from_abs: u64, to_abs: u64) -> str {
-    let total = job.total
-    let have = std.num.min(total, RING)
-    let floor = total - have
-    let s = if from_abs < floor { floor } else { from_abs }
-    let e = if to_abs > total { total } else { to_abs }
-    if s >= e { return "" }
-    let n = e - s
-    let out = std.bytes.Bytes.zeroed(n)
-    let dst = out.slice_mut(0, n)
-    let at = s % RING
-    let first = std.num.min(n, RING - at)
-    let v = job.ring.view_of()
-    let i: u64 = 0
-    while i < first {
-        dst[i] = v[at + i]
-        i += 1
-    }
-    let j: u64 = 0
-    while j < n - first {
-        dst[first + j] = v[j]
-        j += 1
-    }
-    std.bytes.Bytes.into_str_lossy(move out)
+if a=="read"||a=="stop"{
+let .Some(id)=app.json.num_at(args,"id") else{return bad("missing id")}
+let k=MAXJ
+for x in 0..MAXJ{if k==MAXJ&&j.j[x].h>=0&&j.j[x].i==id{k=x}}
+if k==MAXJ{return bad("no such job")}
+if a=="stop"{return stop(mut j,k)}
+let tot=j.j[k].t
+let base=tot-j.j[k].b.len()
+let rd=j.j[k].r
+let from=if rd>base{rd}else{base}
+if from>=tot{return tr(true,"No new output.".clone(),.Read,"Read job")}
+j.j[k].r=tot
+return tr(true,text(j.j[k],from,tot),.Read,"Read job")
 }
-
-/// Absolute position of `needle` in the ring, or None.
-priv fn ring_find(job: Job, needle: [u8]) -> Option<u64> {
-    let m = needle.len
-    if m == 0 { return .None }
-    let have = std.num.min(job.total, RING)
-    if have < m { return .None }
-    let start_abs = job.total - have
-    let raw = ring_text(job, start_abs, job.total)
-    let bytes: [u8] = raw
-    let p = std.bytes.find(bytes, 0, bytes.len, needle)
-    if p < bytes.len { .Some(start_abs + p) } else { .None }
+bad("bad job action")
 }
-
-priv fn ring_tail(job: Job) -> str {
-    let have = std.num.min(job.total, RING)
-    if have == 0 { return "" }
-    let take = std.num.min(have, TAIL_MAX)
-    let raw = ring_text(job, job.total - take, job.total)
-    let bytes: [u8] = raw
-    let n = raw.len
-    let start: u64 = 0
-    if take < have {
-        let nl = std.bytes.find(bytes, 0, n, b"\n")
-        if nl < n { start = nl + 1 }
-    }
-    let end = if n > start && bytes[n - 1] == '\n' { n - 1 } else { n }
-    if start >= end { return "" }
-    clean_bytes(bytes[start..end], TAIL_MAX, true)
+pub fn Jobs.poll(mut j:Jobs)->Vec<str> needs{app.sys.C}{
+let notes:Vec<str>=[]
+if j.count()==0{return notes}
+let now=app.sys.C.now_ms()
+for k in 0..MAXJ{
+if j.j[k].h<0{continue}
+let h=j.j[k].h
+let buf:[u8;4096]=[0;4096]
+for _ in 0..16{
+let n=app.sys.C.proc_read(h,mut buf)
+if n<=0{break}
+put(mut j.j[k],buf[0..n.to_u64()])
 }
-
-priv fn exit_note(job: Job, code: i32) -> str {
-    let out = job_label(job.id, job.name)
-    out.push(" exited with code ")
-    out.push_u64(code.to_u64())
-    if code == 0 { return out }
-    let tail = ring_tail(job)
-    if !tail.is_empty() {
-        out.push("\n")
-        out.push(tail)
-    }
-    out
+let code=app.sys.C.proc_exit(h)
+if code!=-1{
+loop{
+let n=app.sys.C.proc_read(h,mut buf)
+if n<=0{break}
+put(mut j.j[k],buf[0..n.to_u64()])
 }
-
-priv fn find_free(j: Jobs) -> Option<u64> {
-    for i in 0..MAX_JOBS {
-        if j.jobs[i].handle < 0 { return .Some(i) }
-    }
-    .None
 }
-
-priv fn find_job(j: Jobs, id: u64) -> Option<u64> {
-    for i in 0..MAX_JOBS {
-        if j.jobs[i].handle >= 0 && j.jobs[i].id == id { return .Some(i) }
-    }
-    .None
+if j.j[k].d!=0{
+let ub:[u8]=j.j[k].u
+let v=j.j[k].b.view_of()
+let hit=std.bytes.find(v,0,v.len,ub)<v.len
+if hit||(code==-1&&now>=j.j[k].d){
+notes.push(mk(j.j[k].i,j.j[k].n,if hit{" ready"}else{" timed out"}))
+j.j[k].d=0
 }
-
-priv fn clear_job(mut j: Jobs, idx: u64) {
-    j.jobs[idx] = Job {}
 }
-
-pub fn Jobs.start(mut j: Jobs, args: str, cwd: str) -> app.types.ToolResult needs { app.sys.C } {
-    if !arg_object(args) { return job_fail("job arguments must be a JSON object") }
-    let slot_opt = find_free(j)
-    let .Some(slot) = slot_opt else {
-        return job_fail("job limit reached: 6 jobs run. Stop one first.")
-    }
-    let command = arg_text(args, "command")
-    if std.text.trim_view(command).is_empty() {
-        return job_fail("job start needs \"command\"")
-    }
-    let until_raw = arg_text(args, "until")
-    let until_view = std.text.trim_view(until_raw)
-    if until_view.len() > UNTIL_MAX {
-        return job_fail("job \"until\" is longer than 256 bytes")
-    }
-    let until: str = if until_view.is_empty() { "" } else { until_view.to_owned() }
-    let given_raw = arg_text(args, "name")
-    let given = std.text.trim_view(given_raw)
-    let name = if given.is_empty() {
-        clean_bytes(command, LABEL_MAX, false)
-    } else {
-        clean_bytes(given, LABEL_MAX, false)
-    }
-    let label = if name.is_empty() { "job" } else { name }
-    let h = app.sys.C.proc_spawn(command, cwd)
-    if h < 0 { return job_fail("could not start command") }
-    let id = j.next_id
-    j.next_id = std.u64.saturating_add(j.next_id, 1)
-    let deadline = if until.is_empty() { 0 } else { std.u64.saturating_add(app.sys.C.now_ms(), UNTIL_MS) }
-    let out = job_label(id, label)
-    out.push(" started")
-    j.jobs[slot] = Job {
-        id: id,
-        handle: h,
-        name: label,
-        ring: std.bytes.Bytes.zeroed(RING),
-        until: until,
-        deadline: deadline,
-    }
-    app.types.ToolResult { ok: true, output: out, act: .Run, label: "Started job" }
+if code!=-1{
+let o=mk(j.j[k].i,j.j[k].n," exited with code ")
+o.push_u64(code.to_u64())
+if code!=0{
+o.push("\n")
+o.push(text(j.j[k],0,j.j[k].t))
 }
-
-priv fn call_list(j: Jobs) -> app.types.ToolResult {
-    let out: str = std.text.with_capacity(512)
-    let any = false
-    for i in 0..MAX_JOBS {
-        if j.jobs[i].handle < 0 { continue }
-        if any { out.push("\n") }
-        any = true
-        out.push(job_label(j.jobs[i].id, j.jobs[i].name))
-        if j.jobs[i].deadline == 0 {
-            out.push(" running")
-        } else {
-            out.push(" running, waiting for until")
-        }
-    }
-    if !any { out.push("No jobs running.") }
-    app.types.ToolResult { ok: true, output: out, act: .List, label: "Listed jobs" }
+notes.push(o)
+app.sys.C.proc_close(h)
+j.j[k]=Job{}
 }
-
-priv fn call_read(mut j: Jobs, idx: u64) -> app.types.ToolResult {
-    let total = j.jobs[idx].total
-    let have = std.num.min(total, RING)
-    let floor = total - have
-    let read = j.jobs[idx].read
-    let from_abs = if read > floor { read } else { floor }
-    if from_abs >= total {
-        return app.types.ToolResult { ok: true, output: "No new output.", act: .Read, label: "Read job" }
-    }
-    let text = ring_text(j.jobs[idx], from_abs, total)
-    j.jobs[idx].read = total
-    app.types.ToolResult { ok: true, output: text, act: .Read, label: "Read job" }
 }
-
-priv fn call_stop(mut j: Jobs, idx: u64) -> app.types.ToolResult needs { app.sys.C } {
-    let out = job_label(j.jobs[idx].id, j.jobs[idx].name)
-    out.push(" stopped")
-    let h = j.jobs[idx].handle
-    if h >= 0 {
-        app.sys.C.proc_kill(h)
-        app.sys.C.proc_close(h)
-    }
-    clear_job(mut j, idx)
-    app.types.ToolResult { ok: true, output: out, act: .Run, label: "Stopped job" }
+notes
 }
-
-pub fn Jobs.call(mut j: Jobs, args: str) -> app.types.ToolResult needs { app.sys.C } {
-    if !arg_object(args) { return job_fail("job arguments must be a JSON object") }
-    let action = arg_text(args, "action")
-    if action == "list" { return call_list(j) }
-    if action == "read" || action == "stop" {
-        let id_opt = arg_id(args)
-        let .Some(id) = id_opt else { return job_fail("job read or stop needs a numeric \"id\"") }
-        let idx_opt = find_job(j, id)
-        let .Some(idx) = idx_opt else { return job_fail("No job has that id. Use action=list to see jobs.") }
-        if action == "read" { return call_read(mut j, idx) }
-        return call_stop(mut j, idx)
-    }
-    job_fail("job \"action\" must be start, list, read or stop")
+pub fn Jobs.stop_all(mut j:Jobs) needs{app.sys.C}{
+for k in 0..MAXJ{if j.j[k].h>=0{let _=stop(mut j,k)}}
 }
-
-@inline(never)
-priv fn push_note(mut notes: Vec<str>, move s: str) {
-    notes.push(move s)
+pub fn Jobs.rows(j:Jobs,cols:u64)->Vec<str>{
+let rows:Vec<str>=[]
+if cols==0{return rows}
+for k in 0..MAXJ{
+if j.j[k].h<0{continue}
+rows.push(app.width.fit(lbl(j.j[k]),cols))
 }
-
-pub fn Jobs.poll(mut j: Jobs) -> Vec<str> needs { app.sys.C } {
-    let notes: Vec<str> = []
-    if j.count() == 0 { return notes }
-    let now = app.sys.C.now_ms()
-    let i: u64 = 0
-    while i < MAX_JOBS {
-        if j.jobs[i].handle < 0 {
-            i += 1
-            continue
-        }
-        let h = j.jobs[i].handle
-        let buf: [u8; 4096] = [0; 4096]
-        let rounds: u64 = 0
-        while rounds < READ_ROUNDS {
-            let n = app.sys.C.proc_read(h, mut buf)
-            if n <= 0 { break }
-            ring_put(mut j.jobs[i], buf[0..n.to_u64()])
-            rounds += 1
-        }
-        let code = app.sys.C.proc_exit(h)
-        if code != -1 {
-            let more = true
-            while more {
-                let n = app.sys.C.proc_read(h, mut buf)
-                if n > 0 {
-                    ring_put(mut j.jobs[i], buf[0..n.to_u64()])
-                } else {
-                    more = false
-                }
-            }
-        }
-        if j.jobs[i].deadline != 0 {
-            let until_b: [u8] = j.jobs[i].until
-            let found_opt = ring_find(j.jobs[i], until_b)
-            if found_opt is .Some(pos) {
-                let _ = pos
-                let note = job_label(j.jobs[i].id, j.jobs[i].name)
-                note.push(" ready")
-                push_note(mut notes, move note)
-                j.jobs[i].until = ""
-                j.jobs[i].deadline = 0
-            } else if code == -1 && now >= j.jobs[i].deadline {
-                let note = job_label(j.jobs[i].id, j.jobs[i].name)
-                note.push(" timed out waiting for until after 10s")
-                push_note(mut notes, move note)
-                j.jobs[i].until = ""
-                j.jobs[i].deadline = 0
-            }
-        }
-        if code != -1 {
-            let note = exit_note(j.jobs[i], code)
-            push_note(mut notes, move note)
-            app.sys.C.proc_close(h)
-            clear_job(mut j, i)
-        }
-        i += 1
-    }
-    notes
-}
-
-pub fn Jobs.stop_all(mut j: Jobs) needs { app.sys.C } {
-    for i in 0..MAX_JOBS {
-        if j.jobs[i].handle < 0 { continue }
-        let h = j.jobs[i].handle
-        if h >= 0 {
-            app.sys.C.proc_kill(h)
-            app.sys.C.proc_close(h)
-        }
-        clear_job(mut j, i)
-    }
-}
-
-pub fn Jobs.rows(j: Jobs, cols: u64) -> Vec<str> {
-    let rows: Vec<str> = []
-    if cols == 0 { return rows }
-    for i in 0..MAX_JOBS {
-        if j.jobs[i].handle < 0 { continue }
-        let line = job_label(j.jobs[i].id, j.jobs[i].name)
-        if j.jobs[i].deadline == 0 {
-            line.push(" running")
-        } else {
-            line.push(" waiting for until")
-        }
-        rows.push(app.width.fit(line, cols))
-    }
-    rows
+rows
 }

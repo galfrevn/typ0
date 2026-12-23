@@ -43,6 +43,7 @@ priv struct App {
     approval_call: app.types.ToolCall = app.types.ToolCall { id: "", name: "", args: "" }
     approval_at: u64 = 0
     approval_preview: Vec<str> = []
+    ask: Option<app.question.Ask> = .None
     stream_md: str = ""
     stream_block: bool = false
     stream_done: u64 = 0
@@ -249,6 +250,7 @@ priv fn app_spinner_word(a: App) -> str {
         .Waiting => "Working",
         .Tools => "Running",
         .Approval => "Running",
+        .Question => "Waiting",
         .Compacting => "Working",
         .Streaming => a.spinner_word.clone(),
         .Idle => "Working",
@@ -327,6 +329,9 @@ priv fn app_build_frame(mut ui: App, now: u64) -> app.screen.Frame {
     let cursor_col = cv.col
     if ui.has_approval {
         let panel = app.permit.panel(ui.approval_call, ui.approval_preview.clone(), ui.approval_at, cols)
+        std.Vec.append_move(mut live, move panel)
+    } else if ui.ask is .Some(q) {
+        let panel = app.question.Ask.view(q.clone(), cols)
         std.Vec.append_move(mut live, move panel)
     } else if ui.menu_kind != MENU_NONE {
         let mv = ui.menu.view(cols)
@@ -1044,6 +1049,7 @@ priv fn app_replace_agent(mut ui: App, sid: str, move msgs: Vec<app.types.Msg>) 
     ui.has_approval = false
     ui.approval_at = 0
     ui.approval_preview.clear()
+    ui.ask = .None
     ui.fail_text = ""
     ui.spinner_word = "Working"
     ui.login = false
@@ -1510,6 +1516,7 @@ priv fn app_cancel_turn(mut ui: App, now: u64) needs { app.sys.C, std.sys.Fs, st
     ui.cancel_requested = true
     ui.has_approval = false
     ui.approval_preview.clear()
+    ui.ask = .None
     ui.queued.clear()
     ui.spinner_word = "Working"
     let _ = now
@@ -1546,6 +1553,25 @@ priv fn app_handle_login_key(mut ui: App, k: app.keys.Key, now: u64) needs { app
             }
         }
     }
+}
+
+priv fn app_handle_ask_key(mut ui: App, k: app.keys.Key) {
+    let opt = std.mem.take(mut ui.ask)
+    let .Some(q) = opt else { return }
+    let done = match k {
+        .Esc => {
+            app.question.Ask.cancel(mut q)
+            true
+        },
+        _ => app.question.Ask.key(mut q, k),
+    }
+    if done {
+        let r = app.question.Ask.result(q)
+        ui.a.question_done(move r)
+    } else {
+        ui.ask = .Some(q)
+    }
+    ui.paint_dirty = true
 }
 
 priv fn app_handle_approval_key(mut ui: App, k: app.keys.Key, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
@@ -1766,6 +1792,10 @@ priv fn app_handle_key(mut ui: App, k: app.keys.Key, now: u64) needs { app.sys.C
         }
         _ => {}
     }
+    if ui.ask is .Some(_) {
+        app_handle_ask_key(mut ui, k)
+        return
+    }
     if ui.has_approval {
         app_handle_approval_key(mut ui, k, now)
         return
@@ -1955,6 +1985,15 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env } {
                 ui.spinner_word = "Running"
                 ui.paint_dirty = true
             }
+            .Question(q) => {
+                app_close_menu_for_approval(mut ui)
+                ui.mention = Mention {}
+                ui.has_approval = false
+                ui.approval_preview.clear()
+                ui.ask = .Some(q)
+                ui.spinner_word = "Waiting"
+                ui.paint_dirty = true
+            }
             .TurnEnd => {
                 ended = true
                 if ui.cancel_requested { cancelled = true }
@@ -1977,6 +2016,7 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     ui.cur_reply = ""
     ui.has_approval = false
     ui.approval_preview.clear()
+    ui.ask = .None
     if ui.step_results.len() > 0 {
         let ordered = app_order_results(app_model_calls(ui), ui.step_results.clone())
         let group = app.activity.tool_group(ordered, false, cols)
