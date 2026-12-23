@@ -1,0 +1,45 @@
+/// Terminal notification output and focus report controls.
+namespace app.notify
+
+pub const FOCUS_ON: str = "\x1b[?1004h"
+pub const FOCUS_OFF: str = "\x1b[?1004l"
+
+const BEL: u8 = 0x07
+
+priv fn notify_clean(mut out: std.bytes.Bytes, s: str) {
+    let bytes: [u8] = s
+    let n: u64 = bytes.len
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = bytes[i]
+        if c < 0x20 || c == 0x7f {
+            i = i + 1u64
+            continue
+        }
+        if c == 0xc2 && i + 1u64 < n && bytes[i + 1u64] >= 0x80 && bytes[i + 1u64] <= 0x9f {
+            i = i + 2u64
+            continue
+        }
+        out.push_byte(c)
+        i = i + 1u64
+    }
+}
+
+/// Appends OSC 9, OSC 777 and BEL with control characters stripped from the texts.
+pub fn done(title: str, body: str, mut out: std.bytes.Bytes) {
+    out.push_bytes(b"\x1b]9;")
+    notify_clean(mut out, body)
+    out.push_byte(BEL)
+    out.push_bytes(b"\x1b]777;notify;")
+    notify_clean(mut out, title)
+    out.push_byte(';')
+    notify_clean(mut out, body)
+    out.push_byte(BEL)
+    out.push_byte(BEL)
+}
+
+/// True for a turn that took over 10 seconds, or one that ended unfocused.
+pub fn worth(elapsed_ms: u64, focused: bool) -> bool {
+    if !focused { return true }
+    elapsed_ms > 10_000u64
+}
