@@ -793,43 +793,45 @@ priv fn render_fence(md: str, start: u64, e: u64, n: u64, cols: u64, mut out: Ve
 }
 
 @overflow(wrap)
-priv fn max_code_width(code: Vec<str>) -> u64 {
-    let w: u64 = 0
-    for line in code {
-        let c = app.width.cells(line)
-        if c > w { w = c }
-    }
-    w
+priv fn code_geom(cols: u64) -> (str, u64) {
+    let gutter = gutter_for(cols)
+    let avail = if cols > gutter { cols - gutter } else { 0 }
+    (spaces(gutter), avail)
+}
+
+@overflow(wrap)
+priv fn code_header(g: str, lang: str, pw: u64) -> str {
+    if lang.len() == 0 { return cat(g, repeat("─", pw)) }
+    let limit = if pw > 4 { pw - 4 } else { 0 }
+    let label = app.width.fit(lang, limit)
+    let lw = app.width.cells(label)
+    let edge = if pw > 3 + lw { pw - 3 - lw } else { 0 }
+    cat(cat(cat(cat(g.clone(), "─ "), label), " "), repeat("─", edge))
+}
+
+@overflow(wrap)
+priv fn code_bottom(g: str, pw: u64) -> str { cat(g, repeat("─", pw)) }
+
+@overflow(wrap)
+priv fn code_emit(raw: str, lang: str, cols: u64, g: str, pw: u64, mut state: u64, mut out: Vec<str>) {
+    let hl = app.highlight.line(raw, lang, mut state)
+    let rows = app.width.wrap(hl, cols, g, g)
+    out.append_cloned(rows)
 }
 
 @inline(never)
 @overflow(wrap)
 priv fn render_code_panel(code: Vec<str>, lang: str, cols: u64, mut out: Vec<str>) {
-    let gutter = gutter_for(cols)
-    let avail = if cols > gutter { cols - gutter } else { 0 }
-    if avail == 0 { return }
-    let mw = max_code_width(code)
-    let label_w = if lang.len() > 0 { min_u64(app.width.cells(lang), if avail > 4 { avail - 4 } else { 0 }) } else { 0 }
-    let mut_pw = if mw > label_w + 4 { mw } else { label_w + 4 }
-    if mut_pw < 6 { mut_pw = 6 }
-    let pw = if mut_pw > avail { avail } else { mut_pw }
-    let g = spaces(gutter)
-    if lang.len() > 0 {
-        let limit = if pw > 4 { pw - 4 } else { 0 }
-        let label = app.width.fit(lang, limit)
-        let lw = app.width.cells(label)
-        let edge = if pw > 3 + lw { pw - 3 - lw } else { 0 }
-        let hdr = cat(cat(cat(cat(g.clone(), "─ "), label), " "), repeat("─", edge)); out.push(hdr)
-    } else {
-        out.push(cat(g, repeat("─", pw)))
-    }
+    let geom = code_geom(cols)
+    let g = geom.0
+    let pw = geom.1
+    if pw == 0 { return }
+    out.push(code_header(g, lang, pw))
     let mut_state: u64 = 0
     for raw in code {
-        let hl = app.highlight.line(raw, lang, mut mut_state)
-        let rows = app.width.wrap(hl, pw + gutter, g, g)
-        out.append_cloned(rows)
+        code_emit(raw, lang, cols, g, pw, mut mut_state, mut out)
     }
-    out.push(cat(g, repeat("─", pw)))
+    out.push(code_bottom(g, pw))
 }
 
 @overflow(wrap)
@@ -1424,4 +1426,174 @@ priv fn settle_paragraph(md: str, start: u64, first_end: u64, n: u64) -> u64 {
         if block_kind(md, mut_cur, e, n) != 0 { return mut_cur }
         mut_cur = e + 1
     }
+}
+
+/// Incremental renderer for a growing markdown stream.
+pub struct Live {
+    md: str = ""
+    pos: u64 = 0
+    rendered: u64 = 0
+    have: bool = false
+    ready: Vec<str> = []
+    cols: u64 = 0
+    fenced: bool = false
+    fmark: u8 = 0
+    frun: u64 = 0
+    findent: u64 = 0
+    flang: str = ""
+    fcur: u64 = 0
+    fstate: u64 = 0
+    fheader: bool = false
+}
+
+pub fn Live.new() -> Live { Live {} }
+
+@overflow(wrap)
+priv fn live_add(mut l: Live, move rows: Vec<str>) {
+    if rows.len() == 0 { return }
+    if l.have { l.ready.push("".clone()) }
+    l.have = true
+    std.Vec.append_move(mut l.ready, move rows)
+}
+
+@overflow(wrap)
+priv fn live_advance(mut l: Live) {
+    let n = l.md.len()
+    let cols = l.cols
+    loop {
+        if cols > 0 && !l.fenced && l.rendered < l.pos {
+            let rows = render(l.md[l.rendered..l.pos], cols)
+            live_add(mut l, move rows)
+            l.rendered = l.pos
+            continue
+        }
+        if l.fenced {
+            if cols == 0 { break }
+            let geom = code_geom(cols)
+            let g = geom.0
+            let pw = geom.1
+            if pw == 0 { break }
+            if !l.fheader {
+                let hdr = code_header(g.clone(), l.flang, pw)
+                if l.have { l.ready.push("".clone()) }
+                l.ready.push(hdr)
+                l.have = true
+                l.fheader = true
+            }
+            let mark = l.fmark
+            let run = l.frun
+            let indent = l.findent
+            let lang = l.flang.clone()
+            let mut_cur = l.fcur
+            let mut_closed = false
+            let mut_state = l.fstate
+            while mut_cur < n {
+                let ce = line_end(l.md, mut_cur)
+                if ce >= n { break }
+                let line = trim_cr(l.md[mut_cur..ce])
+                if closes_fence(line, mark, run) {
+                    l.ready.push(code_bottom(g.clone(), pw))
+                    mut_cur = ce + 1
+                    mut_closed = true
+                    break
+                }
+                let raw = strip_fence_indent(line, indent)
+                code_emit(raw, lang, cols, g, pw, mut mut_state, mut l.ready)
+                mut_cur = ce + 1
+            }
+            l.fcur = mut_cur
+            l.fstate = mut_state
+            if mut_closed {
+                l.fenced = false
+                l.pos = mut_cur
+                l.rendered = mut_cur
+                continue
+            }
+            break
+        }
+        let mut_pos = l.pos
+        let mut_wait = false
+        while mut_pos < n {
+            let e = line_end(l.md, mut_pos)
+            if is_blank(trim_cr(l.md[mut_pos..e])) {
+                if e >= n { mut_wait = true; break }
+                mut_pos = e + 1
+            } else { break }
+        }
+        l.pos = mut_pos
+        if mut_wait || mut_pos >= n { break }
+        let e = line_end(l.md, mut_pos)
+        let closed = e < n
+        let kind = block_kind(l.md, mut_pos, e, n)
+        if kind == 1 {
+            if !closed || cols == 0 { break }
+            let line = trim_cr(l.md[mut_pos..e])
+            l.fenced = true
+            l.fmark = fence_char(line)
+            l.frun = fence_run(line)
+            l.findent = leading_spaces(line)
+            l.flang = fence_info(line)
+            l.fcur = next_line_start(l.md, e, n)
+            l.fstate = 0
+            l.fheader = false
+            continue
+        }
+        let mut_r: u64 = 0
+        if kind == 2 || kind == 3 {
+            if !closed { break }
+            mut_r = e + 1
+        } else if kind == 4 {
+            mut_r = settle_list(l.md, mut_pos, e, n)
+        } else if kind == 5 {
+            mut_r = settle_quote(l.md, mut_pos, n)
+        } else if kind == 6 {
+            mut_r = settle_table(l.md, mut_pos, e, n)
+        } else {
+            if !closed { break }
+            mut_r = settle_paragraph(l.md, mut_pos, e, n)
+        }
+        if mut_r == 0 { break }
+        l.pos = mut_r
+    }
+}
+
+pub fn Live.push(mut l: Live, text: str) {
+    l.md.push(text)
+    live_advance(mut l)
+}
+
+pub fn Live.take(mut l: Live, cols: u64) -> Vec<str> {
+    l.cols = cols
+    live_advance(mut l)
+    std.mem.take(mut l.ready)
+}
+
+pub fn Live.tail(l: Live, cols: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = l.md.len()
+    if l.fenced && cols == l.cols {
+        let geom = code_geom(cols)
+        let g = geom.0
+        let pw = geom.1
+        if pw == 0 { return out }
+        if l.fcur < n {
+            let e = line_end(l.md, l.fcur)
+            let line = trim_cr(l.md[l.fcur..e])
+            if !closes_fence(line, l.fmark, l.frun) {
+                let raw = strip_fence_indent(line, l.findent)
+                let mut_state = l.fstate
+                code_emit(raw, l.flang, cols, g.clone(), pw, mut mut_state, mut out)
+            }
+        }
+        out.push(code_bottom(g.clone(), pw))
+        return out
+    }
+    if l.pos < n {
+        let rows = render(l.md[l.pos..], cols)
+        if rows.len() > 0 {
+            if l.have { out.push("".clone()) }
+            std.Vec.append_move(mut out, move rows)
+        }
+    }
+    out
 }
