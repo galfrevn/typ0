@@ -1,0 +1,119 @@
+/// A blood type for /type, built from the session's real numbers.
+namespace app.bloodtype
+
+@derive(Copy) pub struct Kind {
+    priv group: u8 = 0
+    priv minus: bool = false
+    priv steps: u64 = 0
+    priv calls: u64 = 0
+    priv failures: u64 = 0
+    priv input: u64 = 0
+    priv cached: u64 = 0
+    priv cost: u64 = 0
+}
+
+priv const GLYPHS: [[str; 3]; 5] = [
+    ["▄▀▀▀▄", "█   █", " ▀▀▀ "],
+    ["▄▀▀▀▄", "█▀▀▀█", "▀   ▀"],
+    ["█▀▀▀▄", "█▀▀▀▄", "▀▀▀▀ "],
+    ["  ▄  ", " ▀█▀ ", "     "],
+    ["     ", " ▀▀▀ ", "     "],
+]
+
+priv const NAMES: [str; 8] = ["O-", "O+", "A-", "A+", "B-", "B+", "AB-", "AB+"]
+
+priv const HUMOR: [str; 8] = [
+    "Zero errors. Rare universal donor.",
+    "One scar. Still O positive.",
+    "Reads much, edits little. No scars.",
+    "Reads much, edits little. One scar.",
+    "Edits and runs hard. Nothing broke.",
+    "Edits and runs hard. One broke.",
+    "Reads and edits all. Still standing.",
+    "Reads and edits all. One broke.",
+]
+
+/// Classifies the session by its tool work and keeps the counts for the card.
+pub fn of(results: Vec<app.types.ToolResult>, steps: u64, u: app.types.Usage) -> Kind {
+    let calls: u64 = results.len()
+    let reads: u64 = 0u64
+    let edits: u64 = 0u64
+    let runs: u64 = 0u64
+    let failures: u64 = 0u64
+    for i in 0..calls {
+        if results.get_view(i) is .Some(r) {
+            if !r.ok { failures = std.u64.saturating_add(failures, 1u64) }
+            let act = r.act
+            if act == .Read || act == .Search || act == .List || act == .Fetch {
+                reads = std.u64.saturating_add(reads, 1u64)
+            } else if act == .Edit || act == .Write {
+                edits = std.u64.saturating_add(edits, 1u64)
+            } else if act == .Run {
+                runs = std.u64.saturating_add(runs, 1u64)
+            }
+        }
+    }
+    let action: u64 = std.u64.saturating_add(edits, runs)
+    let group: u8 = 0u8
+    if !(steps <= 3u64 && calls <= 3u64) {
+        let read_heavy = reads > 0u64 && std.u64.saturating_mul(reads, 2u64) >= calls
+        let edit_heavy = action > 0u64 && std.u64.saturating_mul(action, 2u64) >= calls
+        group = if read_heavy && edit_heavy { 3u8 } else if read_heavy { 1u8 } else if edit_heavy { 2u8 } else { 0u8 }
+    }
+    Kind {
+        group,
+        minus: failures == 0u64,
+        steps,
+        calls,
+        failures,
+        input: u.input,
+        cached: u.cached,
+        cost: u.cost,
+    }
+}
+
+priv fn bloodtype_push_cost(mut out: str, millionths: u64) {
+    out.push("$")
+    let cents: u64 = std.u64.saturating_add(millionths, 5000u64) / 10000u64
+    std.text.push_u64(mut out, cents / 100u64)
+    out.push(".")
+    let frac: u64 = cents % 100u64
+    if frac < 10u64 { out.push("0") }
+    std.text.push_u64(mut out, frac)
+}
+
+/// The card: big type in half blocks, a dry line, and the real numbers.
+pub fn card(k: Kind, cols: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if cols == 0u64 { return out }
+    let sign: u64 = if k.minus { 4u64 } else { 3u64 }
+    for row in 0..3u64 {
+        let line: str = std.text.with_capacity(24u64)
+        if k.group == 3u8 {
+            line.push(GLYPHS[1][row])
+            line.push(" ")
+            line.push(GLYPHS[2][row])
+        } else {
+            line.push(GLYPHS[k.group.to_u64()][row])
+        }
+        line.push(" ")
+        line.push(GLYPHS[sign][row])
+        out.push(app.width.fit(app.style.paint(app.style.BLOOD, line), cols))
+    }
+    out.push("")
+    let idx: u64 = k.group.to_u64() * 2u64 + if k.minus { 0u64 } else { 1u64 }
+    let humor: str = "${NAMES[idx]}  ${HUMOR[idx]}"
+    out.push(app.width.fit(app.style.paint(app.style.SOFT, humor), cols))
+    let stats: str = "steps ${k.steps}  calls ${k.calls}  failures ${k.failures}"
+    out.push(app.width.fit(app.style.paint(app.style.DIM, stats), cols))
+    let pct: u64 = if k.input == 0u64 {
+        0u64
+    } else {
+        let p = std.u64.saturating_mul(k.cached, 100u64) / k.input
+        if p > 100u64 { 100u64 } else { p }
+    }
+    let extra: str = "cached ${pct}% of input  cost "
+    bloodtype_push_cost(mut extra, k.cost)
+    out.push(app.width.fit(app.style.paint(app.style.DIM, extra), cols))
+    out
+}
