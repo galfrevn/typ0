@@ -21,6 +21,54 @@ pub enum Event {
     Failed(str)
 }
 
+const MAX_STEPS: u64 = 200
+const READ_ALL: [str; 4] = ["read", "grep", "glob", "list"]
+const RETRY_WAITS: [u64; 4] = [500, 1000, 2000, 4000]
+const READ_BUF: u64 = 65536
+const FETCH_TEXT_MAX: u64 = 40 * 1024
+const FETCH_RAW_MAX: u64 = 512 * 1024
+const FETCH_TIMEOUT_MS: u64 = 20_000
+const DEFAULT_BASH_TIMEOUT_MS: u64 = 120_000
+const MAX_PARALLEL: u64 = 8
+
+@derive(Copy, Eq) priv enum Job { None, Chat, Compact }
+
+@derive(Copy, Eq) priv enum AfterCompact { Idle, NextStep, RetryStep, EndTurn }
+
+priv struct CallItem {
+    pub index: u64 = 0
+    pub id: str = ""
+    pub name: str = ""
+    pub args: str = ""
+    pub complete: bool = false
+    pub begun: bool = false
+    pub done: bool = false
+    pub approved: bool = false
+    pub declined: bool = false
+    pub result: Option<app.types.ToolResult> = .None
+}
+
+priv struct ProcJob {
+    pub slot: u64 = 0
+    pub handle: i32 = -1
+    pub command: str = ""
+    pub deadline_ms: u64 = 0
+    pub parallel: bool = true
+    pub timed_out: bool = false
+    pub output: app.shell.Output = app.shell.Output.new()
+    /// Output ended but the process is not reaped yet: no event will follow, so poll.
+    eof: bool = false
+}
+
+priv struct FetchJob {
+    pub slot: u64 = 0
+    pub handle: i32 = -1
+    pub url: str = ""
+    pub host: str = ""
+    pub deadline_ms: u64 = 0
+    pub body: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
 pub struct Agent {
     pub cfg: app.config.Config
     pub cwd: str
@@ -34,6 +82,39 @@ pub struct Agent {
     pub started_ms: u64 = 0
     /// Context window of the current model, 0 when unknown.
     pub context: u64 = 0
+
+    net_h: i32 = -1
+    job: Job = .None
+    decoder: app.stream.Decoder = app.stream.Decoder.new()
+    buf: [u8; 65536] = [0; 65536]
+    decoded: Vec<app.types.StreamEvent> = []
+    http_body: std.bytes.Bytes = std.bytes.Bytes.new()
+    stream_text: str = ""
+    stream_reason: str = ""
+    stream_finish: bool = false
+    stream_shown: bool = false
+    stream_fail: str = ""
+    text_end_sent: bool = false
+    cut_retry_used: bool = false
+    len_compacted: bool = false
+    calls: Vec<CallItem> = []
+    tool_cursor: u64 = 0
+    proc_jobs: Vec<ProcJob> = []
+    fetch_jobs: Vec<FetchJob> = []
+    step: u64 = 0
+    retry_index: u64 = 0
+    retry_deadline: u64 = 0
+    has_retry: bool = false
+    queued: Vec<str> = []
+    saved: u64 = 0
+    session_synced: bool = false
+    session_allowed: Vec<str> = []
+    approval_pos: i64 = -1
+    after_compact: AfterCompact = .Idle
+    cancel_pending: bool = false
+    fail_key: str = ""
+    fail_count: u64 = 0
+    pending_fail: str = ""
 }
 
 pub fn Agent.new(move cfg: app.config.Config, cwd: str, session: str) -> Agent {
@@ -41,17 +122,1306 @@ pub fn Agent.new(move cfg: app.config.Config, cwd: str, session: str) -> Agent {
 }
 
 /// Starts a turn. While a turn runs, the prompt is queued and joins at the next step.
-pub fn Agent.submit(mut a: Agent, prompt: str) needs { app.sys.C, std.sys.Fs, std.sys.Env } { }
+pub fn Agent.submit(mut a: Agent, prompt: str) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    if a.phase != .Idle {
+        a.queued.push(prompt.clone())
+        return
+    }
+    if a.msgs.len() == 0 || a.msgs[0].role != .System {
+        a.msgs.push(app.types.Msg { role: .System, text: app.prompt.system(a.cwd, a.cfg.model) })
+    }
+    a.step = 0
+    a.used = app.types.Usage {}
+    a.results.clear()
+    a.started_ms = app.sys.C.now_ms()
+    a.fail_key = ""
+    a.fail_count = 0
+    a.msgs.push(app.types.Msg { role: .User, text: prompt.clone() })
+    agent_save_new(mut a)
+    agent_begin_chat_step(mut a)
+}
 
-pub fn Agent.poll(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, std.sys.Fs, std.sys.Env } { }
+pub fn Agent.poll(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    if a.cancel_pending {
+        a.cancel_pending = false
+        out.push(.TurnEnd)
+        return
+    }
+    if a.pending_fail.len() > 0 {
+        let msg = a.pending_fail.clone()
+        a.pending_fail = ""
+        agent_fail_turn(mut a, mut out, msg)
+        return
+    }
+    agent_poll_procs(mut a, mut out)
+    agent_poll_fetches(mut a, mut out)
+    match a.phase {
+        .Idle => {}
+        .Waiting => agent_poll_chat(mut a, mut out),
+        .Streaming => agent_poll_chat(mut a, mut out),
+        .Tools => agent_poll_tools(mut a, mut out),
+        .Approval => {}
+        .Compacting => agent_poll_compact(mut a, mut out),
+    }
+}
 
 /// 0 yes, 1 yes for this session, 2 no.
-pub fn Agent.answer(mut a: Agent, choice: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } { }
+pub fn Agent.answer(mut a: Agent, choice: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    if a.phase != .Approval || a.approval_pos < 0 {
+        return
+    }
+    let pos = a.approval_pos.to_u64()
+    if pos >= a.calls.len() {
+        a.approval_pos = -1
+        a.phase = .Tools
+        return
+    }
+    if choice == 0 {
+        a.calls[pos].approved = true
+    } else if choice == 1 {
+        let call = agent_call_of(a.calls[pos])
+        let key = agent_approval_key(call)
+        if !a.session_allowed.contains(key) {
+            a.session_allowed.push(key)
+        }
+        a.calls[pos].approved = true
+    } else if choice == 2 {
+        a.calls[pos].declined = true
+    } else {
+        return
+    }
+    a.approval_pos = -1
+    a.phase = .Tools
+}
 
 /// Stops the stream or the command. The conversation stays valid.
-pub fn Agent.cancel(mut a: Agent) needs { app.sys.C, std.sys.Fs, std.sys.Env } { }
+pub fn Agent.cancel(mut a: Agent) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    if a.phase == .Idle && !a.cancel_pending && a.net_h < 0 && a.proc_jobs.len() == 0 && a.fetch_jobs.len() == 0 {
+        return
+    }
+    let phase = a.phase
+    agent_close_net(mut a)
+    agent_kill_jobs(mut a)
+    if phase == .Tools || phase == .Approval {
+        agent_interrupt_calls(mut a)
+    } else if phase == .Streaming || phase == .Waiting {
+        if a.job == .Chat {
+            let has_stuff = a.stream_text.len() > 0 || a.stream_reason.len() > 0 || a.calls.len() > 0
+            if has_stuff {
+                agent_interrupt_open_stream(mut a)
+            }
+        }
+    }
+    agent_reset_attempt(mut a)
+    a.job = .None
+    a.has_retry = false
+    a.approval_pos = -1
+    a.after_compact = .Idle
+    a.pending_fail = ""
+    a.queued.clear()
+    a.phase = .Idle
+    a.cancel_pending = true
+}
 
-pub fn Agent.compact(mut a: Agent) needs { app.sys.C, std.sys.Fs, std.sys.Env } { }
+pub fn Agent.compact(mut a: Agent) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    if a.phase != .Idle || a.msgs.len() == 0 {
+        return
+    }
+    agent_start_compact(mut a, .Idle)
+}
 
 /// How long `wait` may sleep: -1 when only an event can change anything.
-pub fn Agent.timeout_ms(a: Agent) -> i32 needs { app.sys.C } { -1 }
+pub fn Agent.timeout_ms(a: Agent) -> i32 needs { app.sys.C } {
+    let now = app.sys.C.now_ms()
+    let best: u64 = 0
+    let has = false
+    if a.has_retry {
+        let rem = if a.retry_deadline <= now { 0 } else { a.retry_deadline - now }
+        best = rem
+        has = true
+    }
+    for j in a.proc_jobs {
+        let left = if j.deadline_ms <= now { 0 } else { j.deadline_ms - now }
+        let rem = if j.eof { std.num.min(left, 2) } else { left }
+        if !has || rem < best {
+            best = rem
+            has = true
+        }
+    }
+    for f in a.fetch_jobs {
+        let rem = if f.deadline_ms <= now { 0 } else { f.deadline_ms - now }
+        if !has || rem < best {
+            best = rem
+            has = true
+        }
+    }
+    if !has { return -1 }
+    if best > 2_000_000_000 { return 2_000_000_000 }
+    return best.to_i32()
+}
+
+priv fn agent_clamp_len(n: i64, cap: u64) -> u64 {
+    if n <= 0 { return 0 }
+    let u = n.to_u64()
+    if u > cap { cap } else { u }
+}
+
+priv fn agent_save_new(mut a: Agent) needs { std.sys.Fs, std.sys.Env } {
+    if !a.session_synced {
+        a.session_synced = true
+        if a.session.len() > 0 && a.saved == 0 {
+            let existing: Vec<app.types.Msg> = app.session.load(a.session) ?? []
+            if existing.len() <= a.msgs.len() {
+                a.saved = existing.len()
+            }
+        }
+    }
+    if a.msgs.len() <= a.saved { return }
+    if a.session.is_empty() {
+        a.saved = a.msgs.len()
+        return
+    }
+    let new_msgs: Vec<app.types.Msg> = []
+    for i in a.saved..a.msgs.len() {
+        new_msgs.push(a.msgs[i].clone())
+    }
+    app.session.append(a.session, a.cwd, new_msgs)
+    a.saved = a.msgs.len()
+}
+
+priv fn agent_append_queued(mut a: Agent) {
+    if a.queued.is_empty() { return }
+    let qs = std.mem.take(mut a.queued)
+    for q in move qs {
+        a.msgs.push(app.types.Msg { role: .User, text: q })
+    }
+}
+
+priv fn agent_close_net(mut a: Agent) needs { app.sys.C } {
+    if a.net_h >= 0 {
+        app.sys.C.net_close(a.net_h)
+        a.net_h = -1
+    }
+}
+
+priv fn agent_kill_jobs(mut a: Agent) needs { app.sys.C } {
+    if a.proc_jobs.len() > 0 {
+        let jobs = std.mem.take(mut a.proc_jobs)
+        for j in move jobs {
+            if j.handle >= 0 {
+                app.sys.C.proc_kill(j.handle)
+                app.sys.C.proc_close(j.handle)
+            }
+        }
+    }
+    if a.fetch_jobs.len() > 0 {
+        let jobs = std.mem.take(mut a.fetch_jobs)
+        for f in move jobs {
+            if f.handle >= 0 {
+                app.sys.C.net_close(f.handle)
+            }
+        }
+    }
+}
+
+priv fn agent_reset_attempt(mut a: Agent) {
+    a.stream_text = ""
+    a.stream_reason = ""
+    a.stream_finish = false
+    a.stream_shown = false
+    a.stream_fail = ""
+    a.text_end_sent = false
+    a.calls.clear()
+    a.tool_cursor = 0
+    a.decoder = app.stream.Decoder.new()
+    a.decoded.clear()
+    a.http_body.clear()
+}
+
+priv fn agent_schedule_retry(mut a: Agent) -> bool needs { app.sys.C } {
+    if a.retry_index >= 4 { return false }
+    let wait: u64 = RETRY_WAITS[a.retry_index]
+    a.retry_index += 1
+    a.retry_deadline = std.u64.saturating_add(app.sys.C.now_ms(), wait)
+    a.has_retry = true
+    return true
+}
+
+priv fn agent_begin_chat_step(mut a: Agent) needs { app.sys.C } {
+    a.step += 1
+    a.retry_index = 0
+    a.has_retry = false
+    a.cut_retry_used = false
+    a.len_compacted = false
+    agent_reset_attempt(mut a)
+    a.job = .Chat
+    a.phase = .Waiting
+    let err = agent_open_chat_net(mut a)
+    if err.len() > 0 {
+        agent_close_net(mut a)
+        if !agent_schedule_retry(mut a) {
+            a.pending_fail = err
+        }
+    }
+}
+
+priv fn agent_start_compact(mut a: Agent, after: AfterCompact) needs { app.sys.C } {
+    a.after_compact = after
+    a.retry_index = 0
+    a.has_retry = false
+    agent_reset_attempt(mut a)
+    a.job = .Compact
+    a.phase = .Compacting
+    let err = agent_open_compact_net(mut a)
+    if err.len() > 0 {
+        agent_close_net(mut a)
+        if !agent_schedule_retry(mut a) {
+            a.pending_fail = err
+        }
+    }
+}
+
+priv fn agent_open_chat_net(mut a: Agent) -> str needs { app.sys.C } {
+    let opts = app.request.Options {
+        model: a.cfg.model.clone(),
+        effort: a.cfg.effort.clone(),
+        tools: app.tools.schemas(),
+    }
+    let tmp: Vec<app.types.Msg> = []
+    for i in 0..a.msgs.len() {
+        tmp.push(a.msgs[i].clone())
+    }
+    let body = app.request.body(tmp, opts)
+    let headers = app.request.headers(a.cfg.key.clone())
+    let base = a.cfg.base.clone()
+    let url = "${base}/chat/completions"
+    let h = app.sys.C.net_open(url, headers, body)
+    if h < 0 { return "Network error" }
+    a.net_h = h
+    return ""
+}
+
+priv fn agent_open_compact_net(mut a: Agent) -> str needs { app.sys.C } {
+    let tmp: Vec<app.types.Msg> = []
+    for i in 0..a.msgs.len() {
+        tmp.push(a.msgs[i].clone())
+    }
+    tmp.push(app.types.Msg { role: .User, text: app.compact.request() })
+    let opts = app.request.Options {
+        model: a.cfg.model.clone(),
+        effort: a.cfg.effort.clone(),
+        tools: "",
+    }
+    let body = app.request.body(tmp, opts)
+    let headers = app.request.headers(a.cfg.key.clone())
+    let base = a.cfg.base.clone()
+    let url = "${base}/chat/completions"
+    let h = app.sys.C.net_open(url, headers, body)
+    if h < 0 { return "Network error" }
+    a.net_h = h
+    return ""
+}
+
+priv fn agent_open_chat_now(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    agent_reset_attempt(mut a)
+    a.job = .Chat
+    a.phase = .Waiting
+    let err = agent_open_chat_net(mut a)
+    if err.len() > 0 {
+        agent_close_net(mut a)
+        if !agent_schedule_retry(mut a) {
+            agent_fail_turn(mut a, mut out, err)
+        }
+    }
+}
+
+priv fn agent_open_compact_now(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    agent_reset_attempt(mut a)
+    a.job = .Compact
+    a.phase = .Compacting
+    let err = agent_open_compact_net(mut a)
+    if err.len() > 0 {
+        agent_close_net(mut a)
+        if !agent_schedule_retry(mut a) {
+            agent_fail_turn(mut a, mut out, err)
+        }
+    }
+}
+
+priv fn agent_finish_turn(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    agent_close_net(mut a)
+    agent_reset_attempt(mut a)
+    a.job = .None
+    a.has_retry = false
+    a.after_compact = .Idle
+    a.phase = .Idle
+    out.push(.TurnEnd)
+    if a.queued.len() > 0 {
+        agent_start_queued_turn(mut a, mut out)
+    }
+}
+
+priv fn agent_start_queued_turn(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    if a.msgs.len() == 0 || a.msgs[0].role != .System {
+        a.msgs.push(app.types.Msg { role: .System, text: app.prompt.system(a.cwd, a.cfg.model) })
+    }
+    a.step = 0
+    a.used = app.types.Usage {}
+    a.results.clear()
+    a.started_ms = app.sys.C.now_ms()
+    a.fail_key = ""
+    a.fail_count = 0
+    agent_append_queued(mut a)
+    agent_save_new(mut a)
+    agent_begin_chat_step(mut a)
+    if a.pending_fail.len() > 0 {
+        let msg = a.pending_fail.clone()
+        a.pending_fail = ""
+        agent_fail_turn(mut a, mut out, msg)
+    }
+}
+
+priv fn agent_fail_turn(mut a: Agent, mut out: Vec<Event>, msg: str) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    agent_close_net(mut a)
+    agent_kill_jobs(mut a)
+    let job = a.job
+    a.job = .None
+    if job == .Chat && (a.stream_text.len() > 0 || a.stream_reason.len() > 0) {
+        if !a.text_end_sent {
+            a.text_end_sent = true
+            out.push(.TextEnd)
+        }
+        agent_commit_stream_partial(mut a)
+        agent_save_new(mut a)
+    }
+    out.push(.Failed(msg.clone()))
+    agent_finish_turn(mut a, mut out)
+}
+
+priv fn agent_handle_transport_error(mut a: Agent, mut out: Vec<Event>, msg: str) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    agent_close_net(mut a)
+    if !a.stream_shown && agent_schedule_retry(mut a) {
+        let job = a.job
+        agent_reset_attempt(mut a)
+        a.job = job
+        if job == .Compact {
+            a.phase = .Compacting
+        } else {
+            a.phase = .Waiting
+        }
+        return
+    }
+    agent_fail_turn(mut a, mut out, msg)
+}
+
+priv fn agent_commit_assistant(mut a: Agent) {
+    let calls: Vec<app.types.ToolCall> = []
+    for i in 0..a.calls.len() {
+        calls.push(agent_call_of(a.calls[i]))
+    }
+    a.msgs.push(app.types.Msg {
+        role: .Assistant,
+        text: a.stream_text.clone(),
+        reasoning: a.stream_reason.clone(),
+        calls: calls,
+    })
+}
+
+priv fn agent_commit_stream_partial(mut a: Agent) {
+    let calls: Vec<app.types.ToolCall> = []
+    let texts: Vec<str> = []
+    for i in 0..a.calls.len() {
+        if a.calls[i].done {
+            calls.push(agent_call_of(a.calls[i]))
+            if a.calls[i].result is .Some(r) {
+                texts.push(r.output.clone())
+            } else {
+                texts.push("Interrupted by the user".clone())
+            }
+        }
+    }
+    let has_msg = a.stream_text.len() > 0 || a.stream_reason.len() > 0 || calls.len() > 0
+    if !has_msg { return }
+    a.msgs.push(app.types.Msg {
+        role: .Assistant,
+        text: a.stream_text.clone(),
+        reasoning: a.stream_reason.clone(),
+        calls: calls,
+    })
+    // tool messages follow the included calls in order
+    let mut_idx: u64 = 0
+    for j in 0..a.calls.len() {
+        if a.calls[j].done {
+            if mut_idx < texts.len() {
+                a.msgs.push(app.types.Msg {
+                    role: .Tool,
+                    text: texts[mut_idx].clone(),
+                    call_id: a.calls[j].id.clone(),
+                })
+                mut_idx += 1
+            }
+        }
+    }
+}
+
+priv fn agent_interrupt_open_stream(mut a: Agent) needs { std.sys.Fs, std.sys.Env } {
+    let calls: Vec<app.types.ToolCall> = []
+    for i in 0..a.calls.len() {
+        if !a.calls[i].done {
+            let call = agent_call_of(a.calls[i])
+            a.calls[i].result = .Some(agent_interrupted_result(call))
+            a.calls[i].done = true
+        }
+        calls.push(agent_call_of(a.calls[i]))
+    }
+    let has_msg = a.stream_text.len() > 0 || a.stream_reason.len() > 0 || calls.len() > 0
+    if !has_msg { return }
+    a.msgs.push(app.types.Msg {
+        role: .Assistant,
+        text: a.stream_text.clone(),
+        reasoning: a.stream_reason.clone(),
+        calls: calls,
+    })
+    for i in 0..a.calls.len() {
+        let output = if a.calls[i].result is .Some(r) {
+            r.output.clone()
+        } else {
+            "Interrupted by the user".clone()
+        }
+        a.msgs.push(app.types.Msg {
+            role: .Tool,
+            text: output,
+            call_id: a.calls[i].id.clone(),
+        })
+    }
+    agent_save_new(mut a)
+}
+
+priv fn agent_interrupt_calls(mut a: Agent) needs { std.sys.Fs, std.sys.Env } {
+    if a.calls.len() == 0 { return }
+    for i in 0..a.calls.len() {
+        if !a.calls[i].done {
+            let call = agent_call_of(a.calls[i])
+            a.calls[i].result = .Some(agent_interrupted_result(call))
+            a.calls[i].done = true
+        }
+    }
+    for i in 0..a.calls.len() {
+        let output = if a.calls[i].result is .Some(r) {
+            r.output.clone()
+        } else {
+            "Interrupted by the user".clone()
+        }
+        a.msgs.push(app.types.Msg {
+            role: .Tool,
+            text: output,
+            call_id: a.calls[i].id.clone(),
+        })
+    }
+    agent_save_new(mut a)
+}
+
+priv fn agent_call_of(c: CallItem) -> app.types.ToolCall {
+    app.types.ToolCall { id: c.id.clone(), name: c.name.clone(), args: c.args.clone() }
+}
+
+priv fn agent_act_of(name: str) -> app.types.Act {
+    if name == "read" { return .Read }
+    if name == "write" { return .Write }
+    if name == "edit" { return .Edit }
+    if name == "bash" { return .Run }
+    if name == "grep" || name == "glob" { return .Search }
+    if name == "list" { return .List }
+    if name == "fetch" { return .Fetch }
+    return .Other
+}
+
+priv fn agent_interrupted_result(call: app.types.ToolCall) -> app.types.ToolResult {
+    app.types.ToolResult {
+        ok: false,
+        output: "Interrupted by the user",
+        act: agent_act_of(call.name),
+        label: "Interrupted",
+    }
+}
+
+priv fn agent_declined_result(call: app.types.ToolCall) -> app.types.ToolResult {
+    app.types.ToolResult {
+        ok: false,
+        output: "The user declined this call",
+        act: agent_act_of(call.name),
+        label: "Declined ${call.name}",
+    }
+}
+
+priv fn agent_is_early(name: str) -> bool {
+    for i in 0..READ_ALL.len() {
+        if READ_ALL[i] == name { return true }
+    }
+    return false
+}
+
+priv fn agent_call_parallel(call: app.types.ToolCall) -> bool {
+    if call.name == "bash" {
+        let parsed = app.shell.parse(call.args)
+        if parsed is .Some(spec) {
+            return app.shell.read_only(spec.command)
+        }
+        return false
+    }
+    return call.name == "read" || call.name == "grep" || call.name == "glob" || call.name == "list" || call.name == "fetch"
+}
+
+priv fn agent_needs_async(call: app.types.ToolCall) -> bool {
+    return call.name == "bash" || call.name == "fetch"
+}
+
+priv fn agent_approval_key(call: app.types.ToolCall) -> str {
+    let key = call.name.clone()
+    if call.name == "bash" {
+        let parsed = app.shell.parse(call.args)
+        if parsed is .Some(spec) {
+            let progs = app.shell.programs(spec.command)
+            if progs.len() > 0 {
+                key.push(" ")
+                key.push(progs[0].clone())
+            }
+        }
+    }
+    return key
+}
+
+priv fn agent_note_failure(mut a: Agent, name: str, args: str, mut r: app.types.ToolResult) {
+    if r.ok {
+        a.fail_key = ""
+        a.fail_count = 0
+        return
+    }
+    let key = name.clone()
+    key.push("\x00")
+    key.push(args)
+    if key == a.fail_key {
+        a.fail_count += 1
+    } else {
+        a.fail_key = key
+        a.fail_count = 1
+    }
+    if a.fail_count >= 3 {
+        r.output.push("\n\nNote: this exact call failed the same way three times in a row. Try a different approach.")
+    }
+}
+
+priv fn agent_record_result(mut a: Agent, pos: u64, mut r: app.types.ToolResult, mut out: Vec<Event>) {
+    if pos >= a.calls.len() { return }
+    let call = agent_call_of(a.calls[pos])
+    if !a.calls[pos].begun {
+        a.calls[pos].begun = true
+        out.push(.CallBegan(call.clone()))
+    }
+    agent_note_failure(mut a, call.name, call.args, mut r)
+    a.calls[pos].result = .Some(r.clone())
+    a.calls[pos].done = true
+    a.calls[pos].complete = true
+    a.results.push(r.clone())
+    out.push(.CallDone(r.clone()))
+}
+
+priv fn agent_retry_ready(mut a: Agent) -> bool needs { app.sys.C } {
+    if !a.has_retry { return false }
+    let now = app.sys.C.now_ms()
+    if now < a.retry_deadline { return false }
+    a.has_retry = false
+    return true
+}
+
+priv fn agent_process_chat_events(mut a: Agent, mut out: Vec<Event>) needs { std.sys.Fs, std.sys.Env } {
+    if a.decoded.len() == 0 { return }
+    let evs = std.mem.take(mut a.decoded)
+    for ev in move evs {
+        match ev {
+            .Text(s) => {
+                a.stream_text.push(s.clone())
+                a.stream_shown = true
+                out.push(.Text(s))
+            }
+            .Reasoning(s) => {
+                a.stream_reason.push(s.clone())
+                a.stream_shown = true
+                out.push(.Reasoning(s))
+            }
+            .CallStart { index, id, name } => {
+                if a.calls.len() == 0 && !a.text_end_sent {
+                    a.text_end_sent = true
+                    out.push(.TextEnd)
+                }
+                agent_complete_open_calls(mut a, mut out)
+                a.calls.push(CallItem { index: index, id: id, name: name })
+            }
+            .CallArgs { index, part } => {
+                for i in 0..a.calls.len() {
+                    if a.calls[i].index == index {
+                        a.calls[i].args.push(part.clone())
+                        break
+                    }
+                }
+            }
+            .Finish(_reason) => {
+                a.stream_finish = true
+                agent_complete_open_calls(mut a, mut out)
+            }
+            .Used(u) => {
+                agent_add_usage(mut a, u)
+            }
+            .Failed(m) => {
+                a.stream_fail = m.clone()
+            }
+        }
+    }
+}
+
+priv fn agent_add_usage(mut a: Agent, u: app.types.Usage) {
+    a.used.input = std.u64.saturating_add(a.used.input, u.input)
+    a.used.output = std.u64.saturating_add(a.used.output, u.output)
+    a.used.cached = std.u64.saturating_add(a.used.cached, u.cached)
+    a.used.cost = std.u64.saturating_add(a.used.cost, u.cost)
+}
+
+priv fn agent_complete_open_calls(mut a: Agent, mut out: Vec<Event>) needs { std.sys.Fs, std.sys.Env } {
+    for i in 0..a.calls.len() {
+        if !a.calls[i].complete {
+            a.calls[i].complete = true
+        }
+    }
+    let n = a.calls.len()
+    for i in 0..n {
+        if a.calls[i].complete && !a.calls[i].done && !a.calls[i].begun && !a.calls[i].declined {
+            let call = agent_call_of(a.calls[i])
+            if agent_is_early(call.name) {
+                if !a.calls[i].approved {
+                    if a.session_allowed.contains(agent_approval_key(call)) {
+                        a.calls[i].approved = true
+                    } else {
+                        let verdict = app.permit.check(a.cfg.mode, call, a.cwd)
+                        if verdict == .Run {
+                            a.calls[i].approved = true
+                        }
+                    }
+                }
+                if a.calls[i].approved && a.calls[i].complete && !a.calls[i].done && !a.calls[i].begun {
+                    let r = app.tools.run(call, a.cwd, mut a.undo)
+                    agent_record_result(mut a, i, mut r, mut out)
+                }
+            }
+        }
+    }
+}
+
+priv fn agent_poll_chat(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    if agent_retry_ready(mut a) {
+        agent_open_chat_now(mut a, mut out)
+        return
+    }
+    if a.net_h < 0 { return }
+    let h = a.net_h
+    let status = app.sys.C.net_status(h)
+    if status == 0 { return }
+    if status < 0 {
+        let n = app.sys.C.net_error(h, mut a.buf)
+        let len = agent_clamp_len(n, READ_BUF)
+        let msg = if len > 0 {
+            std.text.from_utf8_lossy(a.buf[0..len])
+        } else {
+            "Network error".clone()
+        }
+        agent_handle_transport_error(mut a, mut out, msg)
+        return
+    }
+    if status == 200 {
+        if a.phase == .Waiting {
+            a.phase = .Streaming
+        }
+        let eof = false
+        let going = true
+        while going {
+            let n = app.sys.C.net_read(h, mut a.buf)
+            if n > 0 {
+                let len = agent_clamp_len(n, READ_BUF)
+                a.decoder.feed(a.buf[0..len], mut a.decoded)
+                if a.decoded.len() > 0 {
+                    agent_process_chat_events(mut a, mut out)
+                }
+            } else if n < 0 {
+                eof = true
+                going = false
+            } else {
+                going = false
+            }
+        }
+        if eof {
+            agent_handle_chat_eof(mut a, mut out)
+        }
+        return
+    }
+    // Non-200 response: collect the body for the error text.
+    let eof = false
+    let going = true
+    while going {
+        let n = app.sys.C.net_read(h, mut a.buf)
+        if n > 0 {
+            let len = agent_clamp_len(n, READ_BUF)
+            if a.http_body.len() < READ_BUF {
+                let room = READ_BUF - a.http_body.len()
+                let take = if len > room { room } else { len }
+                a.http_body.push_bytes(a.buf[0..take])
+            }
+        } else if n < 0 {
+            eof = true
+            going = false
+        } else {
+            going = false
+        }
+    }
+    if eof {
+        agent_close_net(mut a)
+        agent_handle_status_error(mut a, mut out, status)
+    }
+}
+
+priv fn agent_handle_chat_eof(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    agent_close_net(mut a)
+    if a.stream_fail.len() > 0 {
+        let msg = a.stream_fail.clone()
+        agent_handle_transport_error(mut a, mut out, msg)
+        return
+    }
+    if !a.stream_finish {
+        let has_text = a.stream_text.len() > 0 || a.stream_reason.len() > 0
+        if has_text && !a.cut_retry_used {
+            a.cut_retry_used = true
+            if !a.text_end_sent {
+                a.text_end_sent = true
+                out.push(.TextEnd)
+            }
+            agent_commit_stream_partial(mut a)
+            agent_save_new(mut a)
+            agent_open_chat_now(mut a, mut out)
+            return
+        }
+        agent_handle_transport_error(mut a, mut out, "Connection closed before the response finished")
+        return
+    }
+    if !a.text_end_sent {
+        a.text_end_sent = true
+        out.push(.TextEnd)
+    }
+    agent_complete_open_calls(mut a, mut out)
+    agent_commit_assistant(mut a)
+    agent_save_new(mut a)
+    if a.calls.len() == 0 {
+        agent_reset_attempt(mut a)
+        if app.compact.needed(a.msgs, a.context) {
+            agent_start_compact(mut a, .EndTurn)
+        } else {
+            agent_finish_turn(mut a, mut out)
+        }
+        return
+    }
+    a.stream_text = ""
+    a.stream_reason = ""
+    a.stream_finish = false
+    a.stream_shown = false
+    a.stream_fail = ""
+    a.text_end_sent = false
+    a.decoder = app.stream.Decoder.new()
+    a.decoded.clear()
+    a.http_body.clear()
+    a.phase = .Tools
+    a.tool_cursor = 0
+    for i in 0..a.calls.len() {
+        a.calls[i].complete = true
+    }
+    agent_poll_tools(mut a, mut out)
+}
+
+priv fn agent_too_long(text: str) -> bool {
+    let lower = std.text.lower(text)
+    return lower.contains("context length") || lower.contains("context_length") ||
+        lower.contains("context window") || lower.contains("maximum context") ||
+        lower.contains("prompt is too long") || lower.contains("maximum prompt length")
+}
+
+priv fn agent_handle_status_error(mut a: Agent, mut out: Vec<Event>, status: i32) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    let text = app.stream.error_text(status, a.http_body)
+    if agent_too_long(text) && !a.len_compacted && a.job == .Chat {
+        a.len_compacted = true
+        a.retry_index = 0
+        a.has_retry = false
+        agent_start_compact(mut a, .RetryStep)
+        return
+    }
+    let retryable = status == 408 || status == 409 || status == 429 || status >= 500
+    if retryable && !a.stream_shown {
+        agent_handle_transport_error(mut a, mut out, text)
+    } else {
+        agent_fail_turn(mut a, mut out, text)
+    }
+}
+
+priv fn agent_poll_compact(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    if agent_retry_ready(mut a) {
+        agent_open_compact_now(mut a, mut out)
+        return
+    }
+    if a.net_h < 0 { return }
+    let h = a.net_h
+    let status = app.sys.C.net_status(h)
+    if status == 0 { return }
+    if status < 0 {
+        let n = app.sys.C.net_error(h, mut a.buf)
+        let len = agent_clamp_len(n, READ_BUF)
+        let msg = if len > 0 {
+            std.text.from_utf8_lossy(a.buf[0..len])
+        } else {
+            "Network error".clone()
+        }
+        agent_handle_transport_error(mut a, mut out, msg)
+        return
+    }
+    if status == 200 {
+        let eof = false
+        let going = true
+        while going {
+            let n = app.sys.C.net_read(h, mut a.buf)
+            if n > 0 {
+                let len = agent_clamp_len(n, READ_BUF)
+                a.decoder.feed(a.buf[0..len], mut a.decoded)
+                if a.decoded.len() > 0 {
+                    agent_process_compact_events(mut a)
+                }
+            } else if n < 0 {
+                eof = true
+                going = false
+            } else {
+                going = false
+            }
+        }
+        if eof {
+            agent_handle_compact_eof(mut a, mut out)
+        }
+        return
+    }
+    let eof = false
+    let going = true
+    while going {
+        let n = app.sys.C.net_read(h, mut a.buf)
+        if n > 0 {
+            let len = agent_clamp_len(n, READ_BUF)
+            if a.http_body.len() < READ_BUF {
+                let room = READ_BUF - a.http_body.len()
+                let take = if len > room { room } else { len }
+                a.http_body.push_bytes(a.buf[0..take])
+            }
+        } else if n < 0 {
+            eof = true
+            going = false
+        } else {
+            going = false
+        }
+    }
+    if eof {
+        agent_close_net(mut a)
+        let text = app.stream.error_text(status, a.http_body)
+        let retryable = status == 408 || status == 409 || status == 429 || status >= 500
+        if retryable {
+            agent_handle_transport_error(mut a, mut out, text)
+        } else {
+            agent_fail_turn(mut a, mut out, text)
+        }
+    }
+}
+
+priv fn agent_process_compact_events(mut a: Agent) {
+    if a.decoded.len() == 0 { return }
+    let evs = std.mem.take(mut a.decoded)
+    for ev in move evs {
+        match ev {
+            .Text(s) => { a.stream_text.push(s) }
+            .Reasoning(s) => { a.stream_reason.push(s) }
+            .CallStart { index: _, id: _, name: _ } => {}
+            .CallArgs { index: _, part: _ } => {}
+            .Finish(_reason) => { a.stream_finish = true }
+            .Used(u) => { agent_add_usage(mut a, u) }
+            .Failed(m) => { a.stream_fail = m.clone() }
+        }
+    }
+}
+
+priv fn agent_handle_compact_eof(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    agent_close_net(mut a)
+    if a.stream_fail.len() > 0 {
+        let msg = a.stream_fail.clone()
+        agent_handle_transport_error(mut a, mut out, msg)
+        return
+    }
+    if !a.stream_finish {
+        agent_handle_transport_error(mut a, mut out, "Connection closed before the response finished")
+        return
+    }
+    let summary = a.stream_text.clone()
+    let old = std.mem.take(mut a.msgs)
+    a.msgs = app.compact.apply(move old, summary)
+    a.saved = a.msgs.len()
+    agent_reset_attempt(mut a)
+    a.job = .None
+    out.push(.Compacted)
+    let after = a.after_compact
+    a.after_compact = .Idle
+    if after == .Idle {
+        a.phase = .Idle
+    } else if after == .NextStep {
+        if a.step >= MAX_STEPS {
+            agent_fail_turn(mut a, mut out, "Stopped after 200 steps")
+        } else {
+            agent_begin_chat_step(mut a)
+        }
+    } else if after == .RetryStep {
+        a.retry_index = 0
+        a.has_retry = false
+        agent_open_chat_now(mut a, mut out)
+    } else {
+        agent_finish_turn(mut a, mut out)
+    }
+}
+
+priv fn agent_has_serial_job(a: Agent) -> bool {
+    for j in a.proc_jobs {
+        if !j.parallel { return true }
+    }
+    return false
+}
+
+priv fn agent_poll_tools(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    while a.tool_cursor < a.calls.len() && a.calls[a.tool_cursor].done {
+        a.tool_cursor += 1
+    }
+    let going = true
+    while going {
+        if a.tool_cursor >= a.calls.len() { break }
+        let pos = a.tool_cursor
+        if a.calls[pos].done {
+            a.tool_cursor += 1
+            continue
+        }
+        if !a.calls[pos].complete { break }
+        let call = agent_call_of(a.calls[pos])
+        if a.calls[pos].declined {
+            let r = agent_declined_result(call)
+            agent_record_result(mut a, pos, mut r, mut out)
+            a.tool_cursor += 1
+            continue
+        }
+        let parallel = agent_call_parallel(call)
+        let active_total = a.proc_jobs.len() + a.fetch_jobs.len()
+        if agent_has_serial_job(a) { break }
+        if active_total > 0 && !parallel { break }
+        if parallel && active_total >= MAX_PARALLEL && agent_needs_async(call) { break }
+        if !a.calls[pos].approved {
+            let key = agent_approval_key(call)
+            if a.session_allowed.contains(key) {
+                a.calls[pos].approved = true
+            } else {
+                let verdict = app.permit.check(a.cfg.mode, call, a.cwd)
+                if verdict == .Ask {
+                    a.approval_pos = pos.to_i64()
+                    a.phase = .Approval
+                    out.push(.NeedApproval(call))
+                    return
+                }
+                a.calls[pos].approved = true
+            }
+        }
+        if call.name == "bash" {
+            agent_start_bash(mut a, pos, call, parallel, mut out)
+        } else if call.name == "fetch" {
+            agent_start_fetch(mut a, pos, call, mut out)
+        } else {
+            let r = app.tools.run(call, a.cwd, mut a.undo)
+            agent_record_result(mut a, pos, mut r, mut out)
+        }
+        a.tool_cursor += 1
+    }
+    if a.calls.len() > 0 && a.proc_jobs.len() == 0 && a.fetch_jobs.len() == 0 {
+        let all = true
+        for i in 0..a.calls.len() {
+            if !a.calls[i].done {
+                all = false
+                break
+            }
+        }
+        if all {
+            agent_finish_tool_step(mut a, mut out)
+        }
+    }
+}
+
+priv fn agent_start_bash(mut a: Agent, pos: u64, call: app.types.ToolCall, parallel: bool, mut out: Vec<Event>) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    let parsed = app.shell.parse(call.args)
+    if parsed is .None {
+        let r = app.types.ToolResult { ok: false, output: "bash needs a command", act: .Run, label: "Invalid command" }
+        agent_record_result(mut a, pos, mut r, mut out)
+        return
+    }
+    let spec = parsed.unwrap_or(app.shell.Spec { command: "", timeout_ms: 0 })
+    let command = spec.command.clone()
+    let timeout = if spec.timeout_ms == 0 { DEFAULT_BASH_TIMEOUT_MS } else { spec.timeout_ms }
+    let h = app.sys.C.proc_spawn(command, a.cwd)
+    if h < 0 {
+        let r = app.types.ToolResult { ok: false, output: "Could not start command", act: .Run, label: "Could not run command" }
+        agent_record_result(mut a, pos, mut r, mut out)
+        return
+    }
+    if !a.calls[pos].begun {
+        a.calls[pos].begun = true
+        out.push(.CallBegan(call.clone()))
+    }
+    let now = app.sys.C.now_ms()
+    a.proc_jobs.push(ProcJob {
+        slot: pos,
+        handle: h,
+        command: command,
+        deadline_ms: std.u64.saturating_add(now, timeout),
+        parallel: parallel,
+    })
+}
+
+priv fn agent_fetch_host(url: str) -> str {
+    let start: u64 = if url.starts_with("https://") {
+        8
+    } else if url.starts_with("http://") {
+        7
+    } else {
+        return ""
+    }
+    if start >= url.len() { return "" }
+    let rest: view str = url[start..]
+    let end = rest.len()
+    let scanning = true
+    for i in 0..rest.len() {
+        if !scanning { break }
+        let b = rest.byte(i)
+        if b == '/' || b == '?' || b == '#' {
+            end = i
+            scanning = false
+        }
+    }
+    let authority: view str = rest[0..end]
+    let at: u64 = 0
+    let has_at = false
+    for i in 0..authority.len() {
+        if authority.byte(i) == '@' {
+            at = i + 1
+            has_at = true
+        }
+    }
+    let host: view str = if has_at { authority[at..] } else { authority }
+    return host.to_owned()
+}
+
+priv fn agent_start_fetch(mut a: Agent, pos: u64, call: app.types.ToolCall, mut out: Vec<Event>) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    let url = app.json.text_at(call.args, "url") ?? ""
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        let r = app.types.ToolResult { ok: false, output: "Only http and https URLs can be fetched", act: .Fetch, label: "Invalid URL" }
+        agent_record_result(mut a, pos, mut r, mut out)
+        return
+    }
+    let host = agent_fetch_host(url)
+    if host.len() == 0 {
+        let r = app.types.ToolResult { ok: false, output: "Invalid URL", act: .Fetch, label: "Invalid URL" }
+        agent_record_result(mut a, pos, mut r, mut out)
+        return
+    }
+    let headers = "User-Agent: agent/0.1.0\n"
+    let empty = std.bytes.Bytes.new()
+    let h = app.sys.C.net_open(url, headers, empty)
+    if h < 0 {
+        let msg = "Could not fetch ${host}"
+        let r = app.types.ToolResult { ok: false, output: msg.clone(), act: .Fetch, label: msg }
+        agent_record_result(mut a, pos, mut r, mut out)
+        return
+    }
+    if !a.calls[pos].begun {
+        a.calls[pos].begun = true
+        out.push(.CallBegan(call.clone()))
+    }
+    let now = app.sys.C.now_ms()
+    a.fetch_jobs.push(FetchJob {
+        slot: pos,
+        handle: h,
+        url: url,
+        host: host,
+        deadline_ms: std.u64.saturating_add(now, FETCH_TIMEOUT_MS),
+    })
+}
+
+priv fn agent_poll_procs(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    if a.proc_jobs.len() == 0 { return }
+    let jobs = std.mem.take(mut a.proc_jobs)
+    let keep: Vec<ProcJob> = []
+    let now = app.sys.C.now_ms()
+    for j in move jobs {
+        let h = j.handle
+        let eof = false
+        let going = true
+        while going {
+            let n = app.sys.C.proc_read(h, mut a.buf)
+            if n > 0 {
+                let len = agent_clamp_len(n, READ_BUF)
+                j.output.push(a.buf[0..len])
+            } else if n < 0 {
+                eof = true
+                going = false
+            } else {
+                going = false
+            }
+        }
+        j.eof = eof
+        let code = app.sys.C.proc_exit(h)
+        if !j.timed_out && code == -1 && j.deadline_ms > 0 && now >= j.deadline_ms {
+            app.sys.C.proc_kill(h)
+            j.timed_out = true
+            j.deadline_ms = std.u64.saturating_add(now, 50)
+        } else if j.timed_out {
+            j.deadline_ms = std.u64.saturating_add(now, 50)
+        }
+        if (eof || j.timed_out) && code != -1 {
+            app.sys.C.proc_close(h)
+            let slot = j.slot
+            let command = j.command.clone()
+            let why = if j.timed_out { "timed out" } else { "" }
+            let r = app.shell.finish(move j.output, command, code, why)
+            agent_record_result(mut a, slot, mut r, mut out)
+        } else {
+            keep.push(move j)
+        }
+    }
+    a.proc_jobs = keep
+}
+
+priv fn agent_poll_fetches(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    if a.fetch_jobs.len() == 0 { return }
+    let jobs = std.mem.take(mut a.fetch_jobs)
+    let keep: Vec<FetchJob> = []
+    let now = app.sys.C.now_ms()
+    for j in move jobs {
+        let h = j.handle
+        let eof = false
+        let going = true
+        while going {
+            let n = app.sys.C.net_read(h, mut a.buf)
+            if n > 0 {
+                let len = agent_clamp_len(n, READ_BUF)
+                if j.body.len() < FETCH_RAW_MAX {
+                    let room = FETCH_RAW_MAX - j.body.len()
+                    let take = if len > room { room } else { len }
+                    j.body.push_bytes(a.buf[0..take])
+                }
+            } else if n < 0 {
+                eof = true
+                going = false
+            } else {
+                going = false
+            }
+        }
+        if !eof && now >= j.deadline_ms {
+            app.sys.C.net_close(h)
+            let slot = j.slot
+            let r = app.types.ToolResult { ok: false, output: "Fetch timed out", act: .Fetch, label: "Fetch timed out" }
+            agent_record_result(mut a, slot, mut r, mut out)
+            continue
+        }
+        let status_now = app.sys.C.net_status(h)
+        if !eof && status_now < 0 {
+            let n = app.sys.C.net_error(h, mut a.buf)
+            let len = agent_clamp_len(n, READ_BUF)
+            let msg = if len > 0 {
+                std.text.from_utf8_lossy(a.buf[0..len])
+            } else {
+                "Fetch failed".clone()
+            }
+            app.sys.C.net_close(h)
+            let slot = j.slot
+            let r = app.types.ToolResult { ok: false, output: msg, act: .Fetch, label: "Could not fetch ${j.host}" }
+            agent_record_result(mut a, slot, mut r, mut out)
+            continue
+        }
+        if !eof && status_now >= 400 {
+            app.sys.C.net_close(h)
+            let slot = j.slot
+            let msg = "HTTP $status_now"
+            let r = app.types.ToolResult { ok: false, output: msg, act: .Fetch, label: "Could not fetch ${j.host}" }
+            agent_record_result(mut a, slot, mut r, mut out)
+            continue
+        }
+        if eof {
+            let status = app.sys.C.net_status(h)
+            if status == 200 {
+                app.sys.C.net_close(h)
+                let slot = j.slot
+                let text = app.html.to_text(j.body, FETCH_TEXT_MAX)
+                let label = "Fetched ${j.host}"
+                let r = app.types.ToolResult { ok: true, output: text, act: .Fetch, label: label }
+                agent_record_result(mut a, slot, mut r, mut out)
+            } else if status <= 0 {
+                let n = app.sys.C.net_error(h, mut a.buf)
+                let len = agent_clamp_len(n, READ_BUF)
+                let msg = if len > 0 {
+                    std.text.from_utf8_lossy(a.buf[0..len])
+                } else {
+                    "Fetch failed".clone()
+                }
+                app.sys.C.net_close(h)
+                let slot = j.slot
+                let r = app.types.ToolResult { ok: false, output: msg, act: .Fetch, label: "Could not fetch ${j.host}" }
+                agent_record_result(mut a, slot, mut r, mut out)
+            } else {
+                app.sys.C.net_close(h)
+                let slot = j.slot
+                let msg = "HTTP $status"
+                let r = app.types.ToolResult { ok: false, output: msg, act: .Fetch, label: "Could not fetch ${j.host}" }
+                agent_record_result(mut a, slot, mut r, mut out)
+            }
+        } else {
+            keep.push(move j)
+        }
+    }
+    a.fetch_jobs = keep
+}
+
+priv fn agent_finish_tool_step(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    for i in 0..a.calls.len() {
+        let output = if a.calls[i].result is .Some(r) {
+            r.output.clone()
+        } else {
+            "Interrupted by the user".clone()
+        }
+        a.msgs.push(app.types.Msg {
+            role: .Tool,
+            text: output,
+            call_id: a.calls[i].id.clone(),
+        })
+    }
+    agent_save_new(mut a)
+    out.push(.StepEnd)
+    if a.step >= MAX_STEPS {
+        agent_fail_turn(mut a, mut out, "Stopped after 200 steps")
+        return
+    }
+    agent_reset_attempt(mut a)
+    agent_append_queued(mut a)
+    agent_save_new(mut a)
+    if app.compact.needed(a.msgs, a.context) {
+        agent_start_compact(mut a, .NextStep)
+    } else {
+        agent_begin_chat_step(mut a)
+    }
+}
