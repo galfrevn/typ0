@@ -1,5 +1,6 @@
 #include <compression.h>
 #include <dlfcn.h>
+#include <errno.h>
 #include <libkern/OSCacheControl.h>
 #include <mach-o/fixup-chains.h>
 #include <mach-o/loader.h>
@@ -415,6 +416,7 @@ int main(int argc, char **argv, char **envp) {
     if (!wait_for(j.state, FIXUPS_READY, child)) return 127;
     if (!resolve_imports(blob, fb->raw, bound, &nimports)) return 127;
     if (!wait_for(j.state, READY, child)) return 127;
+    while (waitpid(child, NULL, 0) < 0 && errno == EINTR) {}
     sys_icache_invalidate(map, maplen);
 
     struct raw_info ri = {0};
