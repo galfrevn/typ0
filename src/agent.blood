@@ -1386,64 +1386,24 @@ priv fn agent_script_advance(mut a: Agent, mut out: Vec<Event>) needs { app.sys.
             out.push(.CallBegan(call.clone()))
         }
         if call.name == "bash" {
-            let parsed = app.shell.parse(call.args.clone())
-            if parsed is .None {
-                let r = app.types.ToolResult { ok: false, output: "bash needs a command", act: .Run, label: "Invalid command" }
-                agent_script_deliver(mut a, mut r, mut out)
-                continue
+            match agent_begin_bash(call, a.cwd, SCRIPT_SLOT, false) {
+                .Err(r) => { agent_script_deliver(mut a, mut r, mut out); continue },
+                .Ok(job) => {
+                    a.proc_jobs.push(move job)
+                    a.script_inflight = true
+                    return
+                },
             }
-            let spec = parsed.unwrap_or(app.shell.Spec { command: "", timeout_ms: 0 })
-            let command = spec.command.clone()
-            let timeout = if spec.timeout_ms == 0 { DEFAULT_BASH_TIMEOUT_MS } else { spec.timeout_ms }
-            let h = app.sys.C.proc_spawn(command.clone(), a.cwd)
-            if h < 0 {
-                let r = app.types.ToolResult { ok: false, output: "Could not start command", act: .Run, label: "Could not run command" }
-                agent_script_deliver(mut a, mut r, mut out)
-                continue
-            }
-            let now = app.sys.C.now_ms()
-            a.proc_jobs.push(ProcJob {
-                slot: SCRIPT_SLOT,
-                handle: h,
-                command: command,
-                deadline_ms: std.u64.saturating_add(now, timeout),
-                parallel: false,
-            })
-            a.script_inflight = true
-            return
         }
         if call.name == "fetch" {
-            let url = app.json.text_at(call.args.clone(), "url") ?? ""
-            if !url.starts_with("http://") && !url.starts_with("https://") {
-                let r = app.types.ToolResult { ok: false, output: "Only http and https URLs can be fetched", act: .Fetch, label: "Invalid URL" }
-                agent_script_deliver(mut a, mut r, mut out)
-                continue
+            match agent_begin_fetch(call, SCRIPT_SLOT) {
+                .Err(r) => { agent_script_deliver(mut a, mut r, mut out); continue },
+                .Ok(job) => {
+                    a.fetch_jobs.push(move job)
+                    a.script_inflight = true
+                    return
+                },
             }
-            let host = agent_fetch_host(url.clone())
-            if host.len() == 0 {
-                let r = app.types.ToolResult { ok: false, output: "Invalid URL", act: .Fetch, label: "Invalid URL" }
-                agent_script_deliver(mut a, mut r, mut out)
-                continue
-            }
-            let headers = "User-Agent: agent/0.1.0\n"
-            let empty = std.bytes.Bytes.new()
-            let h = app.sys.C.net_open(url.clone(), headers, empty)
-            if h < 0 {
-                let msg = std.text.concat("Could not fetch ", host)
-                let r = app.types.ToolResult { ok: false, output: msg.clone(), act: .Fetch, label: msg }
-                agent_script_deliver(mut a, mut r, mut out)
-                continue
-            }
-            let now = app.sys.C.now_ms()
-            a.fetch_jobs.push(FetchJob {
-                slot: SCRIPT_SLOT,
-                handle: h,
-                url: url,
-                host: host,
-                deadline_ms: std.u64.saturating_add(now, FETCH_TIMEOUT_MS),
-            })
-            a.script_inflight = true
-            return
         }
         let r = app.tools.run(call, a.cwd, mut a.undo)
         agent_script_deliver(mut a, mut r, mut out)
@@ -1517,36 +1477,39 @@ priv fn agent_poll_tools(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, s
     }
 }
 
-priv fn agent_start_bash(mut a: Agent, pos: u64, call: app.types.ToolCall, parallel: bool, mut out: Vec<Event>) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+@inline(never)
+priv fn agent_begin_bash(call: app.types.ToolCall, cwd: str, slot: u64, parallel: bool) -> Result<ProcJob, app.types.ToolResult> needs { app.sys.C } {
     let parsed = app.shell.parse(call.args)
-    if parsed is .None {
-        let r = app.types.ToolResult { ok: false, output: "bash needs a command", act: .Run, label: "Invalid command" }
-        agent_record_result(mut a, pos, mut r, mut out)
-        return
+    let .Some(spec) = parsed else {
+        return .Err(app.types.ToolResult { ok: false, output: "bash needs a command", act: .Run, label: "Invalid command" })
     }
-    let spec = parsed.unwrap_or(app.shell.Spec { command: "", timeout_ms: 0 })
-    let command = spec.command.clone()
     let timeout = if spec.timeout_ms == 0 { DEFAULT_BASH_TIMEOUT_MS } else { spec.timeout_ms }
-    let h = app.sys.C.proc_spawn(command, a.cwd)
+    let h = app.sys.C.proc_spawn(spec.command, cwd)
     if h < 0 {
-        let r = app.types.ToolResult { ok: false, output: "Could not start command", act: .Run, label: "Could not run command" }
-        agent_record_result(mut a, pos, mut r, mut out)
-        return
-    }
-    if !a.calls[pos].begun {
-        a.calls[pos].begun = true
-        out.push(.CallBegan(call.clone()))
+        return .Err(app.types.ToolResult { ok: false, output: "Could not start command", act: .Run, label: "Could not run command" })
     }
     let now = app.sys.C.now_ms()
-    a.proc_jobs.push(ProcJob {
-        slot: pos,
+    .Ok(ProcJob {
+        slot: slot,
         handle: h,
-        command: command,
+        command: spec.command,
         deadline_ms: std.u64.saturating_add(now, timeout),
         parallel: parallel,
     })
 }
 
+priv fn agent_start_bash(mut a: Agent, pos: u64, call: app.types.ToolCall, parallel: bool, mut out: Vec<Event>) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    match agent_begin_bash(call.clone(), a.cwd, pos, parallel) {
+        .Err(r) => agent_record_result(mut a, pos, mut r, mut out),
+        .Ok(job) => {
+            if !a.calls[pos].begun {
+                a.calls[pos].begun = true
+                out.push(.CallBegan(call.clone()))
+            }
+            a.proc_jobs.push(move job)
+        },
+    }
+}
 priv fn agent_fetch_host(url: str) -> str {
     let start: u64 = if url.starts_with("https://") {
         8
@@ -1580,35 +1543,26 @@ priv fn agent_fetch_host(url: str) -> str {
     return host.to_owned()
 }
 
-priv fn agent_start_fetch(mut a: Agent, pos: u64, call: app.types.ToolCall, mut out: Vec<Event>) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+@inline(never)
+priv fn agent_begin_fetch(call: app.types.ToolCall, slot: u64) -> Result<FetchJob, app.types.ToolResult> needs { app.sys.C } {
     let url = app.json.text_at(call.args, "url") ?? ""
     if !url.starts_with("http://") && !url.starts_with("https://") {
-        let r = app.types.ToolResult { ok: false, output: "Only http and https URLs can be fetched", act: .Fetch, label: "Invalid URL" }
-        agent_record_result(mut a, pos, mut r, mut out)
-        return
+        return .Err(app.types.ToolResult { ok: false, output: "Only http and https URLs can be fetched", act: .Fetch, label: "Invalid URL" })
     }
     let host = agent_fetch_host(url)
     if host.len() == 0 {
-        let r = app.types.ToolResult { ok: false, output: "Invalid URL", act: .Fetch, label: "Invalid URL" }
-        agent_record_result(mut a, pos, mut r, mut out)
-        return
+        return .Err(app.types.ToolResult { ok: false, output: "Invalid URL", act: .Fetch, label: "Invalid URL" })
     }
     let headers = "User-Agent: agent/0.1.0\n"
     let empty = std.bytes.Bytes.new()
     let h = app.sys.C.net_open(url, headers, empty)
     if h < 0 {
         let msg = std.text.concat("Could not fetch ", host)
-        let r = app.types.ToolResult { ok: false, output: msg.clone(), act: .Fetch, label: msg }
-        agent_record_result(mut a, pos, mut r, mut out)
-        return
-    }
-    if !a.calls[pos].begun {
-        a.calls[pos].begun = true
-        out.push(.CallBegan(call.clone()))
+        return .Err(app.types.ToolResult { ok: false, output: msg.clone(), act: .Fetch, label: msg })
     }
     let now = app.sys.C.now_ms()
-    a.fetch_jobs.push(FetchJob {
-        slot: pos,
+    .Ok(FetchJob {
+        slot: slot,
         handle: h,
         url: url,
         host: host,
@@ -1616,6 +1570,18 @@ priv fn agent_start_fetch(mut a: Agent, pos: u64, call: app.types.ToolCall, mut 
     })
 }
 
+priv fn agent_start_fetch(mut a: Agent, pos: u64, call: app.types.ToolCall, mut out: Vec<Event>) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    match agent_begin_fetch(call.clone(), pos) {
+        .Err(r) => agent_record_result(mut a, pos, mut r, mut out),
+        .Ok(job) => {
+            if !a.calls[pos].begun {
+                a.calls[pos].begun = true
+                out.push(.CallBegan(call.clone()))
+            }
+            a.fetch_jobs.push(move job)
+        },
+    }
+}
 priv fn agent_job_result(mut a: Agent, slot: u64, mut r: app.types.ToolResult, mut out: Vec<Event>)
 needs { std.sys.Fs, std.sys.Env } {
     if slot == SCRIPT_SLOT {
@@ -1948,61 +1914,58 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env } {
         return handle
     }
     if raw == 0 { return 0 }
-    if op == MCP_ANY {
-        let b = std.hot.with_box_mut<app.mcp.Hub, bool>(raw) { h => app.mcp.Hub.any(h) }
-        if b { 1u64 } else { 0u64 }
-    } else if op == MCP_SCHEMA {
-        let s = std.hot.with_box_mut<app.mcp.Hub, str>(raw) { h => app.mcp.schema(h) }
-        match std.hot.try_box_new<str>(move s) {
-            .Ok(v) => v,
-            .Err(ss) => { let _ = ss; 0u64 },
-        }
-    } else if op == MCP_UNTRUSTED {
-        let v = std.hot.with_box_mut<app.mcp.Hub, Vec<str>>(raw) { h => app.mcp.Hub.untrusted(h) }
-        match std.hot.try_box_new<Vec<str>>(move v) {
-            .Ok(x) => x,
-            .Err(vv) => { let _ = vv; 0u64 },
-        }
-    } else if op == MCP_START {
-        let a = std.text.from_utf8_lossy(args)
-        let armed = std.hot.with_box_mut<app.mcp.Hub, bool>(raw) { h => {
-            let idle = app.mcp.Hub.timeout_ms(h, now) < 0
-            app.mcp.Hub.start(mut h, a, now)
-            idle && app.mcp.Hub.timeout_ms(h, now) >= 0
-        } }
-        if armed { app.sys.C.mcp_watch(1) }
-        0
-    } else if op == MCP_POLL {
-        let res = std.hot.with_box_mut<app.mcp.Hub, Option<app.types.ToolResult>>(raw) { h => app.mcp.Hub.poll(mut h, now) }
-        match res {
-            .Some(r) => {
-                app.sys.C.mcp_watch(-1)
-                match std.hot.try_box_new<app.types.ToolResult>(move r) {
-                    .Ok(x) => x,
-                    .Err(rr) => { let _ = rr; 0u64 },
-                }
+    std.hot.with_box_mut<app.mcp.Hub, u64>(raw) { h => {
+        if op == MCP_ANY {
+            let b = app.mcp.Hub.any(h)
+            if b { 1u64 } else { 0u64 }
+        } else if op == MCP_SCHEMA {
+            let s = app.mcp.schema(h)
+            match std.hot.try_box_new<str>(move s) {
+                .Ok(v) => v,
+                .Err(ss) => { let _ = ss; 0u64 },
             }
-            .None => 0u64,
-        }
-    } else if op == MCP_TIMEOUT {
-        let t = std.hot.with_box_mut<app.mcp.Hub, i32>(raw) { h => app.mcp.Hub.timeout_ms(h, now) }
-        if t < 0 { std.u64.MAX } else { t.to_u64() }
-    } else if op == MCP_CANCEL {
-        let was = std.hot.with_box_mut<app.mcp.Hub, bool>(raw) { h => {
+        } else if op == MCP_UNTRUSTED {
+            let v = app.mcp.Hub.untrusted(h)
+            match std.hot.try_box_new<Vec<str>>(move v) {
+                .Ok(x) => x,
+                .Err(vv) => { let _ = vv; 0u64 },
+            }
+        } else if op == MCP_START {
+            let cmd = std.text.from_utf8_lossy(args)
+            let idle = app.mcp.Hub.timeout_ms(h, now) < 0
+            app.mcp.Hub.start(mut h, cmd, now)
+            if idle && app.mcp.Hub.timeout_ms(h, now) >= 0 {
+                app.sys.C.mcp_watch(1)
+            }
+            0u64
+        } else if op == MCP_POLL {
+            let res = app.mcp.Hub.poll(mut h, now)
+            match res {
+                .Some(r) => {
+                    app.sys.C.mcp_watch(-1)
+                    match std.hot.try_box_new<app.types.ToolResult>(move r) {
+                        .Ok(x) => x,
+                        .Err(rr) => { let _ = rr; 0u64 },
+                    }
+                }
+                .None => 0u64,
+            }
+        } else if op == MCP_TIMEOUT {
+            let t = app.mcp.Hub.timeout_ms(h, now)
+            if t < 0 { std.u64.MAX } else { t.to_u64() }
+        } else if op == MCP_CANCEL {
             let act = app.mcp.Hub.timeout_ms(h, now) >= 0
             app.mcp.Hub.cancel(mut h)
-            act
-        } }
-        if was { app.sys.C.mcp_watch(-1) }
-        0
-    } else if op == MCP_STOP {
-        let _ = std.hot.with_box_mut<app.mcp.Hub, bool>(raw) { h => { app.mcp.Hub.stop(mut h); true } }
-        0
-    } else {
-        0
-    }
+            if act { app.sys.C.mcp_watch(-1) }
+            0u64
+        } else if op == MCP_STOP {
+            app.mcp.Hub.stop(mut h)
+            0u64
+        } else {
+            0u64
+        }
+    } }
 }
-
 @export("sys_mcp_op")
 pub fn sys_mcp_op(raw: u64, op: u64, args: [u8], now: u64) -> u64 {
     provide { std.sys.Host, app.sys.C } {
