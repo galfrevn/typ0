@@ -26,58 +26,89 @@ priv const WORK_MANY: [str; 7] = [
 ]
 
 priv fn activity_count_text(n: u64) -> str {
-    if n < 1000 { return "$n" }
-    let whole = n / 1000
-    let tenths = (n % 1000) / 100
-    if whole < 10 && tenths > 0 { return "${whole}.${tenths}k" }
-    "${whole}k"
+    let out = std.bytes.Bytes.with_capacity(24u64)
+    if n < 1000 {
+        out.push_u64(n)
+    } else {
+        let whole = n / 1000
+        let tenths = (n % 1000) / 100
+        out.push_u64(whole)
+        if whole < 10 && tenths > 0 {
+            out.push_str(".")
+            out.push_u64(tenths)
+        }
+        out.push_str("k")
+    }
+    out.into_str_lossy()
 }
 
 priv fn activity_time_text(ms: u64) -> str {
     let total = ms / 1000
-    if total < 60 { return "${total}s" }
-    if total < 3600 { return "${total / 60}m ${total % 60}s" }
-    let minutes = (total % 3600) / 60
-    let pad = if minutes < 10 { "0" } else { "" }
-    "${total / 3600}h ${pad}${minutes}m"
-}
-
-priv fn activity_pad4(mut out: str, n: u64) {
-    if n < 10 {
-        out.push("000")
-    } else if n < 100 {
-        out.push("00")
-    } else if n < 1000 {
-        out.push("0")
+    let out = std.bytes.Bytes.with_capacity(24u64)
+    if total < 60 {
+        out.push_u64(total)
+        out.push_str("s")
+    } else if total < 3600 {
+        out.push_u64(total / 60)
+        out.push_str("m ")
+        out.push_u64(total % 60)
+        out.push_str("s")
+    } else {
+        let minutes = (total % 3600) / 60
+        out.push_u64(total / 3600)
+        out.push_str("h ")
+        if minutes < 10 { out.push_str("0") }
+        out.push_u64(minutes)
+        out.push_str("m")
     }
-    std.text.push_u64(mut out, n)
+    out.into_str_lossy()
 }
 
-priv fn activity_pad2(mut out: str, n: u64) {
-    if n < 10 { out.push("0") }
-    std.text.push_u64(mut out, n)
+priv fn activity_pad4(mut out: std.bytes.Bytes, n: u64) {
+    if n < 10 {
+        out.push_str("000")
+    } else if n < 100 {
+        out.push_str("00")
+    } else if n < 1000 {
+        out.push_str("0")
+    }
+    out.push_u64(n)
+}
+
+priv fn activity_pad2(mut out: std.bytes.Bytes, n: u64) {
+    if n < 10 { out.push_str("0") }
+    out.push_u64(n)
 }
 
 // Millionths of a dollar: four decimals below $1, two above.
 priv fn activity_cost_text(cost: u64) -> str {
-    let out = std.text.with_capacity(12)
-    out.push("$")
+    let out = std.bytes.Bytes.with_capacity(12u64)
+    out.push_str("$")
     if cost < 1_000_000 {
         let units = std.u64.saturating_add(cost, 50) / 100
-        std.text.push_u64(mut out, units / 10000)
-        out.push(".")
+        out.push_u64(units / 10000)
+        out.push_str(".")
         activity_pad4(mut out, units % 10000)
     } else {
         let cents = std.u64.saturating_add(cost, 5000) / 10000
-        std.text.push_u64(mut out, cents / 100)
-        out.push(".")
+        out.push_u64(cents / 100)
+        out.push_str(".")
         activity_pad2(mut out, cents % 100)
     }
-    out
+    out.into_str_lossy()
 }
 
 pub fn header(version: str) -> str {
-    "${app.style.BLOOD}Ø${app.style.RESET}${app.style.DIM} v${version} · Run /help for commands${app.style.RESET}"
+    let out = std.bytes.Bytes.with_capacity(version.len() + 96u64)
+    out.push_str(app.style.BLOOD)
+    out.push_str("Ø")
+    out.push_str(app.style.RESET)
+    out.push_str(app.style.DIM)
+    out.push_str(" v")
+    out.push_str(version)
+    out.push_str(" · Run /help for commands")
+    out.push_str(app.style.RESET)
+    out.into_str_lossy()
 }
 
 /// The user's prompt: rail and bold text.
@@ -86,11 +117,16 @@ pub fn prompt_card(text: str, cols: u64) -> Vec<str> {
     if text.is_empty() || cols == 0 {
         return rows
     }
-    let prefix = "${app.style.BRIGHT}┃${app.style.RESET} "
     let body = app.style.paint(app.style.BOLD, text)
     let room = if cols > 2 { cols - 2 } else { 1 }
     for row in app.width.wrap(body, room, "", "") {
-        rows.push(app.width.fit("$prefix$row", cols))
+        let line = std.bytes.Bytes.with_capacity(row.len() + 32u64)
+        line.push_str(app.style.BRIGHT)
+        line.push_str("┃")
+        line.push_str(app.style.RESET)
+        line.push_str(" ")
+        line.push_str(row)
+        rows.push(app.width.fit(line.into_str_lossy(), cols))
     }
     rows
 }
@@ -113,17 +149,22 @@ pub fn tool_group(results: Vec<app.types.ToolResult>, running: bool, cols: u64) 
         counts[k] = std.u64.saturating_add(counts[k], 1)
         present = present | (1u64 << k)
     }
-    let summary = ""
+    let sb = std.bytes.Bytes.with_capacity(160u64)
+    sb.push_str(app.style.BRIGHT)
+    sb.push_str("●")
+    sb.push_str(app.style.RESET)
+    sb.push_str(" ")
+    sb.push_str(app.style.DIM)
     let idx: u64 = 0
     let mask: u64 = 0
     if counts[0] > 0 {
-        summary.push(if has_edit { "Edited" } else { "Wrote" })
+        sb.push_str(if has_edit { "Edited" } else { "Wrote" })
         if counts[0] != 1 {
-            summary.push(" ")
-            std.text.push_u64(mut summary, counts[0])
-            summary.push(WORK_MANY[0])
+            sb.push_byte(' ')
+            sb.push_u64(counts[0])
+            sb.push_str(WORK_MANY[0])
         } else {
-            summary.push(WORK_ONE[0])
+            sb.push_str(WORK_ONE[0])
         }
         mask = 1
         idx = 1
@@ -140,33 +181,43 @@ pub fn tool_group(results: Vec<app.types.ToolResult>, running: bool, cols: u64) 
             k += 1
         }
         if best == 7 { break }
-        if idx > 0 { summary.push(", ") }
-        summary.push(WORK_HEAD[if idx == 0 { best + 7 } else { best }])
+        if idx > 0 { sb.push_str(", ") }
+        sb.push_str(WORK_HEAD[if idx == 0 { best + 7 } else { best }])
         if best_n != 1 {
-            summary.push(" ")
-            std.text.push_u64(mut summary, best_n)
-            summary.push(WORK_MANY[best])
+            sb.push_byte(' ')
+            sb.push_u64(best_n)
+            sb.push_str(WORK_MANY[best])
         } else {
-            summary.push(WORK_ONE[best])
+            sb.push_str(WORK_ONE[best])
         }
         mask = mask | (1u64 << best)
         idx += 1
     }
-    if mask != present { summary.push(", and more") }
+    if mask != present { sb.push_str(", and more") }
     if !running {
-        summary.push(if failed { " ✗" } else { " ✓" })
+        sb.push_str(if failed { " ✗" } else { " ✓" })
     }
-    let head = "${app.style.BRIGHT}●${app.style.RESET} ${app.style.DIM}${summary}${app.style.RESET}"
-    rows.push(app.width.fit(head, cols))
+    sb.push_str(app.style.RESET)
+    rows.push(app.width.fit(sb.into_str_lossy(), cols))
 
     let shown = if n > 6 { 5 } else { n }
     let more_n = if n > 6 { n - 5 } else { 0 }
     for i in 0..shown {
-        let glyph = if i + 1 == shown && more_n == 0 { "└ " } else { "├ " }
-        rows.push(app.width.fit("${app.style.DIM}$glyph${results[i].label}${app.style.RESET}", cols))
+        let line = std.bytes.Bytes.with_capacity(64u64)
+        line.push_str(app.style.DIM)
+        line.push_str(if i + 1 == shown && more_n == 0 { "└ " } else { "├ " })
+        line.push_str(results[i].label)
+        line.push_str(app.style.RESET)
+        rows.push(app.width.fit(line.into_str_lossy(), cols))
     }
     if more_n > 0 {
-        rows.push(app.width.fit("${app.style.DIM}└ $more_n more${app.style.RESET}", cols))
+        let line = std.bytes.Bytes.with_capacity(64u64)
+        line.push_str(app.style.DIM)
+        line.push_str("└ ")
+        line.push_u64(more_n)
+        line.push_str(" more")
+        line.push_str(app.style.RESET)
+        rows.push(app.width.fit(line.into_str_lossy(), cols))
     }
     rows
 }
@@ -286,13 +337,20 @@ pub fn notice(text: str, bad: bool, cols: u64) -> Vec<str> {
         let line = raw.trim_end()
         if line.is_empty() { continue }
         for chunk in app.width.wrap(line, room, "", "") {
-            let styled = if bad && rows.is_empty() {
-                "${app.style.RED}▪${app.style.RESET} ${app.style.DIM}${chunk}${app.style.RESET}"
+            let styled = std.bytes.Bytes.with_capacity(chunk.len() + 64u64)
+            if bad && rows.is_empty() {
+                styled.push_str(app.style.RED)
+                styled.push_str("▪")
+                styled.push_str(app.style.RESET)
+                styled.push_str(" ")
+                styled.push_str(app.style.DIM)
             } else {
-                let pre = if rows.is_empty() { "▪ " } else { "  " }
-                "${app.style.DIM}${pre}${chunk}${app.style.RESET}"
+                styled.push_str(app.style.DIM)
+                styled.push_str(if rows.is_empty() { "▪ " } else { "  " })
             }
-            rows.push(app.width.fit(styled, cols))
+            styled.push_str(chunk)
+            styled.push_str(app.style.RESET)
+            rows.push(app.width.fit(styled.into_str_lossy(), cols))
         }
     }
     rows
