@@ -1,0 +1,196 @@
+/// Prompt history: ~/.typ0/prompts.jsonl, one JSON line per prompt.
+namespace app.prompts
+
+priv const MAX_LINES: u64 = 1000u64
+priv const MAX_CHARS: u64 = 1000u64
+priv const MAX_BYTES: u64 = 8_388_608u64
+
+@overflow(wrap)
+priv fn prompts_dir() -> Option<str> needs { std.sys.Env } {
+    let .Some(home) = std.sys.home_dir() else { return .None }
+    if home.is_empty() { return .Some(".typ0") }
+    let sep = if home.ends_with("/") { "" } else { "/" }
+    .Some("${home}${sep}.typ0")
+}
+
+@overflow(wrap)
+priv fn prompts_path() -> Option<str> needs { std.sys.Env } {
+    match prompts_dir() {
+        .Some(dir) => .Some(std.path.join(dir, "prompts.jsonl")),
+        .None => .None,
+    }
+}
+
+@overflow(wrap)
+priv fn ensure_dir(path: str, mode: u32) -> bool needs { std.sys.Fs } {
+    let ok: bool = try {
+        std.sys.Fs.create_dir_mode(path, mode)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    ok || (std.sys.Fs.exists(path) ?? false)
+}
+
+@overflow(wrap)
+priv fn write_private(path: str, bytes: [u8]) -> bool needs { std.sys.Fs } {
+    let staged: std.sys.AtomicFile = try {
+        std.sys.AtomicFile.create(path, 384u32)?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    let wrote: bool = try {
+        std.sys.AtomicFile.write_all(staged, bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !wrote {
+        std.sys.AtomicFile.abort(move staged)
+        return false
+    }
+    try {
+        std.sys.AtomicFile.commit(move staged)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+@overflow(wrap)
+priv fn clip_chars(s: str, limit: u64) -> str {
+    let at: u64 = 0
+    let count: u64 = 0
+    while at < s.len() && count < limit {
+        at += std.text.decode_char(s, at).len
+        count += 1
+    }
+    if at >= s.len() { return s.clone() }
+    s[0..at].clone()
+}
+
+/// Decodes one history line; only entries with a non-empty prompt count.
+@overflow(wrap)
+priv fn parse_line(line: str) -> Option<(str, str)> {
+    let bytes: [u8] = line
+    let cwd: str = ""
+    let text: str = ""
+    let pos: u64 = 0
+    loop {
+        let step_opt = app.json.next_field(bytes, pos)
+        let .Some(step) = step_opt else { return .None }
+        let .Some(f) = step.0 else { break }
+        pos = step.1
+        if app.json.key_is(bytes, f.key_start, f.key_end, "cwd") {
+            if app.json.string_span(bytes, f.val_start, f.val_end) is .Some(v) { cwd = v }
+        } else if app.json.key_is(bytes, f.key_start, f.key_end, "text") {
+            if app.json.string_span(bytes, f.val_start, f.val_end) is .Some(v) { text = v }
+        }
+    }
+    if text.is_empty() { return .None }
+    .Some((cwd, text))
+}
+
+/// History oldest first, this folder's prompts last so Up finds them first.
+@overflow(wrap)
+pub fn load(cwd: str, cap: u64) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<str> = []
+    if cap == 0 { return out }
+    let .Some(path) = prompts_path() else { return out }
+    let raw: str = try {
+        let b = std.sys.Fs.read_regular_bounded(path, MAX_BYTES)?
+        b.to_str()?
+    } catch {
+        std.sys.IoError { .. } => return out,
+        std.Malformed { .. } => return out,
+    }
+    let mine: Vec<str> = []
+    let other: Vec<str> = []
+    let i: u64 = 0
+    let start: u64 = 0
+    while i <= raw.len() {
+        if i == raw.len() || raw.byte(i) == '\n' {
+            if i > start {
+                let line = raw[start..i]
+                if parse_line(line) is .Some(pair) {
+                    if pair.0 == cwd { mine.push(pair.1) } else { other.push(pair.1) }
+                }
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    let n_other = other.len()
+    let total = n_other + mine.len()
+    let skip = if total > cap { total - cap } else { 0 }
+    let idx: u64 = 0
+    for v in other {
+        if idx >= skip { out.push(v.clone()) }
+        idx += 1
+    }
+    idx = n_other
+    for v in mine {
+        if idx >= skip { out.push(v.clone()) }
+        idx += 1
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn push_line(mut out: std.bytes.Bytes, cwd: str, text: str) {
+    out.push_bytes(b"{\"cwd\":")
+    app.json.quote(mut out, cwd)
+    out.push_bytes(b",\"text\":")
+    app.json.quote(mut out, text)
+    out.push_bytes(b"}\n")
+}
+
+@overflow(wrap)
+pub fn add(cwd: str, text: str) needs { std.sys.Fs, std.sys.Env } {
+    if std.text.trim_view(text).is_empty() { return }
+    let clipped = clip_chars(text, MAX_CHARS)
+    let .Some(path) = prompts_path() else { return }
+    let .Some(base) = prompts_dir() else { return }
+    if !ensure_dir(base, 448u32) { return }
+    let lock_path: str = std.path.join(base, ".prompts.lock")
+    let lfd: std.os.Fd = try {
+        std.sys.Fs.open_mode_os(std.path.OsPath.from_str(lock_path), std.sys.OpenHow.ReadWriteCreate, 384u32)?
+    } catch {
+        std.sys.IoError { .. } => return,
+    }
+    defer std.sys.Fs.close_quiet(move lfd)
+    let locked: bool = try {
+        std.sys.Fs.lock(lfd, std.os.FlockMode.Exclusive)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !locked { return }
+    let old: str = try {
+        let b = std.sys.Fs.read_regular_bounded(path, MAX_BYTES)?
+        b.to_str()?
+    } catch {
+        std.sys.IoError { .. } => "",
+        std.Malformed { .. } => "",
+    }
+    let lines: Vec<str> = []
+    let i: u64 = 0
+    let start: u64 = 0
+    while i <= old.len() {
+        if i == old.len() || old.byte(i) == '\n' {
+            if i > start { lines.push(old[start..i].clone()) }
+            start = i + 1
+        }
+        i += 1
+    }
+    let keep: u64 = if lines.len() >= MAX_LINES { MAX_LINES - 1 } else { lines.len() }
+    let skip = lines.len() - keep
+    let cap = old.len() + clipped.len() + 64
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cap)
+    for idx in skip..lines.len() {
+        out.push_str(lines[idx])
+        out.push_byte('\n')
+    }
+    push_line(mut out, cwd, clipped)
+    let _ = write_private(path, out.view_of())
+}
