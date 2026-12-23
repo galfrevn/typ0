@@ -1,0 +1,440 @@
+/// Parallel subagents driven inside the one event loop.
+namespace app.subagent
+
+priv const MAX_TASKS: u64 = 8
+priv const MAX_RUN: u64 = 6
+priv const MAX_STEPS: u64 = 60
+priv const LIMIT_MS: u64 = 600_000
+priv const REPORT_MAX: u64 = 8192
+
+@derive(Copy, Eq) priv enum State { Queued, Running, Done }
+
+priv struct Task {
+    title: str
+    prompt: str = ""
+    write: bool = false
+    state: State = .Queued
+    steps: u64 = 0
+    deadline_ms: u64 = 0
+    doing: str = ""
+    ok: bool = true
+}
+
+/// Owns every running subagent. A Vec of agents keeps the type finite when Agent holds a Pool.
+pub struct Pool {
+    agents: Vec<app.agent.Agent> = []
+    tasks: Vec<Task> = []
+    spent: app.types.Usage = app.types.Usage {}
+    base_mode: app.types.Mode = .Ask
+    cwd: str = ""
+}
+
+pub fn Pool.new() -> Pool { Pool {} }
+
+pub fn schema() -> str {
+    r#"{"type":"function","function":{"name":"task","description":"Run parallel subagents for independent searches, reviews or changes in separate files. Give each task all paths and context.","parameters":{"type":"object","properties":{"tasks":{"type":"array","items":{"type":"object","properties":{"title":{"type":"string"},"prompt":{"type":"string"},"write":{"type":"boolean","description":"Allow file changes, default read only"}},"required":["title","prompt"]}},"model":{"type":"string"}},"required":["tasks"]}}}"#
+}
+
+pub fn Pool.start(mut p: Pool, args: str, cfg: app.config.Config, cwd: str) -> Option<str>
+needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    if p.tasks.len() > 0 { return .Some("agents are already running; wait for them to finish") }
+    let list: Vec<Task> = []
+    let parsed = read_tasks(args, mut list)
+    if parsed is .Some(err) { return .Some(err) }
+    let over = app.json.text_at(args, "model") ?? ""
+    let model = if over.is_empty() { cfg.model.clone() } else { over }
+    let common = app.prompt.system(cwd, model)
+    common.push("\n\n# Subagent\nYou work for another agent, not the user. Do the task yourself. Reply with a compact report: findings with file paths and line numbers, what you changed, and what is open. Do not start other agents.\n")
+    p.spent = app.types.Usage {}
+    p.base_mode = cfg.mode
+    p.cwd = cwd.clone()
+    let now = app.sys.C.now_ms()
+    let index: u64 = 0
+    for t in move list {
+        let c = app.config.Config {
+            model: model.clone(),
+            effort: cfg.effort.clone(),
+            mode: .Ask,
+            base: cfg.base.clone(),
+            key: cfg.key.clone(),
+        }
+        let ag = app.agent.Agent.new(move c, cwd, "")
+        let sys = common.clone()
+        if !t.write {
+            sys.push("You may only read files and run read-only commands; write, edit and other changes are declined.\n")
+        }
+        ag.msgs.push(app.types.Msg { role: .System, text: sys })
+        p.agents.push(move ag)
+        p.tasks.push(move t)
+        if index < MAX_RUN { begin_task(mut p, index, now) }
+        index += 1
+    }
+    .None
+}
+
+pub fn Pool.poll(mut p: Pool) -> Option<app.types.ToolResult>
+needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    if p.tasks.len() == 0 { return .None }
+    let events: Vec<app.agent.Event> = []
+    let now = app.sys.C.now_ms()
+    for i in 0..p.tasks.len() {
+        if p.tasks[i].state != .Running { continue }
+        if p.tasks[i].deadline_ms > 0 && now >= p.tasks[i].deadline_ms {
+            p.agents[i].cancel()
+            finish_task(mut p, i)
+            continue
+        }
+        p.agents[i].poll(mut events)
+        let evs = std.mem.take(mut events)
+        for ev in move evs {
+            match ev {
+                .CallBegan(call) => {
+                    if p.tasks[i].state == .Running { p.tasks[i].doing = app.tools.doing(call) }
+                }
+                .StepEnd => {
+                    if p.tasks[i].state != .Running { continue }
+                    p.tasks[i].doing = ""
+                    if p.tasks[i].steps >= MAX_STEPS {
+                        p.agents[i].cancel()
+                        finish_task(mut p, i)
+                    } else {
+                        p.tasks[i].steps += 1
+                    }
+                }
+                .NeedApproval(call) => {
+                    let choice = approval_choice(p.tasks[i].write, p.base_mode, p.cwd, call)
+                    p.agents[i].answer(choice)
+                }
+                .Failed(_) => { p.tasks[i].ok = false }
+                .TurnEnd => finish_task(mut p, i),
+                _ => {}
+            }
+        }
+    }
+    fill_slots(mut p)
+    let all = true
+    for i in 0..p.tasks.len() {
+        if p.tasks[i].state != .Done {
+            all = false
+            break
+        }
+    }
+    if all { return finish_all(mut p) }
+    .None
+}
+
+pub fn Pool.rows(p: Pool, cols: u64) -> Vec<str> {
+    let rows: Vec<str> = []
+    if cols == 0 || p.tasks.len() == 0 { return rows }
+    let n = p.tasks.len()
+    for i in 0..n {
+        let glyph = if i + 1 == n { "└ " } else { "├ " }
+        let what = row_state(p, i)
+        let steps = p.tasks[i].steps
+        let count = if steps == 1 { "1 step" } else { "$steps steps" }
+        let dim = app.style.DIM
+        let bright = app.style.BRIGHT
+        let reset = app.style.RESET
+        let line = "$dim$glyph$bright${p.tasks[i].title}$reset$dim · $what · $count$reset"
+        rows.push(app.width.fit(line, cols))
+    }
+    rows
+}
+
+pub fn Pool.used(p: Pool) -> app.types.Usage {
+    let u = app.types.Usage {}
+    add_usage(mut u, p.spent)
+    for i in 0..p.tasks.len() {
+        if p.tasks[i].state != .Done { add_usage(mut u, p.agents[i].used) }
+    }
+    u
+}
+
+pub fn Pool.timeout_ms(p: Pool) -> i32 needs { app.sys.C } {
+    let now = app.sys.C.now_ms()
+    let best: u64 = 0
+    let has = false
+    for i in 0..p.tasks.len() {
+        if p.tasks[i].state != .Running { continue }
+        let dl = p.tasks[i].deadline_ms
+        let rem = if dl <= now { 0 } else { dl - now }
+        let at = app.agent.Agent.timeout_ms(p.agents[i])
+        let wait = if at >= 0 {
+            std.num.min(rem, at.to_u64())
+        } else if p.agents[i].phase == .Tools || p.agents[i].phase == .Approval {
+            0
+        } else {
+            rem
+        }
+        if !has || wait < best {
+            best = wait
+            has = true
+        }
+    }
+    if !has { return -1 }
+    if best > 2_000_000_000 { return 2_000_000_000 }
+    best.to_i32()
+}
+
+pub fn Pool.cancel(mut p: Pool) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    for i in 0..p.tasks.len() {
+        if p.tasks[i].state == .Running { p.agents[i].cancel() }
+    }
+    p.agents = []
+    p.tasks = []
+    p.spent = app.types.Usage {}
+}
+
+priv fn ws_from(b: [u8], from: u64) -> u64 {
+    let n: u64 = b.len
+    let at: u64 = from
+    while at < n {
+        let c: u8 = b[at]
+        if c != ' ' && c != '\t' && c != '\n' && c != '\r' { break }
+        at += 1
+    }
+    at
+}
+
+priv fn skip_json(b: [u8], from: u64) -> Option<u64> {
+    let n: u64 = b.len
+    if from >= n { return .None }
+    let c: u8 = b[from]
+    if c == '"' {
+        let at: u64 = from + 1
+        while at < n {
+            let ch: u8 = b[at]
+            if ch == '\\' {
+                at += 2
+                if at > n { return .None }
+                continue
+            }
+            if ch == '"' { return .Some(at + 1) }
+            at += 1
+        }
+        return .None
+    }
+    if c == '{' || c == '[' {
+        let depth: u64 = 0
+        let at: u64 = from
+        while at < n {
+            let ch: u8 = b[at]
+            if ch == '"' {
+                let e_opt = skip_json(b, at)
+                let .Some(e) = e_opt else { return .None }
+                at = e
+                continue
+            }
+            if ch == '{' || ch == '[' {
+                depth += 1
+            } else if ch == '}' || ch == ']' {
+                if depth == 0 { return .None }
+                depth -= 1
+                if depth == 0 { return .Some(at + 1) }
+            }
+            at += 1
+        }
+        return .None
+    }
+    let at: u64 = from
+    while at < n {
+        let ch: u8 = b[at]
+        if ch == ',' || ch == '}' || ch == ']' || ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' { break }
+        at += 1
+    }
+    if at == from { return .None }
+    .Some(at)
+}
+
+priv fn field_span(text: str, key: str) -> Option<(u64, u64)> {
+    let b: [u8] = text
+    let kb: [u8] = key
+    let n: u64 = b.len
+    let i0 = ws_from(b, 0)
+    if i0 >= n || b[i0] != '{' { return .None }
+    let i = ws_from(b, i0 + 1)
+    while i < n {
+        if b[i] != '"' { return .None }
+        let ks: u64 = i
+        let ke_opt = skip_json(b, i)
+        let .Some(ke) = ke_opt else { return .None }
+        i = ws_from(b, ke)
+        if i >= n || b[i] != ':' { return .None }
+        i = ws_from(b, i + 1)
+        let vs: u64 = i
+        let ve_opt = skip_json(b, i)
+        let .Some(ve) = ve_opt else { return .None }
+        if ke >= ks + 2 && ke - ks - 2 == kb.len {
+            let m: u64 = 1
+            let same = true
+            while m <= kb.len {
+                if b[ks + m] != kb[m - 1] { same = false; break }
+                m += 1
+            }
+            if same { return .Some((vs, ve)) }
+        }
+        i = ws_from(b, ve)
+        if i >= n { return .None }
+        if b[i] == ',' {
+            i = ws_from(b, i + 1)
+            continue
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn read_tasks(args: str, mut out: Vec<Task>) -> Option<str> {
+    let bad = "task arguments must be a JSON object"
+    let need = "task needs \"tasks\": a non-empty list of {title, prompt, write?}"
+    let b: [u8] = args
+    let ts_opt = field_span(args, "tasks")
+    let .Some(ts) = ts_opt else { return .Some(need) }
+    let vs: u64 = ts.0
+    let ve: u64 = ts.1
+    if ve < vs + 2 || b[vs] != '[' || b[ve - 1] != ']' { return .Some(need) }
+    let limit: u64 = ve - 1
+    let i = ws_from(b, vs + 1)
+    let after = false
+    while i < limit {
+        if b[i] != '{' { return .Some("each task must be an object with title and prompt") }
+        let ee_opt = skip_json(b, i)
+        let .Some(ee) = ee_opt else { return .Some(bad) }
+        let one: view str = args[i..ee]
+        let title = app.json.text_at(one, "title") ?? ""
+        let prompt = app.json.text_at(one, "prompt") ?? ""
+        let write = app.json.bool_at(one, "write") ?? false
+        if title.is_empty() || prompt.is_empty() {
+            return .Some("each task needs a non-empty title and prompt")
+        }
+        if title.contains("\n") || title.contains("\r") { return .Some("task title must be one line") }
+        if out.len() >= MAX_TASKS { return .Some("at most 8 tasks in one call") }
+        out.push(Task { title: title, prompt: prompt, write: write })
+        after = false
+        let j = ws_from(b, ee)
+        if j >= limit { i = j; break }
+        if b[j] != ',' { return .Some(bad) }
+        i = ws_from(b, j + 1)
+        after = true
+    }
+    if after || out.len() == 0 { return .Some(need) }
+    .None
+}
+
+priv fn approval_choice(write: bool, base_mode: app.types.Mode, cwd: str, call: app.types.ToolCall) -> u64 {
+    if call.name == "task" { return 2 }
+    if !write && call.name == "fetch" { return 0 }
+    let mode: app.types.Mode = if write { base_mode } else { .Ask }
+    if app.permit.check(mode, call, cwd) == .Run { return 0 }
+    2
+}
+
+priv fn row_state(p: Pool, i: u64) -> str {
+    if p.tasks[i].state == .Queued { return "queued" }
+    if p.tasks[i].state == .Done {
+        if p.tasks[i].ok { return "done" }
+        return "failed"
+    }
+    if !p.tasks[i].doing.is_empty() { return p.tasks[i].doing.clone() }
+    let phase = p.agents[i].phase
+    if phase == .Compacting { return "Compacting" }
+    if phase == .Approval { return "Waiting" }
+    if phase == .Tools { return "Running tools" }
+    "Thinking"
+}
+
+priv fn finish_task(mut p: Pool, i: u64) {
+    if p.tasks[i].state == .Done { return }
+    p.tasks[i].state = .Done
+    p.tasks[i].doing = ""
+    add_usage(mut p.spent, p.agents[i].used)
+}
+
+priv fn last_report(a: app.agent.Agent) -> str {
+    let i = a.msgs.len()
+    while i > 0 {
+        i -= 1
+        if a.msgs[i].role == .Assistant && !a.msgs[i].text.is_empty() {
+            return a.msgs[i].text.clone()
+        }
+    }
+    ""
+}
+
+priv fn add_usage(mut u: app.types.Usage, v: app.types.Usage) {
+    u.input = std.u64.saturating_add(u.input, v.input)
+    u.output = std.u64.saturating_add(u.output, v.output)
+    u.cached = std.u64.saturating_add(u.cached, v.cached)
+    u.cost = std.u64.saturating_add(u.cost, v.cost)
+}
+
+priv fn begin_task(mut p: Pool, i: u64, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    p.tasks[i].state = .Running
+    p.tasks[i].steps = 1
+    p.tasks[i].deadline_ms = std.u64.saturating_add(now, LIMIT_MS)
+    let pr = p.tasks[i].prompt.clone()
+    p.tasks[i].prompt = ""
+    p.agents[i].submit(pr)
+}
+
+priv fn fill_slots(mut p: Pool) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    let running: u64 = 0
+    for i in 0..p.tasks.len() {
+        if p.tasks[i].state == .Running { running += 1 }
+    }
+    if running >= MAX_RUN { return }
+    let now = app.sys.C.now_ms()
+    for i in 0..p.tasks.len() {
+        if running >= MAX_RUN { break }
+        if p.tasks[i].state != .Queued { continue }
+        begin_task(mut p, i, now)
+        running += 1
+    }
+}
+
+priv fn finish_all(mut p: Pool) -> Option<app.types.ToolResult> {
+    let out = std.bytes.Bytes.new()
+    let ok = true
+    let added: u64 = 0
+    let removed: u64 = 0
+    let path = ""
+    let n = p.tasks.len()
+    for i in 0..n {
+        if i > 0 { out.push_str("\n\n") }
+        out.push_str("## ")
+        out.push_str(p.tasks[i].title)
+        out.push_byte('\n')
+        let body = last_report(p.agents[i])
+        if body.is_empty() {
+            out.push_str("(no report)")
+        } else if body.len() > REPORT_MAX {
+            let part: view str = body[0..body.floor_char_boundary(REPORT_MAX - 3)]
+            out.push_str(part)
+            out.push_str("...")
+        } else {
+            out.push_str(body)
+        }
+        if !p.tasks[i].ok { ok = false }
+        for r in p.agents[i].results {
+            added = std.u64.saturating_add(added, r.added)
+            removed = std.u64.saturating_add(removed, r.removed)
+            if !r.path.is_empty() && !path.contains(r.path) {
+                if !path.is_empty() { path.push(", ") }
+                path.push(r.path)
+            }
+        }
+    }
+    let label = if n == 1 { "Ran 1 agent" } else { "Ran $n agents" }
+    let result = app.types.ToolResult {
+        ok: ok,
+        output: out.to_str() ?? "",
+        act: .Other,
+        label: label,
+        added: added,
+        removed: removed,
+        path: path,
+    }
+    p.agents = []
+    p.tasks = []
+    .Some(result)
+}
