@@ -171,6 +171,74 @@ pub fn load(id: str) -> Option<Vec<app.types.Msg>> needs { std.sys.Fs, std.sys.E
     .Some(msgs)
 }
 
+/// Copies the header and the first `keep_msgs` messages (all when 0) into a new session.
+@overflow(wrap)
+pub fn fork(id: str, keep_msgs: u64, now_ms: u64) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    if bad_id(id) { return .None }
+    let .Some(dir) = sessions_dir() else { return .None }
+    let orig: str = join_path(dir, file_name(id))
+    let .Some(head) = read_head(orig) else { return .None }
+    let bytes: Vec<u8> = try { std.sys.Fs.read(orig)? } catch { std.sys.IoError { .. } => return .None }
+    let data: [u8] = bytes.view_of()
+    let n: u64 = data.len
+    let header_end: u64 = find_nl(data, 0)
+    let pos: u64 = if header_end < n { header_end + 1u64 } else { n }
+    let nid: str = new_id(now_ms)
+    let path: str = join_path(dir, file_name(nid))
+    let bump: u64 = 0u64
+    while nid == id || (std.sys.Fs.exists(path) ?? false) {
+        bump = std.u64.saturating_add(bump, 1u64)
+        if bump > 16u64 { return .None }
+        nid = new_id(std.u64.saturating_add(now_ms, bump))
+        path = join_path(dir, file_name(nid))
+    }
+    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(std.u64.saturating_add(n, 128u64))
+    write_header(mut body, nid, head.cwd, now_ms, head.title)
+    let kept: u64 = 0
+    let at: u64 = pos
+    while at < n {
+        if keep_msgs != 0u64 && kept >= keep_msgs { break }
+        let start: u64 = at
+        while at < n && data[at] != '\n' { at = at + 1u64 }
+        if at > start {
+            body.push_bytes(data[start..at])
+            body.push_byte('\n')
+            kept = std.u64.saturating_add(kept, 1u64)
+        }
+        if at < n { at = at + 1u64 }
+    }
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.CreateNew, 384u32)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    try {
+        std.sys.Fs.write_all(fd, body.view_of())?
+        .Some(nid)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+/// The user prompts, newest first; `value` is the message index.
+@overflow(wrap)
+pub fn prompts(msgs: Vec<app.types.Msg>) -> Vec<app.menu.Item> {
+    let out: Vec<app.menu.Item> = []
+    let i: u64 = msgs.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if msgs.get_view(i) is .Some(m) {
+            if m.role == app.types.Role.User && !m.text.is_empty() {
+                let idx: str = std.text.with_capacity(20u64)
+                std.text.push_u64(mut idx, i)
+                out.push(app.menu.Item { name: first_line_cut(m.text), about: "", tail: "", value: idx })
+            }
+        }
+    }
+    out
+}
+
 /// Newest first. An empty `cwd` lists every folder.
 @overflow(wrap)
 pub fn recent(cwd: str, cap: u64) -> Vec<Info> needs { std.sys.Fs, std.sys.Env } {
