@@ -4,6 +4,8 @@
 #include <mach-o/fixup-chains.h>
 #include <mach-o/loader.h>
 #include <pthread.h>
+#include <pthread/qos.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -11,16 +13,39 @@
 #include <sys/types.h>
 #include <unistd.h>
 
-extern const unsigned char payload_start[] __asm("section$start$__TEXT$__payload");
-extern const unsigned char payload_end[] __asm("section$end$__TEXT$__payload");
-extern const unsigned char payload_data_start[] __asm("section$start$__DATA_CONST$__payload_data");
-extern const unsigned char payload_data_end[] __asm("section$end$__DATA_CONST$__payload_data");
+#define MAX_BLOCKS 12
+#define MAX_SPANS 3
+#define MAX_THREADS 8
 
-#ifdef PACK_LZFSE
-#define PACK_ALG COMPRESSION_LZFSE
-#else
-#define PACK_ALG COMPRESSION_LZMA
-#endif
+struct pack_span {
+    uint32_t off;
+    uint32_t len;
+};
+
+struct pack_block {
+    uint32_t src;
+    uint32_t comp;
+    uint32_t dest;
+    uint32_t raw;
+};
+
+struct pack_desc {
+    uint32_t magic;
+    uint32_t raw_size;
+    uint32_t nblocks;
+    uint32_t nspans;
+    uint32_t threads;
+    uint32_t pad[3];
+    struct pack_span spans[MAX_SPANS];
+    struct pack_block blocks[MAX_BLOCKS];
+    uint32_t tail[2];
+};
+
+_Static_assert(sizeof(struct pack_desc) == 256, "pack descriptor size");
+
+extern const struct pack_desc pack_desc;
+extern const struct mach_header_64 _mh_execute_header;
+extern const unsigned char payload_start[] __asm("section$start$__TEXT$__payload");
 
 struct tlv_desc {
     void *(*func)(struct tlv_desc *);
@@ -159,25 +184,84 @@ static void apply_fixups(uint8_t *map, const uint8_t *blob) {
     }
 }
 
+struct job {
+    uint8_t *map;
+    uintptr_t base;
+    atomic_int next;
+    atomic_int done;
+    atomic_int fail;
+};
+
+static void decode_block(struct job *j, uint32_t i) {
+    const struct pack_block *b = &pack_desc.blocks[i];
+    if ((uint64_t)b->dest + b->raw > pack_desc.raw_size) {
+        atomic_store(&j->fail, 1);
+        return;
+    }
+    const void *src = (const void *)(payload_start + b->src);
+    size_t got = compression_decode_buffer(j->map + b->dest, b->raw, src, b->comp, NULL, COMPRESSION_LZMA);
+    if (got != b->raw) atomic_store(&j->fail, 1);
+}
+
+static void work_loop(struct job *j) {
+    for (;;) {
+        int i = atomic_fetch_add(&j->next, 1);
+        if (i >= (int)pack_desc.nblocks) break;
+        decode_block(j, (uint32_t)i);
+        atomic_fetch_add(&j->done, 1);
+    }
+}
+
+static void *worker_main(void *arg) {
+    struct job *j = arg;
+    work_loop(j);
+    return NULL;
+}
+
 int main(int argc, char **argv, char **envp) {
-    const uint8_t *begin = payload_start;
-    size_t plen = (size_t)(payload_end - payload_start);
-    if (plen < 12) return 127;
-    uint64_t n = 0;
-    for (int i = 0; i < 8; i++) n |= (uint64_t)begin[i] << (8 * i);
-    uint32_t split = 0;
-    for (int i = 0; i < 4; i++) split |= (uint32_t)begin[8 + i] << (8 * i);
-    if (n == 0 || n > (1ULL << 32) || split == 0 || split >= n) return 127;
+    if (pack_desc.magic != 0x4b434150u || pack_desc.nblocks == 0 ||
+        pack_desc.nblocks > MAX_BLOCKS || pack_desc.nspans > MAX_SPANS) {
+        return 127;
+    }
+    size_t n = pack_desc.raw_size;
+    for (uint32_t i = 0; i < pack_desc.nspans; i++) {
+        const struct pack_span *s = &pack_desc.spans[i];
+        if ((uint64_t)s->off + s->len > n) return 127;
+    }
+    for (uint32_t i = 0; i < pack_desc.nblocks; i++) {
+        const struct pack_block *b = &pack_desc.blocks[i];
+        if ((uint64_t)b->dest + b->raw > n || (uint64_t)b->src + b->comp > n) return 127;
+    }
     const size_t page = 0x4000;
     size_t maplen = ((size_t)n + page - 1) & ~(page - 1);
     uint8_t *map = mmap(NULL, maplen, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (map == MAP_FAILED) return 127;
-    size_t got = compression_decode_buffer(map, split, begin + 12, plen - 12, NULL, PACK_ALG);
-    if (got != split) return 127;
-    size_t dlen = (size_t)(payload_data_end - payload_data_start);
-    size_t rest = (size_t)n - split;
-    got = compression_decode_buffer(map + split, rest, payload_data_start, dlen, NULL, PACK_ALG);
-    if (got != rest) return 127;
+
+    struct job j;
+    j.map = map;
+    j.base = (uintptr_t)&_mh_execute_header;
+    atomic_init(&j.next, 0);
+    atomic_init(&j.done, 0);
+    atomic_init(&j.fail, 0);
+
+    uint32_t threads = pack_desc.threads;
+    if (threads == 0) threads = 1;
+    if (threads > MAX_THREADS) threads = MAX_THREADS;
+    if (threads > pack_desc.nblocks) threads = pack_desc.nblocks;
+    pthread_t tids[MAX_THREADS];
+    pthread_attr_t attr;
+    int made = 0;
+    if (threads > 1 && pthread_attr_init(&attr) == 0) {
+        pthread_attr_setstacksize(&attr, 128 * 1024);
+        pthread_attr_set_qos_class_np(&attr, QOS_CLASS_USER_INTERACTIVE, 0);
+        for (uint32_t i = 1; i < threads; i++) {
+            if (pthread_create(&tids[made], &attr, worker_main, &j) == 0) made++;
+        }
+        pthread_attr_destroy(&attr);
+    }
+    work_loop(&j);
+    for (int i = 0; i < made; i++) pthread_join(tids[i], NULL);
+    if (atomic_load(&j.fail)) return 127;
 
     struct mach_header_64 *mh = (struct mach_header_64 *)map;
     if (mh->magic != MH_MAGIC_64 || mh->filetype != MH_EXECUTE) return 127;
