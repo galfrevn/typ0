@@ -69,6 +69,7 @@ priv fn script_step_err(code: u8) -> str {
 }
 
 @overflow(wrap)
+@inline(never)
 priv fn script_step(b: [u8]) -> Result<Step, str> {
     let st = Step {}
     let pos: u64 = 0
@@ -217,16 +218,6 @@ priv fn script_sub(text: view str, a: u64, b: u64) -> view str {
     let hi = if b > n { n } else { b }
     if lo >= hi { return text[0..0] }
     text[lo..hi]
-}
-
-@overflow(wrap)
-priv fn script_find2(text: view str, from: u64, to: u64, a: u8, b: u8) -> u64 {
-    let i = from
-    while i + 1 < to {
-        if text.byte(i) == a && text.byte(i + 1) == b { return i }
-        i += 1
-    }
-    to
 }
 
 @overflow(wrap)
@@ -395,6 +386,7 @@ priv fn script_nth(text: view str, index: u64) -> view str {
 }
 
 @overflow(wrap)
+@inline(never)
 priv fn script_value(mut out: std.bytes.Bytes, s: Script, inner: view str, item: view str, shell: bool, has_item: bool) -> bool {
     if inner == "item" {
         if !has_item { return false }
@@ -477,6 +469,7 @@ priv fn script_value(mut out: std.bytes.Bytes, s: Script, inner: view str, item:
 @overflow(wrap)
 priv fn script_subst(text: view str, s: Script, item: view str, has_item: bool, shell: bool) -> str {
     let n = text.len()
+    let tb: [u8] = text
     let out = std.bytes.Bytes.with_capacity(n + 16)
     let i: u64 = 0
     let state: u8 = 0
@@ -496,7 +489,7 @@ priv fn script_subst(text: view str, s: Script, item: view str, has_item: bool, 
             }
         }
         if c == '{' && i + 1 < n && text.byte(i + 1) == '{' {
-            let close = script_find2(text, i + 2, n, '}', '}')
+            let close = std.bytes.find_byte2(tb, i + 2, n, '}', '}')
             if close < n {
                 let inner = script_sub(text, i + 2, close).trim_view()
                 let saved = out.len()
@@ -664,14 +657,11 @@ priv fn script_span(b: [u8], from: u64) -> Option<u64> {
     if from >= n || b[from] != '"' { return .None }
     let i = from + 1
     while i < n {
-        let c = b[i]
-        if c == '"' { return .Some(i + 1) }
-        if c == '\\' {
-            if n - i < 2 { return .None }
-            i += 2
-            continue
-        }
-        i += 1
+        let j = std.bytes.find_byte2(b, i, n, '"', '\\')
+        if j >= n { return .None }
+        if b[j] == '"' { return .Some(j + 1) }
+        if n - j < 2 { return .None }
+        i = j + 2
     }
     .None
 }
@@ -708,7 +698,7 @@ priv fn script_walk(orig: view str, s: Script, item: view str, is_bash: bool, ha
                 i = e
                 continue
             }
-            if script_find2(orig, i + 1, e - 1, '{', '{') >= e - 1 {
+            if std.bytes.find_byte2(b, i + 1, e - 1, '{', '{') >= e - 1 {
                 out.push_bytes(b[i..e])
             } else {
                 let txt_opt = app.json.string_span(b, i, e)
