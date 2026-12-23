@@ -5,6 +5,7 @@ usage: run.py --agents typ0=PATH,fx=PATH,pikachu=PATH --model ID --runs 3
               [--tasks a,b] [--task-dir DIR]... [--dry] [--yes]
 """
 import argparse
+import concurrent.futures
 import json
 import math
 import os
@@ -670,11 +671,14 @@ def main():
         default=None,
         help="task directory (repeatable); default is tools/eval/tasks",
     )
+    parser.add_argument("--jobs", type=int, default=8, help="runs at the same time (default 8)")
     parser.add_argument("--dry", action="store_true", help="print the plan without running")
     parser.add_argument("--yes", action="store_true", help="confirm the estimated cost and run")
     args = parser.parse_args()
     if args.runs < 1:
         fail("--runs must be at least 1")
+    if args.jobs < 1:
+        fail("--jobs must be at least 1")
     model = args.model.strip()
     if not model:
         fail("--model must not be empty")
@@ -689,11 +693,14 @@ def main():
         fail("refusing to run without --yes after reviewing the cost estimate")
     if not os.environ.get("AI_GATEWAY_API_KEY", "").strip():
         fail("AI_GATEWAY_API_KEY is not set")
+    plan = [(task, agent, run) for run in range(1, args.runs + 1) for task in tasks for agent in agents]
     records = []
-    for run_index in range(1, args.runs + 1):
-        for task in tasks:
-            for agent in agents:
-                records.append(run_once(task, agent, model, run_index, pricing))
+    with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
+        jobs = [pool.submit(run_once, task, agent, model, run, pricing) for task, agent, run in plan]
+        for job in concurrent.futures.as_completed(jobs):
+            r = job.result()
+            records.append(r)
+            print(f"[{len(records)}/{len(plan)}] {r['agent']} {r['task']} {'yes' if r['passed'] else 'no'} {fmt_seconds(r['seconds'])}s", flush=True)
     print()
     print_report(records, tasks, agents)
 
