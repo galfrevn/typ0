@@ -68,7 +68,6 @@ priv struct App {
     help_hint: bool = true
     busy_shown: bool = false
     branch: str = ""
-    branch_at: u64 = 0
     note_text: str = ""
     note_until: u64 = 0
     spinner_word: str = "Working"
@@ -228,7 +227,7 @@ priv fn app_key_notice(mut ui: App) {
 }
 
 priv fn app_composer_view(mut ui: App, cols: u64) -> app.composer.View {
-    let maxr = std.num.max(1u64, std.num.min(6u64, if ui.scr.rows > 4 { ui.scr.rows / 3 } else { 1u64 }))
+    let maxr = if ui.scr.rows > 4 { std.num.min(6u64, ui.scr.rows / 3) } else { 1u64 }
     if !ui.login {
         let v = ui.comp.view(cols, maxr)
         if ui.comp.text.starts_with("!") {
@@ -305,21 +304,16 @@ priv fn app_build_frame(mut ui: App, now: u64) -> app.screen.Frame needs { app.s
     let commit: Vec<str> = std.mem.take(mut ui.commit)
     let live: Vec<str> = []
     if ui.detail_open {
-        let rule = app.style.paint(app.style.RULE, std.text.repeat("─", if cols > 400 { 400 } else { cols }))
-        app_push_row(mut live, rule)
-        let view_h = std.num.max(1u64, ui.scr.rows.saturating_sub(3))
+        let view_h = std.num.max(1u64, ui.scr.rows.saturating_sub(2))
         let total = ui.detail_rows.len()
         let top = if total > view_h && ui.detail_top > total - view_h { total - view_h } else { ui.detail_top }
         ui.detail_top = top
-        if total == 0 {
-            app_push_row(mut live, app.width.fit(app.style.paint(app.style.DIM, "  No turn details yet"), cols))
-        } else {
-            let end = std.num.min(total, top + view_h)
-            for i in top..end {
-                if ui.detail_rows.get_view(i) is .Some(row) { app_push_row(mut live, row.to_owned()) }
-            }
+        let end = std.num.min(total, std.u64.saturating_add(top, view_h))
+        for i in top..end {
+            if ui.detail_rows.get_view(i) is .Some(row) { app_push_row(mut live, row.to_owned()) }
         }
-        app_push_row(mut live, app.width.fit(app.style.paint(app.style.DIM, "  ↑↓ scroll   PgUp/PgDn   esc close"), cols))
+        if total == 0 { app_push_row(mut live, app.width.fit(app.style.paint(app.style.DIM, "  No turn details yet"), cols)) }
+        app_push_row(mut live, app.width.fit(app.style.paint(app.style.DIM, "  ↑↓ PgUp PgDn scroll · esc close"), cols))
         return app.screen.Frame { commit: commit, live: live, row: 0, col: 0, hidden: true }
     }
     if ui.has_committed {
@@ -405,8 +399,8 @@ priv fn app_frame_status(ui: App, cols: u64, now: u64) -> Vec<str> {
     } else {
         let model = app.models.short_name(ui.a.cfg.model)
         if ui.a.msgs.len() == 0 && ui.turn_started_ms == 0 && ui.help_hint {
-            app_push_row(mut out, app.width.fit(app.style.paint(app.style.DIM, "  Type a prompt, / for commands, @ for files, ! for a shell command"), cols))
-            app_push_row(mut out, app.width.fit(app.style.paint(app.style.DIM, "  Enter sends · Tab completes · Ctrl+O shows the last turn"), cols))
+            app_push_row(mut out, app.width.fit(app.style.paint(app.style.DIM, "  @ files · / commands · ! shell"), cols))
+            app_push_row(mut out, app.width.fit(app.style.paint(app.style.DIM, "  enter send · tab complete · ctrl+o last turn · /help"), cols))
         }
         let right = app_effective_note(ui)
         if cols >= 40 {
@@ -1518,6 +1512,7 @@ priv fn app_cancel_turn(mut ui: App) needs { app.sys.C, std.sys.Fs, std.sys.Env 
     ui.cancel_requested = true
     app_set_approval_none(mut ui)
     ui.queued.clear()
+    ui.queued_notes.clear()
     ui.spinner_word = "Working"
     ui.paint_dirty = true
 }
@@ -1685,7 +1680,14 @@ priv fn app_handle_menu_key(mut ui: App, k: app.keys.Key, now: u64) needs { app.
 priv fn app_handle_composer_key(mut ui: App, k: app.keys.Key, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     if k is .Up && ui.comp.text.is_empty() && ui.queued.len() > 0 {
         let q = ui.queued.pop() ?? ""
-        if ui.queued_notes.len() > 0 { let _ = ui.queued_notes.pop() ?? "" }
+        if ui.queued_notes.len() > 0 {
+            let n = ui.queued_notes.pop() ?? ""
+            if !n.is_empty() {
+                let cur = std.mem.take(mut ui.bang_notes)
+                ui.bang_notes = n
+                ui.bang_notes.push(cur)
+            }
+        }
         ui.comp.set(q)
         ui.paint_dirty = true
         return
@@ -1746,7 +1748,9 @@ priv fn app_handle_key(mut ui: App, k: app.keys.Key, now: u64) needs { app.sys.C
                 if ui.detail_open {
                     ui.detail_open = false
                 } else {
-                    app_open_details(mut ui)
+                    ui.detail_rows = app.activity.turn_details(ui.last_results.clone(), ui.scr.cols)
+                    ui.detail_top = 0
+                    ui.detail_open = true
                 }
                 ui.paint_dirty = true
                 return
@@ -1806,34 +1810,15 @@ priv fn app_handle_key(mut ui: App, k: app.keys.Key, now: u64) needs { app.sys.C
     app_handle_composer_key(mut ui, k, now)
 }
 
-priv fn app_open_details(mut ui: App) {
-    ui.detail_rows = app.activity.turn_details(ui.last_results.clone(), ui.scr.cols)
-    ui.detail_top = 0
-    ui.detail_open = true
-}
-
 priv fn app_detail_key(mut ui: App, k: app.keys.Key) {
     let page = if ui.scr.rows > 3 { ui.scr.rows - 3 } else { 1 }
-    let total = ui.detail_rows.len()
-    let max_top = if total > page { total - page } else { 0 }
-    match k {
-        .Esc => { ui.detail_open = false }
-        .Up => { if ui.detail_top > 0 { ui.detail_top -= 1 } }
-        .Down => { if ui.detail_top < max_top { ui.detail_top += 1 } }
-        .PageUp => { ui.detail_top = ui.detail_top.saturating_sub(page) }
-        .PageDown => { ui.detail_top = std.num.min(max_top, std.u64.saturating_add(ui.detail_top, page)) }
-        .Home => { ui.detail_top = 0 }
-        .End => { ui.detail_top = max_top }
-        .Ctrl(c) => { if c == 'o' { ui.detail_open = false } }
-        _ => {}
-    }
+    let max_top = if ui.detail_rows.len() > page { ui.detail_rows.len() - page } else { 0 }
+    if k is .Esc { ui.detail_open = false }
+    else if k is .Up { if ui.detail_top > 0 { ui.detail_top -= 1 } }
+    else if k is .Down { if ui.detail_top < max_top { ui.detail_top += 1 } }
+    else if k is .PageUp { ui.detail_top = ui.detail_top.saturating_sub(page) }
+    else if k is .PageDown { ui.detail_top = std.num.min(max_top, std.u64.saturating_add(ui.detail_top, page)) }
     ui.paint_dirty = true
-}
-
-priv fn app_part_append(mut out: str, part: str) {
-    if part.is_empty() { return }
-    if !out.is_empty() { out.push(" · ") }
-    out.push(part)
 }
 
 priv fn app_running_jobs(ui: App) -> u64 {
@@ -1846,47 +1831,51 @@ priv fn app_running_jobs(ui: App) -> u64 {
 }
 
 priv fn app_context_pct(ui: App) -> u64 {
-    let bytes: u64 = 0
-    for m in ui.a.msgs {
-        bytes = std.u64.saturating_add(bytes, m.text.len() + m.reasoning.len())
-        for c in m.calls { bytes = std.u64.saturating_add(bytes, c.args.len() + c.name.len()) }
-    }
-    let tokens = bytes / 4
     let ctx = if ui.a.context > 0 { ui.a.context } else { 128_000 }
-    let pct = std.u64.saturating_mul(tokens, 100) / ctx
+    let pct = std.u64.saturating_mul(app.compact.estimate(ui.a.msgs), 100) / ctx
     if pct > 999 { 999 } else { pct }
 }
 
 priv fn app_status_right(ui: App) -> str {
     let out = ""
     let pct = app_context_pct(ui)
-    if pct > 0 {
-        app_part_append(mut out, "ctx ${pct}%")
-    }
+    if pct > 0 { out.push("ctx ${pct}%") }
     if ui.session_cost > 0 {
-        app_part_append(mut out, app.activity.cost_text(ui.session_cost))
+        if !out.is_empty() { out.push(" · ") }
+        out.push(app.activity.cost_text(ui.session_cost))
     }
     let jobs = app_running_jobs(ui)
     if jobs > 0 {
-        app_part_append(mut out, if jobs == 1 { "1 job" } else { "${jobs} jobs" })
+        if !out.is_empty() { out.push(" · ") }
+        if jobs == 1 { out.push("1 job") } else { out.push("${jobs} jobs") }
     }
     if !ui.branch.is_empty() {
-        app_part_append(mut out, ui.branch)
+        if !out.is_empty() { out.push(" · ") }
+        out.push(ui.branch)
     }
     out
 }
 
 priv fn app_branch(cwd: str) -> str needs { std.sys.Fs } {
-    let dg = std.path.join(cwd, ".git")
-    let head = std.sys.Fs.read_text(std.path.join(dg, "HEAD")) ?? ""
-    let raw = if head.is_empty() {
-        let ptr = (std.sys.Fs.read_text(dg) ?? "").trim()
-        if ptr.starts_with("gitdir: ") {
-            let d0 = ptr[8..].trim()
-            let dir = if d0.starts_with("/") { d0.clone() } else { std.path.join(cwd, d0) }
-            std.sys.Fs.read_text(std.path.join(dir, "HEAD")) ?? ""
-        } else { "" }
-    } else { head }
+    let p = std.bytes.Bytes.with_capacity(cwd.len() + 12)
+    p.push_str(cwd); p.push_str("/.git/HEAD")
+    let head = std.sys.Fs.read_text(p.into_str_lossy()) ?? ""
+    if head.is_empty() {
+        let g = std.bytes.Bytes.with_capacity(cwd.len() + 8)
+        g.push_str(cwd); g.push_str("/.git")
+        let ptr = (std.sys.Fs.read_text(g.into_str_lossy()) ?? "").trim()
+        if !ptr.starts_with("gitdir: ") { return "" }
+        let d0 = ptr[8..].trim()
+        let hp = std.bytes.Bytes.with_capacity(cwd.len() + d0.len() + 8)
+        if d0.starts_with("/") { hp.push_str(d0) } else { hp.push_str(cwd); hp.push_str("/"); hp.push_str(d0) }
+        hp.push_str("/HEAD")
+        let raw = std.sys.Fs.read_text(hp.into_str_lossy()) ?? ""
+        return app_branch_head(raw)
+    }
+    app_branch_head(head)
+}
+
+priv fn app_branch_head(raw: str) -> str {
     let h = raw.trim()
     if h.starts_with("ref: refs/heads/") { return h[16..].clone() }
     if h.starts_with("ref: ") { return h[5..].clone() }
@@ -2244,7 +2233,6 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     let ui = App { a: agent, cwd: cwd.clone(), scr: scr }
     ui.truecolor = app.theme.truecolor()
     ui.branch = app_branch(ui.cwd)
-    ui.branch_at = std.u64.saturating_add(start_ms, 2000)
     match app.theme.find(ui.a.cfg.theme) {
         .Some(i) => {
             ui.theme = i
@@ -2289,10 +2277,6 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     while !ui.quit {
         ui.out.clear()
         let now0 = app.sys.C.now_ms()
-        if now0 >= ui.branch_at {
-            ui.branch = app_branch(ui.cwd)
-            ui.branch_at = std.u64.saturating_add(now0, 2000)
-        }
         app_step_walk(mut ui)
         if ui.note_until > 0 && now0 >= ui.note_until {
             app_clear_note(mut ui)
@@ -2395,6 +2379,7 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     let session_id = ui.a.session.clone()
     ui.out.clear()
     ui.out.push_str(app.screen.leave(ui.scr))
+    ui.out.push_str("\x1b]0;${app.NAME}\x07")
     if had_messages {
         let line1 = app.style.paint(app.style.DIM, "Resume this session with:")
         ui.out.push_str(line1)

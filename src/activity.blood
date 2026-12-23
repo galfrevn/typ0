@@ -210,7 +210,7 @@ pub fn tool_group(results: Vec<app.types.ToolResult>, running: bool, cols: u64) 
         line.push_str(app.style.RESET)
         rows.push(app.width.fit(line.into_str_lossy(), cols))
         if results.get_view(i) is .Some(r) {
-            let extra = activity_extra(r, cols)
+            let extra = activity_extra(r, cols, 12)
             std.Vec.append_move(mut rows, move extra)
         }
     }
@@ -226,178 +226,56 @@ pub fn tool_group(results: Vec<app.types.ToolResult>, running: bool, cols: u64) 
     rows
 }
 
-priv fn activity_pending_label(call: app.types.ToolCall) -> str {
-    let name = call.name
-    if name == "bash" {
-        let progs = app.shell.programs(app.json.text_at(call.args, "command") ?? "")
-        if progs.len() == 0 { return "Writing a command" }
-        let out = "Writing a command: "
-        for i in 0..progs.len() {
-            if i > 0 { out.push(", ") }
-            out.push(progs[i])
-        }
-        return out
-    }
-    let verb = "Preparing to read"
-    let key = "path"
-    let fall = "a file"
-    if name == "write" { verb = "Writing" }
-    else if name == "edit" { verb = "Preparing to edit" }
-    else if name == "grep" { verb = "Preparing to search"; key = "pattern"; fall = "" }
-    else if name == "glob" { verb = "Preparing to match"; key = "pattern"; fall = "" }
-    else if name == "list" { verb = "Preparing to list"; fall = "." }
-    else if name == "fetch" { verb = "Preparing to fetch"; key = "url"; fall = "" }
-    else if name != "read" {
-        if name.is_empty() { return "Preparing a tool call" }
-        return "Preparing $name"
-    }
-    let val = app.json.text_at(call.args, key) ?? ""
-    if val.is_empty() { return if fall.is_empty() { verb } else { "$verb $fall" } }
-    "$verb $val"
-}
-
-priv fn activity_running_row(call: app.types.ToolCall, glyph: str, cols: u64) -> str {
-    let act = activity_call_act(call.name)
-    if act != .Run {
-        let line = glyph.clone()
-        line.push(app.tools.doing(call))
-        return app.width.fit(app.style.paint(app.style.DIM, line), cols)
-    }
-    let progs = app.shell.programs(app.json.text_at(call.args, "command") ?? "")
-    if progs.len() == 0 { return app.width.fit(app.style.paint(app.style.DIM, glyph), cols) }
-    let line = app.style.paint(app.style.DIM, "${glyph}Running ")
-    for i in 0..progs.len() {
-        if i > 0 { line.push(app.style.paint(app.style.DIM, ", ")) }
-        line.push(app.style.paint(app.style.SOFT, progs[i]))
-    }
-    app.width.fit(line, cols)
-}
-
-priv fn activity_call_act(name: str) -> app.types.Act {
-    if name == "read" { .Read }
-    else if name == "write" { .Write }
-    else if name == "edit" { .Edit }
-    else if name == "bash" { .Run }
-    else if name == "grep" || name == "glob" { .Search }
-    else if name == "list" { .List }
-    else if name == "fetch" { .Fetch }
-    else { .Other }
-}
-
 /// Running, pending and finished calls of the current step, one row per call.
 pub fn live_group(calls: Vec<app.types.ToolCall>, begun: Vec<app.types.ToolCall>, results: Vec<app.types.ToolResult>, skip_id: str, cols: u64) -> Vec<str> {
     let rows: Vec<str> = []
-    let items: Vec<app.types.ToolCall> = []
-    for c in calls {
-        if skip_id.is_empty() || c.id != skip_id { items.push(c.clone()) }
-    }
-    let n = items.len()
-    if cols == 0 || n == 0 { return rows }
-    let used: Vec<u8> = Vec.filled<u8>(results.len(), 0)
-    let counts: [u64; 7] = [0; 7]
-    let pending: u64 = 0
-    let running: u64 = 0
-    let run_n: u64 = 0
-    let shown = if n > 6 { 5u64 } else { n }
-    let more = if n > 6 { n - 5 } else { 0 }
+    if cols == 0 || calls.len() == 0 { return rows }
+    let shown = if calls.len() > 6 { 5u64 } else { calls.len() }
     let idx: u64 = 0
-    for c in items {
-        let act = activity_call_act(c.name)
-        let found: i64 = -1
-        let j: u64 = 0
-        while j < results.len() {
-            if used[j] == 0 && results[j].act == act {
-                used[j] = 1
-                found = j.to_i64()
-                break
-            }
-            j += 1
-        }
-        let live = false
-        if found < 0 {
-            for b in begun {
-                if b.id == c.id { live = true }
-            }
-        }
-        if found >= 0 {
-            let k = activity_act_index(act)
-            counts[k] = std.u64.saturating_add(counts[k], 1)
-        } else if live {
-            running += 1
-            if act == .Run { run_n += 1 }
+    for c in calls.clone() {
+        if !skip_id.is_empty() && c.id == skip_id { continue }
+        if idx >= shown { break }
+        let glyph = if idx + 1 == shown && calls.len() <= 6 { "└ " } else { "├ " }
+        if idx < results.len() {
+            let r = results[idx]
+            let b = std.bytes.Bytes.with_capacity(r.label.len() + 32)
+            b.push_str(app.style.DIM); b.push_str(glyph); b.push_str(r.label); b.push_str(app.style.RESET)
+            rows.push(app.width.fit(b.into_str_lossy(), cols))
+            let extra = activity_extra(r, cols, 12)
+            std.Vec.append_move(mut rows, move extra)
         } else {
-            pending += 1
-        }
-        if idx < shown {
-            let glyph = if idx + 1 == shown && more == 0 { "└ " } else { "├ " }
-            if found >= 0 {
-                let line = glyph.clone()
-                line.push(results[found.to_u64()].label)
-                rows.push(app.width.fit(app.style.paint(app.style.DIM, line), cols))
-            } else if live {
-                rows.push(activity_running_row(c, glyph, cols))
-            } else {
-                let line = glyph.clone()
-                line.push(activity_pending_label(c))
-                rows.push(app.width.fit(app.style.paint(app.style.DIM, line), cols))
-            }
+            let live = false
+            for b in begun { if b.id == c.id { live = true } }
+            let what = app.tools.doing(c)
+            let b = std.bytes.Bytes.with_capacity(what.len() + 32)
+            b.push_str(app.style.DIM); b.push_str(glyph)
+            b.push_str(if live { "Running " } else { "Preparing " })
+            b.push_str(what); b.push_str(app.style.RESET)
+            rows.push(app.width.fit(b.into_str_lossy(), cols))
         }
         idx += 1
     }
-    if more > 0 {
-        rows.push(app.width.fit(app.style.paint(app.style.DIM, "└ $more more"), cols))
+    let n = std.u64.saturating_sub(calls.len(), if skip_id.is_empty() { 0 } else { 1 })
+    if n > shown {
+        let b = std.bytes.Bytes.with_capacity(40)
+        b.push_str(app.style.DIM); b.push_str("└ ")
+        b.push_u64(n - shown); b.push_str(" more"); b.push_str(app.style.RESET)
+        rows.push(app.width.fit(b.into_str_lossy(), cols))
     }
-    let summary = ""
-    let total: u64 = 0
-    for k in 0..7 { total = std.u64.saturating_add(total, counts[k]) }
-    if total > 0 {
-        let idx2: u64 = 0
-        let mask: u64 = 0
-        if counts[0] > 0 {
-            summary.push(if counts[0] == 1 { "Edited a file" } else { "Edited ${counts[0]} files" })
-            mask = 1
-            idx2 = 1
-        }
-        while idx2 < 3u64 {
-            let best: u64 = 7
-            let best_n: u64 = 0
-            for k in 1..7u64 {
-                if ((mask >> k) & 1u64) == 0 && counts[k] > best_n {
-                    best = k
-                    best_n = counts[k]
-                }
-            }
-            if best == 7 { break }
-            if idx2 > 0 { summary.push(", ") }
-            summary.push(WORK_HEAD[if idx2 == 0 { best + 7 } else { best }])
-            if best_n != 1 {
-                summary.push(" ")
-                std.text.push_u64(mut summary, best_n)
-                summary.push(WORK_MANY[best])
-            } else {
-                summary.push(WORK_ONE[best])
-            }
-            mask = mask | (1u64 << best)
-            idx2 += 1
-        }
-    } else if running > 0 {
-        if run_n == 1 { summary.push("Running a command") }
-        else if run_n > 1 { summary.push("Running $run_n commands") }
-        else { summary.push("Running a tool call") }
+    let res: Vec<str> = []
+    if results.len() > 0 {
+        let head = tool_group(results, true, cols)
+        if head.len() > 0 { res.push(head[0].clone()) }
     } else {
-        std.text.push_u64(mut summary, n)
-        summary.push(if n == 1 { " tool call to prepare" } else { " tool calls to prepare" })
+        let b = std.bytes.Bytes.with_capacity(40)
+        b.push_str(app.style.BRIGHT); b.push_str("●"); b.push_str(app.style.RESET); b.push_str(" ")
+        b.push_str(app.style.DIM)
+        if begun.len() > 0 { b.push_str("Working") } else {
+            b.push_str("Preparing "); b.push_u64(n); b.push_str(if n == 1 { " tool call" } else { " tool calls" })
+        }
+        b.push_str(app.style.RESET)
+        res.push(app.width.fit(b.into_str_lossy(), cols))
     }
-    if total > 0 && pending > 0 {
-        summary.push(" · preparing ")
-        std.text.push_u64(mut summary, pending)
-        summary.push(if pending == 1 { " call" } else { " calls" })
-    }
-    let head = app.style.paint(app.style.BRIGHT, "●")
-    head.push(" ")
-    head.push(app.style.paint(app.style.DIM, summary))
-    let top = app.width.fit(head, cols)
-    let res: Vec<str> = [top]
     std.Vec.append_move(mut res, move rows)
     res
 }
@@ -503,110 +381,67 @@ pub fn status(mode: app.types.Mode, model: str, effort: str, note: str, cols: u6
     out
 }
 
-priv fn activity_diff_rows(text: str, cols: u64, max_rows: u64) -> Vec<str> {
+priv fn activity_extra(r: app.types.ToolResult, cols: u64, limit: u64) -> Vec<str> {
     let out: Vec<str> = []
-    if cols == 0 || text.is_empty() { return out }
-    let lines = text.split("\n")
-    let total: u64 = 0
-    let heads: u64 = 0
-    for line in lines {
-        if line.starts_with("--- ") || line.starts_with("+++ ") { heads += 1; continue }
-        if line.is_empty() { continue }
-        total += 1
-    }
-    if total == 0 { return out }
-    let keep = if max_rows > 0 && total >= max_rows { max_rows - 1 } else { total }
-    let emitted: u64 = 0
-    let seen: u64 = 0
-    for line in lines {
-        if line.starts_with("--- ") || line.starts_with("+++ ") { continue }
-        if line.is_empty() { continue }
-        seen += 1
-        if emitted < keep {
-            let style = if line.starts_with("+") { app.style.GREEN } else if line.starts_with("-") { app.style.RED } else { app.style.DIM }
-            let row = "    "
-            row.push(style)
-            row.push(app.width.fit(line, if cols > 4 { cols - 4 } else { 0 }))
-            row.push(app.style.RESET)
-            out.push(app.width.fit(row, cols))
-            emitted += 1
-        }
-    }
-    if total > keep {
-        let note = "    … "
-        std.text.push_u64(mut note, total - keep)
-        note.push(" more lines")
-        out.push(app.width.fit(app.style.paint(app.style.DIM, note), cols))
-    }
-    out
-}
-
-priv fn activity_diff_output(output: str) -> str {
-    let nl = output.find("\n") ?? output.len()
-    if nl >= output.len() { return "" }
-    output[nl + 1..].clone()
-}
-
-priv fn activity_sanitize(line: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(line.len())
-    let bytes: [u8] = line
-    for i in 0..bytes.len {
-        let c = bytes[i]
-        if c == '\t' { out.push_str("  ") }
-        else if c < 32 || c == 127 { out.push_byte(' ') }
-        else { out.push_byte(c) }
-    }
-    out.into_str_lossy()
-}
-
-priv fn activity_extra(r: app.types.ToolResult, cols: u64) -> Vec<str> {
-    let out: Vec<str> = []
-    if r.act == .Run && !r.ok {
+    if cols < 5 { return out }
+    if r.act == .Run {
+        if r.ok { return out }
         let lines = r.output.split("\n")
-        let first = if lines.len() > 6 { lines.len() - 6 } else { 0 }
+        let first = if limit > 0 && lines.len() > 6 { lines.len() - 6 } else { 0 }
         for i in first..lines.len() {
-            let clean = activity_sanitize(lines[i].trim_end())
+            let clean = lines[i].trim_end().replace("\t", "  ")
             if clean.is_empty() { continue }
-            let row = "    "
-            row.push(app.width.fit(clean, if cols > 4 { cols - 4 } else { 0 }))
-            out.push(app.width.fit(app.style.paint(app.style.DIM, row), cols))
+            let b = std.bytes.Bytes.with_capacity(clean.len() + 24)
+            b.push_str(app.style.DIM); b.push_str("    "); b.push_str(app.width.fit(clean, cols - 4)); b.push_str(app.style.RESET)
+            out.push(app.width.fit(b.into_str_lossy(), cols))
         }
     } else if r.ok && (r.act == .Write || r.act == .Edit) {
-        let diff = activity_diff_output(r.output)
-        let rows = activity_diff_rows(diff, cols, 12)
-        std.Vec.append_move(mut out, move rows)
+        let nl = r.output.find("\n") ?? r.output.len()
+        if nl >= r.output.len() { return out }
+        let max = if limit > 0 { limit - 1 } else { 1_000_000u64 }
+        let kept: u64 = 0
+        let more: u64 = 0
+        let diff = r.output[nl + 1..].clone()
+        for line in diff.split("\n") {
+            if line.starts_with("--- ") || line.starts_with("+++ ") || line.is_empty() { continue }
+            if kept < max {
+                let style = if line.starts_with("+") { app.style.GREEN } else if line.starts_with("-") { app.style.RED } else { app.style.DIM }
+                let b = std.bytes.Bytes.with_capacity(line.len() + 24)
+                b.push_str(style); b.push_str("    "); b.push_str(app.width.fit(line, cols - 4)); b.push_str(app.style.RESET)
+                out.push(app.width.fit(b.into_str_lossy(), cols))
+                kept += 1
+            } else { more += 1 }
+        }
+        if more > 0 {
+            let b = std.bytes.Bytes.with_capacity(40)
+            b.push_str(app.style.DIM); b.push_str("    … "); b.push_u64(more); b.push_str(" more lines"); b.push_str(app.style.RESET)
+            out.push(app.width.fit(b.into_str_lossy(), cols))
+        }
     }
     out
+}
+
+priv fn activity_head(label: str, prefix: str, cols: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(label.len() + 32)
+    b.push_str(app.style.BRIGHT); b.push_str(prefix); b.push_str(label); b.push_str(app.style.RESET)
+    app.width.fit(b.into_str_lossy(), cols)
 }
 
 /// All commands with output and all diffs of a turn, for the details panel.
 pub fn turn_details(results: Vec<app.types.ToolResult>, cols: u64) -> Vec<str> {
     let out: Vec<str> = []
-    if cols == 0 { return out }
-    let head = app.style.paint(app.style.DIM, "  Last turn")
-    out.push(app.width.fit(head, cols))
+    if cols == 0 || results.len() == 0 { return out }
+    out.push(activity_head("Last turn", "  ", cols))
     for r in results {
         if r.act == .Run {
             out.push("")
-            let h = "  $ "
-            h.push(app.style.paint(app.style.BRIGHT, r.label))
-            out.push(app.width.fit(h, cols))
-            for line in r.output.split("\n") {
-                let clean = activity_sanitize(line.trim_end())
-                if clean.is_empty() { continue }
-                let row = "    "
-                row.push(app.width.fit(clean, if cols > 4 { cols - 4 } else { 0 }))
-                out.push(app.width.fit(app.style.paint(app.style.DIM, row), cols))
-            }
+            out.push(activity_head(r.label, "  $ ", cols))
         } else if r.ok && (r.act == .Write || r.act == .Edit) {
             out.push("")
-            let h = "  "
-            h.push(app.style.paint(app.style.BRIGHT, r.label))
-            out.push(app.width.fit(h, cols))
-            let diff = activity_diff_output(r.output)
-            let rows = activity_diff_rows(diff, cols, 0)
-            std.Vec.append_move(mut out, move rows)
-        }
+            out.push(activity_head(r.label, "  ", cols))
+        } else { continue }
+        let rows = activity_extra(r, cols, 0)
+        std.Vec.append_move(mut out, move rows)
     }
     out
 }
