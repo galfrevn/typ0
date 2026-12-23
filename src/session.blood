@@ -11,14 +11,6 @@ priv const SUFFIX_MOD: u64 = 195112u64
 priv const TITLE_CHARS: u64 = 60u64
 priv const HEAD_LIMIT: u64 = 8192u64
 
-@overflow(wrap)
-priv fn join_path(base: str, child: str) -> str {
-    if child.is_empty() { return base.clone() }
-    if base.is_empty() || child.byte(0) == '/' { return child.clone() }
-    if base.byte(base.len() - 1) == '/' { return "$base$child" }
-    "$base/$child"
-}
-
 priv struct Candidate {
     path: str
     mtime_ns: i64 = 0i64
@@ -38,17 +30,16 @@ pub fn new_id(now_ms: u64) -> str {
 
 @overflow(wrap)
 priv fn push_b58(mut out: str, value: u64, digits: u64) {
+    let div: u64 = 1u64
+    let k: u64 = 1u64
+    while k < digits {
+        div = div * 58u64
+        k = k + 1u64
+    }
     let i: u64 = 0u64
     while i < digits {
-        let rem: u64 = digits - 1u64 - i
-        let div: u64 = 1u64
-        let k: u64 = 0u64
-        while k < rem {
-            div = div * 58u64
-            k = k + 1u64
-        }
-        let idx: u64 = (value / div) % 58u64
-        out.push_byte(B58.byte(idx))
+        out.push_byte(B58.byte((value / div) % 58u64))
+        div = div / 58u64
         i = i + 1u64
     }
 }
@@ -57,11 +48,11 @@ priv fn push_b58(mut out: str, value: u64, digits: u64) {
 pub fn append(id: str, cwd: str, msgs: Vec<app.types.Msg>) needs { std.sys.Fs, std.sys.Env } {
     if bad_id(id) { return }
     let .Some(home) = std.sys.home_dir() else { return }
-    let base: str = join_path(home, ".typ0")
-    let dir: str = join_path(base, "sessions")
+    let base: str = std.path.join(home, ".typ0")
+    let dir: str = std.path.join(base, "sessions")
     if !ensure_dir(base, 448u32) { return }
     if !ensure_dir(dir, 448u32) { return }
-    let lock_path: str = join_path(dir, ".lock")
+    let lock_path: str = std.path.join(dir, ".lock")
     let lfd: std.os.Fd = try {
         std.sys.Fs.open_mode_os(std.path.OsPath.from_str(lock_path), std.sys.OpenHow.ReadWriteCreate, 384u32)?
     } catch {
@@ -80,7 +71,7 @@ pub fn append(id: str, cwd: str, msgs: Vec<app.types.Msg>) needs { std.sys.Fs, s
 
 @overflow(wrap)
 priv fn append_locked(dir: str, id: str, cwd: str, msgs: Vec<app.types.Msg>) needs { std.sys.Fs } {
-    let path: str = join_path(dir, file_name(id))
+    let path: str = std.path.join(dir, file_name(id))
     let fd: std.os.Fd = try {
         std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.ReadWriteCreate, 384u32)?
     } catch {
@@ -136,9 +127,8 @@ priv fn write_header(mut out: std.bytes.Bytes, id: str, cwd: str, at_ms: u64, ti
 pub fn load(id: str) -> Option<Vec<app.types.Msg>> needs { std.sys.Fs, std.sys.Env } {
     if bad_id(id) { return .None }
     let .Some(path) = file_path(id) else { return .None }
-    let bytes: Vec<u8> = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return .None }
-    let data: [u8] = bytes.view_of()
-    let all: str = try { std.text.from_utf8_slice(data)? } catch { std.Malformed { .. } => return .None }
+    let bytes: Vec<u8> = std.sys.Fs.read(path) ?? return .None
+    let all: str = std.text.from_utf8_slice(bytes.view_of()) ?? return .None
     let msgs: Vec<app.types.Msg> = []
     let first = true
     for line in std.text.split(all, "\n") {
@@ -168,7 +158,7 @@ pub fn load(id: str) -> Option<Vec<app.types.Msg>> needs { std.sys.Fs, std.sys.E
 pub fn fork(id: str, keep_msgs: u64, now_ms: u64) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
     if bad_id(id) { return .None }
     let .Some(dir) = sessions_dir() else { return .None }
-    let orig: str = join_path(dir, file_name(id))
+    let orig: str = std.path.join(dir, file_name(id))
     let .Some(head) = read_head(orig) else { return .None }
     let bytes: Vec<u8> = try { std.sys.Fs.read(orig)? } catch { std.sys.IoError { .. } => return .None }
     let data: [u8] = bytes.view_of()
@@ -176,13 +166,13 @@ pub fn fork(id: str, keep_msgs: u64, now_ms: u64) -> Option<str> needs { std.sys
     let header_end: u64 = find_nl(data, 0)
     let pos: u64 = if header_end < n { header_end + 1u64 } else { n }
     let nid: str = new_id(now_ms)
-    let path: str = join_path(dir, file_name(nid))
+    let path: str = std.path.join(dir, file_name(nid))
     let bump: u64 = 0u64
     while nid == id || (std.sys.Fs.exists(path) ?? false) {
         bump = std.u64.saturating_add(bump, 1u64)
         if bump > 16u64 { return .None }
         nid = new_id(std.u64.saturating_add(now_ms, bump))
-        path = join_path(dir, file_name(nid))
+        path = std.path.join(dir, file_name(nid))
     }
     let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(std.u64.saturating_add(n, 128u64))
     write_header(mut body, nid, head.cwd, now_ms, head.title)
@@ -237,15 +227,15 @@ pub fn recent(cwd: str, cap: u64) -> Vec<Info> needs { std.sys.Fs, std.sys.Env }
     let out: Vec<Info> = []
     if cap == 0u64 { return out }
     let .Some(dir) = sessions_dir() else { return out }
-    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return out }
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir) ?? return out
     let cands: Vec<Candidate> = []
     for e in entries {
         if e.kind != std.sys.FileKind.File { continue }
         let name = e.name
         if !name.ends_with(".jsonl") { continue }
         if bad_id(name[0..name.len() - 6u64]) { continue }
-        let path = join_path(dir, name)
-        let st = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => continue }
+        let path = std.path.join(dir, name)
+        let st = std.sys.Fs.stat(path) ?? continue
         cands.push(Candidate { path, mtime_ns: st.modified.ns })
     }
     let i: u64 = 0
@@ -293,7 +283,7 @@ priv fn bad_id(id: str) -> bool {
 @overflow(wrap)
 priv fn sessions_dir() -> Option<str> needs { std.sys.Env } {
     match std.sys.home_dir() {
-        .Some(home) => .Some(join_path(join_path(home, ".typ0"), "sessions")),
+        .Some(home) => .Some(std.path.join(home, ".typ0/sessions")),
         .None => .None,
     }
 }
@@ -306,7 +296,7 @@ priv fn file_name(id: str) -> str {
 @overflow(wrap)
 priv fn file_path(id: str) -> Option<str> needs { std.sys.Env } {
     match sessions_dir() {
-        .Some(dir) => .Some(join_path(dir, file_name(id))),
+        .Some(dir) => .Some(std.path.join(dir, file_name(id))),
         .None => .None,
     }
 }
@@ -471,13 +461,13 @@ priv fn calls_answered(msgs: Vec<app.types.Msg>, at: u64) -> bool {
 priv fn read_head(path: str) -> Option<Info> needs { std.sys.Fs } {
     let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Read) ?? return .None
     defer std.sys.Fs.close_quiet(move fd)
-    let st: std.sys.Stat = try { std.sys.Fs.stat_fd(fd)? } catch { std.sys.IoError { .. } => return .None }
+    let st: std.sys.Stat = std.sys.Fs.stat_fd(fd) ?? return .None
     if st.len == 0u64 { return .None }
     let want: u64 = if st.len < HEAD_LIMIT { st.len } else { HEAD_LIMIT }
-    let bytes: Vec<u8> = try { std.sys.Fs.read_exact_at(fd, 0u64, want)? } catch { std.sys.IoError { .. } => return .None }
+    let bytes: Vec<u8> = std.sys.Fs.read_exact_at(fd, 0u64, want) ?? return .None
     let data: [u8] = bytes.view_of()
     let hit: u64 = find_nl(data, 0)
-    let text: str = try { std.text.from_utf8_slice(data[0..hit])? } catch { std.Malformed { .. } => return .None }
+    let text: str = std.text.from_utf8_slice(data[0..hit]) ?? return .None
     if !app.json.is_object(text) { return .None }
     let id: str = app.json.text_at(text, "id") ?? ""
     let cwd: str = app.json.text_at(text, "cwd") ?? ""
