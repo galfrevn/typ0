@@ -21,7 +21,7 @@
 #define SLOT_COUNT 16
 #define MAX_BUFFERED ((size_t)64 * 1024 * 1024)
 typedef CURLcode (*FnGlobalInit)(long); typedef CURL *(*FnEasyInit)(void);
-typedef void (*FnEasyCleanup)(CURL *); typedef CURLcode (*FnEasySetopt)(CURL *, CURLoption, ...);
+typedef void (*FnEasyCleanup)(CURL *); typedef CURLcode (*FnEasySetopt)(CURL *, CURLoption, ...); typedef void (*FnEasyReset)(CURL *);
 typedef CURLcode (*FnEasyGetinfo)(CURL *, CURLINFO, ...); typedef const char *(*FnEasyStrerror)(CURLcode);
 typedef struct curl_slist *(*FnSlistAppend)(struct curl_slist *, const char *);
 typedef void (*FnSlistFreeAll)(struct curl_slist *); typedef CURLM *(*FnMultiInit)(void);
@@ -54,6 +54,8 @@ static char *g_warm_pending, *g_warm_url;
 static CURL *g_warm_easy;
 static FnGlobalInit p_global_init; static FnEasyInit p_easy_init; static FnEasyCleanup p_easy_cleanup;
 static FnEasySetopt p_easy_setopt; static FnEasyGetinfo p_easy_getinfo; static FnEasyStrerror p_easy_strerror;
+static FnEasyReset p_easy_reset;
+static CURL *g_idle_easy;
 static FnSlistAppend p_slist_append; static FnSlistFreeAll p_slist_free_all;
 static FnMultiInit p_multi_init; static FnMultiAdd p_multi_add; static FnMultiRemove p_multi_remove;
 static FnMultiPerform p_multi_perform; static FnMultiPoll p_multi_poll; static FnMultiWakeup p_multi_wakeup;
@@ -80,10 +82,17 @@ static void set_err(Slot *s, const char *msg) {
     if (n >= sizeof(s->err)) n = sizeof(s->err) - 1;
     memcpy(s->err, msg, n); s->err[n] = '\0'; s->err_len = n;
 }
-static void free_request_locked(Slot *s) {
+static CURL *take_easy(void) {
+    CURL *e = g_idle_easy;
+    if (e) { g_idle_easy = NULL; p_easy_reset(e); return e; }
+    return p_easy_init();
+}
+static void free_request_locked(Slot *s, int park) {
     if (s->easy) {
         if (s->added && g_multi) p_multi_remove(g_multi, s->easy);
-        p_easy_cleanup(s->easy); s->easy = NULL;
+        if (park && !g_idle_easy && p_easy_reset) { p_easy_reset(s->easy); g_idle_easy = s->easy; }
+        else p_easy_cleanup(s->easy);
+        s->easy = NULL;
     }
     s->added = 0;
     if (s->slist) p_slist_free_all(s->slist);
@@ -93,7 +102,7 @@ static void free_request_locked(Slot *s) {
     s->url_len = s->hdr_len = s->body_len = 0;
 }
 static void release_slot_locked(Slot *s) {
-    free_request_locked(s); free(s->buf); s->buf = NULL;
+    free_request_locked(s, 0); free(s->buf); s->buf = NULL;
     s->rpos = s->wpos = s->bcap = s->status = 0;
     s->err[0] = '\0'; s->err_len = 0;
     s->is_get = s->pending_status = s->saw_location = 0;
@@ -182,7 +191,7 @@ static int append_header(Slot *s, const char *line) {
     return s->slist != NULL;
 }
 static int fail_transfer(Slot *s, const char *msg) {
-    free_request_locked(s); s->status = -1; set_err(s, msg); s->state = SLOT_DONE; return 0;
+    free_request_locked(s, 0); s->status = -1; set_err(s, msg); s->state = SLOT_DONE; return 0;
 }
 static void set_common(CURL *e) {
     OPT(e, NOSIGNAL, 1L); OPT(e, TCP_NODELAY, 1L); OPT(e, TCP_KEEPALIVE, 1L); OPT(e, CONNECTTIMEOUT, 15L);
@@ -194,7 +203,7 @@ static int start_transfer_locked(Slot *s) {
     s->is_get = s->body_len == 0;
     if (!s->url_len || !valid_url(s->url) || strlen(s->url) != s->url_len)
         return fail_transfer(s, "only http and https URLs are supported");
-    CURL *e = p_easy_init();
+    CURL *e = take_easy();
     if (!e) return fail_transfer(s, "curl_easy_init failed");
     s->easy = e;
     if (s->hdr && s->hdr_len) {
@@ -272,7 +281,7 @@ static void drain_info(void) {
             if (atomic_load(&s->cancel)) { release_slot_locked(s); break; }
             long code = 0;
             p_easy_getinfo(easy, CURLINFO_RESPONSE_CODE, &code);
-            free_request_locked(s);
+            free_request_locked(s, rc == CURLE_OK);
             if ((int)rc != CURLE_OK) {
                 s->status = -1;
                 if (!s->err_len) { const char *m = p_easy_strerror(rc); set_err(s, m ? m : "transport error"); }
@@ -301,6 +310,7 @@ static int load_curl(void) {
 #define LOAD(field, name) do { void *sym_ = dlsym(lib, "curl_" name); memcpy(&p_##field, &sym_, sizeof(sym_)); if (!sym_) ok = 0; } while (0)
     LOAD(global_init, "global_init"); LOAD(easy_init, "easy_init"); LOAD(easy_cleanup, "easy_cleanup");
     LOAD(easy_setopt, "easy_setopt"); LOAD(easy_getinfo, "easy_getinfo"); LOAD(easy_strerror, "easy_strerror");
+    LOAD(easy_reset, "easy_reset");
     LOAD(slist_append, "slist_append"); LOAD(slist_free_all, "slist_free_all"); LOAD(multi_init, "multi_init");
     LOAD(multi_add, "multi_add_handle"); LOAD(multi_remove, "multi_remove_handle"); LOAD(multi_perform, "multi_perform");
     LOAD(multi_poll, "multi_poll"); LOAD(multi_info_read, "multi_info_read");
@@ -331,7 +341,7 @@ static void fail_loop(void) {
             if (s->state == SLOT_FREE) continue;
             if (atomic_load(&s->cancel)) { release_slot_locked(s); continue; }
             if (s->state != SLOT_DONE) {
-                free_request_locked(s); s->status = -1; set_err(s, g_load_error); s->state = SLOT_DONE; wake = 1;
+                free_request_locked(s, 0); s->status = -1; set_err(s, g_load_error); s->state = SLOT_DONE; wake = 1;
             }
         }
         pthread_mutex_unlock(&g_mu);
