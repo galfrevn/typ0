@@ -786,16 +786,22 @@ priv fn render(rows: Vec<Row>, text: str) -> str {
         }
         if r.te > r.ts {
             let bytes: [u8] = text
+            let run: u64 = r.ts
             let p: u64 = r.ts
             while p < r.te {
                 let c = bytes[p]
-                if c == 0xc2 && p + 1 < r.te && bytes[p + 1] >= 0x80 && bytes[p + 1] <= 0x9f {
-                    p += 2
+                let drop = c < 0x20 || c == 0x7f ||
+                    (c == 0xc2 && p + 1 < r.te && bytes[p + 1] >= 0x80 && bytes[p + 1] <= 0x9f)
+                if drop {
+                    if p > run { out.push_str_range(text, run, p - run) }
+                    p += if c == 0xc2 { 2 } else { 1 }
+                    if p > r.te { p = r.te }
+                    run = p
                 } else {
-                    if c >= 0x20 && c != 0x7f { out.push_byte(c) }
                     p += 1
                 }
             }
+            if p > run { out.push_str_range(text, run, p - run) }
         }
         out.push_byte('\n')
         k += 1
