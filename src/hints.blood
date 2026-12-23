@@ -510,28 +510,29 @@ needs { std.sys.Fs, std.sys.Env } {
     false
 }
 
-priv fn h_norm(dir: view str, p: view str) -> str {
-    if std.bytes.starts_with(p, b"/") {
-        return std.path.normalize(p.to_owned())
+priv fn h_norm(dir: view str, p: [u8]) -> str {
+    let b = if p.len > 0 && p[0] == '/' {
+        std.bytes.Bytes.with_capacity(p.len)
+    } else {
+        let pre = std.bytes.Bytes.with_capacity(dir.len() + p.len + 1)
+        pre.push_bytes(dir)
+        pre.push_byte('/')
+        pre
     }
-    let b = std.bytes.Bytes.with_capacity(dir.len() + p.len() + 1)
-    b.push_bytes(dir)
-    b.push_byte('/')
     b.push_bytes(p)
     std.path.normalize(b.into_str_lossy())
 }
 
-priv fn h_try(mut row: std.bytes.Bytes, dir: view str, tok: view str, self_abs: str, base: str, seen: Vec<str>, exts: str) -> bool
+priv fn h_try(mut row: std.bytes.Bytes, dir: view str, tok: [u8], self_abs: str, base: str, seen: Vec<str>, exts: str) -> bool
 needs { std.sys.Fs, std.sys.Env } {
     let p = h_norm(dir, tok)
     h_resolve(mut row, p, self_abs, base, seen, exts)
 }
 
 @inline(never)
-priv fn h_line(mut row: std.bytes.Bytes, line: view str, dir: str, self_abs: str, base: str, seen: Vec<str>)
+priv fn h_line(mut row: std.bytes.Bytes, line: [u8], dir: str, self_abs: str, base: str, seen: Vec<str>)
 needs { std.sys.Fs, std.sys.Env } {
-    let t: view str = std.text.trim_view(line)
-    let tb: [u8] = t
+    let tb = std.bytes.trim_ascii(line)
     if tb.len == 0 { return }
     if (std.bytes.starts_with(tb, b"from ") || std.bytes.starts_with(tb, b"import ")) && !h_has(tb, b"\"") && !h_has(tb, b"'") {
         let i: u64 = 0
@@ -540,7 +541,7 @@ needs { std.sys.Fs, std.sys.Env } {
             let s = i
             while i < tb.len && h_ident(tb[i]) { i += 1 }
             if i > s && !std.bytes.eq(tb[s..i], b"from") && !std.bytes.eq(tb[s..i], b"import") && !std.bytes.eq(tb[s..i], b"as") {
-                let tok: view str = t[s..i]
+                let tok = tb[s..i]
                 let ok = h_try(mut row, dir, tok, self_abs, base, seen, HPY)
                 if !ok && dir != base {
                     let _ = h_try(mut row, base, tok, self_abs, base, seen, HPY)
@@ -556,7 +557,7 @@ needs { std.sys.Fs, std.sys.Env } {
         let e = s
         while e < tb.len && h_ident(tb[e]) { e += 1 }
         if e > s {
-            let tok: view str = t[s..e]
+            let tok = tb[s..e]
             let _ = h_try(mut row, dir, tok, self_abs, base, seen, HRS)
         }
         return
@@ -575,7 +576,7 @@ needs { std.sys.Fs, std.sys.Env } {
         if j >= tb.len { break }
         let qb = tb[s..j]
         if qb.len > 1 && (std.bytes.starts_with(qb, b".") || std.bytes.starts_with(qb, b"/") || relreq || isinc) {
-            let q: view str = t[s..j]
+            let q = tb[s..j]
             let b = h_norm(dir, q)
             let exts: str = if isinc { HC } else { HWEB }
             let _ = h_resolve(mut row, b, self_abs, base, seen, exts)
@@ -597,10 +598,11 @@ needs { std.sys.Fs, std.sys.Env } {
     let dir = std.path.parent(abs) ?? base
     let row = std.bytes.Bytes.with_capacity(HM)
     row.push_bytes(b"Local imports:")
-    let sp = h_spans(ty)
-    for k in 0..sp.len() {
-        let (a, b) = sp[k]
-        h_line(mut row, text[a..b], dir, abs, base, seen)
+    let at: u64 = 0
+    while at < ty.len {
+        let a = at
+        let b = std.bytes.next_line(ty, mut at)
+        h_line(mut row, ty[a..b], dir, abs, base, seen)
     }
     if row.len() <= 14 { return "" }
     let out = h_start()
