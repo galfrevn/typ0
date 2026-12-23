@@ -269,7 +269,7 @@ priv fn mcp_parse_kv(mut out: std.bytes.Bytes, raw: str, header: bool) needs { s
             if ko is .Some(kn) && vo is .Some(vs) {
                 if kn.len() > 0 && !kn.contains("\n") {
                     if header {
-                        if !vs.contains("\n") {
+                        if !vs.contains("\n") && !vs.contains("\r") && !kn.contains("\r") && !kn.contains(":") {
                             mcp_expand_to(mut out, kn)
                             bput(mut out, ": ")
                             mcp_expand_to(mut out, vs)
@@ -287,6 +287,16 @@ priv fn mcp_parse_kv(mut out: std.bytes.Bytes, raw: str, header: bool) needs { s
         i = mcp_ws(v, ve)
         if i < n && v[i] == ',' { i = mcp_ws(v, i + 1) } else { break }
     }
+}
+
+priv fn mcp_name_ok(name: str) -> bool {
+    let n: u64 = name.len()
+    if n == 0 || n > 128 { return false }
+    for i in 0..n {
+        let c: u8 = name.byte(i)
+        if c < 32 || c == 127 { return false }
+    }
+    true
 }
 
 priv fn mcp_find_server(h: Hub, name: str) -> Option<u64> {
@@ -320,7 +330,7 @@ priv fn mcp_load_file(mut h: Hub, path: str, project: bool) needs { std.sys.Fs, 
         if ve == 0 || ve <= i || ve > n { break }
         if v[i] == '{' {
             let name_opt = mcp_dec(mcp_part(top_raw, ks, ke))
-            if name_opt is .Some(name) && name.len() > 0 && name.len() <= 128 {
+            if name_opt is .Some(name) && mcp_name_ok(name) {
                 let st: view str = top_raw[i..ve]
                 if app.json.is_object(st) {
                     let s: Server = Server { name: name, project: project }
@@ -337,7 +347,7 @@ priv fn mcp_load_file(mut h: Hub, path: str, project: bool) needs { std.sys.Fs, 
                         s.split = s.data.len()
                         if mcp_raw_at(st, "env") is .Some(er) { mcp_parse_kv(mut s.data, er, false) }
                     }
-                    let good = if s.http { s.url.len() > 0 } else { s.data.len() > 0 }
+                    let good = if s.http { s.url.len() > 0 } else { s.split > 1 }
                     if good {
                         let found = mcp_find_server(h, s.name)
                         if found is .Some(pos) {
@@ -560,26 +570,31 @@ pub fn Hub.untrusted(h: Hub) -> Vec<str> needs { app.sys.C, app.mcp.P, std.sys.F
 }
 
 pub fn schema(h: Hub) -> str needs { app.sys.C, app.mcp.P, std.sys.Fs, std.sys.Env } {
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512)
-    bput(mut out, "{\"type\":\"function\",\"function\":{\"name\":\"mcp\",\"description\":\"MCP tools")
+    let desc: std.bytes.Bytes = std.bytes.Bytes.with_capacity(96)
+    bput(mut desc, "MCP tools")
     if h.servers.len() > 0 {
-        bput(mut out, ": ")
+        bput(mut desc, ": ")
         let used: u64 = 0
         let listed: u64 = 0
         for i in 0..h.servers.len() {
-            let ln = h.servers[i].name.len()
-            let need = if listed > 0 { ln + 2 } else { ln }
-            if used + need > 64 || listed >= 8 {
-                bput(mut out, ", ...")
+            let disp = mcp_one_line(h.servers[i].name, 24)
+            let need = if listed > 0 { disp.len() + 2 } else { disp.len() }
+            if used + need > 48 || listed >= 8 {
+                bput(mut desc, ", ...")
                 break
             }
-            if listed > 0 { bput(mut out, ", ") }
-            bput(mut out, h.servers[i].name)
+            if listed > 0 { bput(mut desc, ", ") }
+            bput(mut desc, disp)
             used += need
             listed += 1
         }
     }
-    bput(mut out, ". Lists tools; server+tool gives schema; add args to call.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"server\":{\"type\":\"string\"},\"tool\":{\"type\":\"string\"},\"args\":{\"type\":\"object\"},\"query\":{\"type\":\"string\"}}}}}")
+    bput(mut desc, ". Lists tools; server+tool gives schema; add args to call.")
+    let text = std.bytes.Bytes.into_str_lossy(move desc)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512)
+    bput(mut out, "{\"type\":\"function\",\"function\":{\"name\":\"mcp\",\"description\":")
+    app.json.quote(mut out, text)
+    bput(mut out, ",\"parameters\":{\"type\":\"object\",\"properties\":{\"server\":{\"type\":\"string\"},\"tool\":{\"type\":\"string\"},\"args\":{\"type\":\"object\"},\"query\":{\"type\":\"string\"}}}}}")
     std.bytes.Bytes.into_str_lossy(move out)
 }
 
@@ -924,7 +939,7 @@ priv fn mcp_begin_list(mut h: Hub, idx: u64, now_ms: u64) -> bool needs { app.sy
 priv fn mcp_start_call(mut h: Hub, idx: u64, now_ms: u64) -> bool needs { app.sys.C, app.mcp.P } {
     h.label = cat(h.servers[idx].name, "/", h.tool)
     let id = mcp_new_id(mut h)
-    let args = if h.call_args.len() > 0 { h.call_args.clone() } else { "{}".clone() }
+    let args = if h.call_args.len() > 0 { h.call_args.clone() } else { "{}" }
     let msg = mcp_req_call(id, h.tool, args, h.servers[idx].era == 1)
     mcp_send_raw(mut h, idx, msg, now_ms, PH_CALL, "tools/call", h.tool)
 }
@@ -957,10 +972,10 @@ priv fn mcp_next(mut h: Hub, now_ms: u64) needs { app.sys.C, app.mcp.P } {
 }
 
 priv fn mcp_route_fail(mut h: Hub, idx: u64, err: str) -> bool {
-    let sn = if idx < h.servers.len() { h.servers[idx].name.clone() } else { "MCP".clone() }
+    let sn = if idx < h.servers.len() { h.servers[idx].name.clone() } else { "MCP" }
     let full = cat(sn, ": ", err)
     if h.only {
-        let label = if h.label.len() > 0 { h.label.clone() } else { "MCP error".clone() }
+        let label = if h.label.len() > 0 { h.label.clone() } else { "MCP error" }
         mcp_finish(mut h, false, full, label)
         return true
     }
@@ -1092,7 +1107,8 @@ priv fn mcp_tools(mut h: Hub, idx: u64, rc: str, now_ms: u64) needs { app.sys.C,
                     } else if tname == h.tool {
                         found = true
                         if h.op == OP_SCHEMA {
-                            let schema = (mcp_raw_at(ev, "inputSchema") ?? "{}").to_owned()
+                            let raw_sc = mcp_raw_at(ev, "inputSchema") ?? "{}"
+                            let schema = if app.json.is_object(raw_sc) { raw_sc.to_owned() } else { "{}" }
                             h.res.clear()
                             if schema.len() > 0 { bput(mut h.res, schema) } else { bput(mut h.res, "{}") }
                             h.label = cat(sname, "/", tname)
@@ -1215,7 +1231,7 @@ priv fn mcp_on_message(mut h: Hub, msg: str, now_ms: u64) needs { app.sys.C, app
             }
             if code == "-32022" || code == "-32021" || code == "-32020" {
                 let em = app.json.text_at(ec, "message") ?? ""
-                let m = if em.len() > 0 { em } else { "server rejected MCP request".clone() }
+                let m = if em.len() > 0 { em } else { "server rejected MCP request" }
                 mcp_async_fail(mut h, idx, m, now_ms)
                 return
             }
