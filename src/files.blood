@@ -5,6 +5,8 @@ const MAX_UNDO: u64 = 50
 const READ_MAX_LINES: u64 = 2000
 const READ_MAX_BYTES: u64 = 60 * 1024
 const PREVIEW_MAX_ROWS: u64 = 200
+const OUTLINE_ROWS: u64 = 80
+const OUTLINE_LINES: u64 = 80
 
 priv struct Edit { old: str, fresh: str, all: bool }
 
@@ -214,6 +216,16 @@ priv fn read_range_label(rel: str, first: u64, last: u64) -> str {
     out
 }
 
+priv fn want_outline(args: str, path: str, body: str) -> bool {
+    match app.json.bool_at(args, "outline") {
+        .Some(v) => v,
+        .None => {
+            let ranged = app.json.num_at(args, "offset") is .Some(_) || app.json.num_at(args, "limit") is .Some(_)
+            !ranged && app.outline.worth(path, body)
+        }
+    }
+}
+
 pub fn read(args: str, cwd: str) -> app.types.ToolResult needs { std.sys.Fs, std.sys.Env } {
     let .Some(raw_path) = app.json.text_at(args, "path") else {
         return failure(.Read, "Read", "read requires a string path")
@@ -229,7 +241,7 @@ pub fn read(args: str, cwd: str) -> app.types.ToolResult needs { std.sys.Fs, std
     let limit_raw: u64 = app.json.num_at(args, "limit") ?? READ_MAX_LINES
     let limit: u64 = if limit_raw == 0 || limit_raw > READ_MAX_LINES { READ_MAX_LINES } else { limit_raw }
 
-    let target: str = follow_target(path)
+    let target: str = follow_target(path.clone())
     let text: str = match load_text(target) {
         .Ok(.Some(t)) => t,
         .Ok(.None) => return failure(.Read, move label, missing_message(rel, target)),
@@ -244,7 +256,21 @@ pub fn read(args: str, cwd: str) -> app.types.ToolResult needs { std.sys.Fs, std
     }
     if offset > total { return failure(.Read, move label, past_end(rel, offset, total)) }
 
+    let outline_rows: str = ""
+    if want_outline(args, path, body) {
+        outline_rows = app.outline.of(path, body, OUTLINE_ROWS)
+        if outline_rows.len() > 0 {
+            offset = 1
+            limit = OUTLINE_LINES
+        }
+    }
+
     let out: str = buf(4096)
+    if outline_rows.len() > 0 {
+        put(mut out, "[outline]\n")
+        put(mut out, outline_rows)
+        put(mut out, "[first 80 lines]\n")
+    }
     let pos: u64 = 0
     let line_no: u64 = 1
     let shown: u64 = 0
@@ -907,6 +933,12 @@ pub fn write(args: str, cwd: str, mut u: Undo) -> app.types.ToolResult needs { s
     let out: str = cat2("Wrote ", rel)
     put(mut out, "\n")
     put(mut out, diff)
+    let warn: str = app.syntax.quick(rel, old_for_diff, content)
+    if warn.len() > 0 {
+        if out.len() > 0 && out.byte(out.len() - 1) != '\n' { putc(mut out, '\n') }
+        put(mut out, warn)
+        putc(mut out, '\n')
+    }
     app.types.ToolResult {
         ok: true,
         output: out,
@@ -938,6 +970,7 @@ pub fn edit(args: str, cwd: str, mut u: Undo) -> app.types.ToolResult needs { st
     }
     let stat: app.diff.Stat = app.diff.stat(outcome.original, outcome.updated)
     let diff: str = app.diff.unified(outcome.original, outcome.updated, rel)
+    let warn: str = app.syntax.quick(rel, outcome.original, outcome.updated.clone())
     match store_text(outcome.target, outcome.updated) {
         .Some(why) => return cant(.Edit, label, rel, why),
         .None => {},
@@ -947,6 +980,11 @@ pub fn edit(args: str, cwd: str, mut u: Undo) -> app.types.ToolResult needs { st
     let out: str = cat2("Edited ", rel)
     put(mut out, "\n")
     put(mut out, diff)
+    if warn.len() > 0 {
+        if out.len() > 0 && out.byte(out.len() - 1) != '\n' { putc(mut out, '\n') }
+        put(mut out, warn)
+        putc(mut out, '\n')
+    }
     app.types.ToolResult {
         ok: true,
         output: out,

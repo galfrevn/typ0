@@ -30,6 +30,7 @@ const FETCH_TIMEOUT_MS: u64 = 20_000
 const DEFAULT_BASH_TIMEOUT_MS: u64 = 120_000
 const MAX_PARALLEL: u64 = 8
 const POLL_SOON_MS: u64 = 50
+const SCRIPT_SLOT: u64 = std.u64.MAX
 
 @derive(Copy, Eq) priv enum Job { None, Chat, Compact }
 
@@ -116,6 +117,17 @@ pub struct Agent {
     fail_key: str = ""
     fail_count: u64 = 0
     pending_fail: str = ""
+    seen_paths: Vec<str> = []
+    last_req_ms: u64 = 0
+    script: Option<app.script.Script> = .None
+    script_outer: u64 = 0
+    script_call: app.types.ToolCall = app.types.ToolCall { id: "", name: "", args: "" }
+    script_has: bool = false
+    script_started: bool = false
+    script_approved: bool = false
+    script_declined: bool = false
+    script_inflight: bool = false
+    script_approval: bool = false
 }
 
 pub fn Agent.new(move cfg: app.config.Config, cwd: str, session: str) -> Agent {
@@ -160,6 +172,25 @@ pub fn Agent.poll(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, std.sys.
 /// 0 yes, 1 yes for this session, 2 no.
 pub fn Agent.answer(mut a: Agent, choice: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     if a.phase != .Approval || a.approval_pos < 0 {
+        return
+    }
+    if a.script_approval {
+        if choice == 0 {
+            a.script_approved = true
+        } else if choice == 1 {
+            let key = agent_approval_key(a.script_call.clone())
+            if !a.session_allowed.contains(key) {
+                a.session_allowed.push(key)
+            }
+            a.script_approved = true
+        } else if choice == 2 {
+            a.script_declined = true
+        } else {
+            return
+        }
+        a.script_approval = false
+        a.approval_pos = -1
+        a.phase = .Tools
         return
     }
     let pos = a.approval_pos.to_u64()
@@ -352,6 +383,14 @@ priv fn agent_reset_attempt(mut a: Agent) {
     a.sd = app.stream.Decoder.new()
     a.decoded.clear()
     a.http_body.clear()
+    a.script = .None
+    a.script_call = app.types.ToolCall { id: "", name: "", args: "" }
+    a.script_has = false
+    a.script_started = false
+    a.script_approved = false
+    a.script_declined = false
+    a.script_inflight = false
+    a.script_approval = false
 }
 
 priv fn agent_schedule_retry(mut a: Agent) -> bool needs { app.sys.C } {
@@ -399,6 +438,13 @@ priv fn agent_reopen_job(mut a: Agent, mut out: Vec<Event>, job: Job) needs { ap
 }
 
 priv fn agent_open_net(mut a: Agent, job: Job) -> str needs { app.sys.C } {
+    let now = app.sys.C.now_ms()
+    if job == .Chat {
+        let idle = if a.last_req_ms > 0 && now > a.last_req_ms { now - a.last_req_ms } else { 0 }
+        let context = a.context
+        let _ = app.prune.run(mut a.msgs, context, idle)
+    }
+    a.last_req_ms = now
     let tmp: Vec<app.types.Msg> = []
     for i in 0..a.msgs.len() {
         tmp.push(a.msgs[i].clone())
@@ -679,7 +725,8 @@ priv fn agent_note_failure(mut a: Agent, name: str, args: str, mut r: app.types.
     }
 }
 
-priv fn agent_record_result(mut a: Agent, pos: u64, mut r: app.types.ToolResult, mut out: Vec<Event>) {
+priv fn agent_record_result(mut a: Agent, pos: u64, mut r: app.types.ToolResult, mut out: Vec<Event>)
+needs { std.sys.Fs, std.sys.Env } {
     if pos >= a.calls.len() { return }
     let call = agent_call_of(a.calls[pos])
     if !a.calls[pos].begun {
@@ -687,6 +734,24 @@ priv fn agent_record_result(mut a: Agent, pos: u64, mut r: app.types.ToolResult,
         out.push(.CallBegan(call.clone()))
     }
     agent_note_failure(mut a, call.name, call.args, mut r)
+    let n = call.name
+    let hinted = n == "grep" || n == "glob" || n == "list" || n == "read" ||
+        ((n == "bash" || n == "shell") && !r.ok)
+    if hinted {
+        let hint = app.hints.after(call, r, a.cwd, a.seen_paths)
+        if hint.len() > 0 {
+            let ob = std.bytes.Bytes.with_capacity(r.output.len() + hint.len() + 2)
+            ob.push_str(r.output)
+            if r.output.len() > 0 && r.output.byte(r.output.len() - 1) != '\n' { ob.push_byte('\n') }
+            ob.push_str(hint)
+            r.output = ob.into_str() ?? ""
+        }
+    }
+    if r.ok && (n == "read" || n == "write" || n == "edit") {
+        if app.json.text_at(call.args, "path") is .Some(p) {
+            if p.len() > 0 && !a.seen_paths.contains(p) { a.seen_paths.push(p) }
+        }
+    }
     a.calls[pos].result = .Some(r.clone())
     a.calls[pos].done = true
     a.calls[pos].complete = true
@@ -1070,9 +1135,183 @@ priv fn agent_has_serial_job(a: Agent) -> bool {
     return false
 }
 
+priv fn agent_script_next(mut a: Agent) -> Option<app.types.ToolCall> {
+    let s_opt = std.mem.take(mut a.script)
+    let .Some(s) = s_opt else { return .None }
+    let nxt = app.script.Script.next(mut s)
+    a.script = .Some(s)
+    nxt
+}
+
+priv fn agent_script_deliver(mut a: Agent, mut r: app.types.ToolResult, mut out: Vec<Event>) {
+    a.script_has = false
+    a.script_started = false
+    a.script_approved = false
+    a.script_declined = false
+    a.script_inflight = false
+    out.push(.CallDone(r.clone()))
+    let s_opt = std.mem.take(mut a.script)
+    let .Some(s) = s_opt else { return }
+    app.script.Script.give(mut s, r)
+    a.script = .Some(s)
+}
+
+priv fn agent_script_finish(mut a: Agent, mut out: Vec<Event>) needs { std.sys.Fs, std.sys.Env } {
+    let s_opt = std.mem.take(mut a.script)
+    let .Some(s) = s_opt else { return }
+    let r = app.script.Script.result(move s)
+    let pos = a.script_outer
+    a.script_call = app.types.ToolCall { id: "", name: "", args: "" }
+    a.script_has = false
+    a.script_started = false
+    a.script_approved = false
+    a.script_declined = false
+    a.script_inflight = false
+    a.script_approval = false
+    agent_record_result(mut a, pos, mut r, mut out)
+}
+
+priv fn agent_script_start(mut a: Agent, pos: u64, call: app.types.ToolCall, mut out: Vec<Event>)
+needs { std.sys.Fs, std.sys.Env } {
+    let parsed = app.script.Script.parse(call.args)
+    match parsed {
+        .Ok(s) => {
+            a.script = .Some(s)
+            a.script_outer = pos
+            a.script_has = false
+            a.script_started = false
+            a.script_approved = false
+            a.script_declined = false
+            a.script_inflight = false
+            a.script_approval = false
+            if pos < a.calls.len() && !a.calls[pos].begun {
+                a.calls[pos].begun = true
+                out.push(.CallBegan(call.clone()))
+            }
+        },
+        .Err(e) => {
+            let r = app.types.ToolResult { ok: false, output: e, act: .Other, label: "Bad script" }
+            agent_record_result(mut a, pos, mut r, mut out)
+        },
+    }
+}
+
+priv fn agent_script_advance(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    let going = true
+    while going {
+        if a.script is .None { return }
+        if a.script_inflight || a.script_approval { return }
+        if !a.script_has {
+            let nxt = agent_script_next(mut a)
+            let .Some(call) = nxt else {
+                agent_script_finish(mut a, mut out)
+                return
+            }
+            a.script_call = call
+            a.script_has = true
+            a.script_started = false
+            a.script_approved = false
+            a.script_declined = false
+        }
+        let call = a.script_call.clone()
+        if a.script_declined {
+            if !a.script_started {
+                a.script_started = true
+                out.push(.CallBegan(call.clone()))
+            }
+            let r = agent_declined_result(call)
+            agent_script_deliver(mut a, mut r, mut out)
+            continue
+        }
+        if !a.script_approved {
+            let key = agent_approval_key(call.clone())
+            let allowed = a.session_allowed.contains(key) ||
+                app.permit.check(a.cfg.mode, call.clone(), a.cwd) == .Run
+            if !allowed {
+                a.script_approval = true
+                a.approval_pos = a.script_outer.to_i64()
+                a.phase = .Approval
+                out.push(.NeedApproval(call))
+                return
+            }
+            a.script_approved = true
+        }
+        if !a.script_started {
+            a.script_started = true
+            out.push(.CallBegan(call.clone()))
+        }
+        if call.name == "bash" {
+            let parsed = app.shell.parse(call.args.clone())
+            if parsed is .None {
+                let r = app.types.ToolResult { ok: false, output: "bash needs a command", act: .Run, label: "Invalid command" }
+                agent_script_deliver(mut a, mut r, mut out)
+                continue
+            }
+            let spec = parsed.unwrap_or(app.shell.Spec { command: "", timeout_ms: 0 })
+            let command = spec.command.clone()
+            let timeout = if spec.timeout_ms == 0 { DEFAULT_BASH_TIMEOUT_MS } else { spec.timeout_ms }
+            let h = app.sys.C.proc_spawn(command.clone(), a.cwd)
+            if h < 0 {
+                let r = app.types.ToolResult { ok: false, output: "Could not start command", act: .Run, label: "Could not run command" }
+                agent_script_deliver(mut a, mut r, mut out)
+                continue
+            }
+            let now = app.sys.C.now_ms()
+            a.proc_jobs.push(ProcJob {
+                slot: SCRIPT_SLOT,
+                handle: h,
+                command: command,
+                deadline_ms: std.u64.saturating_add(now, timeout),
+                parallel: false,
+            })
+            a.script_inflight = true
+            return
+        }
+        if call.name == "fetch" {
+            let url = app.json.text_at(call.args.clone(), "url") ?? ""
+            if !url.starts_with("http://") && !url.starts_with("https://") {
+                let r = app.types.ToolResult { ok: false, output: "Only http and https URLs can be fetched", act: .Fetch, label: "Invalid URL" }
+                agent_script_deliver(mut a, mut r, mut out)
+                continue
+            }
+            let host = agent_fetch_host(url.clone())
+            if host.len() == 0 {
+                let r = app.types.ToolResult { ok: false, output: "Invalid URL", act: .Fetch, label: "Invalid URL" }
+                agent_script_deliver(mut a, mut r, mut out)
+                continue
+            }
+            let headers = "User-Agent: agent/0.1.0\n"
+            let empty = std.bytes.Bytes.new()
+            let h = app.sys.C.net_open(url.clone(), headers, empty)
+            if h < 0 {
+                let msg = std.text.concat("Could not fetch ", host)
+                let r = app.types.ToolResult { ok: false, output: msg.clone(), act: .Fetch, label: msg }
+                agent_script_deliver(mut a, mut r, mut out)
+                continue
+            }
+            let now = app.sys.C.now_ms()
+            a.fetch_jobs.push(FetchJob {
+                slot: SCRIPT_SLOT,
+                handle: h,
+                url: url,
+                host: host,
+                deadline_ms: std.u64.saturating_add(now, FETCH_TIMEOUT_MS),
+            })
+            a.script_inflight = true
+            return
+        }
+        let r = app.tools.run(call, a.cwd, mut a.undo)
+        agent_script_deliver(mut a, mut r, mut out)
+    }
+}
+
 priv fn agent_poll_tools(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     let going = true
     while going {
+        if a.script is .Some(_) {
+            agent_script_advance(mut a, mut out)
+            if a.script is .Some(_) { return }
+        }
         if a.tool_cursor >= a.calls.len() { break }
         let pos = a.tool_cursor
         if a.calls[pos].done {
@@ -1104,6 +1343,8 @@ priv fn agent_poll_tools(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, s
             agent_start_bash(mut a, pos, call, parallel, mut out)
         } else if call.name == "fetch" {
             agent_start_fetch(mut a, pos, call, mut out)
+        } else if call.name == "script" {
+            agent_script_start(mut a, pos, call, mut out)
         } else {
             let r = app.tools.run(call, a.cwd, mut a.undo)
             agent_record_result(mut a, pos, mut r, mut out)
@@ -1223,6 +1464,15 @@ priv fn agent_start_fetch(mut a: Agent, pos: u64, call: app.types.ToolCall, mut 
     })
 }
 
+priv fn agent_job_result(mut a: Agent, slot: u64, mut r: app.types.ToolResult, mut out: Vec<Event>)
+needs { std.sys.Fs, std.sys.Env } {
+    if slot == SCRIPT_SLOT {
+        agent_script_deliver(mut a, mut r, mut out)
+    } else {
+        agent_record_result(mut a, slot, mut r, mut out)
+    }
+}
+
 priv fn agent_poll_procs(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     if a.proc_jobs.len() == 0 { return }
     let jobs = std.mem.take(mut a.proc_jobs)
@@ -1257,7 +1507,7 @@ priv fn agent_poll_procs(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, s
             app.sys.C.proc_close(h)
             let why = if j.timed_out { "timed out" } else { "" }
             let r = app.shell.finish(move j.output, j.command, code, why)
-            agent_record_result(mut a, slot, mut r, mut out)
+            agent_job_result(mut a, slot, mut r, mut out)
         } else {
             j.eof = eof || code != -1
             keep.push(move j)
@@ -1295,7 +1545,7 @@ priv fn agent_poll_fetches(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C,
         if !eof && now >= j.deadline_ms {
             app.sys.C.net_close(h)
             let r = app.types.ToolResult { ok: false, output: "Fetch timed out", act: .Fetch, label: "Fetch timed out" }
-            agent_record_result(mut a, slot, mut r, mut out)
+            agent_job_result(mut a, slot, mut r, mut out)
             continue
         }
         let status = app.sys.C.net_status(h)
@@ -1304,7 +1554,7 @@ priv fn agent_poll_fetches(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C,
             app.sys.C.net_close(h)
             let label = std.text.concat("Could not fetch ", j.host)
             let r = app.types.ToolResult { ok: false, output: msg, act: .Fetch, label: label }
-            agent_record_result(mut a, slot, mut r, mut out)
+            agent_job_result(mut a, slot, mut r, mut out)
             continue
         }
         if !eof && status >= 400 {
@@ -1312,7 +1562,7 @@ priv fn agent_poll_fetches(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C,
             let msg = agent_http_status(status)
             let label = std.text.concat("Could not fetch ", j.host)
             let r = app.types.ToolResult { ok: false, output: msg, act: .Fetch, label: label }
-            agent_record_result(mut a, slot, mut r, mut out)
+            agent_job_result(mut a, slot, mut r, mut out)
             continue
         }
         if !eof {
@@ -1324,7 +1574,7 @@ priv fn agent_poll_fetches(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C,
             app.sys.C.net_close(h)
             let label = std.text.concat("Fetched ", j.host)
             let r = app.types.ToolResult { ok: true, output: text, act: .Fetch, label: label }
-            agent_record_result(mut a, slot, mut r, mut out)
+            agent_job_result(mut a, slot, mut r, mut out)
         } else {
             let msg = if status <= 0 {
                 agent_error_msg(mut a, h, "Fetch failed")
@@ -1334,7 +1584,7 @@ priv fn agent_poll_fetches(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C,
             app.sys.C.net_close(h)
             let label = std.text.concat("Could not fetch ", j.host)
             let r = app.types.ToolResult { ok: false, output: msg, act: .Fetch, label: label }
-            agent_record_result(mut a, slot, mut r, mut out)
+            agent_job_result(mut a, slot, mut r, mut out)
         }
     }
     a.fetch_jobs = keep
