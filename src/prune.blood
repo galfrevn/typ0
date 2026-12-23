@@ -1,0 +1,263 @@
+/// Shrinks old tool results in place when the cache saving pays for itself.
+namespace app.prune
+
+priv const COLD_MS: u64 = 300_000
+priv const KEEP_STEPS: u64 = 6
+priv const OLD_STEPS: u64 = 10
+priv const MIN_BYTES: u64 = 2048
+priv const COLD_TOKENS: u64 = 2_500
+priv const SHARE_TOKENS: u64 = 12_000
+priv const UNKNOWN_CONTEXT: u64 = 128_000
+
+priv const K_READ: u8 = 1
+priv const K_WRITE: u8 = 2
+priv const K_EDIT: u8 = 3
+priv const K_BASH: u8 = 4
+priv const K_SEARCH: u8 = 5
+
+priv struct Call {
+    msg: u64
+    idx: u64
+    step: u64
+    kind: u8
+    result: u64 = u64.MAX
+    ok: bool = false
+    pruned: bool = false
+    path: str = ""
+    hash: u64 = 0
+}
+
+priv struct Action {
+    msg: u64
+    value: str
+}
+
+priv fn kind_of(name: str) -> u8 {
+    if name == "read" {
+        K_READ
+    } else if name == "write" {
+        K_WRITE
+    } else if name == "edit" {
+        K_EDIT
+    } else if name == "bash" {
+        K_BASH
+    } else if name == "grep" || name == "glob" || name == "list" {
+        K_SEARCH
+    } else {
+        0
+    }
+}
+
+priv fn hash_call(name: str, args: str) -> u64 {
+    let h: u64 = 1469598103934665603
+    for i in 0..name.len() {
+        h = std.u64.wrapping_mul(h ^ name.byte(i).to_u64(), 1099511628211)
+    }
+    for i in 0..args.len() {
+        h = std.u64.wrapping_mul(h ^ args.byte(i).to_u64(), 1099511628211)
+    }
+    h
+}
+
+priv fn call_ok(kind: u8, t: str) -> bool {
+    if kind == 0 { return false }
+    if t == "Interrupted by the user" || t == "The user declined this call" {
+        return false
+    }
+    if kind == K_READ {
+        return t == "(empty file)" || (t.len() > 0 && t.byte(0) >= '0' && t.byte(0) <= '9')
+    }
+    if kind == K_WRITE { return t.starts_with("Wrote ") }
+    if kind == K_EDIT { return t.starts_with("Edited ") }
+    if kind == K_BASH {
+        if t.len() == 0 { return false }
+        return t.byte(t.len() - 1) != ']'
+    }
+    if kind == K_SEARCH {
+        if (t.starts_with("grep") || t.starts_with("glob") || t.starts_with("list")) &&
+            t.len() >= 5 && (t.byte(4) == ':' || t.byte(4) == ' ') {
+            return false
+        }
+        return true
+    }
+    true
+}
+
+priv fn is_pruned(t: str) -> bool {
+    t.starts_with("[older output of `")
+}
+
+priv fn push_size(mut s: str, n: u64) {
+    s.push_u64(n / 1024)
+    s.push_byte('.')
+    s.push_byte('0' + (n % 1024 * 10 / 1024).to_u8())
+    s.push(" KB")
+}
+
+priv fn push_desc(mut s: str, kind: u8, name: str, args: str) {
+    s.push(name)
+    let key = if kind == K_BASH {
+        "command"
+    } else if kind == K_SEARCH {
+        if name == "list" { "path" } else { "pattern" }
+    } else {
+        "path"
+    }
+    let raw = app.json.text_at(args, key) ?? ""
+    if raw.len() > 0 {
+        s.push_byte(' ')
+        let lim = raw.len()
+        if lim > 64 { lim = raw.floor_char_boundary(64) }
+        s.push(raw[0..lim])
+    }
+}
+
+priv fn marker(kind: u8, name: str, args: str, size: u64) -> str {
+    let s = std.text.with_capacity(160)
+    s.push("[older output of `")
+    push_desc(mut s, kind, name, args)
+    s.push("` removed, ")
+    push_size(mut s, size)
+    s.push("; run it again if you need it]")
+    s
+}
+
+priv fn failed_trim(text: str) -> Option<str> {
+    let n = text.len()
+    if n == 0 { return .None }
+    let pos: u64 = 0
+    for _ in 0..5 {
+        let at = std.text.find_from(text, "\n", pos) catch { std.NotFound { .. } => return .None }
+        pos = at + 1
+    }
+    let head = pos
+    let end = if text.byte(n - 1) == '\n' { n - 1 } else { n }
+    let found: u64 = 0
+    let tail: u64 = end
+    let j = end
+    while j > 0 {
+        j -= 1
+        if text.byte(j) == '\n' {
+            found += 1
+            if found == 5 {
+                tail = j + 1
+                break
+            }
+        }
+    }
+    if found < 5 || tail <= head { return .None }
+    let s = std.text.with_capacity(head + (n - tail) + 48)
+    s.push(text[0..head])
+    s.push("[... older output cut]\n")
+    s.push(text[tail..n])
+    .Some(s)
+}
+
+priv fn add_action(mut plan: Vec<Action>, msg: u64, old_len: u64, move value: str) -> u64 {
+    let new_len = value.len()
+    if new_len >= old_len { return 0 }
+    let gain = old_len * 10 / 36 - new_len * 10 / 36
+    if gain == 0 { return 0 }
+    plan.push(Action { msg: msg, value: value })
+    gain
+}
+
+pub fn run(mut msgs: Vec<app.types.Msg>, context: u64, idle_ms: u64) -> u64 {
+    let calls: Vec<Call> = Vec.new<Call>()
+    let steps: u64 = 0
+    for i in 0..msgs.len() {
+        let m = msgs[i]
+        if m.role == .Assistant {
+            let cur = steps
+            steps += 1
+            for j in 0..m.calls.len() {
+                let c = m.calls[j]
+                let kind = kind_of(c.name)
+                let path = if kind == K_READ || kind == K_WRITE || kind == K_EDIT {
+                    app.json.text_at(c.args, "path") ?? ""
+                } else {
+                    ""
+                }
+                calls.push(Call {
+                    msg: i,
+                    idx: j,
+                    step: cur,
+                    kind: kind,
+                    path: path,
+                    hash: hash_call(c.name, c.args),
+                })
+            }
+        } else if m.role == .Tool {
+            let k = calls.len()
+            while k > 0 {
+                k -= 1
+                if calls[k].result == u64.MAX && msgs[calls[k].msg].calls[calls[k].idx].id == m.call_id {
+                    calls[k].result = i
+                    calls[k].ok = call_ok(calls[k].kind, m.text)
+                    calls[k].pruned = is_pruned(m.text)
+                    break
+                }
+            }
+        }
+    }
+    let plan: Vec<Action> = Vec.new<Action>()
+    let saved: u64 = 0
+    for order in 0..calls.len() {
+        let c = calls[order]
+        if c.result == u64.MAX { continue }
+        let age = steps - 1 - c.step
+        if age < KEEP_STEPS { continue }
+        if c.pruned { continue }
+        let text = msgs[c.result].text
+        let action_kind: u8 = 0
+        let repeated: bool = false
+        let newer_path: bool = false
+        for k in order + 1..calls.len() {
+            let d = calls[k]
+            if !d.ok || d.pruned { continue }
+            if d.hash == c.hash {
+                repeated = true
+                break
+            }
+            if c.kind == K_READ && c.path.len() > 0 && d.path == c.path &&
+                (d.kind == K_READ || d.kind == K_WRITE || d.kind == K_EDIT) {
+                newer_path = true
+                break
+            }
+        }
+        if action_kind == 0 && c.ok && repeated { action_kind = 1 }
+        if action_kind == 0 && c.kind == K_READ && c.ok && newer_path { action_kind = 1 }
+        if action_kind == 0 && c.kind == K_SEARCH && c.ok && age > OLD_STEPS { action_kind = 1 }
+        if action_kind == 0 && c.kind == K_BASH && age > OLD_STEPS {
+            if c.ok {
+                if text.len() > MIN_BYTES { action_kind = 1 }
+            } else {
+                action_kind = 2
+            }
+        }
+        if action_kind == 0 && (c.kind == K_WRITE || c.kind == K_EDIT) && c.ok {
+            action_kind = 1
+        }
+        if action_kind == 1 {
+            let call = msgs[c.msg].calls[c.idx]
+            let row = marker(c.kind, call.name, call.args, text.len())
+            saved += add_action(mut plan, c.result, text.len(), move row)
+        } else if action_kind == 2 {
+            let call = msgs[c.msg].calls[c.idx]
+            if failed_trim(text) is .Some(row) {
+                saved += add_action(mut plan, c.result, text.len(), move row)
+            }
+        }
+    }
+    if saved == 0 { return 0 }
+    let total = app.compact.estimate(msgs)
+    let window = if context == 0 { UNKNOWN_CONTEXT } else { context }
+    let cold = idle_ms > COLD_MS && saved > COLD_TOKENS
+    let share = saved > SHARE_TOKENS && saved * 4 > total
+    let full = total * 10 > window * 7
+    if !(cold || share || full) { return 0 }
+    for act in move plan {
+        msgs[act.msg].text = act.value
+    }
+    saved
+}
