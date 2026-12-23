@@ -46,17 +46,24 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
         let ev = app.sys.C.wait(app.agent.Agent.timeout_ms(agent))
         if (ev & app.sys.EV_QUIT) != 0 {
             agent.cancel()
+            if !args.json { write_out(std.text.from_utf8_lossy(out.view_of())) }
             return 130
         }
         agent.poll(mut events)
-        for e in events {
+        let evs = std.mem.take(mut events)
+        for e in move evs {
             match e {
-                .Text(t) => {
-                    if args.json { out.push_str(t) } else { write_out(t) }
+                .Text(t) => { out.push_str(t) }
+                .CallDone(r) => {
+                    flush_step(mut out, stderr_tty)
+                    call_line(r, stderr_tty)
                 }
-                .CallDone(r) => { call_line(r, stderr_tty) }
-                .StepEnd => { steps += 1 }
+                .StepEnd => {
+                    flush_step(mut out, stderr_tty)
+                    steps += 1
+                }
                 .NeedApproval(call) => {
+                    flush_step(mut out, stderr_tty)
                     agent.answer(2)
                     decline_line(call)
                 }
@@ -74,15 +81,16 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
                 .Compacted => {}
             }
         }
-        events.clear()
     }
     let now = app.sys.C.now_ms()
     let duration = if now >= start_ms { now - start_ms } else { 0 }
+    let final_text = std.text.from_utf8_lossy(out.view_of())
     if args.json {
-        let final_text = std.text.from_utf8_lossy(out.view_of())
         let obj = json_result(sid, final_text, ok, steps, agent.used, agent.results, duration)
         write_out(obj)
         write_out("\n")
+    } else {
+        write_out(final_text)
     }
     if ok { 0 } else { 1 }
 }
@@ -115,13 +123,43 @@ priv fn write_out(text: str) needs { app.sys.C } {
     }
 }
 
+priv fn flush_step(mut buf: std.bytes.Bytes, styled: bool) needs { std.sys.Stdio } {
+    if buf.is_empty() { return }
+    let text = std.text.from_utf8_lossy(buf.view_of())
+    let shown = if styled { app.style.paint(app.style.DIM, text) } else { text }
+    if shown.ends_with("\n") {
+        std.sys.Stdio.write_err_bytes(shown) ?? ()
+    } else {
+        std.sys.Stdio.eprintln(shown)
+    }
+    buf.clear()
+}
+
 priv fn call_line(r: app.types.ToolResult, styled: bool) needs { std.sys.Stdio } {
     if styled {
         let style = if r.ok { app.style.DIM } else { app.style.RED }
         std.sys.Stdio.eprintln(app.style.paint(style, r.label))
-    } else {
-        std.sys.Stdio.eprintln(r.label)
+        return
     }
+    let raw: [u8] = r.label
+    let out = std.bytes.Bytes.with_capacity(raw.len + 1)
+    let i: u64 = 0
+    while i < raw.len {
+        let b: u8 = raw[i]
+        if b == 0x1b && i + 1 < raw.len && raw[i + 1] == '[' {
+            i += 2
+            while i < raw.len {
+                let c: u8 = raw[i]
+                i += 1
+                if c >= 0x40 && c <= 0x7e { break }
+            }
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    out.push_byte('\n')
+    std.sys.Stdio.write_err_bytes(out.view_of()) ?? ()
 }
 
 priv fn decline_line(call: app.types.ToolCall) needs { std.sys.Stdio } {
