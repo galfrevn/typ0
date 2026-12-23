@@ -70,6 +70,8 @@ priv struct FetchJob {
     pub host: str = ""
     pub deadline_ms: u64 = 0
     pub body: std.bytes.Bytes = std.bytes.Bytes.new()
+    kind: u8 = 0
+    args: str = ""
 }
 
 pub struct Agent {
@@ -802,7 +804,7 @@ priv fn agent_act_of(name: str) -> app.types.Act {
     if name == "bash" { return .Run }
     if name == "grep" || name == "glob" { return .Search }
     if name == "list" { return .List }
-    if name == "fetch" { return .Fetch }
+    if name == "fetch" || name == "search_web" { return .Fetch }
     if name == "job" { return .Run }
     return .Other
 }
@@ -837,14 +839,17 @@ priv fn agent_call_parallel(call: app.types.ToolCall) -> bool {
         }
         return false
     }
-    return agent_is_early(call.name) || call.name == "fetch"
+    return agent_is_early(call.name) || call.name == "fetch" || call.name == "search_web"
 }
 
 priv fn agent_needs_async(call: app.types.ToolCall) -> bool {
-    return call.name == "bash" || call.name == "fetch"
+    return call.name == "bash" || call.name == "fetch" || call.name == "search_web"
 }
 
 priv fn agent_gate_call(call: app.types.ToolCall) -> app.types.ToolCall {
+    if call.name == "search_web" {
+        return app.types.ToolCall { id: call.id.clone(), name: "fetch", args: "{}".clone() }
+    }
     if call.name == "job" {
         let act = app.json.text_at(call.args, "action") ?? ""
         if act == "start" {
@@ -1495,6 +1500,38 @@ priv fn agent_script_advance(mut a: Agent, mut out: Vec<Event>) needs { app.sys.
             a.script_inflight = true
             return
         }
+        if call.name == "search_web" {
+            match app.websearch.request(call.args.clone(), a.cfg.base.clone()) {
+                .Ok(pair) => {
+                    let url = pair.0.clone()
+                    let body = pair.1
+                    let headers = app.request.headers(a.cfg.key)
+                    let h = app.sys.C.net_open(url, headers, body)
+                    if h < 0 {
+                        let r = app.types.ToolResult { ok: false, output: "Could not search the web", act: .Fetch, label: "Search failed" }
+                        agent_script_deliver(mut a, mut r, mut out)
+                        continue
+                    }
+                    let now = app.sys.C.now_ms()
+                    a.fetch_jobs.push(FetchJob {
+                        slot: SCRIPT_SLOT,
+                        handle: h,
+                        url: url,
+                        host: "web search",
+                        deadline_ms: std.u64.saturating_add(now, FETCH_TIMEOUT_MS),
+                        kind: 1,
+                        args: call.args.clone(),
+                    })
+                    a.script_inflight = true
+                    return
+                },
+                .Err(e) => {
+                    let r = app.types.ToolResult { ok: false, output: e, act: .Fetch, label: "Search failed" }
+                    agent_script_deliver(mut a, mut r, mut out)
+                    continue
+                },
+            }
+        }
         if call.name == "job" {
             let act = app.json.text_at(call.args, "action") ?? ""
             let r = if act == "start" {
@@ -1558,6 +1595,8 @@ priv fn agent_poll_tools(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, s
             agent_start_bash(mut a, pos, call, parallel, mut out)
         } else if call.name == "fetch" {
             agent_start_fetch(mut a, pos, call, mut out)
+        } else if call.name == "search_web" {
+            agent_start_search(mut a, pos, call, mut out)
         } else if call.name == "script" {
             agent_script_start(mut a, pos, call, mut out)
         } else if call.name == "mcp" {
@@ -1715,6 +1754,41 @@ priv fn agent_start_fetch(mut a: Agent, pos: u64, call: app.types.ToolCall, mut 
     })
 }
 
+priv fn agent_start_search(mut a: Agent, pos: u64, call: app.types.ToolCall, mut out: Vec<Event>)
+needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    match app.websearch.request(call.args.clone(), a.cfg.base.clone()) {
+        .Ok(pair) => {
+            let url = pair.0.clone()
+            let body = pair.1
+            let headers = app.request.headers(a.cfg.key)
+            let h = app.sys.C.net_open(url, headers, body)
+            if h < 0 {
+                let r = app.types.ToolResult { ok: false, output: "Could not search the web", act: .Fetch, label: "Search failed" }
+                agent_record_result(mut a, pos, mut r, mut out)
+                return
+            }
+            if !a.calls[pos].begun {
+                a.calls[pos].begun = true
+                out.push(.CallBegan(call.clone()))
+            }
+            let now = app.sys.C.now_ms()
+            a.fetch_jobs.push(FetchJob {
+                slot: pos,
+                handle: h,
+                url: url,
+                host: "web search",
+                deadline_ms: std.u64.saturating_add(now, FETCH_TIMEOUT_MS),
+                kind: 1,
+                args: call.args.clone(),
+            })
+        },
+        .Err(e) => {
+            let r = app.types.ToolResult { ok: false, output: e, act: .Fetch, label: "Search failed" }
+            agent_record_result(mut a, pos, mut r, mut out)
+        },
+    }
+}
+
 priv fn agent_job_result(mut a: Agent, slot: u64, mut r: app.types.ToolResult, mut out: Vec<Event>)
 needs { std.sys.Fs, std.sys.Env } {
     if slot == SCRIPT_SLOT {
@@ -1792,6 +1866,30 @@ priv fn agent_poll_fetches(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C,
             } else {
                 going = false
             }
+        }
+        if j.kind == 1 {
+            if !eof && now >= j.deadline_ms {
+                app.sys.C.net_close(h)
+                let r = app.types.ToolResult { ok: false, output: "Search timed out", act: .Fetch, label: "Search timed out" }
+                agent_job_result(mut a, slot, mut r, mut out)
+                continue
+            }
+            let status = app.sys.C.net_status(h)
+            if !eof && status < 0 {
+                let msg = agent_error_msg(mut a, h, "Search failed")
+                app.sys.C.net_close(h)
+                let r = app.types.ToolResult { ok: false, output: msg, act: .Fetch, label: "Search failed" }
+                agent_job_result(mut a, slot, mut r, mut out)
+                continue
+            }
+            if !eof {
+                keep.push(move j)
+                continue
+            }
+            let r = app.websearch.result(j.args.clone(), status, j.body.view_of())
+            app.sys.C.net_close(h)
+            agent_job_result(mut a, slot, mut r, mut out)
+            continue
         }
         if !eof && now >= j.deadline_ms {
             app.sys.C.net_close(h)
