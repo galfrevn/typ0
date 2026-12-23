@@ -55,24 +55,22 @@ pub fn Menu.matches(m: Menu) -> Vec<u64> {
         for i in 0..m.items.len() { out.push(i) }
         return out
     }
-    let b0 = Vec.new<u64>()
-    let b1 = Vec.new<u64>()
-    let b2 = Vec.new<u64>()
-    for i in 0..m.items.len() {
-        let name = m.items[i].name
-        if subseq_first(name, m.filter) is .Some(first) {
-            if same_prefix(name, m.filter) {
-                b0.push(i)
-            } else if is_word_start(name, first) {
-                b1.push(i)
-            } else {
-                b2.push(i)
+    let n = m.items.len()
+    for bucket in 0..3 {
+        for i in 0..n {
+            let name = m.items[i].name
+            if subseq_first(name, m.filter) is .Some(first) {
+                let b = if same_prefix(name, m.filter) {
+                    0
+                } else if is_word_start(name, first) {
+                    1
+                } else {
+                    2
+                }
+                if b == bucket { out.push(i) }
             }
         }
     }
-    for i in b0 { out.push(i) }
-    for i in b1 { out.push(i) }
-    for i in b2 { out.push(i) }
     out
 }
 
@@ -131,10 +129,12 @@ priv fn clip_plain(s: str, max: u64) -> str {
     if i >= s.len() { s.clone() } else { s[0..i].clone() }
 }
 
-priv fn pad_plain(s: str, width: u64) -> str {
+priv fn pad_plain(mut out: str, s: str, width: u64) {
+    out.push(s)
     let w = app.width.cells(s)
-    if w >= width { return s.clone() }
-    std.text.concat(s, std.text.repeat(" ", width - w))
+    if w < width {
+        for _ in 0..(width - w) { out.push(" ") }
+    }
 }
 
 priv fn selected_style() -> str {
@@ -219,10 +219,10 @@ priv fn item_rows(m: Menu, ms: Vec<u64>, cols: u64, mut out: Vec<str>) {
 priv fn item_line(m: Menu, idx: u64, selected: bool, name_w: u64, about_w: u64, cols: u64, mut out: Vec<str>) {
     let item = m.items[idx]
     let line: str = "  "
-    line.push(pad_plain(item.name, name_w))
+    pad_plain(mut line, item.name, name_w)
     if about_w > 0 {
         line.push("   ")
-        line.push(pad_plain(item.about, about_w))
+        pad_plain(mut line, item.about, about_w)
     }
     if !item.tail.is_empty() {
         line.push("   ")
@@ -242,9 +242,7 @@ pub fn Menu.view(m: Menu, cols: u64) -> Vec<str> {
     styled_line(mut out, app.style.DIM, m.title, cols)
     out.push("")
     let ms = m.matches()
-    let list = Vec.new<str>()
-    item_rows(m, ms, cols, mut list)
-    for row in move list { out.push(row) }
+    item_rows(m, ms, cols, mut out)
     styled_line(mut out, app.style.RULE, rule_text, cols)
     styled_line(mut out, app.style.DIM, m.hint, cols)
     out

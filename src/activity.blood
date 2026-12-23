@@ -4,44 +4,35 @@ namespace app.activity
 // Counts of tool work by kind: edit/write, run, read, search, list, fetch, other.
 @derive(Copy)
 priv struct Work {
-    edits: u64 = 0
-    writes: u64 = 0
-    runs: u64 = 0
-    reads: u64 = 0
-    searches: u64 = 0
-    lists: u64 = 0
-    fetches: u64 = 0
-    others: u64 = 0
+    counts: [u64; 8] = [0; 8]
 }
 
 priv fn Work.total(w: Work) -> u64 {
     let total: u64 = 0
-    total = std.u64.saturating_add(total, w.edits)
-    total = std.u64.saturating_add(total, w.writes)
-    total = std.u64.saturating_add(total, w.runs)
-    total = std.u64.saturating_add(total, w.reads)
-    total = std.u64.saturating_add(total, w.searches)
-    total = std.u64.saturating_add(total, w.lists)
-    total = std.u64.saturating_add(total, w.fetches)
-    total = std.u64.saturating_add(total, w.others)
+    for i in 0..8 {
+        total = std.u64.saturating_add(total, w.counts[i])
+    }
     total
 }
 
 priv fn Work.amount(w: Work, k: u64) -> u64 {
     if k == 0 {
-        std.u64.saturating_add(w.edits, w.writes)
-    } else if k == 1 {
-        w.runs
-    } else if k == 2 {
-        w.reads
-    } else if k == 3 {
-        w.searches
-    } else if k == 4 {
-        w.lists
-    } else if k == 5 {
-        w.fetches
+        std.u64.saturating_add(w.counts[0], w.counts[1])
     } else {
-        w.others
+        w.counts[k + 1]
+    }
+}
+
+priv fn activity_act_index(a: app.types.Act) -> u64 {
+    match a {
+        .Edit => 0
+        .Write => 1
+        .Run => 2
+        .Read => 3
+        .Search => 4
+        .List => 5
+        .Fetch => 6
+        .Other => 7
     }
 }
 
@@ -61,9 +52,9 @@ priv fn activity_work_phrase(w: Work, k: u64, cap: bool) -> str {
     let out: str = ""
     if k == 0 {
         if cap {
-            out.push(if w.edits == 0 { "Wrote" } else { "Edited" })
+            out.push(if w.counts[0] == 0 { "Wrote" } else { "Edited" })
         } else {
-            out.push(if w.edits == 0 { "wrote" } else { "edited" })
+            out.push(if w.counts[0] == 0 { "wrote" } else { "edited" })
         }
     } else {
         out.push(WORK_HEAD[if cap { k + 7 } else { k }])
@@ -112,66 +103,78 @@ priv fn activity_work_order(w: Work) -> Vec<u64> {
 }
 
 priv fn activity_count_text(n: u64) -> str {
+    let out = std.text.with_capacity(6)
     if n < 1000 {
-        return "$n"
+        std.text.push_u64(mut out, n)
+        return out
     }
     let whole = n / 1000
     let tenths = (n % 1000) / 100
+    std.text.push_u64(mut out, whole)
     if whole < 10 && tenths > 0 {
-        "${whole}.${tenths}k"
-    } else {
-        "${whole}k"
+        out.push(".")
+        std.text.push_u64(mut out, tenths)
     }
+    out.push("k")
+    out
 }
 
 priv fn activity_time_text(ms: u64) -> str {
-    let total_seconds = ms / 1000
-    if total_seconds < 60 {
-        "${total_seconds}s"
-    } else if total_seconds < 3600 {
-        let minutes = total_seconds / 60
-        let seconds = total_seconds % 60
-        "${minutes}m ${seconds}s"
-    } else {
-        let hours = total_seconds / 3600
-        let minutes = (total_seconds % 3600) / 60
-        if minutes < 10 {
-            "${hours}h 0${minutes}m"
-        } else {
-            "${hours}h ${minutes}m"
-        }
+    let out = std.text.with_capacity(12)
+    let total = ms / 1000
+    if total < 60 {
+        std.text.push_u64(mut out, total)
+        out.push("s")
+        return out
     }
+    if total < 3600 {
+        std.text.push_u64(mut out, total / 60)
+        out.push("m ")
+        std.text.push_u64(mut out, total % 60)
+        out.push("s")
+        return out
+    }
+    let minutes = (total % 3600) / 60
+    std.text.push_u64(mut out, total / 3600)
+    out.push("h ")
+    if minutes < 10 { out.push("0") }
+    std.text.push_u64(mut out, minutes)
+    out.push("m")
+    out
 }
 
-priv fn activity_pad4(n: u64) -> str {
+priv fn activity_pad4(mut out: str, n: u64) {
     if n < 10 {
-        "000$n"
+        out.push("000")
     } else if n < 100 {
-        "00$n"
+        out.push("00")
     } else if n < 1000 {
-        "0$n"
-    } else {
-        "$n"
+        out.push("0")
     }
+    std.text.push_u64(mut out, n)
 }
 
-priv fn activity_pad2(n: u64) -> str {
-    if n < 10 { "0$n" } else { "$n" }
+priv fn activity_pad2(mut out: str, n: u64) {
+    if n < 10 { out.push("0") }
+    std.text.push_u64(mut out, n)
 }
 
 // Millionths of a dollar: four decimals below $1, two above.
 priv fn activity_cost_text(cost: u64) -> str {
+    let out = std.text.with_capacity(12)
+    out.push("$")
     if cost < 1_000_000 {
         let units = std.u64.saturating_add(cost, 50) / 100
-        let whole = units / 10000
-        let frac = units % 10000
-        "$$${whole}.${activity_pad4(frac)}"
+        std.text.push_u64(mut out, units / 10000)
+        out.push(".")
+        activity_pad4(mut out, units % 10000)
     } else {
         let cents = std.u64.saturating_add(cost, 5000) / 10000
-        let whole = cents / 100
-        let frac = cents % 100
-        "$$${whole}.${activity_pad2(frac)}"
+        std.text.push_u64(mut out, cents / 100)
+        out.push(".")
+        activity_pad2(mut out, cents % 100)
     }
+    out
 }
 
 pub fn header(version: str) -> str {
@@ -214,23 +217,8 @@ pub fn tool_group(results: Vec<app.types.ToolResult>, running: bool, cols: u64) 
             if !r.ok {
                 failed = true
             }
-            if r.act == .Edit {
-                w.edits = std.u64.saturating_add(w.edits, 1)
-            } else if r.act == .Write {
-                w.writes = std.u64.saturating_add(w.writes, 1)
-            } else if r.act == .Run {
-                w.runs = std.u64.saturating_add(w.runs, 1)
-            } else if r.act == .Read {
-                w.reads = std.u64.saturating_add(w.reads, 1)
-            } else if r.act == .Search {
-                w.searches = std.u64.saturating_add(w.searches, 1)
-            } else if r.act == .List {
-                w.lists = std.u64.saturating_add(w.lists, 1)
-            } else if r.act == .Fetch {
-                w.fetches = std.u64.saturating_add(w.fetches, 1)
-            } else {
-                w.others = std.u64.saturating_add(w.others, 1)
-            }
+            let k = activity_act_index(r.act)
+            w.counts[k] = std.u64.saturating_add(w.counts[k], 1)
         }
     }
     let order = activity_work_order(w)
