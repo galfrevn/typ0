@@ -13,6 +13,8 @@
 
 extern const unsigned char payload_start[] __asm("section$start$__TEXT$__payload");
 extern const unsigned char payload_end[] __asm("section$end$__TEXT$__payload");
+extern const unsigned char payload_data_start[] __asm("section$start$__DATA_CONST$__payload_data");
+extern const unsigned char payload_data_end[] __asm("section$end$__DATA_CONST$__payload_data");
 
 #ifdef PACK_LZFSE
 #define PACK_ALG COMPRESSION_LZFSE
@@ -160,16 +162,22 @@ static void apply_fixups(uint8_t *map, const uint8_t *blob) {
 int main(int argc, char **argv, char **envp) {
     const uint8_t *begin = payload_start;
     size_t plen = (size_t)(payload_end - payload_start);
-    if (plen < 8) return 127;
+    if (plen < 12) return 127;
     uint64_t n = 0;
     for (int i = 0; i < 8; i++) n |= (uint64_t)begin[i] << (8 * i);
-    if (n == 0 || n > (1ULL << 32)) return 127;
+    uint32_t split = 0;
+    for (int i = 0; i < 4; i++) split |= (uint32_t)begin[8 + i] << (8 * i);
+    if (n == 0 || n > (1ULL << 32) || split == 0 || split >= n) return 127;
     const size_t page = 0x4000;
     size_t maplen = ((size_t)n + page - 1) & ~(page - 1);
     uint8_t *map = mmap(NULL, maplen, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (map == MAP_FAILED) return 127;
-    size_t got = compression_decode_buffer(map, maplen, begin + 8, plen - 8, NULL, PACK_ALG);
-    if (got != n) return 127;
+    size_t got = compression_decode_buffer(map, split, begin + 12, plen - 12, NULL, PACK_ALG);
+    if (got != split) return 127;
+    size_t dlen = (size_t)(payload_data_end - payload_data_start);
+    size_t rest = (size_t)n - split;
+    got = compression_decode_buffer(map + split, rest, payload_data_start, dlen, NULL, PACK_ALG);
+    if (got != rest) return 127;
 
     struct mach_header_64 *mh = (struct mach_header_64 *)map;
     if (mh->magic != MH_MAGIC_64 || mh->filetype != MH_EXECUTE) return 127;
