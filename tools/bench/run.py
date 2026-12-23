@@ -1039,12 +1039,19 @@ def measure_idle(agents, cfg, rng, suite_tmp, gw):
             rss, foot = idle_once(a, cfg, suite_tmp, gw)
             samples[a.name]["rss"].append(None if rss is None else round(rss, 3))
             samples[a.name]["foot"].append(None if foot is None else round(foot, 3))
-    return {a.name: {
-        "rss_mib": summary_or_na(samples[a.name]["rss"], "session not running at sample time"),
-        "footprint_mib": summary_or_na(samples[a.name]["foot"], "footprint unavailable on this platform"),
-        "idle_seconds": cfg["idle_seconds"],
-        "runs": runs,
-    } for a in agents}
+    out = {}
+    for a in agents:
+        rss = summary_or_na(samples[a.name]["rss"], "session not running at sample time")
+        foot_reason = "footprint unavailable on this platform"
+        if "n/a" in rss and all(v is None for v in samples[a.name]["foot"]):
+            foot_reason = "session not running at sample time"
+        out[a.name] = {
+            "rss_mib": rss,
+            "footprint_mib": summary_or_na(samples[a.name]["foot"], foot_reason),
+            "idle_seconds": cfg["idle_seconds"],
+            "runs": runs,
+        }
+    return out
 
 
 # --- minimal terminal screen and streamed reply latency ---------------------
@@ -1557,6 +1564,8 @@ def measure_grep(agents, cfg, rng, suite_tmp, gw):
                     last_reason = "agent did not return a tool result to the model"
                 elif state.get("grepFound") is not True:
                     last_reason = "agent grep result did not include the needle file"
+                    if state.get("grepNote"):
+                        last_reason += ": " + str(state["grepNote"])
                 else:
                     scan_samples.append(float(gap))
             scan_summary = summary_or_na(scan_samples, last_reason)
