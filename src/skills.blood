@@ -25,6 +25,13 @@ priv fn cat(mut s: str, x: str) {
 }
 
 @overflow(wrap)
+@inline(never)
+priv fn range_eq(b: [u8], s: u64, e: u64, want: [u8]) -> bool {
+    if s > e || e > b.len { return false }
+    std.bytes.eq(b[s..e], want)
+}
+
+@overflow(wrap)
 priv fn skip_ws(b: [u8], from: u64, e: u64) -> u64 {
     let i = from
     while i < e && (b[i] == ' ' || b[i] == '\t') { i += 1 }
@@ -108,7 +115,7 @@ priv fn parse_front(b: [u8]) -> Option<Front> {
     if n < 4 { return .None }
     let at: u64 = 0
     let first_end = std.bytes.next_line(b, mut at)
-    if first_end != 3 || b[0] != '-' || b[1] != '-' || b[2] != '-' { return .None }
+    if first_end != 3 || !range_eq(b, 0, 3, b"---") { return .None }
     let name: str = ""
     let desc: str = ""
     let hidden: bool = false
@@ -116,7 +123,7 @@ priv fn parse_front(b: [u8]) -> Option<Front> {
     while at < n {
         let ls = at
         let le = std.bytes.next_line(b, mut at)
-        if le == ls + 3 && b[ls] == '-' && b[ls + 1] == '-' && b[ls + 2] == '-' {
+        if le == ls + 3 && range_eq(b, ls, le, b"---") {
             body = at
             break
         }
@@ -124,13 +131,12 @@ priv fn parse_front(b: [u8]) -> Option<Front> {
         if e <= ls { continue }
         let colon = std.bytes.find_byte(b, ls, e, ':')
         if colon >= e { continue }
-        let key = b[ls..trim_end(b, colon, ls)]
-        let klen = key.len
-        let what: u8 = if klen == 4 && std.bytes.eq(key, b"name") {
+        let ke = trim_end(b, colon, ls)
+        let what: u8 = if range_eq(b, ls, ke, b"name") {
             1
-        } else if klen == 11 && std.bytes.eq(key, b"description") {
+        } else if range_eq(b, ls, ke, b"description") {
             2
-        } else if klen == 24 && std.bytes.eq(key, b"disable-model-invocation") {
+        } else if range_eq(b, ls, ke, b"disable-model-invocation") {
             3
         } else {
             0
@@ -165,7 +171,7 @@ priv fn fence_end(b: [u8]) -> u64 {
     while at < n {
         let ls = at
         let le = std.bytes.next_line(b, mut at)
-        if le < n && le == ls + 3 && b[ls] == '-' && b[ls + 1] == '-' && b[ls + 2] == '-' { return at }
+        if le < n && le == ls + 3 && range_eq(b, ls, le, b"---") { return at }
     }
     0
 }
