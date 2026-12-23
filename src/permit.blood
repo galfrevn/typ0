@@ -42,7 +42,7 @@ priv fn decide(call: app.types.ToolCall, ws: str, ask: bool) -> Verdict {
         return .Ask
     }
     if b_eq(nb, b"fetch") {
-        return if ask {
+        return if ask || local_url(targ(call.args, "url")) {
             .Ask
         } else {
             .Run
@@ -258,6 +258,115 @@ priv fn in_list(w: [u8], list: [u8], mode: u64) -> bool {
 
 priv fn http_read(v: [u8]) -> bool {
     b_eq(v, b"GET") || b_eq(v, b"HEAD")
+}
+
+priv fn host_local(h: [u8]) -> bool {
+    let n = h.len()
+    if n == 0 {
+        return false
+    }
+    let end = if h[n - 1] == '.' {
+        n - 1
+    } else {
+        n
+    }
+    if end == 0 {
+        return false
+    }
+    let hb = h[0..end]
+    if hb.len() == 9 && b_ci_prefix(hb, b"localhost") {
+        return true
+    }
+    if b_ci_ends(hb, b".localhost") || b_ci_ends(hb, b".local") || b_ci_ends(hb, b".internal") {
+        return true
+    }
+    let parts: u64 = 0
+    let groups: [u8; 4] = [0, 0, 0, 0]
+    let cur: u64 = 0
+    let digits: u64 = 0
+    let i: u64 = 0
+    while i <= hb.len() {
+        if i == hb.len() || hb[i] == '.' {
+            if digits == 0 || parts >= 4 {
+                return false
+            }
+            if cur > 255 {
+                return false
+            }
+            groups[parts] = cur.to_u8()
+            parts += 1
+            cur = 0
+            digits = 0
+            i += 1
+            continue
+        }
+        let c = hb[i]
+        if digits == 0 && parts == 0 && c == '0' && i + 1 < hb.len() && (hb[i + 1] == 'x' || hb[i + 1] == 'X') {
+            return true
+        }
+        if c < '0' || c > '9' {
+            return false
+        }
+        cur = cur * 10 + (c - '0').to_u64()
+        digits += 1
+        if digits > 10 {
+            return false
+        }
+        i += 1
+    }
+    if parts == 1 {
+        return true
+    }
+    let a = groups[0]
+    let b = groups[1]
+    a == 127 || a == 0 || a == 10 || (a == 192 && b == 168) || (a == 172 && b >= 16 && b <= 31) || (a == 169 && b == 254) || (a == 100 && b >= 64 && b <= 127)
+}
+
+priv fn local_url(url: str) -> bool {
+    let ub: [u8] = url
+    let start = if b_ci_prefix(ub, b"http://") {
+        7
+    } else if b_ci_prefix(ub, b"https://") {
+        8
+    } else {
+        return false
+    }
+    let n = ub.len()
+    let end = n
+    let scanning = true
+    let i = start
+    while i < n && scanning {
+        let c = ub[i]
+        if c == '/' || c == '?' || c == '#' {
+            end = i
+            scanning = false
+        }
+        i += 1
+    }
+    let hs = start
+    let j = start
+    while j < end {
+        if ub[j] == '@' {
+            hs = j + 1
+        }
+        j += 1
+    }
+    if hs >= end {
+        return false
+    }
+    if ub[hs] == '[' {
+        return true
+    }
+    let he = end
+    let k = hs
+    while k < end {
+        if ub[k] == ':' {
+            he = k
+            break
+        }
+        k += 1
+    }
+    host_local(ub[hs..he])
 }
 
 priv fn b_path_ok(b: [u8], ws: str) -> bool {
