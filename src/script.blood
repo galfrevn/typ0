@@ -70,6 +70,20 @@ priv fn script_step_err(code: u8) -> str {
 
 @overflow(wrap)
 @inline(never)
+priv fn script_range_eq(b: [u8], s: u64, e: u64, want: [u8]) -> bool {
+    if s > e || e > b.len { return false }
+    std.bytes.eq(b[s..e], want)
+}
+
+@overflow(wrap)
+@inline(never)
+priv fn script_key(b: [u8], ks: u64, ke: u64, want: [u8]) -> bool {
+    if ke < ks + 2 { return false }
+    script_range_eq(b, ks + 1, ke - 1, want)
+}
+
+@overflow(wrap)
+@inline(never)
 priv fn script_step(b: [u8]) -> Result<Step, str> {
     let st = Step {}
     let pos: u64 = 0
@@ -83,27 +97,27 @@ priv fn script_step(b: [u8]) -> Result<Step, str> {
         let ke = fld.key_end
         let vs = fld.val_start
         let ve = fld.val_end
-        if app.json.key_is(b, ks, ke, "args") {
+        if script_key(b, ks, ke, b"args") {
             if vs >= ve || b[vs] != '{' { err = 3; break }
             st.args = std.text.from_utf8_lossy(b[vs..ve])
-        } else if app.json.key_is(b, ks, ke, "keep") {
+        } else if script_key(b, ks, ke, b"keep") {
             let vl = ve - vs
-            if vl == 4 && b[vs] == 't' && b[vs + 1] == 'r' && b[vs + 2] == 'u' && b[vs + 3] == 'e' {
+            if vl == 4 && script_range_eq(b, vs, ve, b"true") {
                 st.keep = 1
-            } else if vl == 5 && b[vs] == 'f' && b[vs + 1] == 'a' && b[vs + 2] == 'l' && b[vs + 3] == 's' && b[vs + 4] == 'e' {
+            } else if vl == 5 && script_range_eq(b, vs, ve, b"false") {
                 st.keep = 2
             } else {
                 err = 5
                 break
             }
         } else {
-            let what: u8 = if app.json.key_is(b, ks, ke, "tool") {
+            let what: u8 = if script_key(b, ks, ke, b"tool") {
                 1
-            } else if app.json.key_is(b, ks, ke, "as") {
+            } else if script_key(b, ks, ke, b"as") {
                 2
-            } else if app.json.key_is(b, ks, ke, "each") {
+            } else if script_key(b, ks, ke, b"each") {
                 3
-            } else if app.json.key_is(b, ks, ke, "when") {
+            } else if script_key(b, ks, ke, b"when") {
                 4
             } else {
                 0
@@ -182,7 +196,7 @@ pub fn Script.parse(args: str) -> Result<Script, str> {
         let .Some(f) = f_opt else { return .Err("script needs steps: [{tool, args, as?, each?, when?, keep?}]") }
         let .Some(fld) = f.0 else { break }
         pos = f.1
-        if app.json.key_is(b, fld.key_start, fld.key_end, "steps") {
+        if script_key(b, fld.key_start, fld.key_end, b"steps") {
             let s_opt = app.json.array_items(b, fld.val_start, fld.val_end)
             let .Some(s) = s_opt else { return .Err("script steps must be an array like [{tool, args}]") }
             spans = s
