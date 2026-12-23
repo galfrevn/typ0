@@ -179,6 +179,17 @@ priv fn is_alnum(c: u8) -> bool {
     (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
 }
 
+
+
+@overflow(wrap)
+priv fn leading_spaces(s: str) -> u64 {
+    let i: u64 = 0
+    while i < s.len() && (s.byte(i) == ' ' || s.byte(i) == '\t') {
+        i += 1
+    }
+    i
+}
+
 @overflow(wrap)
 priv fn spaces(n: u64) -> str {
     let s = ""
@@ -199,15 +210,6 @@ priv fn repeat(s: str, n: u64) -> str {
         i += 1
     }
     out
-}
-
-@overflow(wrap)
-priv fn leading_spaces(s: str) -> u64 {
-    let i: u64 = 0
-    while i < s.len() && (s.byte(i) == ' ' || s.byte(i) == '\t') {
-        i += 1
-    }
-    i
 }
 
 @overflow(wrap)
@@ -643,7 +645,7 @@ priv fn render_list(md: str, start: u64, n: u64, cols: u64, mut out: Vec<str>) -
         } else if any && leading_spaces(line) >= 2 {
             let indent = leading_spaces(line)
             let shift = list_shift(indent, mut cols_stack, mut shifts_stack)
-            let pre = spaces(gutter + shift)
+            let pre = spaces(gutter + shift + indent)
             let styled = inline_emit(line, 0)
             emit_wrapped(styled, cols, pre, pre, mut out)
             pos = next_line_start(md, e, n)
@@ -674,8 +676,7 @@ priv fn quote_row(content: str, prefix: str, cols: u64, mut out: Vec<str>) {
         return
     }
     if heading_level(content) > 0 {
-        let text = heading_text(content)
-        let styled = inline_emit(text, 1)
+        let styled = heading_styled(content)
         emit_wrapped(styled, cols, prefix, prefix, mut out)
         return
     }
@@ -693,6 +694,47 @@ priv fn quote_row(content: str, prefix: str, cols: u64, mut out: Vec<str>) {
     emit_wrapped(styled, cols, prefix, prefix, mut out)
 }
 
+priv const PURPLE: str = "\x1b[38;5;141m"
+
+@overflow(wrap)
+priv fn ci_eq(s: str, at: u64, lit: str) -> bool {
+    if at + lit.len() > s.len() { return false }
+    let i: u64 = 0
+    while i < lit.len() {
+        let a = s.byte(at + i)
+        let b = lit.byte(i)
+        let ca = if a >= 'A' && a <= 'Z' { a + 32 } else { a }
+        let cb = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+        if ca != cb { return false }
+        i += 1
+    }
+    true
+}
+
+priv const ALERT_MARKS: [str; 5] = ["[!NOTE]", "[!TIP]", "[!IMPORTANT]", "[!WARNING]", "[!CAUTION]"]
+
+@overflow(wrap)
+priv fn alert_kind(content: str) -> u64 {
+    let s = std.text.trim_view(content)
+    for k in 0..5 {
+        if ci_eq(s, 0, ALERT_MARKS[k]) { return k + 1 }
+    }
+    0
+}
+
+priv const ALERT_COLORS: [str; 5] = [app.style.LINK, app.style.GREEN, PURPLE, app.style.YELLOW, app.style.RED]
+priv const ALERT_TITLES: [str; 5] = ["Note", "Tip", "Important", "Warning", "Caution"]
+
+@inline(never)
+@overflow(wrap)
+priv fn alert_prefix(color: str, gutter: u64, indent: u64, depth: u64) -> str {
+    let out = color.clone()
+    out.push(spaces(gutter + indent))
+    out.push(repeat("│ ", depth))
+    out.push(app.style.RESET)
+    out
+}
+
 @inline(never)
 @overflow(wrap)
 priv fn render_quote(md: str, start: u64, n: u64, cols: u64, mut out: Vec<str>) -> u64 {
@@ -701,28 +743,73 @@ priv fn render_quote(md: str, start: u64, n: u64, cols: u64, mut out: Vec<str>) 
     let q_indent: u64 = 0
     let q_depth: u64 = 1
     let gutter = gutter_for(cols)
+    let alert: u64 = 0
+    let acol = ""
+    let seen = false
     loop {
         if pos >= n { break }
         let e = line_end(md, pos)
         let line = trim_cr(md[pos..e])
+        let content = line
+        let indent = q_indent
+        let depth = q_depth
+        let from_quote = false
         let q = parse_quote_line(line)
         if q is .Some(ql) {
-            q_indent = ql.indent
-            q_depth = ql.depth
-            let content = line[ql.start..]
+            indent = ql.indent
+            depth = ql.depth
+            content = line[ql.start..]
             active = quote_para(content)
-            let prefix = cat(spaces(gutter + ql.indent), repeat("│ ", ql.depth))
-            quote_row(content, prefix, cols, mut out)
-            pos = next_line_start(md, e, n)
-        } else if active && quote_para(line) {
-            let prefix = cat(spaces(gutter + q_indent), repeat("│ ", q_depth))
-            quote_row(line, prefix, cols, mut out)
-            pos = next_line_start(md, e, n)
-        } else {
+            q_indent = indent
+            q_depth = depth
+            from_quote = true
+        } else if !(active && quote_para(line)) {
             break
         }
+        if from_quote && !seen {
+            seen = true
+            let k = alert_kind(content)
+            if k > 0 {
+                alert = k
+                acol = ALERT_COLORS[k - 1].clone()
+                let prefix = alert_prefix(acol.clone(), gutter, indent, depth)
+                let title = prefix.clone()
+                title.push(app.style.BOLD.clone())
+                title.push(acol.clone())
+                title.push(ALERT_TITLES[k - 1])
+                title.push(app.style.RESET.clone())
+                out.push(title)
+                let close = find_byte(content, ']', 0)
+                if close < content.len() {
+                    let mut_a = close + 1
+                    while mut_a < content.len() && is_ws(content.byte(mut_a)) { mut_a += 1 }
+                    if mut_a < content.len() {
+                        quote_row(content[mut_a..], prefix, cols, mut out)
+                    }
+                }
+                pos = next_line_start(md, e, n)
+                continue
+            }
+        }
+        let prefix = if alert > 0 {
+            alert_prefix(acol.clone(), gutter, indent, depth)
+        } else {
+            cat(spaces(gutter + indent), repeat("│ ", depth))
+        }
+        quote_row(content, prefix, cols, mut out)
+        pos = next_line_start(md, e, n)
     }
     pos
+}
+
+@overflow(wrap)
+priv fn footnote_at(line: str) -> u64 {
+    let i = leading_spaces(line)
+    if i + 4 > line.len() || line.byte(i) != '[' || line.byte(i + 1) != '^' { return 0 }
+    let mut_j = i + 2
+    while mut_j < line.len() && line.byte(mut_j) != ']' && !is_ws(line.byte(mut_j)) { mut_j += 1 }
+    if mut_j <= i + 2 || mut_j + 1 >= line.len() || line.byte(mut_j) != ']' || line.byte(mut_j + 1) != ':' { return 0 }
+    mut_j + 2
 }
 
 @inline(never)
@@ -730,7 +817,7 @@ priv fn render_quote(md: str, start: u64, n: u64, cols: u64, mut out: Vec<str>) 
 priv fn render_paragraph(md: str, start: u64, first_end: u64, n: u64, cols: u64, mut out: Vec<str>) -> u64 {
     let pos = start
     let first = true
-    let gutter = gutter_for(cols)
+    let g = spaces(gutter_for(cols))
     loop {
         if pos >= n { break }
         let e = line_end(md, pos)
@@ -743,19 +830,35 @@ priv fn render_paragraph(md: str, start: u64, first_end: u64, n: u64, cols: u64,
             while k > 0 && line.byte(k - 1) == '\\' { k -= 1 }
             if (mut_end - k) % 2 == 1 { mut_end -= 1 }
         }
-        let styled = inline_emit(line[0..mut_end], 0)
-        let g = spaces(gutter)
-        emit_wrapped(styled, cols, g, g, mut out)
+        let fn_at = footnote_at(line)
+        let styled = if fn_at > 0 {
+            let marker: view str = line[leading_spaces(line)..fn_at]
+            let body = inline_emit(std.text.trim_view(line[fn_at..mut_end]), 0)
+            cat(cat(cat(cat(app.style.DIM.clone(), marker.to_owned()), app.style.RESET.clone()), " "), body)
+        } else {
+            inline_emit(line[0..mut_end], 0)
+        }
+        emit_wrapped(styled, cols, g.clone(), g.clone(), mut out)
         first = false
         pos = next_line_start(md, e, n)
     }
     pos
 }
 
+priv const H3_MARK: str = "\x1b[38;5;245m### \x1b[0m"
+
+@overflow(wrap)
+priv fn heading_styled(line: str) -> str {
+    let lvl = heading_level(line)
+    let mask: u64 = if lvl == 1 { 9 } else { 1 }
+    let styled = inline_emit(heading_text(line), mask)
+    if lvl == 3 { return cat(H3_MARK.clone(), styled) }
+    styled
+}
+
 @overflow(wrap)
 priv fn render_heading(line: str, cols: u64, mut out: Vec<str>) {
-    let text = heading_text(line)
-    let styled = inline_emit(text, 1)
+    let styled = heading_styled(line)
     let g = spaces(gutter_for(cols))
     emit_wrapped(styled, cols, g, g, mut out)
 }
@@ -835,9 +938,6 @@ priv fn render_code_panel(code: Vec<str>, lang: str, cols: u64, mut out: Vec<str
 }
 
 @overflow(wrap)
-priv fn min_u64(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
-
-@overflow(wrap)
 priv fn parse_align(cell: str) -> u64 {
     let t = std.text.trim_view(cell)
     if t.len() >= 2 && t.byte(0) == ':' && t.byte(t.len() - 1) == ':' { return 2 }
@@ -845,6 +945,7 @@ priv fn parse_align(cell: str) -> u64 {
     0
 }
 
+@inline(never)
 @overflow(wrap)
 priv fn max_word(s: str) -> u64 {
     let longest: u64 = 0
@@ -875,6 +976,27 @@ priv fn table_border(widths: Vec<u64>, left: str, mid: str, right: str) -> str {
         i += 1
     }
     cat(s, right)
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn render_table_list(rows: Vec<Vec<str>>, head: Vec<str>, nc: u64, cols: u64, mut out: Vec<str>) {
+    let g = spaces(gutter_for(cols))
+    let ri: u64 = 1
+    while ri < rows.len() {
+        let row = rows[ri]
+        let c: u64 = 0
+        while c < nc {
+            let h = if c < head.len() { head[c] } else { "" }
+            let v = if c < row.len() { row[c] } else { "" }
+            if h.len() > 0 || v.len() > 0 {
+                let line = cat(cat(h.clone(), ": "), v.clone())
+                emit_wrapped(line, cols, g.clone(), g.clone(), mut out)
+            }
+            c += 1
+        }
+        ri += 1
+    }
 }
 
 @inline(never)
@@ -937,55 +1059,30 @@ priv fn render_table_block(md: str, start: u64, header_end: u64, n: u64, cols: u
     let area = if cols > gutter { cols - gutter } else { 0 }
     let frame = nc * 3 + 1
     let avail = if area > frame { area - frame } else { 0 }
+    if avail < mut_need_total {
+        let plain = split_cells(md[start..header_end], 0)
+        render_table_list(rows, plain, nc, cols, mut out)
+        return pos
+    }
     let widths: Vec<u64> = []
     for c in 0..nc { widths.push(nat[c]) }
     if mut_nat_total > avail {
-        let OPEN: u64 = 18446744073709551615
-        for c in 0..nc { widths[c] = OPEN }
-        let settled: u64 = 0
-        let need_left: u64 = mut_need_total
-        let mut_open: u64 = nc
-        let again = true
-        while again && mut_open > 0 {
-            again = false
-            let share = (avail - settled) / mut_open
-            for c in 0..nc {
-                if widths[c] == OPEN && nat[c] <= share && settled + nat[c] + (need_left - need[c]) <= avail {
-                    widths[c] = nat[c]
-                    settled += nat[c]
-                    need_left -= need[c]
-                    mut_open -= 1
-                    again = true
-                }
-            }
+        let slack = mut_nat_total - mut_need_total
+        let left = avail - mut_need_total
+        for c in 0..nc {
+            let d = nat[c] - need[c]
+            let add = left * d / slack
+            widths[c] = need[c] + add
         }
-        if mut_open > 0 {
-            let left = avail - settled
-            let mut_sum = 0
-            for c in 0..nc {
-                if widths[c] == OPEN { mut_sum += nat[c] }
-            }
-            let mut_assigned = settled
-            for c in 0..nc {
-                if widths[c] == OPEN {
-                    let w = if mut_sum > 0 { left * nat[c] / mut_sum } else { left / mut_open }
-                    let lo = if w < need[c] { need[c] } else { w }
-                    widths[c] = if lo > nat[c] { nat[c] } else { lo }
-                    mut_assigned += widths[c]
-                }
-            }
-            while mut_assigned < avail {
-                let before = mut_assigned
-                for c in 0..nc {
-                    if mut_assigned >= avail { break }
-                    if widths[c] != OPEN && widths[c] < nat[c] {
-                        widths[c] += 1
-                        mut_assigned += 1
-                    }
-                }
-                if mut_assigned == before { break }
-            }
-            let _ = OPEN
+        let mut_sum = 0
+        for w in widths { mut_sum += w }
+        for c in 0..nc {
+            if mut_sum >= avail { break }
+            let room = nat[c] - widths[c]
+            let take0 = avail - mut_sum
+            let take = if room < take0 { room } else { take0 }
+            widths[c] += take
+            mut_sum += take
         }
     }
     let g = spaces(gutter)
@@ -1036,7 +1133,7 @@ priv fn align_cell(text: str, w: u64, alignment: u64) -> str {
     app.width.pad(text, w)
 }
 
-priv const PREFIX: [str; 16] = [
+priv const PREFIX: [str; 32] = [
     "",
     "\x1b[1m",
     "\x1b[3m",
@@ -1045,6 +1142,22 @@ priv const PREFIX: [str; 16] = [
     "\x1b[1m\x1b[9m",
     "\x1b[3m\x1b[9m",
     "\x1b[1m\x1b[3m\x1b[9m",
+    "\x1b[4m",
+    "\x1b[4m\x1b[1m",
+    "\x1b[4m\x1b[3m",
+    "\x1b[4m\x1b[1m\x1b[3m",
+    "\x1b[4m\x1b[9m",
+    "\x1b[4m\x1b[1m\x1b[9m",
+    "\x1b[4m\x1b[3m\x1b[9m",
+    "\x1b[4m\x1b[1m\x1b[3m\x1b[9m",
+    "\x1b[38;5;75m\x1b[4m",
+    "\x1b[38;5;75m\x1b[4m\x1b[1m",
+    "\x1b[38;5;75m\x1b[4m\x1b[3m",
+    "\x1b[38;5;75m\x1b[4m\x1b[1m\x1b[3m",
+    "\x1b[38;5;75m\x1b[4m\x1b[9m",
+    "\x1b[38;5;75m\x1b[4m\x1b[1m\x1b[9m",
+    "\x1b[38;5;75m\x1b[4m\x1b[3m\x1b[9m",
+    "\x1b[38;5;75m\x1b[4m\x1b[1m\x1b[3m\x1b[9m",
     "\x1b[38;5;75m\x1b[4m",
     "\x1b[38;5;75m\x1b[4m\x1b[1m",
     "\x1b[38;5;75m\x1b[4m\x1b[3m",
@@ -1075,7 +1188,7 @@ priv fn push_lit(mut out: std.bytes.Bytes, lit: str) {
 @overflow(wrap)
 priv fn push_styled(mut out: std.bytes.Bytes, s: str, from: u64, to: u64, mask: u64) {
     if to <= from { return }
-    if mask != 0 { push_lit(mut out, PREFIX[mask & 15]) }
+    if mask != 0 { push_lit(mut out, PREFIX[mask & 31]) }
     push_range(mut out, s, from, to)
     if mask != 0 { push_lit(mut out, app.style.RESET) }
 }
@@ -1098,7 +1211,7 @@ priv fn push_link(mut out: std.bytes.Bytes, s: str, from: u64, to: u64, mask: u6
     push_lit(mut out, ESC_OPEN)
     push_range(mut out, s, from, to)
     push_lit(mut out, ESC_MID)
-    push_lit(mut out, PREFIX[(mask & 7) | 8])
+    push_lit(mut out, PREFIX[(mask & 7) | 16])
     push_range(mut out, s, from, to)
     push_lit(mut out, ESC_END)
 }
@@ -1157,17 +1270,98 @@ priv fn is_url_at(s: str, at: u64) -> bool {
     std.text.matches_at(s, at, "https://") || std.text.matches_at(s, at, "http://")
 }
 
+@overflow(wrap)
+priv fn push_host(mut out: std.bytes.Bytes, s: str, from: u64, to: u64) {
+    let mut_at: u64 = 0
+    let i = from
+    while i + 2 < to {
+        if s.byte(i) == ':' && s.byte(i + 1) == '/' && s.byte(i + 2) == '/' { mut_at = i + 3; break }
+        i += 1
+    }
+    if mut_at == 0 || mut_at >= to { return }
+    let mut_e = mut_at
+    while mut_e < to {
+        let b = s.byte(mut_e)
+        if b == '/' || b == '?' || b == '#' || b == ':' || is_ws(b) || b == ')' || b == ']' { break }
+        mut_e += 1
+    }
+    if mut_e <= mut_at { return }
+    push_lit(mut out, app.style.DIM)
+    out.push_byte(' ')
+    push_range(mut out, s, mut_at, mut_e)
+    push_lit(mut out, app.style.RESET)
+}
+
+@overflow(wrap)
+priv fn math_end(s: str, at: u64, n: u64) -> u64 {
+    let dbl = at + 1 < n && s.byte(at + 1) == '$'
+    let mut_i = at + if dbl { 2 } else { 1 }
+    if !dbl && (mut_i >= n || is_ws(s.byte(mut_i))) { return 0 }
+    while mut_i < n {
+        if s.byte(mut_i) == '$' {
+            if dbl {
+                if mut_i + 1 < n && s.byte(mut_i + 1) == '$' { return mut_i + 2 }
+            } else {
+                return mut_i + 1
+            }
+        }
+        if !dbl && s.byte(mut_i) == '\\' { mut_i += 1 }
+        mut_i += 1
+    }
+    0
+}
+
+@overflow(wrap)
+priv fn html_tag(s: str, at: u64) -> (u64, u64, u64, u64) {
+    let n = s.len()
+    let mut_i = at + 1
+    if mut_i >= n { return (0, 0, 0, 0) }
+    let closing: u64 = if s.byte(mut_i) == '/' { mut_i += 1; 1 } else { 0 }
+    let ns = mut_i
+    while mut_i < n {
+        let b = s.byte(mut_i)
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') { mut_i += 1 } else { break }
+    }
+    if mut_i == ns { return (0, 0, 0, 0) }
+    let ne = mut_i
+    if mut_i < n {
+        let b = s.byte(mut_i)
+        if b != '>' && b != '/' && !is_ws(b) { return (0, 0, 0, 0) }
+    }
+    let gt = find_byte(s, '>', mut_i)
+    if gt >= n { return (0, 0, 0, 0) }
+    (ns, ne, gt + 1, closing)
+}
+
+@overflow(wrap)
+priv fn html_bit(s: str, ns: u64, ne: u64) -> u64 {
+    let n = ne - ns
+    if n == 0 { return 0 }
+    let c = s.byte(ns)
+    let lc = if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+    if (n == 1 && lc == 'b') || (n == 6 && ci_eq(s, ns, "strong")) || (n == 7 && ci_eq(s, ns, "summary")) { return 1 }
+    if (n == 1 && lc == 'i') || (n == 2 && ci_eq(s, ns, "em")) { return 2 }
+    if (n == 1 && lc == 's') || (n == 3 && ci_eq(s, ns, "del")) { return 4 }
+    if n == 3 && ci_eq(s, ns, "kbd") { return 9 }
+    0
+}
+
 @inline(never)
 @overflow(wrap)
-priv fn inline_into(mut out: std.bytes.Bytes, s: str, from: u64, to: u64, mask: u64) {
+priv fn inline_into(mut out: std.bytes.Bytes, s: str, from: u64, to: u64, mask: u64, depth: u64) {
+    if depth > 24 {
+        push_styled(mut out, s, from, to, mask)
+        return
+    }
     let i = from
     let seg = from
     let n = to
+    let cur_mask = mask
     while i < n {
         let c = s.byte(i)
         if c == '\\' && i + 1 < n && s.byte(i + 1) < 0x80 {
-            push_styled(mut out, s, seg, i, mask)
-            push_styled(mut out, s, i + 1, i + 2, mask)
+            push_styled(mut out, s, seg, i, cur_mask)
+            push_styled(mut out, s, i + 1, i + 2, cur_mask)
             i += 2
             seg = i
             continue
@@ -1175,7 +1369,7 @@ priv fn inline_into(mut out: std.bytes.Bytes, s: str, from: u64, to: u64, mask: 
         if c == '&' {
             let e = entity_at(s, i)
             if e != 0 {
-                push_styled(mut out, s, seg, i, mask)
+                push_styled(mut out, s, seg, i, cur_mask)
                 out.push_byte((e & 255).to_u8())
                 i += e >> 32
                 seg = i
@@ -1186,16 +1380,26 @@ priv fn inline_into(mut out: std.bytes.Bytes, s: str, from: u64, to: u64, mask: 
             let run = backtick_run(s, i)
             let close = find_run(s, '`', run, i + run)
             if close <= n {
-                push_styled(mut out, s, seg, i, mask)
+                push_styled(mut out, s, seg, i, cur_mask)
                 let a = i + run
                 let b = close
                 while a < b && is_ws(s.byte(a)) { a += 1 }
                 while b > a && is_ws(s.byte(b - 1)) { b -= 1 }
-                if mask != 0 { push_lit(mut out, PREFIX[mask & 15]) }
+                if cur_mask != 0 { push_lit(mut out, PREFIX[cur_mask & 31]) }
                 push_lit(mut out, app.style.BRIGHT)
                 push_range(mut out, s, a, b)
                 push_lit(mut out, app.style.RESET)
                 i = close + run
+                seg = i
+                continue
+            }
+        }
+        if c == '$' {
+            let mend = math_end(s, i, n)
+            if mend > i {
+                push_styled(mut out, s, seg, i, cur_mask)
+                push_styled(mut out, s, i, mend, cur_mask)
+                i = mend
                 seg = i
                 continue
             }
@@ -1207,17 +1411,16 @@ priv fn inline_into(mut out: std.bytes.Bytes, s: str, from: u64, to: u64, mask: 
             if close < n && close + 1 < n && s.byte(close + 1) == '(' {
                 let rp = find_byte(s, ')', close + 2)
                 if rp < n {
-                    push_styled(mut out, s, seg, i, mask)
+                    push_styled(mut out, s, seg, i, cur_mask)
                     if img {
-                        if mask != 0 { push_lit(mut out, PREFIX[mask & 15]) }
-                        push_lit(mut out, "▧ ")
-                        if mask != 0 { push_lit(mut out, app.style.RESET) }
-                        inline_into(mut out, s, lb, close, mask)
+                        push_lit(mut out, "image: ")
+                        inline_into(mut out, s, lb, close, cur_mask, depth + 1)
                     } else {
                         push_lit(mut out, ESC_OPEN)
                         push_range(mut out, s, close + 2, rp)
                         push_lit(mut out, ESC_MID)
-                        inline_into(mut out, s, lb, close, mask | 8)
+                        inline_into(mut out, s, lb, close, cur_mask | 16, depth + 1)
+                        push_host(mut out, s, close + 2, rp)
                         push_lit(mut out, ESC_CLOSE)
                     }
                     i = rp + 1
@@ -1229,9 +1432,28 @@ priv fn inline_into(mut out: std.bytes.Bytes, s: str, from: u64, to: u64, mask: 
         if c == '<' {
             let gt = find_byte(s, '>', i + 1)
             if gt < n && is_url_at(s, i + 1) {
-                push_styled(mut out, s, seg, i, mask)
-                push_link(mut out, s, i + 1, gt, mask)
+                push_styled(mut out, s, seg, i, cur_mask)
+                push_link(mut out, s, i + 1, gt, cur_mask)
                 i = gt + 1
+                seg = i
+                continue
+            }
+            let tg = html_tag(s, i)
+            if tg.2 > 0 {
+                push_styled(mut out, s, seg, i, cur_mask)
+                let ns = tg.0
+                let ne = tg.1
+                let end = tg.2
+                let closing = tg.3
+                if ne - ns == 2 && ci_eq(s, ns, "br") {
+                    out.push_byte('\n')
+                } else if ne > ns {
+                    let bit = html_bit(s, ns, ne)
+                    if bit > 0 {
+                        if closing > 0 { cur_mask = cur_mask - (cur_mask & bit) } else { cur_mask = cur_mask | bit }
+                    }
+                }
+                i = end
                 seg = i
                 continue
             }
@@ -1239,8 +1461,8 @@ priv fn inline_into(mut out: std.bytes.Bytes, s: str, from: u64, to: u64, mask: 
         if c == '~' && i + 1 < n && s.byte(i + 1) == '~' {
             let close = find_run(s, '~', 2, i + 2)
             if close < n && close > i + 2 {
-                push_styled(mut out, s, seg, i, mask)
-                inline_into(mut out, s, i + 2, close, mask | 4)
+                push_styled(mut out, s, seg, i, cur_mask)
+                inline_into(mut out, s, i + 2, close, cur_mask | 4, depth + 1)
                 i = close + 2
                 seg = i
                 continue
@@ -1262,9 +1484,9 @@ priv fn inline_into(mut out: std.bytes.Bytes, s: str, from: u64, to: u64, mask: 
                     find_under(s, count, i + count)
                 }
                 if close < n && close > i + count {
-                    push_styled(mut out, s, seg, i, mask)
+                    push_styled(mut out, s, seg, i, cur_mask)
                     let add: u64 = if count == 3 { 3 } else if count == 2 { 1 } else { 2 }
-                    inline_into(mut out, s, i + count, close, mask | add)
+                    inline_into(mut out, s, i + count, close, cur_mask | add, depth + 1)
                     i = close + count
                     seg = i
                     continue
@@ -1283,8 +1505,8 @@ priv fn inline_into(mut out: std.bytes.Bytes, s: str, from: u64, to: u64, mask: 
                 if b == '.' || b == ',' || b == ';' || b == ':' || b == '!' || b == '?' { mut_end -= 1 } else { break }
             }
             if mut_end > i {
-                push_styled(mut out, s, seg, i, mask)
-                push_link(mut out, s, i, mut_end, mask)
+                push_styled(mut out, s, seg, i, cur_mask)
+                push_link(mut out, s, i, mut_end, cur_mask)
                 i = mut_end
                 seg = i
                 continue
@@ -1292,14 +1514,14 @@ priv fn inline_into(mut out: std.bytes.Bytes, s: str, from: u64, to: u64, mask: 
         }
         i += 1
     }
-    push_styled(mut out, s, seg, n, mask)
+    push_styled(mut out, s, seg, n, cur_mask)
 }
 
 @inline(never)
 @overflow(wrap)
 priv fn inline_emit(s: str, mask: u64) -> str {
     let out = std.bytes.Bytes.new()
-    inline_into(mut out, s, 0, s.len(), mask)
+    inline_into(mut out, s, 0, s.len(), mask, 0)
     out.into_str() ?? ""
 }
 
