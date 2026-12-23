@@ -106,25 +106,40 @@ __asm__(
 #error unsupported arch
 #endif
 
+#if !defined(PACK_LC) || !defined(PACK_LP) || !defined(PACK_PB)
+#if defined(__x86_64__)
+#define PACK_LC 4
+#define PACK_LP 0
+#define PACK_PB 0
+#else
+#define PACK_LC 2
+#define PACK_LP 2
+#define PACK_PB 2
+#endif
+#endif
+#define POS_STATES (1u << PACK_PB)
+#define LP_STATES (1u << PACK_LP)
+#define LIT_STATES (1u << (PACK_LC + PACK_LP))
+
 struct len {
     u16 choice, choice2;
-    u16 low[4 * 8];
-    u16 mid[4 * 8];
+    u16 low[POS_STATES * 8];
+    u16 mid[POS_STATES * 8];
     u16 high[256];
 };
 
 struct lz {
-    u16 isMatch[12 * 4];
+    u16 isMatch[12 * POS_STATES];
     u16 isRep[12];
     u16 isRepG0[12];
     u16 isRepG1[12];
     u16 isRepG2[12];
-    u16 isRep0Long[12 * 4];
+    u16 isRep0Long[12 * POS_STATES];
     u16 posSlot[4 * 64];
     u16 posDec[115];
     u16 align[16];
     struct len len, rlen;
-    u16 lit[8 * 0x300];
+    u16 lit[LIT_STATES * 0x300];
 };
 
 struct rc {
@@ -212,10 +227,11 @@ static int decode(const u8 *in, const u8 *in_end, u8 *out, u32 outsize) {
     u32 reps[4] = {0, 0, 0, 0};
     u32 state = 0, pos = 0;
     while (pos < outsize) {
-        u32 ps = pos & 3;
-        if (!dbit(&r, &m.isMatch[state * 4 + ps])) {
+        u32 ps = pos & (POS_STATES - 1);
+        if (!dbit(&r, &m.isMatch[state * POS_STATES + ps])) {
             u32 prev = pos ? out[pos - 1] : 0;
-            u16 *lp = m.lit + (prev >> 5) * 0x300;
+            u32 ctx = ((prev >> (8 - PACK_LC)) << PACK_LP) | (pos & (LP_STATES - 1));
+            u16 *lp = m.lit + ctx * 0x300;
             u32 sym = 1;
             if (state < 7) {
                 do { sym = (sym << 1) | dbit(&r, lp + sym); } while (sym < 0x100);
@@ -261,7 +277,7 @@ static int decode(const u8 *in, const u8 *in_end, u8 *out, u32 outsize) {
         } else {
             u32 dist;
             if (!dbit(&r, &m.isRepG0[state])) {
-                if (!dbit(&r, &m.isRep0Long[state * 4 + ps])) {
+                if (!dbit(&r, &m.isRep0Long[state * POS_STATES + ps])) {
                     state = state < 7 ? 9 : 11;
                     if (!copy_match(out, pos, reps[0], 1, outsize)) return 0;
                     pos++;
@@ -292,6 +308,53 @@ static int decode(const u8 *in, const u8 *in_end, u8 *out, u32 outsize) {
     return 1;
 }
 
+static inline u32 ld32le(const u8 *p) {
+    return (u32)p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16) | ((u32)p[3] << 24);
+}
+
+static inline void st32le(u8 *p, u32 v) {
+    p[0] = (u8)v;
+    p[1] = (u8)(v >> 8);
+    p[2] = (u8)(v >> 16);
+    p[3] = (u8)(v >> 24);
+}
+
+#if defined(__x86_64__)
+static void bcj_x86(u8 *b, u32 n) {
+    u32 i = 0;
+    while (i + 4 < n) {
+        if ((b[i] & 0xFE) == 0xE8) {
+            u32 t = ld32le(b + i + 1);
+            u32 u = t - i - 5;
+            if ((((t >> 24) == 0) || ((t >> 24) == 0xFF)) &&
+                (((u >> 24) == 0) || ((u >> 24) == 0xFF))) {
+                st32le(b + i + 1, u);
+            }
+            i += 5;
+        } else {
+            i++;
+        }
+    }
+}
+#else
+static void bcj_arm64(u8 *b, u32 n) {
+    for (usize i = 0; i + 4 <= n; i += 4) {
+        u32 x = ld32le(b + i);
+        if ((x & 0xFC000000u) == 0x94000000u) {
+            u32 dest = (x & 0x03FFFFFFu) << 2;
+            u32 rel = dest - (u32)i;
+            x = 0x94000000u | ((rel >> 2) & 0x03FFFFFFu);
+            st32le(b + i, x);
+        } else if ((x & 0x9F000000u) == 0x90000000u) {
+            u32 page = (((x >> 5) & 0x7FFFFu) << 2) | ((x >> 29) & 3u);
+            u32 imm = (page - ((u32)i >> 12)) & 0x1FFFFFu;
+            x = (x & 0x9F00001Fu) | (((imm >> 2) & 0x7FFFFu) << 5) | ((imm & 3u) << 29);
+            st32le(b + i, x);
+        }
+    }
+}
+#endif
+
 static __attribute__((noreturn, noinline)) void die(void) {
     sc1(SYS_exit, 127);
     __builtin_unreachable();
@@ -309,6 +372,11 @@ __attribute__((noreturn, used)) void start_c(usize argc, char **argv, char **env
     long mem = sc6(SYS_mmap, 0, size, 3, 1, fd, 0);
     if ((usize)mem > (usize)-4096) die();
     if (!decode((const u8 *)(payload_start + 1), payload_end, (u8 *)mem, size)) die();
+#if defined(__x86_64__)
+    bcj_x86((u8 *)mem, size);
+#else
+    bcj_arm64((u8 *)mem, size);
+#endif
     sc5(SYS_execveat, fd, (long)(name + 1), (long)argv, (long)envp, 0x1000);
     die();
 }
