@@ -113,11 +113,14 @@ needs { std.sys.Fs, std.sys.Env } {
     h_flen(abs)
 }
 
-priv fn h_text(p: str, cap: u64) -> std.bytes.Bytes needs { std.sys.Fs } {
+priv fn h_text(p: str, cap: u64) -> str needs { std.sys.Fs } {
+    let sz = h_flen(p)
+    if sz > cap { return "" }
     try {
-        std.sys.Fs.read_regular_bounded(p, cap)?
+        std.sys.Fs.read_text(p)?
     } catch {
-        std.sys.IoError { .. } => std.bytes.Bytes.new(),
+        std.sys.IoError { .. } => "",
+        std.Malformed { .. } => "",
     }
 }
 
@@ -258,9 +261,9 @@ needs { std.sys.Fs, std.sys.Env } {
         let f: str = result.output[fst[fi]..fen[fi]].clone()
         let abs = app.files.resolve(f, base)
         if h_usable(abs, base, seen) == 0 { continue }
-        let tb = h_text(abs, HREAD)
-        if tb.len() == 0 { continue }
-        let text = tb.view_of()
+        let text_s = h_text(abs, HREAD)
+        let text: [u8] = text_s
+        if text.len == 0 { continue }
         let sp = h_spans(text)
         let ds: [u64; 6] = [0; 6]
         let de: [u64; 6] = [0; 6]
@@ -345,9 +348,9 @@ needs { std.sys.Fs, std.sys.Env } {
             let rel = h_inside(abs, base)
             let hdr: str = "${rel}:${ln}"
             if done.contains(hdr) { continue }
-            let tb = h_text(abs, HREAD)
-            if tb.len() == 0 { continue }
-            let text = tb.view_of()
+            let text_s = h_text(abs, HREAD)
+            let text: [u8] = text_s
+            if text.len == 0 { continue }
             let sp = h_spans(text)
             if ln > sp.len() { continue }
             let off = if ln > 6 { ln - 6 } else { 1 }
@@ -404,10 +407,10 @@ needs { std.sys.Fs, std.sys.Env } {
     if raw.len() == 0 || !h_source(raw) { return "" }
     let sz = h_usable(raw, base, seen)
     if sz == 0 || sz >= HM { return "" }
-    let tb2 = h_text(raw, HM)
-    if tb2.len() == 0 { return "" }
+    let text = h_text(raw, HM)
+    if text.len() == 0 { return "" }
     let out = h_start()
-    h_row(mut out, tb2.view_of())
+    h_row(mut out, text)
     out.into_str_lossy()
 }
 
@@ -517,9 +520,8 @@ needs { std.sys.Fs, std.sys.Env } {
     if raw.len() == 0 { return "" }
     let abs = app.files.resolve(raw, base)
     if h_secret(abs, base) { return "" }
-    let tb = h_text(abs, HREAD)
-    if tb.len() == 0 { return "" }
-    let text = move tb.into_str_lossy()
+    let text = h_text(abs, HREAD)
+    if text.len() == 0 { return "" }
     let ty: [u8] = text
     let dir = std.path.parent(abs) ?? base
     let row = std.bytes.Bytes.with_capacity(HM)
