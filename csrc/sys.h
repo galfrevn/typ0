@@ -45,4 +45,5 @@ int32_t sys_proc_wake_fd(void);      // SIGCHLD self-pipe read end, used by sys_
 void sys_proc_wake_drain(void);
 void sys_proc_tick(void);            // reaps, escalates kills, finalizes grace
 int32_t sys_proc_timeout_ms(void);   // ms until next proc timer, -1 when none
+void sys_mcp_watch(int32_t delta);   // number of MCP calls waiting on server fds
 #endif

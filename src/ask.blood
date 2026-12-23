@@ -95,6 +95,7 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
                 args: calls[i].args.clone(),
             }
             let verdict = app.permit.check(cfg.mode, call.clone(), cwd)
+            let quit_task = false
             let r = if verdict == .Ask {
                 flush_step(mut out, stderr_tty)
                 decline_line(call.name)
@@ -110,8 +111,23 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
                 run_fetch(call)
             } else if call.name == "script" {
                 run_script(call, cwd, cfg.mode, mut undo, stderr_tty)
+            } else if call.name == "task" {
+                let sub_cfg = app.config.Config {
+                    model: cfg.model.clone(),
+                    effort: cfg.effort.clone(),
+                    mode: cfg.mode,
+                    base: cfg.base.clone(),
+                    key: cfg.key.clone(),
+                }
+                let pair = run_task(call.clone(), sub_cfg, cwd, mut used)
+                quit_task = pair.1
+                pair.0
             } else {
                 app.tools.run(call, cwd, mut undo)
+            }
+            if quit_task {
+                if !args.json { write_out(std.text.from_utf8_lossy(out.view_of())) }
+                return 130
             }
             let n = call.name
             let hinted = n == "grep" || n == "glob" || n == "list" || n == "read" ||
@@ -163,6 +179,36 @@ priv struct AskCall {
     id: str,
     name: str,
     args: str,
+}
+
+priv fn run_task(call: app.types.ToolCall, cfg: app.config.Config, cwd: str, mut used: app.types.Usage)
+-> (app.types.ToolResult, bool) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    let pool = app.subagent.Pool.new()
+    let why = app.subagent.Pool.start(mut pool, call.args.clone(), cfg, cwd)
+    if why is .Some(err) {
+        let r = app.types.ToolResult { ok: false, output: err, act: .Other, label: "Tasks not started" }
+        return (r, false)
+    }
+    let last = app.types.Usage {}
+    loop {
+        let res = app.subagent.Pool.poll(mut pool)
+        let cur = app.subagent.Pool.used(pool)
+        if cur.input != last.input || cur.output != last.output || cur.cached != last.cached || cur.cost != last.cost {
+            used.input = std.u64.saturating_add(used.input, std.u64.saturating_sub(cur.input, last.input))
+            used.output = std.u64.saturating_add(used.output, std.u64.saturating_sub(cur.output, last.output))
+            used.cached = std.u64.saturating_add(used.cached, std.u64.saturating_sub(cur.cached, last.cached))
+            used.cost = std.u64.saturating_add(used.cost, std.u64.saturating_sub(cur.cost, last.cost))
+            last = cur
+        }
+        if res is .Some(r) { return (r, false) }
+        let t = app.subagent.Pool.timeout_ms(pool)
+        let ev = app.sys.C.wait(t)
+        if (ev & app.sys.EV_QUIT) != 0 {
+            app.subagent.Pool.cancel(mut pool)
+            let r = app.types.ToolResult { ok: false, output: "The user cancelled", act: .Other, label: "Cancelled" }
+            return (r, true)
+        }
+    }
 }
 
 priv fn run_script(call: app.types.ToolCall, cwd: str, mode: app.types.Mode, mut u: app.files.Undo, styled: bool)
