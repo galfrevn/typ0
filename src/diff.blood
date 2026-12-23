@@ -236,21 +236,115 @@ priv fn change_flags(ops: [Op]) -> Option<Vec<u8>> {
 }
 
 @overflow(wrap)
-priv fn count_row_slots(flags: [u8]) -> u64 {
-    let total: u64 = 0
-    let in_hunk = false
-    let any_hunk = false
-    for i in 0..flags.len() {
-        if flags[i] != 0 {
-            if !in_hunk && any_hunk { total += 1 }
-            in_hunk = true
-            any_hunk = true
-            total += 1
-        } else {
-            in_hunk = false
+priv fn nl_after(text: str, from: u64) -> u64 {
+    let n = text.len()
+    let i = from
+    while i < n && text.byte(i) != '\n' { i += 1 }
+    i
+}
+
+@overflow(wrap)
+priv fn hunk_vals(line: str) -> (u64, u64, u64, u64) {
+    let n = line.len()
+    if n < 6 || !line.starts_with("@@ -") { return (0, 0, 0, 0) }
+    let i: u64 = 4
+    let a: u64 = 0
+    let d: u64 = 0
+    while i < n {
+        let c = line.byte(i)
+        if c < '0' || c > '9' { break }
+        a = a * 10 + (c - '0').to_u64()
+        d += 1
+        i += 1
+    }
+    if d == 0 { return (0, 0, 0, 0) }
+    let ac: u64 = 1
+    if i < n && line.byte(i) == ',' {
+        i += 1
+        ac = 0
+        d = 0
+        while i < n {
+            let c = line.byte(i)
+            if c < '0' || c > '9' { break }
+            ac = ac * 10 + (c - '0').to_u64()
+            d += 1
+            i += 1
+        }
+        if d == 0 { return (0, 0, 0, 0) }
+    }
+    if i + 1 >= n || line.byte(i) != ' ' || line.byte(i + 1) != '+' { return (0, 0, 0, 0) }
+    i += 2
+    let b: u64 = 0
+    d = 0
+    while i < n {
+        let c = line.byte(i)
+        if c < '0' || c > '9' { break }
+        b = b * 10 + (c - '0').to_u64()
+        d += 1
+        i += 1
+    }
+    if d == 0 { return (0, 0, 0, 0) }
+    let bc: u64 = 1
+    if i < n && line.byte(i) == ',' {
+        i += 1
+        bc = 0
+        d = 0
+        while i < n {
+            let c = line.byte(i)
+            if c < '0' || c > '9' { break }
+            bc = bc * 10 + (c - '0').to_u64()
+            d += 1
+            i += 1
+        }
+        if d == 0 { return (0, 0, 0, 0) }
+    }
+    (a, ac, b, bc)
+}
+
+@overflow(wrap)
+priv fn hdr_path(text: str, from: u64, to: u64) -> str {
+    let s = from + 4
+    let e = to
+    while e > s && text.byte(e - 1) == '\r' { e -= 1 }
+    let i = s
+    while i < e {
+        if text.byte(i) == '\t' { e = i; break }
+        i += 1
+    }
+    if e > s + 1 && (text.byte(s) == 'a' || text.byte(s) == 'b') && text.byte(s + 1) == '/' { s += 2 }
+    if s >= e { return "" }
+    text[s..e].clone()
+}
+
+priv fn ext_lang(path: str) -> str {
+    let n = path.len()
+    let i = n
+    while i > 0 {
+        i -= 1
+        let c = path.byte(i)
+        if c == '/' { return "" }
+        if c == '.' {
+            if i + 1 < n { return path[i + 1..n].clone() }
+            return ""
         }
     }
-    total
+    ""
+}
+
+priv fn clean_line(raw: str) -> str {
+    let n = raw.len()
+    let b = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let c = raw.byte(i)
+        if c == '\t' {
+            b.push_str("    ")
+        } else if c >= 32 && c != 127 {
+            b.push_byte(c)
+        }
+        i += 1
+    }
+    std.bytes.Bytes.into_str_lossy(move b)
 }
 
 @overflow(wrap)
@@ -273,124 +367,410 @@ priv fn push_spaces(mut out: std.bytes.Bytes, n: u64) {
     }
 }
 
+priv fn is_wbyte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b >= 0x80
+}
+
 @overflow(wrap)
-priv fn push_sanitized(mut out: std.bytes.Bytes, text: str) {
+priv fn tok_starts(s: str, mut out: Vec<u64>) {
+    let n = s.len()
     let i: u64 = 0
-    while i < text.len() {
-        let b = text.byte(i)
-        if b == '\t' {
-            out.push_str("    ")
-        } else if b >= 32 && b != 127 {
-            out.push_byte(b)
+    while i < n {
+        out.push(i)
+        let b = s.byte(i)
+        if is_wbyte(b) {
+            i += 1
+            while i < n && is_wbyte(s.byte(i)) { i += 1 }
+        } else if b == ' ' {
+            i += 1
+            while i < n && s.byte(i) == ' ' { i += 1 }
+        } else {
+            i += 1
         }
-        i += 1
     }
 }
 
 @overflow(wrap)
-priv fn push_line_row(mut out: std.bytes.Bytes, kind: OpKind, line_num: u64, num_width: u64, text: str) {
-    out.push_str("  ")
-    out.push_str(app.style.DIM)
-    let digits = decimal_width(line_num)
-    let pad = if num_width > digits { num_width - digits } else { 0 }
-    push_spaces(mut out, pad)
-    out.push_u64(line_num)
-    out.push_str(app.style.RESET)
-    out.push_byte(' ')
-    if kind is .Add {
-        out.push_str(app.style.GREEN)
-        out.push_byte('+')
-    } else if kind is .Remove {
-        out.push_str(app.style.RED)
-        out.push_byte('-')
+priv fn tok_eq(a: str, sa: [u64], an: u64, ai: u64, b: str, sb: [u64], bn: u64, bi: u64) -> bool {
+    let a0 = sa[ai]
+    let a1 = if ai + 1 < an { sa[ai + 1] } else { a.len() }
+    let b0 = sb[bi]
+    let b1 = if bi + 1 < bn { sb[bi + 1] } else { b.len() }
+    if a1 - a0 != b1 - b0 { return false }
+    let n = a1 - a0
+    let k: u64 = 0
+    while k < n {
+        if a.byte(a0 + k) != b.byte(b0 + k) { return false }
+        k += 1
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn pair_spans(ra: str, rb: str) -> (u64, u64, u64, u64) {
+    let a = clean_line(ra)
+    let b = clean_line(rb)
+    let ta: Vec<u64> = []
+    let tb: Vec<u64> = []
+    tok_starts(a, mut ta)
+    tok_starts(b, mut tb)
+    let an = ta.len()
+    let bn = tb.len()
+    let p: u64 = 0
+    while p < an && p < bn && tok_eq(a, ta, an, p, b, tb, bn, p) { p += 1 }
+    let s: u64 = 0
+    while s < an - p && s < bn - p && tok_eq(a, ta, an, an - 1 - s, b, tb, bn, bn - 1 - s) { s += 1 }
+    let ac = p < an - s
+    let bc = p < bn - s
+    let as_ = if ac { ta[p] } else { 0 }
+    let ae_ = if ac {
+        let idx = an - 1 - s
+        if idx + 1 < an { ta[idx + 1] } else { a.len() }
+    } else { 0 }
+    let bs_ = if bc { tb[p] } else { 0 }
+    let be_ = if bc {
+        let idx = bn - 1 - s
+        if idx + 1 < bn { tb[idx + 1] } else { b.len() }
+    } else { 0 }
+    (as_, ae_, bs_, be_)
+}
+
+priv fn esc_next(s: str, at: u64) -> u64 {
+    let n = s.len()
+    if at + 1 >= n { return n }
+    let k = s.byte(at + 1)
+    if k == '[' {
+        let i = at + 2
+        while i < n {
+            let b = s.byte(i)
+            if b >= 0x40 && b <= 0x7e { return i + 1 }
+            i += 1
+        }
+        n
+    } else if k == ']' {
+        let i = at + 2
+        while i < n {
+            let b = s.byte(i)
+            if b == 0x07 { return i + 1 }
+            if b == 0x1b && i + 1 < n && s.byte(i + 1) == '\\' { return i + 2 }
+            i += 1
+        }
+        n
+    } else if at + 2 <= n {
+        at + 2
     } else {
-        out.push_str(app.style.DIM)
-        out.push_byte(' ')
+        n
     }
-    out.push_byte(' ')
-    push_sanitized(mut out, text)
-    out.push_str(app.style.RESET)
+}
+
+priv const BG_ADD: str = "\x1b[48;5;22m"
+priv const BG_DEL: str = "\x1b[48;5;52m"
+priv const BG_ADD_WORD: str = "\x1b[48;5;28m"
+priv const BG_DEL_WORD: str = "\x1b[48;5;88m"
+
+priv fn push_hl(mut out: std.bytes.Bytes, hl: str, bg: str, wbg: str, cs: u64, ce: u64) {
+    let n = hl.len()
+    let i: u64 = 0
+    let pos: u64 = 0
+    let in_w = false
+    while i < n {
+        let b = hl.byte(i)
+        if b == 0x1b {
+            let e = esc_next(hl, i)
+            out.push_str_range(hl, i, e - i)
+            if e > i && hl.byte(e - 1) == 'm' {
+                let want = pos >= cs && pos < ce
+                if want { out.push_str(wbg) } else { out.push_str(bg) }
+                in_w = want
+            }
+            i = e
+        } else {
+            let want = pos >= cs && pos < ce
+            if want != in_w {
+                if want { out.push_str(wbg) } else { out.push_str(bg) }
+                in_w = want
+            }
+            out.push_byte(b)
+            pos += 1
+            i += 1
+        }
+    }
 }
 
 @overflow(wrap)
-priv fn push_ellipsis_row(mut out: std.bytes.Bytes) {
-    out.push_str("  ")
-    out.push_str(app.style.DIM)
-    out.push_str("…")
-    out.push_str(app.style.RESET)
+priv fn push_diff_row(mut out_rows: Vec<str>, kind: u8, num: u64, num_width: u64, raw: str, cs: u64, ce: u64, lang: str, mut state: u64, cols: u64) {
+    let prefix_w = num_width + 5
+    let limit = if cols > prefix_w { cols - prefix_w } else { 0 }
+    let content = clean_line(raw)
+    let clipped = app.width.fit(content, limit)
+    let hl = app.highlight.line(clipped, lang, mut state)
+    let bg = if kind == 1 { BG_ADD } else if kind == 2 { BG_DEL } else { "" }
+    let wbg = if kind == 1 { BG_ADD_WORD } else { BG_DEL_WORD }
+    let b = std.bytes.Bytes.new()
+    if kind != 0 { b.push_str(bg) }
+    b.push_str("  ")
+    b.push_str(app.style.DIM)
+    let digits = decimal_width(num)
+    let pad = if num_width > digits { num_width - digits } else { 0 }
+    push_spaces(mut b, pad)
+    b.push_u64(num)
+    b.push_str(app.style.RESET)
+    if kind != 0 { b.push_str(bg) }
+    b.push_byte(' ')
+    if kind == 1 {
+        b.push_str(app.style.GREEN)
+        b.push_byte('+')
+    } else if kind == 2 {
+        b.push_str(app.style.RED)
+        b.push_byte('-')
+    } else {
+        b.push_str(app.style.DIM)
+        b.push_byte(' ')
+    }
+    b.push_str(app.style.RESET)
+    if kind != 0 { b.push_str(bg) }
+    b.push_byte(' ')
+    if kind == 0 {
+        b.push_str(hl)
+    } else {
+        push_hl(mut b, hl, bg, wbg, cs, ce)
+    }
+    if cols <= prefix_w {
+        out_rows.push(app.width.fit(std.bytes.Bytes.into_str_lossy(move b), cols))
+        return
+    }
+    if kind != 0 {
+        b.push_str(bg)
+        let cw = app.width.cells(clipped)
+        let used = prefix_w + cw
+        if cols > used { push_spaces(mut b, cols - used) }
+    }
+    b.push_str(app.style.RESET)
+    out_rows.push(std.bytes.Bytes.into_str_lossy(move b))
+}
+
+@derive(Copy) priv struct DLine {
+    start: u64
+    end: u64
+    num: u64
+    cs: u64
+    ce: u64
 }
 
 @overflow(wrap)
-priv fn push_notice_row(mut out: std.bytes.Bytes, remaining: u64) {
-    out.push_str("  ")
-    out.push_str(app.style.DIM)
-    out.push_str("… ")
-    out.push_u64(remaining)
-    out.push_str(" more lines")
-    out.push_str(app.style.RESET)
+priv fn flush_block(text: str, mut out: Vec<str>, mut rem: Vec<DLine>, mut add: Vec<DLine>, mut emitted: u64, keep: u64, num_width: u64, cols: u64, lang: str, mut hl_state: u64) -> u64 {
+    let pairs = if rem.len() < add.len() { rem.len() } else { add.len() }
+    for i in 0..pairs {
+        let r = rem[i]
+        let a = add[i]
+        let sp = pair_spans(text[r.start..r.end], text[a.start..a.end])
+        rem[i] = DLine { start: r.start, end: r.end, num: r.num, cs: sp.0, ce: sp.1 }
+        add[i] = DLine { start: a.start, end: a.end, num: a.num, cs: sp.2, ce: sp.3 }
+    }
+    for i in 0..rem.len() {
+        if emitted >= keep { break }
+        let d = rem[i]
+        push_diff_row(mut out, 2, d.num, num_width, text[d.start..d.end], d.cs, d.ce, lang, mut hl_state, cols)
+        emitted += 1
+    }
+    for i in 0..add.len() {
+        if emitted >= keep { break }
+        let d = add[i]
+        push_diff_row(mut out, 1, d.num, num_width, text[d.start..d.end], d.cs, d.ce, lang, mut hl_state, cols)
+        emitted += 1
+    }
+    rem.clear()
+    add.clear()
+    emitted
+}
+
+priv fn push_sep_row(mut out: Vec<str>, cols: u64) {
+    let b = std.bytes.Bytes.new()
+    b.push_str("  ")
+    b.push_str(app.style.DIM)
+    b.push_str("⋯")
+    b.push_str(app.style.RESET)
+    out.push(app.width.fit(std.bytes.Bytes.into_str_lossy(move b), cols))
+}
+
+priv fn push_header_row(mut out: Vec<str>, path: str, cols: u64) {
+    let b = std.bytes.Bytes.new()
+    b.push_str("  ")
+    b.push_str(app.style.BOLD)
+    b.push_str(app.style.SOFT)
+    b.push_str(path)
+    b.push_str(app.style.RESET)
+    out.push(app.width.fit(std.bytes.Bytes.into_str_lossy(move b), cols))
+}
+
+priv fn push_notice_row(mut out: Vec<str>, remaining: u64, cols: u64) {
+    let b = std.bytes.Bytes.new()
+    b.push_str("  ")
+    b.push_str(app.style.DIM)
+    b.push_str("… ")
+    b.push_u64(remaining)
+    b.push_str(" more lines (ctrl+o)")
+    b.push_str(app.style.RESET)
+    out.push(app.width.fit(std.bytes.Bytes.into_str_lossy(move b), cols))
 }
 
 @overflow(wrap)
-priv fn fitted_row(move out: std.bytes.Bytes, cols: u64) -> str {
-    app.width.fit(std.bytes.Bytes.into_str_lossy(move out), cols)
+/// Renders a unified diff as styled terminal rows.
+pub fn paint(text: str, path: str, cols: u64, max_rows: u64) -> Vec<str> {
+    let out_rows: Vec<str> = []
+    if max_rows == 0 || cols == 0 || text.len() == 0 { return out_rows }
+    let n = text.len()
+    let at: u64 = 0
+    let old_rem: u64 = 0
+    let new_rem: u64 = 0
+    let files: u64 = 0
+    let diff_rows: u64 = 0
+    let max_num: u64 = 0
+    let cur_had = false
+    while at < n {
+        let end = nl_after(text, at)
+        let llen = end - at
+        if old_rem > 0 || new_rem > 0 {
+            if llen > 0 {
+                let c = text.byte(at)
+                if c == ' ' {
+                    if old_rem > 0 { old_rem -= 1 }
+                    if new_rem > 0 { new_rem -= 1 }
+                    diff_rows += 1
+                } else if c == '-' {
+                    if old_rem > 0 { old_rem -= 1 }
+                    diff_rows += 1
+                } else if c == '+' {
+                    if new_rem > 0 { new_rem -= 1 }
+                    diff_rows += 1
+                }
+            }
+        } else if llen >= 3 && text.matches_at(at, "@@ -") {
+            let h = hunk_vals(text[at..end])
+            if h.1 > 0 || h.3 > 0 {
+                if cur_had { diff_rows += 1 }
+                cur_had = true
+                old_rem = h.1
+                new_rem = h.3
+                if h.1 > 0 {
+                    let m = h.0 + h.1 - 1
+                    if m > max_num { max_num = m }
+                }
+                if h.3 > 0 {
+                    let m = h.2 + h.3 - 1
+                    if m > max_num { max_num = m }
+                }
+            }
+        } else if llen >= 4 && text.matches_at(at, "+++ ") {
+            files += 1
+            cur_had = false
+        } else if llen >= 12 && text.matches_at(at, "diff --git ") {
+            cur_had = false
+        }
+        if end >= n { break }
+        at = end + 1
+    }
+    let headers = if files > 1 { files } else { 0 }
+    let total_rows = diff_rows + headers
+    if total_rows == 0 { return out_rows }
+    let cut = total_rows > max_rows
+    let keep = if cut { max_rows - 1 } else { total_rows }
+    let num_width = decimal_width(max_num)
+    if keep > 0 {
+        let cur_path = path.clone()
+        let cur_lang = ext_lang(cur_path)
+        let old_hdr = ""
+        let cur_had2 = false
+        let hl_state: u64 = 0
+        let emitted: u64 = 0
+        let old_num: u64 = 1
+        let new_num: u64 = 1
+        let old_rem2: u64 = 0
+        let new_rem2: u64 = 0
+        let rem: Vec<DLine> = []
+        let add: Vec<DLine> = []
+        at = 0
+        while at < n && emitted < keep {
+            let end = nl_after(text, at)
+            let llen = end - at
+            if old_rem2 > 0 || new_rem2 > 0 {
+                if llen > 0 {
+                    let c = text.byte(at)
+                    if c == ' ' {
+                        emitted = flush_block(text, mut out_rows, mut rem, mut add, mut emitted, keep, num_width, cols, cur_lang, mut hl_state)
+                        if emitted < keep {
+                            push_diff_row(mut out_rows, 0, old_num, num_width, text[at + 1..end], 0, 0, cur_lang, mut hl_state, cols)
+                            emitted += 1
+                        }
+                        if old_rem2 > 0 { old_rem2 -= 1 }
+                        if new_rem2 > 0 { new_rem2 -= 1 }
+                        old_num += 1
+                        new_num += 1
+                    } else if c == '-' {
+                        if add.len() > 0 {
+                            emitted = flush_block(text, mut out_rows, mut rem, mut add, mut emitted, keep, num_width, cols, cur_lang, mut hl_state)
+                        }
+                        rem.push(DLine { start: at + 1, end: end, num: old_num, cs: 0, ce: 0 })
+                        old_num += 1
+                        if old_rem2 > 0 { old_rem2 -= 1 }
+                    } else if c == '+' {
+                        add.push(DLine { start: at + 1, end: end, num: new_num, cs: 0, ce: 0 })
+                        new_num += 1
+                        if new_rem2 > 0 { new_rem2 -= 1 }
+                    }
+                }
+            } else if llen >= 3 && text.matches_at(at, "@@ -") {
+                emitted = flush_block(text, mut out_rows, mut rem, mut add, mut emitted, keep, num_width, cols, cur_lang, mut hl_state)
+                let h = hunk_vals(text[at..end])
+                if (h.1 > 0 || h.3 > 0) && emitted < keep {
+                    if cur_had2 {
+                        push_sep_row(mut out_rows, cols)
+                        emitted += 1
+                    }
+                    cur_had2 = true
+                    if emitted < keep {
+                        old_rem2 = h.1
+                        new_rem2 = h.3
+                        old_num = h.0
+                        new_num = h.2
+                        hl_state = 0
+                    }
+                }
+            } else if llen >= 4 && text.matches_at(at, "+++ ") {
+                emitted = flush_block(text, mut out_rows, mut rem, mut add, mut emitted, keep, num_width, cols, cur_lang, mut hl_state)
+                let np = hdr_path(text, at, end)
+                cur_path = if np == "/dev/null" { old_hdr.clone() } else { np }
+                cur_lang = ext_lang(cur_path)
+                cur_had2 = false
+                hl_state = 0
+                if files > 1 && emitted < keep {
+                    push_header_row(mut out_rows, cur_path, cols)
+                    emitted += 1
+                }
+            } else if llen >= 4 && text.matches_at(at, "--- ") {
+                old_hdr = hdr_path(text, at, end)
+            } else if llen >= 12 && text.matches_at(at, "diff --git ") {
+                cur_had2 = false
+            }
+            if end >= n { break }
+            at = end + 1
+        }
+        if emitted < keep {
+            emitted = flush_block(text, mut out_rows, mut rem, mut add, mut emitted, keep, num_width, cols, cur_lang, mut hl_state)
+        }
+    }
+    if cut {
+        push_notice_row(mut out_rows, total_rows - keep, cols)
+    }
+    out_rows
 }
 
 @overflow(wrap)
 pub fn rows(old: str, new: str, cols: u64, max_rows: u64) -> Vec<str> {
-    let out_rows: Vec<str> = []
-    if max_rows == 0 { return out_rows }
-    let old_lines: Vec<Line> = []
-    let new_lines: Vec<Line> = []
-    split_lines(old, mut old_lines)
-    split_lines(new, mut new_lines)
-    let ops = build_ops(old_lines, old, new_lines, new)
-    let flags_opt = change_flags(ops)
-    let .Some(flags) = flags_opt else { return out_rows }
-    let total = count_row_slots(flags)
-    if total == 0 { return out_rows }
-    let keep = if total > max_rows { max_rows - 1 } else { total }
-    let num_width = decimal_width(std.num.max(old_lines.len(), new_lines.len()))
-    if keep > 0 {
-        let emitted: u64 = 0
-        let in_hunk = false
-        let any_hunk = false
-        let i: u64 = 0
-        while i < ops.len() && emitted < keep {
-            if flags[i] == 0 {
-                in_hunk = false
-                i += 1
-            } else {
-                if !in_hunk {
-                    if any_hunk && emitted < keep {
-                        let eb = std.bytes.Bytes.new()
-                        push_ellipsis_row(mut eb)
-                        out_rows.push(fitted_row(move eb, cols))
-                        emitted += 1
-                    }
-                    in_hunk = true
-                    any_hunk = true
-                }
-                if emitted < keep {
-                    let op = ops[i]
-                    let add = op.kind is .Add
-                    let ln = if add { new_lines[op.new_idx] } else { old_lines[op.old_idx] }
-                    let src = if add { new } else { old }
-                    let num = if add { op.new_idx + 1 } else { op.old_idx + 1 }
-                    let rb = std.bytes.Bytes.new()
-                    push_line_row(mut rb, op.kind, num, num_width, src[ln.start..ln.end])
-                    out_rows.push(fitted_row(move rb, cols))
-                    emitted += 1
-                }
-                i += 1
-            }
-        }
-    }
-    if total > keep {
-        let nb = std.bytes.Bytes.new()
-        push_notice_row(mut nb, total - keep)
-        out_rows.push(fitted_row(move nb, cols))
-    }
-    out_rows
+    if max_rows == 0 { return [] }
+    let u = unified(old, new, "")
+    if u.len() == 0 { return [] }
+    paint(u, "", cols, max_rows)
 }
 
 @overflow(wrap)
