@@ -51,10 +51,10 @@ pub fn short_name(id: str) -> str {
         if id.byte(i) == '/' { slash = i + 1 }
         i += 1
     }
-    let bare: str = id[slash..]
-    if !bare.starts_with("claude-") { return bare.clone() }
-    let rest: str = bare[7..]
-    let out = std.bytes.Bytes.new()
+    let bare: view str = id[slash..]
+    if !bare.starts_with("claude-") { return bare.to_owned() }
+    let rest: view str = bare[7..]
+    let out = std.bytes.Bytes.with_capacity(rest.len())
     let rn = rest.len()
     i = 0
     while i < rn {
@@ -62,11 +62,7 @@ pub fn short_name(id: str) -> str {
         if c == '-' {
             let prev_digit = i > 0 && is_digit(rest.byte(i - 1))
             let next_digit = i + 1 < rn && is_digit(rest.byte(i + 1))
-            if prev_digit && next_digit {
-                out.push_byte('.')
-            } else {
-                out.push_byte(' ')
-            }
+            out.push_byte(if prev_digit && next_digit { '.' } else { ' ' })
         } else {
             out.push_byte(c)
         }
@@ -81,15 +77,26 @@ pub fn tokens_text(n: u64) -> str {
     if n < 1000 { return "$n" }
     let unit: u64 = if n % 1024 == 0 && n % 1000 != 0 { 1024 } else { 1000 }
     let thousands = n.saturating_add(unit / 2) / unit
-    if thousands < 1000 { return "${thousands}K" }
+    if thousands < 1000 {
+        return "${thousands}K"
+    }
     let sq = unit * unit
     let hundredths = n.saturating_mul(100).saturating_add(sq / 2) / sq
     let whole = hundredths / 100
     let fraction = hundredths % 100
-    if fraction == 0 { return "${whole}M" }
-    if fraction % 10 == 0 { return "${whole}.${fraction / 10}M" }
-    if fraction < 10 { return "${whole}.0${fraction}M" }
-    "${whole}.${fraction}M"
+    let out = std.text.with_capacity(24u64)
+    out.push_u64(whole)
+    if fraction != 0 {
+        out.push_byte('.')
+        if fraction < 10 { out.push_byte('0') }
+        if fraction % 10 == 0 {
+            out.push_u64(fraction / 10)
+        } else {
+            out.push_u64(fraction)
+        }
+    }
+    out.push_byte('M')
+    out
 }
 
 /// The price of `u` in millionths of a dollar when the gateway sent no cost.
