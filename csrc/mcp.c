@@ -154,15 +154,13 @@ static char *mcp_dup(const uint8_t *p, size_t n) {
     return out;
 }
 
-// Split a NUL-terminated block ended by an empty entry. Pointers borrow copy.
+// Split a block of NUL-terminated entries; a final NUL ends the last entry.
 static char **mcp_entries(char *copy, size_t n) {
     if (!copy) return NULL;
     size_t cnt = 0;
     size_t pos = 0;
     while (pos < n) {
-        size_t start = pos;
         while (pos < n && copy[pos] != '\0') pos++;
-        if (pos == start) break;
         cnt++;
         if (pos < n) pos++;
     }
@@ -173,7 +171,6 @@ static char **mcp_entries(char *copy, size_t n) {
     while (pos < n) {
         size_t start = pos;
         while (pos < n && copy[pos] != '\0') pos++;
-        if (pos == start) break;
         out[k++] = copy + start;
         if (pos < n) pos++;
     }
@@ -287,6 +284,12 @@ static int mcp_spawn_child(char **argv, char **envp, char *cwd,
     if (pid < 0) return -1;
     if (pid == 0) {
         setsid();
+        signal(SIGPIPE, SIG_DFL);
+        signal(SIGINT, SIG_DFL);
+        signal(SIGQUIT, SIG_DFL);
+        signal(SIGTERM, SIG_DFL);
+        signal(SIGHUP, SIG_DFL);
+        signal(SIGWINCH, SIG_DFL);
         if (cwd && cwd[0] && chdir(cwd) != 0) _exit(127);
         if (dup2(in_r, 0) < 0) _exit(127);
         if (dup2(out_w, 1) < 0) _exit(127);
@@ -333,7 +336,7 @@ int32_t sys_mcp_spawn(const uint8_t *argv, size_t argv_len,
     char **av = acopy ? mcp_entries(acopy, argv_len) : NULL;
     int env_ok = 0;
     char **envp = mcp_env_build(ecopy, env_len, &env_ok);
-    if (!acopy || !av || !av[0] || (env_len && !ecopy) || (cwd_len && !cwdz) || !env_ok) {
+    if (!acopy || !av || !av[0] || !av[0][0] || (env_len && !ecopy) || (cwd_len && !cwdz) || !env_ok) {
         free(acopy);
         free(ecopy);
         free(cwdz);
