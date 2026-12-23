@@ -349,6 +349,11 @@ priv fn app_build_frame(mut ui: App, now: u64) -> app.screen.Frame needs { app.s
     if ui.has_committed && !app_tail_blank(ui.commit) {
         app_push_row(mut live, "")
     }
+    if ui.prompt_search is .Some(search) {
+        let top = live.len()
+        app_live_add(mut live, app.prompts.Search.view(search, cols))
+        return app.screen.Frame { commit: commit, live: live, row: top, col: std.num.min(cols, 2 + app.width.cells(search.query)) }
+    }
     let has_body = false
     let stream_tail = app.markdown.Live.tail(ui.live, cols)
     if stream_tail.len() > 0 {
@@ -1508,6 +1513,7 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env } {
 
 priv fn app_run_line(mut ui: App, line: str, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     if line.trim().is_empty() { return }
+    if line.byte(0) != '/' && line.byte(0) != '!' { app.prompts.add(ui.cwd, line) }
     if line.byte(0) == '/' {
         match app.commands.parse(line) {
             .Some((cmd, rest)) => app_run_command(mut ui, cmd, rest, now),
@@ -1749,7 +1755,12 @@ priv fn app_handle_composer_key(mut ui: App, k: app.keys.Key, now: u64) needs { 
 }
 
 @inline(never)
-priv fn app_handle_key(mut ui: App, k: app.keys.Key, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+priv fn app_handle_key(mut ui: App, key: app.keys.Key, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    let k: app.keys.Key = match key {
+        .CtrlO => .Ctrl('o'),
+        .CtrlG => .Ctrl('g'),
+        _ => key.clone(),
+    }
     match k {
         .FocusIn => { ui.focused = true; return }
         .FocusOut => { ui.focused = false; return }
@@ -1817,6 +1828,10 @@ priv fn app_handle_key(mut ui: App, k: app.keys.Key, now: u64) needs { app.sys.C
         app_detail_key(mut ui, k)
         return
     }
+    if ui.prompt_search is .Some(_) {
+        app_search_key(mut ui, k)
+        return
+    }
     if ui.ask is .Some(_) {
         app_handle_ask_key(mut ui, k)
         return
@@ -1830,6 +1845,21 @@ priv fn app_handle_key(mut ui: App, k: app.keys.Key, now: u64) needs { app.sys.C
             app_cycle_mode(mut ui)
             return
         }
+        .Ctrl(c) => {
+            if c == 'r' {
+                app_close_menu(mut ui)
+                app_load_history(mut ui)
+                ui.prompt_search = .Some(app.prompts.Search.new(ui.comp.history))
+                ui.paint_dirty = true
+                return
+            }
+            if c == 'g' {
+                app_edit_outside(mut ui)
+                return
+            }
+            if c == 'p' { app_load_history(mut ui) }
+        }
+        .Up => app_load_history(mut ui),
         _ => {}
     }
     if ui.menu_kind != MENU_NONE {
@@ -1837,6 +1867,42 @@ priv fn app_handle_key(mut ui: App, k: app.keys.Key, now: u64) needs { app.sys.C
         return
     }
     app_handle_composer_key(mut ui, k, now)
+}
+
+/// Prompts of earlier sessions, read at the first key that can show them.
+priv fn app_load_history(mut ui: App) needs { std.sys.Fs, std.sys.Env } {
+    if ui.prompts_loaded { return }
+    ui.prompts_loaded = true
+    let all = app.prompts.load(ui.cwd, 500)
+    if all.len() >= ui.comp.history.len() { ui.comp.history = move all }
+}
+
+priv fn app_search_key(mut ui: App, k: app.keys.Key) {
+    ui.paint_dirty = true
+    let .Some(search) = std.mem.take(mut ui.prompt_search) else { return }
+    if k is .Esc { return }
+    if app.prompts.Search.key(mut search, k) is .Some(text) {
+        ui.comp.set(text)
+        return
+    }
+    ui.prompt_search = .Some(search)
+}
+
+/// Writes the prompt in $VISUAL or $EDITOR.
+@inline(never)
+priv fn app_edit_outside(mut ui: App) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? return
+    let path = "$home/.typ0/PROMPT.md"
+    if !app.config.write_private(path, ui.comp.text) { return }
+    let editor = std.sys.Env.var("VISUAL") ?? (std.sys.Env.var("EDITOR") ?? "vi")
+    if app.sys.C.term_run("$editor \"$$HOME/.typ0/PROMPT.md\"\0") == 0 {
+        let text = std.sys.Fs.read_text(path) ?? ui.comp.text.clone()
+        ui.comp.set(text.trim_end())
+    }
+    std.sys.Fs.remove(path) ?? {}
+    let _ = app.sys.C.stdout_write("\x1b[?2004h\x1b[>1u\x1b[?7l")
+    ui.force_live = true
+    ui.paint_dirty = true
 }
 
 priv fn app_detail_key(mut ui: App, k: app.keys.Key) {

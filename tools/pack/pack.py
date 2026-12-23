@@ -1,12 +1,10 @@
 #!/usr/bin/env python3
 """Pack typ0 into one runnable file.
 
-usage: pack.py macos --in build/typ0 --out build/typ0-packed [--algo lzma|lzfse]
+usage: pack.py macos --in build/typ0 --out build/typ0-packed
        pack.py linux --in build/typ0-linux --out build/typ0-linux-packed --arch x86_64|arm64
 """
 import argparse
-import ctypes
-import ctypes.util
 import hashlib
 import lzma
 import os
@@ -16,8 +14,6 @@ import subprocess
 import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-LZMA = 0x306
-LZFSE = 0x801
 
 
 def macos_memory_image(data):

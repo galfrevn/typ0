@@ -5,6 +5,7 @@
 #include <stdint.h>
 
 // ---- term.c: terminal and the one blocking wait of the program
+int32_t sys_term_run(const uint8_t *cmd, size_t len);  // cmd ends in a zero byte
 int32_t sys_term_raw(void);      // raw mode, installs SIGWINCH/SIGTERM/SIGHUP handlers; 0 ok, -1 not a tty
 void sys_term_restore(void);     // idempotent, async-signal-safe
 uint32_t sys_term_size(void);    // cols << 16 | rows, 80x24 when unknown

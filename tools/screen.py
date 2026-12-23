@@ -11,7 +11,7 @@ cmd = sys.argv[5:]
 cols, rows = map(int, size.split("x"))
 os.makedirs(out, exist_ok=True)
 KEYS = {"enter": "\r", "esc": "\x1b", "up": "\x1b[A", "down": "\x1b[B", "right": "\x1b[C", "left": "\x1b[D", "tab": "\t",
-        "shift-tab": "\x1b[Z", "backspace": "\x7f", "ctrl-c": "\x03", "ctrl-d": "\x04", "ctrl-o": "\x0f", "ctrl-u": "\x15", "newline": "\x0a"}
+        "shift-tab": "\x1b[Z", "backspace": "\x7f", "ctrl-c": "\x03", "ctrl-d": "\x04", "ctrl-o": "\x0f", "ctrl-u": "\x15", "ctrl-r": "\x12", "ctrl-g": "\x07", "newline": "\x0a"}
 screen = pyte.HistoryScreen(cols, rows, history=5000, ratio=0.5)
 stream = pyte.ByteStream(screen)
 pid, fd = pty.fork()

@@ -15,12 +15,16 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
+#include <spawn.h>
 #include <stdatomic.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/wait.h>
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
+
+extern char **environ;
 
 #define MAX_PROC_FDS 64
 #define MAX_MCP_FDS 32
@@ -376,4 +380,17 @@ uint32_t sys_wait(int32_t timeout_ms) {
         if (saved_errno == EINTR) continue;
         return 0;
     }
+}
+
+int32_t sys_term_run(const uint8_t *cmd, size_t len) {
+    if (!len || cmd[len - 1]) return -1;
+    char *argv[] = {"sh", "-c", (char *)cmd, NULL};
+    sys_term_restore();
+    pid_t pid;
+    int st = -1;
+    if (posix_spawn(&pid, "/bin/sh", NULL, NULL, argv, environ) == 0) {
+        while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+    }
+    (void)sys_term_raw();
+    return st;
 }
