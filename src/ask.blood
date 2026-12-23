@@ -77,8 +77,8 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
         }
         msgs.push(app.types.Msg {
             role: .Assistant,
-            text: run.text.clone(),
-            reasoning: run.reasoning.clone(),
+            text: run.text,
+            reasoning: run.reasoning,
             calls: tool_calls,
         })
         saved = save_msgs(sid, cwd, msgs, saved)
@@ -91,7 +91,7 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
             let verdict = app.permit.check(cfg.mode, call.clone(), cwd)
             let r = if verdict == .Ask {
                 flush_step(mut out, stderr_tty)
-                decline_line(call.clone())
+                decline_line(call.name)
                 app.types.ToolResult {
                     ok: false,
                     output: "The user declined this call",
@@ -105,10 +105,10 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
             } else {
                 app.tools.run(call, cwd, mut undo)
             }
-            results.push(r.clone())
             flush_step(mut out, stderr_tty)
-            call_line(r.clone(), stderr_tty)
-            msgs.push(app.types.Msg { role: .Tool, text: r.output, call_id: calls[i].id.clone() })
+            call_line(r.label, r.ok, stderr_tty)
+            msgs.push(app.types.Msg { role: .Tool, text: r.output.clone(), call_id: calls[i].id.clone() })
+            results.push(r)
         }
         calls.clear()
         saved = save_msgs(sid, cwd, msgs, saved)
@@ -171,11 +171,7 @@ priv fn chat_step(
         effort: cfg.effort.clone(),
         tools: app.tools.schemas(),
     }
-    let tmp: Vec<app.types.Msg> = []
-    for m in msgs {
-        tmp.push(m.clone())
-    }
-    let body = app.request.body(tmp, opts)
+    let body = app.request.body(msgs, opts)
     let headers = app.request.headers(cfg.key.clone())
     let url = std.text.concat(cfg.base.clone(), "/chat/completions")
     let h = app.sys.C.net_open(url, headers, body)
@@ -214,70 +210,62 @@ priv fn chat_step(
         }
         if status == 0 { continue }
         if status == 200 {
-            let going = true
-            while going {
+            loop {
                 let n = app.sys.C.net_read(h, mut buf)
-                if n > 0 {
-                    let len = clamp_len(n, 16384)
-                    dec.feed(buf[0..len], mut events)
-                    let got = std.mem.take(mut events)
-                    for e in move got {
-                        match e {
-                            .Text(t) => {
-                                text.push(t.clone())
-                                out.push_str(t)
-                            }
-                            .Reasoning(t) => {
-                                reasoning.push(t)
-                            }
-                            .CallStart { index, id, name } => {
-                                calls.push(AskCall { index: index, id: id, name: name, args: "" })
-                            }
-                            .CallArgs { index, part } => {
-                                for i in 0..calls.len() {
-                                    if calls[i].index == index {
-                                        calls[i].args.push(part.clone())
-                                        break
-                                    }
+                if n <= 0 {
+                    if n < 0 { eof = true }
+                    break
+                }
+                let len = clamp_len(n, 16384)
+                dec.feed(buf[0..len], mut events)
+                let got = std.mem.take(mut events)
+                for e in move got {
+                    match e {
+                        .Text(t) => {
+                            out.push_str(t)
+                            text.push(t)
+                        }
+                        .Reasoning(t) => {
+                            reasoning.push(t)
+                        }
+                        .CallStart { index, id, name } => {
+                            calls.push(AskCall { index: index, id: id, name: name, args: "" })
+                        }
+                        .CallArgs { index, part } => {
+                            for i in 0..calls.len() {
+                                if calls[i].index == index {
+                                    calls[i].args.push(part)
+                                    break
                                 }
                             }
-                            .Finish(_) => { finish_seen = true }
-                            .Used(u) => {
-                                used.input = std.u64.saturating_add(used.input, u.input)
-                                used.output = std.u64.saturating_add(used.output, u.output)
-                                used.cached = std.u64.saturating_add(used.cached, u.cached)
-                                used.cost = std.u64.saturating_add(used.cost, u.cost)
-                            }
-                            .Failed(m) => {
-                                failed = true
-                                fail_msg = m
-                            }
+                        }
+                        .Finish(_) => { finish_seen = true }
+                        .Used(u) => {
+                            used.input = std.u64.saturating_add(used.input, u.input)
+                            used.output = std.u64.saturating_add(used.output, u.output)
+                            used.cached = std.u64.saturating_add(used.cached, u.cached)
+                            used.cost = std.u64.saturating_add(used.cost, u.cost)
+                        }
+                        .Failed(m) => {
+                            failed = true
+                            fail_msg = m
                         }
                     }
-                } else if n < 0 {
-                    eof = true
-                    going = false
-                } else {
-                    going = false
                 }
             }
             continue
         }
-        let going = true
-        while going {
+        loop {
             let n = app.sys.C.net_read(h, mut buf)
-            if n > 0 {
-                let len = clamp_len(n, 16384)
-                if body_err.len() < 16384 {
-                    let room = 16384 - body_err.len()
-                    let take = if len > room { room } else { len }
-                    body_err.push_bytes(buf[0..take])
-                }
-            } else if n < 0 {
-                eof = true
-                going = false
-            } else {
-                going = false
+            if n <= 0 {
+                if n < 0 { eof = true }
+                break
+            }
+            let len = clamp_len(n, 16384)
+            if body_err.len() < 16384 {
+                let room = 16384 - body_err.len()
+                let take = if len > room { room } else { len }
+                body_err.push_bytes(buf[0..take])
             }
         }
         if eof {
@@ -561,13 +549,13 @@ priv fn flush_step(mut buf: std.bytes.Bytes, styled: bool) needs { std.sys.Stdio
     buf.clear()
 }
 
-priv fn call_line(r: app.types.ToolResult, styled: bool) needs { std.sys.Stdio } {
+priv fn call_line(label: str, ok: bool, styled: bool) needs { std.sys.Stdio } {
     if styled {
-        let style = if r.ok { app.style.DIM } else { app.style.RED }
-        std.sys.Stdio.eprintln(app.style.paint(style, r.label))
+        let style = if ok { app.style.DIM } else { app.style.RED }
+        std.sys.Stdio.eprintln(app.style.paint(style, label))
         return
     }
-    let raw: [u8] = r.label
+    let raw: [u8] = label
     let out = std.bytes.Bytes.with_capacity(raw.len + 1)
     let i: u64 = 0
     while i < raw.len {
@@ -588,8 +576,11 @@ priv fn call_line(r: app.types.ToolResult, styled: bool) needs { std.sys.Stdio }
     std.sys.Stdio.write_err_bytes(out.view_of()) ?? ()
 }
 
-priv fn decline_line(call: app.types.ToolCall) needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("declined ${call.name}; use --mode full to allow tool calls")
+priv fn decline_line(name: str) needs { std.sys.Stdio } {
+    let line = "declined "
+    line.push(name)
+    line.push("; use --mode full to allow tool calls")
+    std.sys.Stdio.eprintln(line)
 }
 
 priv fn json_result(
