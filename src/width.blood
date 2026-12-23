@@ -412,15 +412,15 @@ pub fn wrap(s: str, max: u64, first: str, rest: str) -> Vec<str> {
     let gap = std.bytes.Bytes.new()
     let word = std.bytes.Bytes.new()
     let n: u64 = s.len()
-    let mut_state = loop (i: u64 = 0, mut_rw: u64 = 0, mut_ww: u64 = 0, mut_ls: bool = true) {
-        if i >= n { break (mut_rw, mut_ww, mut_ls) }
-        let b: u8 = s.byte(i)
+    loop (i: u64 = 0, mut_rw: u64 = 0, mut_ww: u64 = 0, mut_ls: bool = true) {
+        let at_end = i >= n
+        let b: u8 = if at_end { '\n' } else { s.byte(i) }
         if b == ESC {
             let e: u64 = esc_end(s, i)
             word.push_str_range(s, i, e - i)
             continue(e, mut_rw, mut_ww, mut_ls)
         }
-        if b == ' ' {
+        if b == ' ' || b == '\n' {
             if word.len() > 0 {
                 if gap.len() > 0 {
                     let budget: u64 = if out.len() == 0 { first_budget } else { rest_budget }
@@ -440,6 +440,15 @@ pub fn wrap(s: str, max: u64, first: str, rest: str) -> Vec<str> {
                 mut_rw = wrap_word(mut out, mut row, mut start_sgr, mut start_link, mut end_sgr, mut end_link, ws, mut_rw, first_budget, rest_budget, first, rest)
                 word.clear()
                 mut_ww = 0
+            }
+            if b == '\n' {
+                for _ in 0..gap.len() {
+                    mut_rw = wrap_space(mut out, mut row, mut start_sgr, mut start_link, end_sgr, end_link, mut_rw, first_budget, rest_budget, first, rest)
+                }
+                gap.clear()
+                wrap_flush(mut out, mut row, mut start_sgr, mut start_link, end_sgr, end_link, first, rest)
+                if at_end { break (mut_rw, mut_ww, mut_ls) }
+                continue(i + 1, 0, 0, true)
             }
             if mut_ls {
                 mut_rw = wrap_space(mut out, mut row, mut start_sgr, mut start_link, end_sgr, end_link, mut_rw, first_budget, rest_budget, first, rest)
@@ -447,34 +456,6 @@ pub fn wrap(s: str, max: u64, first: str, rest: str) -> Vec<str> {
                 gap.push_byte(' ')
             }
             continue(i + 1, mut_rw, mut_ww, mut_ls)
-        }
-        if b == '\n' {
-            if word.len() > 0 {
-                if gap.len() > 0 {
-                    let budget: u64 = if out.len() == 0 { first_budget } else { rest_budget }
-                    if mut_rw + gap.len() + mut_ww <= budget {
-                        row.push_bytes(gap.view_of())
-                        mut_rw += gap.len()
-                        gap.clear()
-                    } else {
-                        gap.clear()
-                        if mut_rw > 0 {
-                            wrap_flush(mut out, mut row, mut start_sgr, mut start_link, end_sgr, end_link, first, rest)
-                            mut_rw = 0
-                        }
-                    }
-                }
-                let ws: str = word.to_str() ?? ""
-                mut_rw = wrap_word(mut out, mut row, mut start_sgr, mut start_link, mut end_sgr, mut end_link, ws, mut_rw, first_budget, rest_budget, first, rest)
-                word.clear()
-                mut_ww = 0
-            }
-            for _ in 0..gap.len() {
-                mut_rw = wrap_space(mut out, mut row, mut start_sgr, mut start_link, end_sgr, end_link, mut_rw, first_budget, rest_budget, first, rest)
-            }
-            gap.clear()
-            wrap_flush(mut out, mut row, mut start_sgr, mut start_link, end_sgr, end_link, first, rest)
-            continue(i + 1, 0, 0, true)
         }
         let mut_len: u64 = 1
         let mut_c: u64 = if b < 0x20 || b == 0x7f { 0 } else { 1 }
@@ -487,29 +468,5 @@ pub fn wrap(s: str, max: u64, first: str, rest: str) -> Vec<str> {
         let ls2: bool = if mut_c > 0 { false } else { mut_ls }
         continue(i + mut_len, mut_rw, mut_ww + mut_c, ls2)
     }
-    let final_rw: u64 = mut_state.0
-    let final_ww: u64 = mut_state.1
-    if word.len() > 0 {
-        if gap.len() > 0 {
-            let budget: u64 = if out.len() == 0 { first_budget } else { rest_budget }
-            if final_rw + gap.len() + final_ww <= budget {
-                row.push_bytes(gap.view_of())
-                final_rw += gap.len()
-                gap.clear()
-            } else {
-                gap.clear()
-                if final_rw > 0 {
-                    wrap_flush(mut out, mut row, mut start_sgr, mut start_link, end_sgr, end_link, first, rest)
-                    final_rw = 0
-                }
-            }
-        }
-        let ws: str = word.to_str() ?? ""
-        final_rw = wrap_word(mut out, mut row, mut start_sgr, mut start_link, mut end_sgr, mut end_link, ws, final_rw, first_budget, rest_budget, first, rest)
-    }
-    for _ in 0..gap.len() {
-        final_rw = wrap_space(mut out, mut row, mut start_sgr, mut start_link, end_sgr, end_link, final_rw, first_budget, rest_budget, first, rest)
-    }
-    wrap_flush(mut out, mut row, mut start_sgr, mut start_link, end_sgr, end_link, first, rest)
     out
 }
