@@ -333,24 +333,15 @@ priv fn key_ss3(mut out: Vec<Key>, b: [u8]) -> u64 {
 }
 
 priv fn key_arrow(mut out: Vec<Key>, letter: u8, mods: u64) {
-    let ctrl = (mods & 4) != 0
-    let shift = (mods & 1) != 0
-    let alt = (mods & 2) != 0
-    if ctrl {
-        if letter == 'A' { out.push(Key.CtrlUp) }
-        else if letter == 'B' { out.push(Key.CtrlDown) }
-        else if letter == 'C' { out.push(Key.CtrlRight) }
-        else if letter == 'D' { out.push(Key.CtrlLeft) }
+    if (mods & 5) != 0 {
+        let ctrl = (mods & 4) != 0
+        if letter == 'A' { out.push(if ctrl { Key.CtrlUp } else { Key.ShiftUp }) }
+        else if letter == 'B' { out.push(if ctrl { Key.CtrlDown } else { Key.ShiftDown }) }
+        else if letter == 'C' { out.push(if ctrl { Key.CtrlRight } else { Key.ShiftRight }) }
+        else if letter == 'D' { out.push(if ctrl { Key.CtrlLeft } else { Key.ShiftLeft }) }
         return
     }
-    if shift {
-        if letter == 'A' { out.push(Key.ShiftUp) }
-        else if letter == 'B' { out.push(Key.ShiftDown) }
-        else if letter == 'C' { out.push(Key.ShiftRight) }
-        else if letter == 'D' { out.push(Key.ShiftLeft) }
-        return
-    }
-    if alt && (letter == 'C' || letter == 'D') {
+    if (mods & 2) != 0 && (letter == 'C' || letter == 'D') {
         out.push(if letter == 'C' { Key.WordRight } else { Key.WordLeft })
         return
     }
@@ -395,32 +386,21 @@ priv fn key_csi(mut p: Parser, mut out: Vec<Key>, b: [u8]) -> u64 {
 }
 
 priv fn key_mouse(mut out: Vec<Key>, b: [u8], end: u64) {
-    if end < 5 || b[2] != '<' { return }
-    let last = b[end]
-    if last != 'M' && last != 'm' { return }
+    if end < 5 || b[2] != '<' || b[end] != 'M' { return }
     let p0: u64 = 0
-    let p1: u64 = 0
-    let p2: u64 = 0
-    let field: u64 = 0
     let i: u64 = 3
-    let ok: bool = true
-    while i < end {
+    while i < end && b[i] != ';' {
         let c = b[i]
-        if c == ';' {
-            field += 1
-        } else if c >= '0' && c <= '9' {
-            let d = (c - '0').to_u64()
-            if field == 0 { p0 = key_num(p0, d) }
-            else if field == 1 { p1 = key_num(p1, d) }
-            else if field == 2 { p2 = key_num(p2, d) }
-        } else {
-            ok = false
-            break
-        }
+        if c < '0' || c > '9' { return }
+        p0 = key_num(p0, (c - '0').to_u64())
         i += 1
     }
-    if !ok || field != 2 || last != 'M' { return }
-    if (p0 & 64) == 0 || (p0 & 32) != 0 { return }
+    let semi: u64 = 0
+    while i < end {
+        if b[i] == ';' { semi += 1 }
+        i += 1
+    }
+    if semi != 2 || (p0 & 64) == 0 || (p0 & 32) != 0 { return }
     let btn = p0 & 3
     if btn == 0 { out.push(Key.WheelUp) }
     else if btn == 1 { out.push(Key.WheelDown) }
