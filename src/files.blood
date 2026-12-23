@@ -64,7 +64,14 @@ priv fn ct(act: app.types.Act, move label: str, rel: str, why: str) -> app.types
     .Edit => "edit",
     _ => "use",
   }
-  flr(act, move label, "Cannot ${verb} ${rel}: ${why}")
+  let msg: str = ""
+  pt(mut msg, "Cannot ")
+  pt(mut msg, verb)
+  pt(mut msg, " ")
+  pt(mut msg, rel)
+  pt(mut msg, ": ")
+  pt(mut msg, why)
+  flr(act, move label, msg)
 }
 
 priv fn hb(s: str) -> bool {
@@ -139,7 +146,7 @@ priv fn near(a: str, b: str) -> bool {
 }
 
 priv fn mm(rel: str, path: str) -> str needs { std.sys.Fs } {
-  let msg: str = "File not found: ${rel}"
+  let msg: str = std.text.concat("File not found: ", rel)
   let parent: str = std.path.parent(path) ?? "."
   let leaf: str = std.path.file_name(path) ?? path
   let entries: Vec<std.sys.DirEntry> = try {
@@ -149,7 +156,9 @@ priv fn mm(rel: str, path: str) -> str needs { std.sys.Fs } {
   }
   for e in entries {
     if near(e.name, leaf) {
-      pt(mut msg, " (did you mean: ${e.name}?)")
+      pt(mut msg, " (did you mean: ")
+      pt(mut msg, e.name)
+      pt(mut msg, "?)")
       break
     }
   }
@@ -172,11 +181,26 @@ priv fn lef(s: str, from: u64) -> Option<u64> {
 }
 
 priv fn pe(rel: str, offset: u64, total: u64) -> str {
-  "offset ${offset} is past the end of ${rel} (${total} lines)"
+  let msg: str = ""
+  pt(mut msg, "offset ")
+  pn(mut msg, offset)
+  pt(mut msg, " is past the end of ")
+  pt(mut msg, rel)
+  pt(mut msg, " (")
+  pn(mut msg, total)
+  pt(mut msg, " lines)")
+  msg
 }
 
 priv fn rrl(rel: str, first: u64, last: u64) -> str {
-  "Read ${rel}:${first}-${last}"
+  let msg: str = ""
+  pt(mut msg, "Read ")
+  pt(mut msg, rel)
+  pt(mut msg, ":")
+  pn(mut msg, first)
+  pt(mut msg, "-")
+  pn(mut msg, last)
+  msg
 }
 
 priv fn wo(args: str, path: str, body: str) -> bool {
@@ -198,7 +222,7 @@ pub fn read(args: str, cwd: str) -> app.types.ToolResult needs { std.sys.Fs, std
   }
   let path: str = resolve(raw_path, cwd)
   let rel: str = dpath(path, cwd)
-  let label: str = "Read ${rel}"
+  let label: str = std.text.concat("Read ", rel)
   if den("read", args, cwd) { return ct(.Read, label, rel, "it is not safe to read") }
   let offset_raw: u64 = app.json.num_at(args, "offset") ?? 1
   let offset: u64 = if offset_raw == 0 { 1 } else { offset_raw }
@@ -234,7 +258,9 @@ pub fn read(args: str, cwd: str) -> app.types.ToolResult needs { std.sys.Fs, std
 
   let out: str = bf(4096)
   if outline_rows.len() > 0 {
-    pt(mut out, "[outline]\n${outline_rows}[first 80 lines]\n")
+    pt(mut out, "[outline]\n")
+    pt(mut out, outline_rows)
+    pt(mut out, "[first 80 lines]\n")
   }
   let pos: u64 = 0
   let line_no: u64 = 1
@@ -286,7 +312,15 @@ pub fn read(args: str, cwd: str) -> app.types.ToolResult needs { std.sys.Fs, std
   }
 
   if last_shown < total {
-    pt(mut out, "[${total} lines total; showing ${first_shown}-${last_shown}. Read on with offset=${last_shown + 1}.]\n")
+    pt(mut out, "[")
+    pn(mut out, total)
+    pt(mut out, " lines total; showing ")
+    pn(mut out, first_shown)
+    pt(mut out, "-")
+    pn(mut out, last_shown)
+    pt(mut out, ". Read on with offset=")
+    pn(mut out, last_shown + 1)
+    pt(mut out, ".]\n")
   }
   let final_label: str = if first_shown == 1 && last_shown == total { label } else { rrl(rel, first_shown, last_shown) }
   app.types.ToolResult { ok: true, output: out, act: .Read, label: final_label }
@@ -435,7 +469,7 @@ priv fn esp(content: str, old: str, all: bool) -> Vec<(u64, u64)> {
 }
 
 priv fn dm(rel: str, content: str, spans: Vec<(u64, u64)>) -> str {
-  let msg: str = "old_text appears multiple times in ${rel}"
+  let msg: str = std.text.concat("old_text appears multiple times in ", rel)
   pt(mut msg, " first at line ")
   pn(mut msg, lna(content, spans[0].0))
   pt(mut msg, ". Add surrounding lines or pass all=true.")
@@ -453,7 +487,8 @@ priv fn ld(a: str, b: str) -> u64 {
 }
 
 priv fn cm(content: str, rel: str, old: str, old_lines: Vec<(u64, u64)>, file_lines: Vec<(u64, u64)>) -> str {
-  let msg: str = "old_text not found in ${rel} (tried exact and whitespace-insensitive matching).\n"
+  let msg: str = std.text.concat("old_text not found in ", rel)
+  pt(mut msg, " (tried exact and whitespace-insensitive matching).\n")
   if file_lines.len() == 0 || old_lines.len() == 0 {
     pt(mut msg, "The file has no lines to compare.")
     return msg
@@ -780,7 +815,7 @@ priv fn med(path: str, cwd: str, rel: str, edits: Vec<Edit>) -> Result<EO, str> 
   let orig: str = match ltext(tgt) {
     .Ok(.Some(t)) => t,
     .Ok(.None) => return .Err(mm(rel, tgt)),
-    .Err(why) => return .Err("Cannot edit ${rel}: ${why}"),
+    .Err(why) => return .Err(cmsg(rel, why)),
   }
   let bom: bool = hb(orig)
   let body: str = if bom { orig[3..].clone() } else { orig.clone() }
@@ -792,7 +827,7 @@ priv fn med(path: str, cwd: str, rel: str, edits: Vec<Edit>) -> Result<EO, str> 
   let fixed: str = if body.contains("\r\n") { tcr(next) } else { next }
   let upd: str = if bom { wbom(fixed) } else { fixed }
   if upd == orig {
-    return .Err("No change: the edit leaves ${rel} the same")
+    return .Err(leaves(rel))
   }
   .Ok(EO { tgt: tgt, orig: orig, upd: upd })
 }
@@ -815,20 +850,79 @@ priv fn pu(mut u: Undo, path: str, move old: Option<str>) {
   }
 }
 
+priv fn cmsg(rel: str, why: str) -> str {
+  let msg: str = ""
+  pt(mut msg, "Cannot edit ")
+  pt(mut msg, rel)
+  pt(mut msg, ": ")
+  pt(mut msg, why)
+  msg
+}
+
+priv fn undomsg(rel: str, why: str) -> str {
+  let msg: str = ""
+  pt(mut msg, "Could not undo ")
+  pt(mut msg, rel)
+  pt(mut msg, ": ")
+  pt(mut msg, why)
+  msg
+}
+
+priv fn leaves(rel: str) -> str {
+  let msg: str = ""
+  pt(mut msg, "No change: the edit leaves ")
+  pt(mut msg, rel)
+  pt(mut msg, " the same")
+  msg
+}
+
+priv fn wlmsg(rel: str, added: u64, removed: u64, existed: bool) -> str {
+  let msg: str = ""
+  pt(mut msg, "Wrote ")
+  pt(mut msg, rel)
+  pt(mut msg, " +")
+  pn(mut msg, added)
+  if existed {
+    pt(mut msg, "/-")
+    pn(mut msg, removed)
+  }
+  msg
+}
+
+priv fn elmsg(rel: str, added: u64, removed: u64) -> str {
+  let msg: str = ""
+  pt(mut msg, "Edited ")
+  pt(mut msg, rel)
+  pt(mut msg, " +")
+  pn(mut msg, added)
+  pt(mut msg, "/-")
+  pn(mut msg, removed)
+  msg
+}
+
+priv fn foldmsg(rel: str, why: str) -> str {
+  let msg: str = ""
+  pt(mut msg, "Cannot create folder for ")
+  pt(mut msg, rel)
+  pt(mut msg, ": ")
+  pt(mut msg, why)
+  msg
+}
+
 priv fn wl(rel: str, added: u64, removed: u64, existed: bool) -> str {
-  if existed { return "Wrote ${rel} +${added}/-${removed}" }
-  "Wrote ${rel} +${added}"
+  return wlmsg(rel, added, removed, existed)
 }
 
 priv fn el(rel: str, added: u64, removed: u64) -> str {
-  "Edited ${rel} +${added}/-${removed}"
+  elmsg(rel, added, removed)
 }
 
 priv fn ww(head: str, warn: str) -> str {
   let out: str = head.clone()
   if warn.len() > 0 {
     if out.len() > 0 && out.byte(out.len() - 1) != '\n' { pc(mut out, '\n') }
-    pt(mut out, "${warn}\n")
+    pt(mut out, warn)
+    pc(mut out, 10u8)
   }
   out
 }
@@ -848,7 +942,7 @@ pub fn write(args: str, cwd: str, mut u: Undo) -> app.types.ToolResult needs { s
   }
   let path: str = resolve(raw_path, cwd)
   let rel: str = dpath(path, cwd)
-  let label: str = "Write ${rel}"
+  let label: str = std.text.concat("Write ", rel)
   if den("write", args, cwd) { return ct(.Write, label, rel, "it is not safe to write") }
   let tgt: str = match rtg(path, cwd) {
     .Ok(t) => t,
@@ -867,7 +961,7 @@ pub fn write(args: str, cwd: str, mut u: Undo) -> app.types.ToolResult needs { s
         std.sys.Fs.make_dir_all(parent)?
       } catch {
         std.sys.IoError { kind, .. } => {
-          return flr(.Write, move label, "Cannot create folder for ${rel}: ${std.sys.IoKind.message(kind)}")
+          return flr(.Write, move label, foldmsg(rel, std.sys.IoKind.message(kind)))
         },
       }
     }
@@ -885,7 +979,10 @@ pub fn write(args: str, cwd: str, mut u: Undo) -> app.types.ToolResult needs { s
   pu(mut u, tgt, move old_opt)
   let final_label: str = wl(rel, stat.added, stat.removed, existed)
   let warn: str = app.syntax.quick(rel, old_for_diff, content)
-  let out: str = ww("Wrote ${rel}\n${diff}", warn)
+  let head: str = std.text.concat("Wrote ", rel)
+  pt(mut head, "\n")
+  pt(mut head, diff)
+  let out: str = ww(head, warn)
   app.types.ToolResult {
     ok: true,
     output: out,
@@ -906,7 +1003,7 @@ pub fn edit(args: str, cwd: str, mut u: Undo) -> app.types.ToolResult needs { st
   }
   let path: str = resolve(raw_path, cwd)
   let rel: str = dpath(path, cwd)
-  let label: str = "Edit ${rel}"
+  let label: str = std.text.concat("Edit ", rel)
   if den("edit", args, cwd) { return ct(.Edit, label, rel, "it is not safe to edit") }
   let edits: Vec<Edit> = match efa(args) {
     .Ok(v) => v,
@@ -925,7 +1022,10 @@ pub fn edit(args: str, cwd: str, mut u: Undo) -> app.types.ToolResult needs { st
   }
   pu(mut u, outcome.tgt, .Some(outcome.orig))
   let final_label: str = el(rel, stat.added, stat.removed)
-  let out: str = ww("Edited ${rel}\n${diff}", warn)
+  let head: str = std.text.concat("Edited ", rel)
+  pt(mut head, "\n")
+  pt(mut head, diff)
+  let out: str = ww(head, warn)
   app.types.ToolResult {
     ok: true,
     output: out,
@@ -981,8 +1081,8 @@ pub fn Undo.pop(mut u: Undo) -> Option<str> needs { std.sys.Fs } {
   match old_opt {
     .Some(old) => {
       match stxt(path, old) {
-        .Some(why) => .Some("Could not undo ${path}: ${why}"),
-        .None => .Some("Undid ${path}"),
+        .Some(why) => .Some(undomsg(path, why)),
+        .None => .Some(std.text.concat("Undid ", path)),
       }
     },
     .None => {
@@ -991,11 +1091,11 @@ pub fn Undo.pop(mut u: Undo) -> Option<str> needs { std.sys.Fs } {
       } catch {
         std.sys.IoError { kind, .. } => {
           if !(kind is .NotFound) {
-            return .Some("Could not undo ${path}: ${std.sys.IoKind.message(kind)}")
+            return .Some(undomsg(path, std.sys.IoKind.message(kind)))
           }
         },
       }
-      .Some("Undid ${path}")
+      .Some(std.text.concat("Undid ", path))
     },
   }
 }
