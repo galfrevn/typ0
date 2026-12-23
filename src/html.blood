@@ -7,652 +7,652 @@ priv const ENT_NAMES: str = "amp lt gt quot apos nbsp copy reg trade hellip mdas
 priv const ENT_CP: [u32; 34] = [38, 60, 62, 34, 39, 32, 169, 174, 8482, 8230, 8212, 8211, 8216, 8217, 8220, 8221, 8226, 183, 215, 247, 171, 187, 8364, 163, 165, 162, 176, 177, 167, 182, 189, 178, 10003, 10007]
 
 struct Parser {
-    ob: std.bytes.Bytes
-    hrf: std.bytes.Bytes
-    ttl: std.bytes.Bytes
-    spd: bool = false
-    ihd: bool = false
-    int: bool = false
-    tdn: bool = false
-    ipr: bool = false
-    ilk: bool = false
-    fcl: bool = true
+  ob: std.bytes.Bytes
+  hrf: std.bytes.Bytes
+  ttl: std.bytes.Bytes
+  spd: bool = false
+  ihd: bool = false
+  int: bool = false
+  tdn: bool = false
+  ipr: bool = false
+  ilk: bool = false
+  fcl: bool = true
 }
 
 pub fn to_text(page: [u8], max: u64) -> str {
-    if !llh(page) {
-        return cutp(page, max)
+  if !llh(page) {
+    return cutp(page, max)
+  }
+  let cap = std.num.min(page.len(), 65536)
+  let p = Parser {
+    ob: std.bytes.Bytes.with_capacity(cap),
+    hrf: std.bytes.Bytes.new(),
+    ttl: std.bytes.Bytes.new(),
+  }
+  run(mut p, page)
+  while p.ob.len() > 0 {
+    let b = p.ob.byte(p.ob.len() - 1)
+    if b == '\n' || b == ' ' || b == '\r' || b == '\t' {
+      p.ob.truncate(p.ob.len() - 1)
+    } else {
+      break
     }
-    let cap = std.num.min(page.len(), 65536)
-    let p = Parser {
-        ob: std.bytes.Bytes.with_capacity(cap),
-        hrf: std.bytes.Bytes.new(),
-        ttl: std.bytes.Bytes.new(),
+  }
+  if p.ob.len() > max {
+    let note_len = TRUNC_NOTE.len()
+    if max <= note_len {
+      p.ob.truncate(ccut(p.ob.view_of(), max))
+    } else {
+      let target = ccut(p.ob.view_of(), max - note_len)
+      p.ob.truncate(target)
+      p.ob.push_str(TRUNC_NOTE)
     }
-    run(mut p, page)
-    while p.ob.len() > 0 {
-        let b = p.ob.byte(p.ob.len() - 1)
-        if b == '\n' || b == ' ' || b == '\r' || b == '\t' {
-            p.ob.truncate(p.ob.len() - 1)
-        } else {
-            break
-        }
-    }
-    if p.ob.len() > max {
-        let note_len = TRUNC_NOTE.len()
-        if max <= note_len {
-            p.ob.truncate(ccut(p.ob.view_of(), max))
-        } else {
-            let target = ccut(p.ob.view_of(), max - note_len)
-            p.ob.truncate(target)
-            p.ob.push_str(TRUNC_NOTE)
-        }
-    }
-    p.ob.into_str_lossy()
+  }
+  p.ob.into_str_lossy()
 }
 
 priv fn llh(page: [u8]) -> bool {
-    let at: u64 = 0
-    if page.len() >= 3 && page[0] == 0xEF && page[1] == 0xBB && page[2] == 0xBF {
-        at = 3
-    }
-    while at < page.len() && iws(page[at]) {
-        at += 1
-    }
-    if at + 1 >= page.len() || page[at] != '<' {
-        return false
-    }
-    let c = page[at + 1]
-    let is_letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
-    is_letter || c == '!' || c == '/'
+  let at: u64 = 0
+  if page.len() >= 3 && page[0] == 0xEF && page[1] == 0xBB && page[2] == 0xBF {
+    at = 3
+  }
+  while at < page.len() && iws(page[at]) {
+    at += 1
+  }
+  if at + 1 >= page.len() || page[at] != '<' {
+    return false
+  }
+  let c = page[at + 1]
+  let is_letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+  is_letter || c == '!' || c == '/'
 }
 
 priv fn cutp(page: [u8], max: u64) -> str {
-    if page.len() <= max {
-        return std.text.from_utf8_lossy(page)
-    }
-    let note_len = TRUNC_NOTE.len()
-    if max <= note_len {
-        let at = ccut(page, max)
-        return std.text.from_utf8_lossy(page[0..at])
-    }
-    let at = ccut(page, max - note_len)
-    let b = std.bytes.Bytes.with_capacity(at + note_len)
-    b.push_bytes(page[0..at])
-    b.push_str(TRUNC_NOTE)
-    b.into_str_lossy()
+  if page.len() <= max {
+    return std.text.from_utf8_lossy(page)
+  }
+  let note_len = TRUNC_NOTE.len()
+  if max <= note_len {
+    let at = ccut(page, max)
+    return std.text.from_utf8_lossy(page[0..at])
+  }
+  let at = ccut(page, max - note_len)
+  let b = std.bytes.Bytes.with_capacity(at + note_len)
+  b.push_bytes(page[0..at])
+  b.push_str(TRUNC_NOTE)
+  b.into_str_lossy()
 }
 
 priv fn ccut(data: [u8], max: u64) -> u64 {
-    if max >= data.len() {
-        return data.len()
-    }
-    let at = max
-    while at > 0 && (data[at] & 0xC0) == 0x80 {
-        at -= 1
-    }
-    at
+  if max >= data.len() {
+    return data.len()
+  }
+  let at = max
+  while at > 0 && (data[at] & 0xC0) == 0x80 {
+    at -= 1
+  }
+  at
 }
 
 priv fn iws(c: u8) -> bool {
-    c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 0x0C
+  c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 0x0C
 }
 
 priv fn run(mut p: Parser, page: [u8]) {
-    let n = page.len()
-    let at: u64 = 0
-    while at < n {
-        if page[at] == '<' {
-            if at + 3 < n && page[at + 1] == '!' && page[at + 2] == '-' && page[at + 3] == '-' {
-                at = skc(page, at + 4)
-                continue
-            }
-            let end = fb(page, at + 1, n, '>')
-            if end >= n {
-                if p.ipr {
-                    ept(mut p, page, at, n)
-                } else if p.int {
-                    p.ttl.push_bytes(page[at..n])
-                } else if !p.ihd {
-                    et(mut p, page, at, n)
-                }
-                break
-            }
-            let next = ht(mut p, page, at + 1, end, end + 1)
-            at = next
-            continue
-        }
-        let next = fb(page, at, n, '<')
+  let n = page.len()
+  let at: u64 = 0
+  while at < n {
+    if page[at] == '<' {
+      if at + 3 < n && page[at + 1] == '!' && page[at + 2] == '-' && page[at + 3] == '-' {
+        at = skc(page, at + 4)
+        continue
+      }
+      let end = fb(page, at + 1, n, '>')
+      if end >= n {
         if p.ipr {
-            ept(mut p, page, at, next)
+          ept(mut p, page, at, n)
         } else if p.int {
-            p.ttl.push_bytes(page[at..next])
+          p.ttl.push_bytes(page[at..n])
         } else if !p.ihd {
-            et(mut p, page, at, next)
+          et(mut p, page, at, n)
         }
-        at = next
+        break
+      }
+      let next = ht(mut p, page, at + 1, end, end + 1)
+      at = next
+      continue
     }
+    let next = fb(page, at, n, '<')
+    if p.ipr {
+      ept(mut p, page, at, next)
+    } else if p.int {
+      p.ttl.push_bytes(page[at..next])
+    } else if !p.ihd {
+      et(mut p, page, at, next)
+    }
+    at = next
+  }
 }
 
 priv fn skc(page: [u8], from: u64) -> u64 {
-    let n = page.len()
-    let at = from
-    while at + 2 < n {
-        if page[at] == '-' && page[at + 1] == '-' && page[at + 2] == '>' {
-            return at + 3
-        }
-        at += 1
+  let n = page.len()
+  let at = from
+  while at + 2 < n {
+    if page[at] == '-' && page[at + 1] == '-' && page[at + 2] == '>' {
+      return at + 3
     }
-    n
+    at += 1
+  }
+  n
 }
 
 priv fn fb(page: [u8], from: u64, to: u64, c: u8) -> u64 {
-    let at = from
-    while at < to {
-        if page[at] == c {
-            return at
-        }
-        at += 1
+  let at = from
+  while at < to {
+    if page[at] == c {
+      return at
     }
-    to
+    at += 1
+  }
+  to
 }
 
 priv fn bb(mut p: Parser) {
-    p.spd = false
-    if p.ob.len() > 0 && p.ob.byte(p.ob.len() - 1) != '\n' {
-        p.ob.push_byte('\n')
-    }
+  p.spd = false
+  if p.ob.len() > 0 && p.ob.byte(p.ob.len() - 1) != '\n' {
+    p.ob.push_byte('\n')
+  }
 }
 
 priv fn fsp(mut p: Parser) {
-    if p.spd {
-        p.spd = false
-        if p.ob.len() > 0 {
-            let last = p.ob.byte(p.ob.len() - 1)
-            if last != '\n' && last != ' ' {
-                p.ob.push_byte(' ')
-            }
-        }
+  if p.spd {
+    p.spd = false
+    if p.ob.len() > 0 {
+      let last = p.ob.byte(p.ob.len() - 1)
+      if last != '\n' && last != ' ' {
+        p.ob.push_byte(' ')
+      }
     }
+  }
 }
 
 priv fn et(mut p: Parser, page: [u8], from: u64, to: u64) {
-    let at = from
-    while at < to {
-        let c = page[at]
-        if iws(c) {
-            if p.ob.len() > 0 && p.ob.byte(p.ob.len() - 1) != '\n' {
-                p.spd = true
-            }
-            at += 1
-        } else if c == '&' {
-            let pair = pe(page, at, to)
-            let cp = pair.0
-            let used = pair.1
-            if used > 0 {
-                if cp == 32 {
-                    if p.ob.len() > 0 && p.ob.byte(p.ob.len() - 1) != '\n' {
-                        p.spd = true
-                    }
-                } else {
-                    fsp(mut p)
-                    p8(mut p.ob, cp)
-                }
-                at += used
-            } else {
-                fsp(mut p)
-                p.ob.push_byte('&')
-                at += 1
-            }
+  let at = from
+  while at < to {
+    let c = page[at]
+    if iws(c) {
+      if p.ob.len() > 0 && p.ob.byte(p.ob.len() - 1) != '\n' {
+        p.spd = true
+      }
+      at += 1
+    } else if c == '&' {
+      let pair = pe(page, at, to)
+      let cp = pair.0
+      let used = pair.1
+      if used > 0 {
+        if cp == 32 {
+          if p.ob.len() > 0 && p.ob.byte(p.ob.len() - 1) != '\n' {
+            p.spd = true
+          }
         } else {
-            fsp(mut p)
-            p.ob.push_byte(c)
-            at += 1
+          fsp(mut p)
+          p8(mut p.ob, cp)
         }
+        at += used
+      } else {
+        fsp(mut p)
+        p.ob.push_byte('&')
+        at += 1
+      }
+    } else {
+      fsp(mut p)
+      p.ob.push_byte(c)
+      at += 1
     }
+  }
 }
 
 priv fn ept(mut p: Parser, page: [u8], from: u64, to: u64) {
-    let at = from
-    while at < to {
-        let c = page[at]
-        if c == '&' {
-            let pair = pe(page, at, to)
-            let cp = pair.0
-            let used = pair.1
-            if used > 0 {
-                p8(mut p.ob, cp)
-                at += used
-            } else {
-                p.ob.push_byte('&')
-                at += 1
-            }
-        } else if c == '\r' {
-            at += 1
-        } else {
-            p.ob.push_byte(c)
-            at += 1
-        }
+  let at = from
+  while at < to {
+    let c = page[at]
+    if c == '&' {
+      let pair = pe(page, at, to)
+      let cp = pair.0
+      let used = pair.1
+      if used > 0 {
+        p8(mut p.ob, cp)
+        at += used
+      } else {
+        p.ob.push_byte('&')
+        at += 1
+      }
+    } else if c == '\r' {
+      at += 1
+    } else {
+      p.ob.push_byte(c)
+      at += 1
     }
-    p.spd = false
+  }
+  p.spd = false
 }
 
 priv fn ht(mut p: Parser, page: [u8], start: u64, end: u64, after: u64) -> u64 {
-    let ns = swf(page, start, end)
-    let ne = twe(page, ns, end)
-    if ns >= ne {
-        return after
-    }
-    let first = page[ns]
-    if first == '!' || first == '?' {
-        return after
-    }
-    let closing = first == '/'
-    let ns2 = if closing { swf(page, ns + 1, ne) } else { ns }
-    let ne2 = ne
-    if ne2 > ns2 && page[ne2 - 1] == '/' {
-        ne2 = twe(page, ns2, ne2 - 1)
-    }
-    let name_end = tne(page, ns2, ne2)
-    if name_end == ns2 {
-        return after
-    }
+  let ns = swf(page, start, end)
+  let ne = twe(page, ns, end)
+  if ns >= ne {
+    return after
+  }
+  let first = page[ns]
+  if first == '!' || first == '?' {
+    return after
+  }
+  let closing = first == '/'
+  let ns2 = if closing { swf(page, ns + 1, ne) } else { ns }
+  let ne2 = ne
+  if ne2 > ns2 && page[ne2 - 1] == '/' {
+    ne2 = twe(page, ns2, ne2 - 1)
+  }
+  let name_end = tne(page, ns2, ne2)
+  if name_end == ns2 {
+    return after
+  }
 
-    let is_title = eqcr(page, ns2, name_end, "title")
-    let is_head = eqcr(page, ns2, name_end, "head")
-    let is_pre = eqcr(page, ns2, name_end, "pre")
-    if p.int {
-        if closing && is_title {
-            p.int = false
-            ftl(mut p)
-        }
-        return after
-    }
-    if p.ihd {
-        if closing && is_head {
-            p.ihd = false
-        } else if !closing && !p.tdn && is_title {
-            p.int = true
-        }
-        return after
-    }
+  let is_title = eqcr(page, ns2, name_end, "title")
+  let is_head = eqcr(page, ns2, name_end, "head")
+  let is_pre = eqcr(page, ns2, name_end, "pre")
+  if p.int {
     if closing && is_title {
-        return after
+      p.int = false
+      ftl(mut p)
     }
+    return after
+  }
+  if p.ihd {
+    if closing && is_head {
+      p.ihd = false
+    } else if !closing && !p.tdn && is_title {
+      p.int = true
+    }
+    return after
+  }
+  if closing && is_title {
+    return after
+  }
 
-    if !closing {
-        if ti(page, ns2, name_end, "script style svg nav footer") {
-            return src(page, after, page[ns2..name_end])
-        }
-        if is_head {
-            p.ihd = true
-            return after
-        }
-        if is_title && !p.tdn {
-            p.int = true
-            return after
-        }
-        if is_pre {
-            bb(mut p)
-            p.ob.push_str("```\n")
-            p.spd = false
-            p.ipr = true
-            return after
-        }
-    } else if is_pre {
-        if p.ipr {
-            p.ipr = false
-            if p.ob.len() > 0 && p.ob.byte(p.ob.len() - 1) != '\n' {
-                p.ob.push_byte('\n')
-            }
-            p.ob.push_str("```")
-            bb(mut p)
-        }
-        return after
+  if !closing {
+    if ti(page, ns2, name_end, "script style svg nav footer") {
+      return src(page, after, page[ns2..name_end])
     }
+    if is_head {
+      p.ihd = true
+      return after
+    }
+    if is_title && !p.tdn {
+      p.int = true
+      return after
+    }
+    if is_pre {
+      bb(mut p)
+      p.ob.push_str("```\n")
+      p.spd = false
+      p.ipr = true
+      return after
+    }
+  } else if is_pre {
     if p.ipr {
-        if !closing && eqcr(page, ns2, name_end, "br") {
-            p.ob.push_byte('\n')
-        }
-        return after
+      p.ipr = false
+      if p.ob.len() > 0 && p.ob.byte(p.ob.len() - 1) != '\n' {
+        p.ob.push_byte('\n')
+      }
+      p.ob.push_str("```")
+      bb(mut p)
     }
+    return after
+  }
+  if p.ipr {
+    if !closing && eqcr(page, ns2, name_end, "br") {
+      p.ob.push_byte('\n')
+    }
+    return after
+  }
 
-    let lvl = hl(page, ns2, name_end)
-    if lvl > 0 {
-        if !closing {
-            bb(mut p)
-            let k: u64 = 0
-            while k < lvl {
-                p.ob.push_byte('#')
-                k += 1
-            }
-            p.ob.push_byte(' ')
-        } else {
-            bb(mut p)
-        }
-        return after
+  let lvl = hl(page, ns2, name_end)
+  if lvl > 0 {
+    if !closing {
+      bb(mut p)
+      let k: u64 = 0
+      while k < lvl {
+        p.ob.push_byte('#')
+        k += 1
+      }
+      p.ob.push_byte(' ')
+    } else {
+      bb(mut p)
     }
+    return after
+  }
 
-    if closing {
-        if eqcr(page, ns2, name_end, "li") {
-            bb(mut p)
-        } else if eqcr(page, ns2, name_end, "a") {
-            lc(mut p)
-        } else if eqcr(page, ns2, name_end, "tr") {
-            bb(mut p)
-        } else if ibn(page, ns2, name_end) {
-            bb(mut p)
-        }
-        return after
-    }
-    if eqcr(page, ns2, name_end, "br") {
-        bb(mut p)
-        return after
-    }
+  if closing {
     if eqcr(page, ns2, name_end, "li") {
-        bb(mut p)
-        p.ob.push_str("- ")
-        p.spd = false
-        return after
+      bb(mut p)
+    } else if eqcr(page, ns2, name_end, "a") {
+      lc(mut p)
+    } else if eqcr(page, ns2, name_end, "tr") {
+      bb(mut p)
+    } else if ibn(page, ns2, name_end) {
+      bb(mut p)
     }
-    if eqcr(page, ns2, name_end, "a") {
-        if !p.ilk {
-            let found = ea(page, name_end, ne2, "href", mut p.hrf)
-            if found {
-                p.ilk = true
-                fsp(mut p)
-                p.ob.push_byte('[')
-            }
-        }
-        return after
+    return after
+  }
+  if eqcr(page, ns2, name_end, "br") {
+    bb(mut p)
+    return after
+  }
+  if eqcr(page, ns2, name_end, "li") {
+    bb(mut p)
+    p.ob.push_str("- ")
+    p.spd = false
+    return after
+  }
+  if eqcr(page, ns2, name_end, "a") {
+    if !p.ilk {
+      let found = ea(page, name_end, ne2, "href", mut p.hrf)
+      if found {
+        p.ilk = true
+        fsp(mut p)
+        p.ob.push_byte('[')
+      }
     }
-    if eqcr(page, ns2, name_end, "tr") {
-        bb(mut p)
-        p.fcl = true
-        return after
+    return after
+  }
+  if eqcr(page, ns2, name_end, "tr") {
+    bb(mut p)
+    p.fcl = true
+    return after
+  }
+  if ti(page, ns2, name_end, "td th") {
+    if !p.fcl {
+      et(mut p, b" | ", 0, 3)
     }
-    if ti(page, ns2, name_end, "td th") {
-        if !p.fcl {
-            et(mut p, b" | ", 0, 3)
-        }
-        p.fcl = false
-        return after
-    }
-    if ibn(page, ns2, name_end) {
-        bb(mut p)
-    }
-    after
+    p.fcl = false
+    return after
+  }
+  if ibn(page, ns2, name_end) {
+    bb(mut p)
+  }
+  after
 }
 
 priv fn lc(mut p: Parser) {
-    if p.ilk {
-        fsp(mut p)
-        p.ob.push_str("](")
-        p.ob.push_bytes(p.hrf.view_of())
-        p.ob.push_byte(')')
-        p.hrf.clear()
-        p.ilk = false
-    }
+  if p.ilk {
+    fsp(mut p)
+    p.ob.push_str("](")
+    p.ob.push_bytes(p.hrf.view_of())
+    p.ob.push_byte(')')
+    p.hrf.clear()
+    p.ilk = false
+  }
 }
 
 priv fn ftl(mut p: Parser) {
-    if p.tdn {
-        return
-    }
-    p.tdn = true
-    if p.ttl.is_empty() {
-        return
-    }
-    bb(mut p)
-    p.ob.push_str("# ")
-    let len = p.ttl.len()
-    et(mut p, p.ttl.view_of(), 0, len)
-    bb(mut p)
-    p.ttl.clear()
+  if p.tdn {
+    return
+  }
+  p.tdn = true
+  if p.ttl.is_empty() {
+    return
+  }
+  bb(mut p)
+  p.ob.push_str("# ")
+  let len = p.ttl.len()
+  et(mut p, p.ttl.view_of(), 0, len)
+  bb(mut p)
+  p.ttl.clear()
 }
 
 priv fn swf(page: [u8], from: u64, to: u64) -> u64 {
-    let at = from
-    while at < to && iws(page[at]) {
-        at += 1
-    }
-    at
+  let at = from
+  while at < to && iws(page[at]) {
+    at += 1
+  }
+  at
 }
 
 priv fn twe(page: [u8], from: u64, to: u64) -> u64 {
-    let at = to
-    while at > from && iws(page[at - 1]) {
-        at -= 1
-    }
-    at
+  let at = to
+  while at > from && iws(page[at - 1]) {
+    at -= 1
+  }
+  at
 }
 
 priv fn tne(page: [u8], from: u64, to: u64) -> u64 {
-    let at = from
-    while at < to {
-        let c = page[at]
-        if iws(c) || c == '/' {
-            break
-        }
-        at += 1
+  let at = from
+  while at < to {
+    let c = page[at]
+    if iws(c) || c == '/' {
+      break
     }
-    at
+    at += 1
+  }
+  at
 }
 
 priv fn eqcr(page: [u8], from: u64, to: u64, lit: [u8]) -> bool {
-    if to - from != lit.len() {
-        return false
+  if to - from != lit.len() {
+    return false
+  }
+  let k: u64 = 0
+  while k < lit.len() {
+    let a = page[from + k]
+    let b = lit[k]
+    let la = if a >= 'A' && a <= 'Z' { a + 32 } else { a }
+    let lb = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+    if la != lb {
+      return false
     }
-    let k: u64 = 0
-    while k < lit.len() {
-        let a = page[from + k]
-        let b = lit[k]
-        let la = if a >= 'A' && a <= 'Z' { a + 32 } else { a }
-        let lb = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
-        if la != lb {
-            return false
-        }
-        k += 1
-    }
-    true
+    k += 1
+  }
+  true
 }
 
 priv fn hl(page: [u8], from: u64, to: u64) -> u64 {
-    if to - from != 2 || page[from] != 'h' {
-        return 0
-    }
-    let d = page[from + 1]
-    if d >= '1' && d <= '6' {
-        return (d - '0').to_u64()
-    }
-    0
+  if to - from != 2 || page[from] != 'h' {
+    return 0
+  }
+  let d = page[from + 1]
+  if d >= '1' && d <= '6' {
+    return (d - '0').to_u64()
+  }
+  0
 }
 
 priv fn ti(page: [u8], from: u64, to: u64, names: str) -> bool {
-    let nb: [u8] = names
-    let n = nb.len()
-    let i: u64 = 0
-    while i < n {
-        let start = i
-        while i < n && nb[i] != ' ' { i += 1 }
-        if eqcr(page, from, to, nb[start..i]) { return true }
-        i += 1
-    }
-    false
+  let nb: [u8] = names
+  let n = nb.len()
+  let i: u64 = 0
+  while i < n {
+    let start = i
+    while i < n && nb[i] != ' ' { i += 1 }
+    if eqcr(page, from, to, nb[start..i]) { return true }
+    i += 1
+  }
+  false
 }
 
 priv fn ibn(page: [u8], from: u64, to: u64) -> bool {
-    ti(page, from, to, "p div section article main header aside blockquote ul ol table figure form fieldset dl dt dd hr address details summary")
+  ti(page, from, to, "p div section article main header aside blockquote ul ol table figure form fieldset dl dt dd hr address details summary")
 }
 
 priv fn src(page: [u8], from: u64, name: [u8]) -> u64 {
-    let n = page.len()
-    let at = from
-    while at + 1 + name.len() < n {
-        if page[at] == '<' && page[at + 1] == '/' && eqcr(page, at + 2, at + 2 + name.len(), name) {
-            let k = at + 2 + name.len()
-            if k < n && (page[k] == '>' || iws(page[k])) {
-                return fb(page, k, n, '>') + 1
-            }
-        }
-        at += 1
+  let n = page.len()
+  let at = from
+  while at + 1 + name.len() < n {
+    if page[at] == '<' && page[at + 1] == '/' && eqcr(page, at + 2, at + 2 + name.len(), name) {
+      let k = at + 2 + name.len()
+      if k < n && (page[k] == '>' || iws(page[k])) {
+        return fb(page, k, n, '>') + 1
+      }
     }
-    n
+    at += 1
+  }
+  n
 }
 
 priv fn ea(page: [u8], from: u64, to: u64, key: str, mut ob: std.bytes.Bytes) -> bool {
-    ob.clear()
-    let at = from
-    while at < to {
-        let c = page[at]
-        if iws(c) || c == '/' || c == '=' || c == '"' || c == '\'' {
-            at += 1
-            continue
-        }
-        let ns = at
-        while at < to {
-            let d = page[at]
-            if iws(d) || d == '=' || d == '/' || d == '>' {
-                break
-            }
-            at += 1
-        }
-        let ne = at
-        at = swf(page, at, to)
-        let has_eq = at < to && page[at] == '='
-        if !has_eq {
-            if eqcr(page, ns, ne, key) { return true }
-            continue
-        }
-        at = swf(page, at + 1, to)
-        let vs = at
-        let ve = at
-        let q = if at < to { page[at] } else { 0 }
-        if q == '"' || q == '\'' {
-            let s = at + 1
-            let e = fb(page, s, to, q)
-            at = if e < to { e + 1 } else { to }
-            if eqcr(page, ns, ne, key) {
-                da(page, s, e, mut ob)
-                return true
-            }
-        } else {
-            while at < to && !iws(page[at]) && page[at] != '>' { at += 1 }
-            if eqcr(page, ns, ne, key) {
-                da(page, vs, at, mut ob)
-                return true
-            }
-        }
+  ob.clear()
+  let at = from
+  while at < to {
+    let c = page[at]
+    if iws(c) || c == '/' || c == '=' || c == '"' || c == '\'' {
+      at += 1
+      continue
     }
-    false
+    let ns = at
+    while at < to {
+      let d = page[at]
+      if iws(d) || d == '=' || d == '/' || d == '>' {
+        break
+      }
+      at += 1
+    }
+    let ne = at
+    at = swf(page, at, to)
+    let has_eq = at < to && page[at] == '='
+    if !has_eq {
+      if eqcr(page, ns, ne, key) { return true }
+      continue
+    }
+    at = swf(page, at + 1, to)
+    let vs = at
+    let ve = at
+    let q = if at < to { page[at] } else { 0 }
+    if q == '"' || q == '\'' {
+      let s = at + 1
+      let e = fb(page, s, to, q)
+      at = if e < to { e + 1 } else { to }
+      if eqcr(page, ns, ne, key) {
+        da(page, s, e, mut ob)
+        return true
+      }
+    } else {
+      while at < to && !iws(page[at]) && page[at] != '>' { at += 1 }
+      if eqcr(page, ns, ne, key) {
+        da(page, vs, at, mut ob)
+        return true
+      }
+    }
+  }
+  false
 }
 
 priv fn da(page: [u8], from: u64, to: u64, mut ob: std.bytes.Bytes) {
-    let at = from
-    while at < to {
-        if page[at] == '&' {
-            let pair = pe(page, at, to)
-            if pair.1 > 0 {
-                p8(mut ob, pair.0)
-                at += pair.1
-                continue
-            }
-        }
-        ob.push_byte(page[at])
-        at += 1
+  let at = from
+  while at < to {
+    if page[at] == '&' {
+      let pair = pe(page, at, to)
+      if pair.1 > 0 {
+        p8(mut ob, pair.0)
+        at += pair.1
+        continue
+      }
     }
+    ob.push_byte(page[at])
+    at += 1
+  }
 }
 
 priv fn pe(page: [u8], at: u64, to: u64) -> (u32, u64) {
-    let j = at + 1
-    if j >= to {
+  let j = at + 1
+  if j >= to {
+    return (0, 0)
+  }
+  if page[j] == '#' {
+    let k = j + 1
+    if k >= to {
+      return (0, 0)
+    }
+    let p = k
+    let hex = page[p] == 'x' || page[p] == 'X'
+    if hex { p += 1 }
+    let base: u32 = if hex { 16 } else { 10 }
+    let lim: u64 = if hex { 7 } else { 8 }
+    let cp: u32 = 0
+    let digits: u64 = 0
+    while p < to && page[p] != ';' && digits < lim {
+      let d = page[p]
+      let v: u32 = 0
+      if d >= '0' && d <= '9' {
+        v = (d - '0').to_u32()
+      } else if hex && d >= 'a' && d <= 'f' {
+        v = (d - 'a' + 10).to_u32()
+      } else if hex && d >= 'A' && d <= 'F' {
+        v = (d - 'A' + 10).to_u32()
+      } else {
         return (0, 0)
+      }
+      cp = cp * base + v
+      digits += 1
+      p += 1
     }
-    if page[j] == '#' {
-        let k = j + 1
-        if k >= to {
-            return (0, 0)
-        }
-        let p = k
-        let hex = page[p] == 'x' || page[p] == 'X'
-        if hex { p += 1 }
-        let base: u32 = if hex { 16 } else { 10 }
-        let lim: u64 = if hex { 7 } else { 8 }
-        let cp: u32 = 0
-        let digits: u64 = 0
-        while p < to && page[p] != ';' && digits < lim {
-            let d = page[p]
-            let v: u32 = 0
-            if d >= '0' && d <= '9' {
-                v = (d - '0').to_u32()
-            } else if hex && d >= 'a' && d <= 'f' {
-                v = (d - 'a' + 10).to_u32()
-            } else if hex && d >= 'A' && d <= 'F' {
-                v = (d - 'A' + 10).to_u32()
-            } else {
-                return (0, 0)
-            }
-            cp = cp * base + v
-            digits += 1
-            p += 1
-        }
-        if digits == 0 || p >= to || page[p] != ';' {
-            return (0, 0)
-        }
-        if cp == 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF) {
-            return (0, 0)
-        }
-        return (cp, p - at + 1)
+    if digits == 0 || p >= to || page[p] != ';' {
+      return (0, 0)
     }
-    let ns = j
-    let p = j
-    while p < to && p - ns < 16 {
-        let d = page[p]
-        if (d >= 'a' && d <= 'z') || (d >= 'A' && d <= 'Z') || (d >= '0' && d <= '9') {
-            p += 1
-        } else {
-            break
-        }
+    if cp == 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF) {
+      return (0, 0)
     }
-    if p >= to || page[p] != ';' || p == ns {
-        return (0, 0)
+    return (cp, p - at + 1)
+  }
+  let ns = j
+  let p = j
+  while p < to && p - ns < 16 {
+    let d = page[p]
+    if (d >= 'a' && d <= 'z') || (d >= 'A' && d <= 'Z') || (d >= '0' && d <= '9') {
+      p += 1
+    } else {
+      break
     }
-    let cp = ne(page, ns, p)
-    if cp == 0 {
-        return (0, 0)
-    }
-    (cp, p - at + 1)
+  }
+  if p >= to || page[p] != ';' || p == ns {
+    return (0, 0)
+  }
+  let cp = ne(page, ns, p)
+  if cp == 0 {
+    return (0, 0)
+  }
+  (cp, p - at + 1)
 }
 
 priv fn ne(page: [u8], from: u64, to: u64) -> u32 {
-    let names: [u8] = ENT_NAMES
-    let i: u64 = 0
-    let n = names.len()
-    let k: u64 = 0
-    while i < n {
-        let start = i
-        while i < n && names[i] != ' ' { i += 1 }
-        if eqcr(page, from, to, names[start..i]) { return ENT_CP[k] }
-        k += 1
-        i += 1
-    }
-    0
+  let names: [u8] = ENT_NAMES
+  let i: u64 = 0
+  let n = names.len()
+  let k: u64 = 0
+  while i < n {
+    let start = i
+    while i < n && names[i] != ' ' { i += 1 }
+    if eqcr(page, from, to, names[start..i]) { return ENT_CP[k] }
+    k += 1
+    i += 1
+  }
+  0
 }
 
 priv fn p8(mut ob: std.bytes.Bytes, cp: u32) {
-    if cp < 0x80 {
-        ob.push_byte(cp.to_u8())
-    } else if cp < 0x800 {
-        ob.push_byte((0xC0 | (cp >> 6)).to_u8())
-        ob.push_byte((0x80 | (cp & 0x3F)).to_u8())
-    } else if cp < 0x10000 {
-        ob.push_byte((0xE0 | (cp >> 12)).to_u8())
-        ob.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
-        ob.push_byte((0x80 | (cp & 0x3F)).to_u8())
-    } else {
-        ob.push_byte((0xF0 | (cp >> 18)).to_u8())
-        ob.push_byte((0x80 | ((cp >> 12) & 0x3F)).to_u8())
-        ob.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
-        ob.push_byte((0x80 | (cp & 0x3F)).to_u8())
-    }
+  if cp < 0x80 {
+    ob.push_byte(cp.to_u8())
+  } else if cp < 0x800 {
+    ob.push_byte((0xC0 | (cp >> 6)).to_u8())
+    ob.push_byte((0x80 | (cp & 0x3F)).to_u8())
+  } else if cp < 0x10000 {
+    ob.push_byte((0xE0 | (cp >> 12)).to_u8())
+    ob.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+    ob.push_byte((0x80 | (cp & 0x3F)).to_u8())
+  } else {
+    ob.push_byte((0xF0 | (cp >> 18)).to_u8())
+    ob.push_byte((0x80 | ((cp >> 12) & 0x3F)).to_u8())
+    ob.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+    ob.push_byte((0x80 | (cp & 0x3F)).to_u8())
+  }
 }

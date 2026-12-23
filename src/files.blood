@@ -14,1040 +14,957 @@ priv struct Edit { old: str, fresh: str, all: bool }
 priv struct Rep { start: u64, end: u64, repl: str, owner: u64 }
 
 priv fn den(name: str, args: str, cwd: str) -> bool {
-    let call = app.types.ToolCall { id: "", name: name.clone(), args: args.clone() }
-    app.permit.check(.Auto, call, cwd) == .Ask
+  let call = app.types.ToolCall { id: "", name: name.clone(), args: args.clone() }
+  app.permit.check(.Auto, call, cwd) == .Ask
 }
 
 /// Resolves a tool path against `cwd`; "~" is the home folder.
 pub fn resolve(path: str, cwd: str) -> str needs { std.sys.Env } {
-    let p: str = path.clone()
-    if p == "~" || p.starts_with("~/") {
-        let home: str = std.sys.Env.var("HOME") ?? cwd
-        if p == "~" { return std.path.normalize(home) }
-        p = std.path.join(home, p[2..].clone())
-    } else if !p.starts_with("/") {
-        p = std.path.join(cwd, p)
-    }
-    std.path.normalize(p)
+  let p: str = path.clone()
+  if p == "~" || p.starts_with("~/") {
+    let home: str = std.sys.Env.var("HOME") ?? cwd
+    if p == "~" { return std.path.normalize(home) }
+    p = std.path.join(home, p[2..].clone())
+  } else if !p.starts_with("/") {
+    p = std.path.join(cwd, p)
+  }
+  std.path.normalize(p)
 }
 
 priv fn dpath(path: str, cwd: str) -> str {
-    let base: str = std.path.normalize(cwd)
-    let rel: str = std.path.relative(base, path)
-    if rel.len() == 0 { path.clone() } else { rel }
+  let base: str = std.path.normalize(cwd)
+  let rel: str = std.path.relative(base, path)
+  if rel.len() == 0 { path.clone() } else { rel }
 }
 
 priv fn flr(act: app.types.Act, move label: str, move msg: str) -> app.types.ToolResult {
-    app.types.ToolResult { ok: false, output: msg, act: act, label: label }
+  app.types.ToolResult { ok: false, output: msg, act: act, label: label }
 }
 
 priv fn bf(cap: u64) -> str {
-    std.text.with_capacity(cap)
+  std.text.with_capacity(cap)
 }
 
 priv fn pt(mut out: str, s: str) {
-    out.push(s)
+  out.push(s)
 }
 
 priv fn pn(mut out: str, n: u64) {
-    out.push_u64(n)
+  out.push_u64(n)
 }
 
 priv fn pc(mut out: str, c: u8) {
-    out.push_byte(c)
-}
-
-priv fn c2(a: str, b: str) -> str {
-    let out: str = bf(a.len() + b.len())
-    pt(mut out, a)
-    pt(mut out, b)
-    out
-}
-
-priv fn c3(a: str, b: str, c: str) -> str {
-    let out: str = bf(a.len() + b.len() + c.len())
-    pt(mut out, a)
-    pt(mut out, b)
-    pt(mut out, c)
-    out
-}
-
-priv fn c4(a: str, b: str, c: str, d: str) -> str {
-    let out: str = bf(a.len() + b.len() + c.len() + d.len())
-    pt(mut out, a)
-    pt(mut out, b)
-    pt(mut out, c)
-    pt(mut out, d)
-    out
-}
-
-priv fn cs(verb: str, rel: str, why: str) -> str {
-    let out: str = bf(64)
-    pt(mut out, "Cannot ")
-    pt(mut out, verb)
-    pt(mut out, " ")
-    pt(mut out, rel)
-    pt(mut out, ": ")
-    pt(mut out, why)
-    out
+  out.push_byte(c)
 }
 
 priv fn ct(act: app.types.Act, move label: str, rel: str, why: str) -> app.types.ToolResult {
-    let verb: str = match act {
-        .Read => "read",
-        .Write => "write",
-        .Edit => "edit",
-        _ => "use",
-    }
-    flr(act, move label, cs(verb, rel, why))
+  let verb: str = match act {
+    .Read => "read",
+    .Write => "write",
+    .Edit => "edit",
+    _ => "use",
+  }
+  flr(act, move label, "Cannot ${verb} ${rel}: ${why}")
 }
 
 priv fn hb(s: str) -> bool {
-    s.starts_with("\u{feff}")
+  s.starts_with("\u{feff}")
 }
 
 priv fn fcr(s: str) -> str {
-    s.replace("\r\n", "\n")
+  s.replace("\r\n", "\n")
 }
 
 priv fn tcr(s: str) -> str {
-    s.replace("\n", "\r\n")
+  s.replace("\n", "\r\n")
 }
 
 priv fn ins(path: str, cwd: str) -> bool {
-    let w: str = std.path.normalize(cwd)
-    if w == "/" { return path.starts_with("/") }
-    if path == w { return true }
-    path.starts_with(w) && path.len() > w.len() && path.byte(w.len()) == '/'
+  let w: str = std.path.normalize(cwd)
+  if w == "/" { return path.starts_with("/") }
+  if path == w { return true }
+  path.starts_with(w) && path.len() > w.len() && path.byte(w.len()) == '/'
 }
 
 /// Resolves symlinks and dot-dot, and refuses anything outside the workspace.
 priv fn rtg(path: str, cwd: str) -> Result<str, str> needs { std.sys.Fs } {
-    let r: str = try {
-        std.sys.Fs.resolve(path)?
-    } catch {
-        std.sys.IoError { kind, .. } => return .Err(std.sys.IoKind.message(kind)),
-    }
-    let base: str = try {
-        std.sys.Fs.resolve(cwd)?
-    } catch {
-        std.sys.IoError { .. } => std.path.normalize(cwd),
-    }
-    if !ins(r, base) { return .Err("it is outside the workspace") }
-    .Ok(r)
+  let r: str = try {
+    std.sys.Fs.resolve(path)?
+  } catch {
+    std.sys.IoError { kind, .. } => return .Err(std.sys.IoKind.message(kind)),
+  }
+  let base: str = try {
+    std.sys.Fs.resolve(cwd)?
+  } catch {
+    std.sys.IoError { .. } => std.path.normalize(cwd),
+  }
+  if !ins(r, base) { return .Err("it is outside the workspace") }
+  .Ok(r)
 }
 
 priv fn ltext(path: str) -> Result<Option<str>, str> needs { std.sys.Fs } {
-    let st: std.sys.Stat = try {
-        std.sys.Fs.lstat(path)?
-    } catch {
-        std.sys.IoError { kind, .. } => {
-            if kind is .NotFound { return .Ok(.None) }
-            return .Err(std.sys.IoKind.message(kind))
-        },
-    }
-    if st.kind is .Dir { return .Err("it is a folder") }
-    if !(st.kind is .File) { return .Err("it is not a regular file or symbolic links loop") }
-    if st.len > LOAD_MAX { return .Err("file is too large") }
-    let bytes: std.bytes.Bytes = try {
-        std.sys.Fs.read_regular_bounded_nofollow(path, LOAD_MAX)?
-    } catch {
-        std.sys.IoError { kind, .. } => return .Err(std.sys.IoKind.message(kind)),
-    }
-    let text: str = try {
-        std.text.from_utf8_slice(bytes.view_of())?
-    } catch {
-        std.Malformed { .. } => return .Err("it is a binary file"),
-    }
-    if text.contains("\u{0}") { return .Err("it is a binary file") }
-    .Ok(.Some(text))
+  let st: std.sys.Stat = try {
+    std.sys.Fs.lstat(path)?
+  } catch {
+    std.sys.IoError { kind, .. } => {
+      if kind is .NotFound { return .Ok(.None) }
+      return .Err(std.sys.IoKind.message(kind))
+    },
+  }
+  if st.kind is .Dir { return .Err("it is a folder") }
+  if !(st.kind is .File) { return .Err("it is not a regular file or symbolic links loop") }
+  if st.len > LOAD_MAX { return .Err("file is too large") }
+  let bytes: std.bytes.Bytes = try {
+    std.sys.Fs.read_regular_bounded_nofollow(path, LOAD_MAX)?
+  } catch {
+    std.sys.IoError { kind, .. } => return .Err(std.sys.IoKind.message(kind)),
+  }
+  let text: str = try {
+    std.text.from_utf8_slice(bytes.view_of())?
+  } catch {
+    std.Malformed { .. } => return .Err("it is a binary file"),
+  }
+  if text.contains("\u{0}") { return .Err("it is a binary file") }
+  .Ok(.Some(text))
 }
 
 priv fn near(a: str, b: str) -> bool {
-    let na: u64 = a.len()
-    let nb: u64 = b.len()
-    if na < 2 || nb < 2 { return false }
-    if a.contains(b) || b.contains(a) { return true }
-    let diff: u64 = if na > nb { na - nb } else { nb - na }
-    if diff > 2 || na < 3 || nb < 3 { return false }
-    a.byte(0) == b.byte(0) && a.byte(1) == b.byte(1) && a.byte(2) == b.byte(2)
+  let na: u64 = a.len()
+  let nb: u64 = b.len()
+  if na < 2 || nb < 2 { return false }
+  if a.contains(b) || b.contains(a) { return true }
+  let diff: u64 = if na > nb { na - nb } else { nb - na }
+  if diff > 2 || na < 3 || nb < 3 { return false }
+  a.byte(0) == b.byte(0) && a.byte(1) == b.byte(1) && a.byte(2) == b.byte(2)
 }
 
 priv fn mm(rel: str, path: str) -> str needs { std.sys.Fs } {
-    let msg: str = c2("File not found: ", rel)
-    let parent: str = std.path.parent(path) ?? "."
-    let leaf: str = std.path.file_name(path) ?? path
-    let entries: Vec<std.sys.DirEntry> = try {
-        std.sys.Fs.list(parent)?
-    } catch {
-        std.sys.IoError { .. } => return msg,
+  let msg: str = "File not found: ${rel}"
+  let parent: str = std.path.parent(path) ?? "."
+  let leaf: str = std.path.file_name(path) ?? path
+  let entries: Vec<std.sys.DirEntry> = try {
+    std.sys.Fs.list(parent)?
+  } catch {
+    std.sys.IoError { .. } => return msg,
+  }
+  for e in entries {
+    if near(e.name, leaf) {
+      pt(mut msg, " (did you mean: ${e.name}?)")
+      break
     }
-    for e in entries {
-        if near(e.name, leaf) {
-            pt(mut msg, " (did you mean: ")
-            pt(mut msg, e.name)
-            pt(mut msg, "?)")
-            break
-        }
-    }
-    msg
+  }
+  msg
 }
 
 priv fn cl(s: str) -> u64 {
-    if s.len() == 0 { return 0 }
-    let n: u64 = std.text.count(s, "\n")
-    if s.byte(s.len() - 1) != '\n' { n + 1 } else { n }
+  if s.len() == 0 { return 0 }
+  let n: u64 = std.text.count(s, "\n")
+  if s.byte(s.len() - 1) != '\n' { n + 1 } else { n }
 }
 
 priv fn lef(s: str, from: u64) -> Option<u64> {
-    if from >= s.len() { return .None }
-    try {
-        .Some(std.text.find_from(s, "\n", from)?)
-    } catch {
-        std.NotFound { .. } => .None,
-    }
+  if from >= s.len() { return .None }
+  try {
+    .Some(std.text.find_from(s, "\n", from)?)
+  } catch {
+    std.NotFound { .. } => .None,
+  }
 }
 
 priv fn pe(rel: str, offset: u64, total: u64) -> str {
-    let out: str = bf(48)
-    pt(mut out, "offset ")
-    pn(mut out, offset)
-    pt(mut out, " is past the end of ")
-    pt(mut out, rel)
-    pc(mut out, '(')
-    pn(mut out, total)
-    pt(mut out, " lines)")
-    out
+  "offset ${offset} is past the end of ${rel} (${total} lines)"
 }
 
 priv fn rrl(rel: str, first: u64, last: u64) -> str {
-    let out: str = bf(48)
-    pt(mut out, "Read ")
-    pt(mut out, rel)
-    pc(mut out, ':')
-    pn(mut out, first)
-    pc(mut out, '-')
-    pn(mut out, last)
-    out
+  "Read ${rel}:${first}-${last}"
 }
 
 priv fn wo(args: str, path: str, body: str) -> bool {
-    match app.json.bool_at(args, "outline") {
-        .Some(v) => v,
-        .None => {
-            let ranged = app.json.num_at(args, "offset") is .Some(_) || app.json.num_at(args, "limit") is .Some(_)
-            !ranged && app.outline.worth(path, body)
-        }
+  match app.json.bool_at(args, "outline") {
+    .Some(v) => v,
+    .None => {
+      let ranged = app.json.num_at(args, "offset") is .Some(_) || app.json.num_at(args, "limit") is .Some(_)
+      !ranged && app.outline.worth(path, body)
     }
+  }
 }
 
 pub fn read(args: str, cwd: str) -> app.types.ToolResult needs { std.sys.Fs, std.sys.Env } {
-    let .Some(raw_path) = app.json.text_at(args, "path") else {
-        return flr(.Read, "Read", "read requires a string path")
-    }
-    if raw_path.len() == 0 {
-        return flr(.Read, "Read", "read requires a non-empty path")
-    }
-    let path: str = resolve(raw_path, cwd)
-    let rel: str = dpath(path, cwd)
-    let label: str = c2("Read ", rel)
-    if den("read", args, cwd) { return ct(.Read, label, rel, "it is not safe to read") }
-    let offset_raw: u64 = app.json.num_at(args, "offset") ?? 1
-    let offset: u64 = if offset_raw == 0 { 1 } else { offset_raw }
-    let limit_raw: u64 = app.json.num_at(args, "limit") ?? READ_MAX_LINES
-    let limit: u64 = if limit_raw == 0 || limit_raw > READ_MAX_LINES { READ_MAX_LINES } else { limit_raw }
+  let .Some(raw_path) = app.json.text_at(args, "path") else {
+    return flr(.Read, "Read", "read requires a string path")
+  }
+  if raw_path.len() == 0 {
+    return flr(.Read, "Read", "read requires a non-empty path")
+  }
+  let path: str = resolve(raw_path, cwd)
+  let rel: str = dpath(path, cwd)
+  let label: str = "Read ${rel}"
+  if den("read", args, cwd) { return ct(.Read, label, rel, "it is not safe to read") }
+  let offset_raw: u64 = app.json.num_at(args, "offset") ?? 1
+  let offset: u64 = if offset_raw == 0 { 1 } else { offset_raw }
+  let limit_raw: u64 = app.json.num_at(args, "limit") ?? READ_MAX_LINES
+  let limit: u64 = if limit_raw == 0 || limit_raw > READ_MAX_LINES { READ_MAX_LINES } else { limit_raw }
 
-    let tgt: str = match rtg(path, cwd) {
-        .Ok(t) => t,
-        .Err(why) => return ct(.Read, label, rel, why),
-    }
-    let text: str = match ltext(tgt) {
-        .Ok(.Some(t)) => t,
-        .Ok(.None) => return flr(.Read, move label, mm(rel, tgt)),
-        .Err(why) => return ct(.Read, label, rel, why),
-    }
+  let tgt: str = match rtg(path, cwd) {
+    .Ok(t) => t,
+    .Err(why) => return ct(.Read, label, rel, why),
+  }
+  let text: str = match ltext(tgt) {
+    .Ok(.Some(t)) => t,
+    .Ok(.None) => return flr(.Read, move label, mm(rel, tgt)),
+    .Err(why) => return ct(.Read, label, rel, why),
+  }
 
-    let body: str = if hb(text) { text[3..].clone() } else { text }
-    let total: u64 = cl(body)
-    if total == 0 {
-        if offset > 1 { return flr(.Read, move label, pe(rel, offset, 0)) }
-        return app.types.ToolResult { ok: true, output: "(empty file)", act: .Read, label: label }
-    }
-    if offset > total { return flr(.Read, move label, pe(rel, offset, total)) }
+  let body: str = if hb(text) { text[3..].clone() } else { text }
+  let total: u64 = cl(body)
+  if total == 0 {
+    if offset > 1 { return flr(.Read, move label, pe(rel, offset, 0)) }
+    return app.types.ToolResult { ok: true, output: "(empty file)", act: .Read, label: label }
+  }
+  if offset > total { return flr(.Read, move label, pe(rel, offset, total)) }
 
-    let outline_rows: str = ""
-    if wo(args, path, body) {
-        outline_rows = app.outline.of(path, body, OUTLINE_ROWS)
-        if outline_rows.len() > 0 {
-            offset = 1
-            limit = OUTLINE_LINES
-        }
-    }
-
-    let out: str = bf(4096)
+  let outline_rows: str = ""
+  if wo(args, path, body) {
+    outline_rows = app.outline.of(path, body, OUTLINE_ROWS)
     if outline_rows.len() > 0 {
-        pt(mut out, "[outline]\n")
-        pt(mut out, outline_rows)
-        pt(mut out, "[first 80 lines]\n")
+      offset = 1
+      limit = OUTLINE_LINES
     }
-    let pos: u64 = 0
-    let line_no: u64 = 1
-    let shown: u64 = 0
-    let first_shown: u64 = 0
-    let last_shown: u64 = 0
-    let more: bool = false
-    while pos < body.len() {
-        let nl_opt: Option<u64> = lef(body, pos)
-        let raw_end: u64 = nl_opt ?? body.len()
-        let content_end: u64 = raw_end
-        if nl_opt is .Some(_) && content_end > pos && body.byte(content_end - 1) == '\r' {
-            content_end -= 1
-        }
-        if line_no >= offset && !more {
-            if shown >= limit {
-                more = true
-            } else {
-                let line_len: u64 = content_end - pos
-                let approx: u64 = 24 + line_len
-                if shown > 0 && out.len() + approx > READ_MAX_BYTES {
-                    more = true
-                } else {
-                    pn(mut out, line_no)
-                    pc(mut out, 9u8)
-                    let room: u64 = if READ_MAX_BYTES > out.len() + 16 { READ_MAX_BYTES - out.len() - 16 } else { 0 }
-                    if line_len > room {
-                        let cut: u64 = body.floor_char_boundary(pos + room)
-                        let c: u64 = if cut < pos { pos } else { cut }
-                        pt(mut out, body[pos..c])
-                        pt(mut out, " [line truncated]")
-                        more = true
-                    } else {
-                        pt(mut out, body[pos..content_end])
-                    }
-                    pc(mut out, 10u8)
-                    shown += 1
-                    if first_shown == 0 { first_shown = line_no }
-                    last_shown = line_no
-                }
-            }
-        }
-        if nl_opt is .Some(x) {
-            pos = x + 1
-        } else {
-            break
-        }
-        line_no += 1
-    }
+  }
 
-    if last_shown < total {
-        pc(mut out, '[')
-        pn(mut out, total)
-        pt(mut out, " lines total; showing ")
-        pn(mut out, first_shown)
-        pc(mut out, '-')
-        pn(mut out, last_shown)
-        pt(mut out, ". Read on with offset=")
-        pn(mut out, last_shown + 1)
-        pt(mut out, ".]\n")
+  let out: str = bf(4096)
+  if outline_rows.len() > 0 {
+    pt(mut out, "[outline]\n${outline_rows}[first 80 lines]\n")
+  }
+  let pos: u64 = 0
+  let line_no: u64 = 1
+  let shown: u64 = 0
+  let first_shown: u64 = 0
+  let last_shown: u64 = 0
+  let more: bool = false
+  while pos < body.len() {
+    let nl_opt: Option<u64> = lef(body, pos)
+    let raw_end: u64 = nl_opt ?? body.len()
+    let content_end: u64 = raw_end
+    if nl_opt is .Some(_) && content_end > pos && body.byte(content_end - 1) == '\r' {
+      content_end -= 1
     }
-    let final_label: str = if first_shown == 1 && last_shown == total { label } else { rrl(rel, first_shown, last_shown) }
-    app.types.ToolResult { ok: true, output: out, act: .Read, label: final_label }
+    if line_no >= offset && !more {
+      if shown >= limit {
+        more = true
+      } else {
+        let line_len: u64 = content_end - pos
+        let approx: u64 = 24 + line_len
+        if shown > 0 && out.len() + approx > READ_MAX_BYTES {
+          more = true
+        } else {
+          pn(mut out, line_no)
+          pc(mut out, 9u8)
+          let room: u64 = if READ_MAX_BYTES > out.len() + 16 { READ_MAX_BYTES - out.len() - 16 } else { 0 }
+          if line_len > room {
+            let cut: u64 = body.floor_char_boundary(pos + room)
+            let c: u64 = if cut < pos { pos } else { cut }
+            pt(mut out, body[pos..c])
+            pt(mut out, " [line truncated]")
+            more = true
+          } else {
+            pt(mut out, body[pos..content_end])
+          }
+          pc(mut out, 10u8)
+          shown += 1
+          if first_shown == 0 { first_shown = line_no }
+          last_shown = line_no
+        }
+      }
+    }
+    if nl_opt is .Some(x) {
+      pos = x + 1
+    } else {
+      break
+    }
+    line_no += 1
+  }
+
+  if last_shown < total {
+    pt(mut out, "[${total} lines total; showing ${first_shown}-${last_shown}. Read on with offset=${last_shown + 1}.]\n")
+  }
+  let final_label: str = if first_shown == 1 && last_shown == total { label } else { rrl(rel, first_shown, last_shown) }
+  app.types.ToolResult { ok: true, output: out, act: .Read, label: final_label }
 }
 
 priv fn iw(b: u8) -> bool {
-    b == ' ' || b == '\t'
+  b == ' ' || b == '\t'
 }
 
 priv fn trr(s: str, a: u64, b: u64) -> (u64, u64) {
-    let lo: u64 = a
-    let hi: u64 = b
-    while lo < hi && iw(s.byte(lo)) { lo += 1 }
-    while hi > lo && iw(s.byte(hi - 1)) { hi -= 1 }
-    (lo, hi)
+  let lo: u64 = a
+  let hi: u64 = b
+  while lo < hi && iw(s.byte(lo)) { lo += 1 }
+  while hi > lo && iw(s.byte(hi - 1)) { hi -= 1 }
+  (lo, hi)
 }
 
 priv fn neq(a: str, a0: u64, a1: u64, b: str, b0: u64, b1: u64) -> bool {
-    let (x, y): (u64, u64) = trr(a, a0, a1)
-    let (u, v): (u64, u64) = trr(b, b0, b1)
-    let i: u64 = x
-    let j: u64 = u
-    loop {
-        while i < y && iw(a.byte(i)) { i += 1 }
-        while j < v && iw(b.byte(j)) { j += 1 }
-        if i >= y || j >= v { return i >= y && j >= v }
-        if a.byte(i) != b.byte(j) { return false }
-        i += 1
-        j += 1
-    }
+  let (x, y): (u64, u64) = trr(a, a0, a1)
+  let (u, v): (u64, u64) = trr(b, b0, b1)
+  let i: u64 = x
+  let j: u64 = u
+  loop {
+    while i < y && iw(a.byte(i)) { i += 1 }
+    while j < v && iw(b.byte(j)) { j += 1 }
+    if i >= y || j >= v { return i >= y && j >= v }
+    if a.byte(i) != b.byte(j) { return false }
+    i += 1
+    j += 1
+  }
 }
 
 priv fn sls(s: str) -> Vec<(u64, u64)> {
-    let out: Vec<(u64, u64)> = []
-    let pos: u64 = 0
-    while pos < s.len() {
-        let nl: Option<u64> = lef(s, pos)
-        let e: u64 = nl ?? s.len()
-        out.push((pos, e))
-        if nl is .Some(x) { pos = x + 1 } else { break }
-    }
-    out
+  let out: Vec<(u64, u64)> = []
+  let pos: u64 = 0
+  while pos < s.len() {
+    let nl: Option<u64> = lef(s, pos)
+    let e: u64 = nl ?? s.len()
+    out.push((pos, e))
+    if nl is .Some(x) { pos = x + 1 } else { break }
+  }
+  out
 }
 
 priv fn lna(s: str, off: u64) -> u64 {
-    let lim: u64 = if off < s.len() { off } else { s.len() }
-    std.text.count(s[0..lim], "\n") + 1
+  let lim: u64 = if off < s.len() { off } else { s.len() }
+  std.text.count(s[0..lim], "\n") + 1
 }
 
 priv fn istr(s: str, a: u64, b: u64) -> str {
-    let i: u64 = a
-    while i < b && iw(s.byte(i)) { i += 1 }
-    if i <= a { return "" }
-    s[a..i].clone()
+  let i: u64 = a
+  while i < b && iw(s.byte(i)) { i += 1 }
+  if i <= a { return "" }
+  s[a..i].clone()
 }
 
 priv fn fli(s: str, start: u64) -> str {
-    let nl: Option<u64> = lef(s, start)
-    let e: u64 = nl ?? s.len()
-    istr(s, start, e)
+  let nl: Option<u64> = lef(s, start)
+  let e: u64 = nl ?? s.len()
+  istr(s, start, e)
 }
 
 
 priv fn rind(text: str, old_base: str, file_base: str) -> str {
-    if old_base == file_base { return text.clone() }
-    let swap_style: bool = old_base.len() > 0 && file_base.len() > 0
-        && ((old_base.byte(0) == ' ' && file_base.byte(0) == '\t') || (old_base.byte(0) == '\t' && file_base.byte(0) == ' '))
-    let out: str = bf(text.len() + file_base.len() + 8)
-    let pos: u64 = 0
-    loop {
-        let nl: Option<u64> = lef(text, pos)
-        let e: u64 = nl ?? text.len()
-        let (x, y): (u64, u64) = trr(text, pos, e)
-        if x < y {
-            let rest: u64 = if old_base.len() > 0 && text[pos..e].starts_with(old_base) {
-                pos + old_base.len()
-            } else {
-                pos
-            }
-            if swap_style && rest > pos {
-                pt(mut out, file_base)
-                let r: u64 = rest
-                while r + old_base.len() <= e && text[r..r + old_base.len()] == old_base {
-                    pt(mut out, file_base)
-                    r += old_base.len()
-                }
-                pt(mut out, text[r..e])
-            } else {
-                pt(mut out, file_base)
-                pt(mut out, text[rest..e])
-            }
+  if old_base == file_base { return text.clone() }
+  let swap_style: bool = old_base.len() > 0 && file_base.len() > 0
+    && ((old_base.byte(0) == ' ' && file_base.byte(0) == '\t') || (old_base.byte(0) == '\t' && file_base.byte(0) == ' '))
+  let out: str = bf(text.len() + file_base.len() + 8)
+  let pos: u64 = 0
+  loop {
+    let nl: Option<u64> = lef(text, pos)
+    let e: u64 = nl ?? text.len()
+    let (x, y): (u64, u64) = trr(text, pos, e)
+    if x < y {
+      let rest: u64 = if old_base.len() > 0 && text[pos..e].starts_with(old_base) {
+        pos + old_base.len()
+      } else {
+        pos
+      }
+      if swap_style && rest > pos {
+        pt(mut out, file_base)
+        let r: u64 = rest
+        while r + old_base.len() <= e && text[r..r + old_base.len()] == old_base {
+          pt(mut out, file_base)
+          r += old_base.len()
         }
-        if nl is .Some(x2) {
-            pc(mut out, 10u8)
-            pos = x2 + 1
-            if pos >= text.len() { break }
-        } else {
-            break
-        }
+        pt(mut out, text[r..e])
+      } else {
+        pt(mut out, file_base)
+        pt(mut out, text[rest..e])
+      }
     }
-    out
+    if nl is .Some(x2) {
+      pc(mut out, 10u8)
+      pos = x2 + 1
+      if pos >= text.len() { break }
+    } else {
+      break
+    }
+  }
+  out
 }
 
 priv fn arps(content: str, reps: Vec<(u64, u64, str)>) -> str {
-    let out: str = bf(content.len() + 32)
-    let last: u64 = 0
-    for i in 0..reps.len() {
-        let start: u64 = reps[i].0
-        let end: u64 = reps[i].1
-        if start < last || start > content.len() || end > content.len() || end < start { continue }
-        pt(mut out, content[last..start])
-        pt(mut out, reps[i].2)
-        last = end
-    }
-    pt(mut out, content[last..])
-    out
+  let out: str = bf(content.len() + 32)
+  let last: u64 = 0
+  for i in 0..reps.len() {
+    let start: u64 = reps[i].0
+    let end: u64 = reps[i].1
+    if start < last || start > content.len() || end > content.len() || end < start { continue }
+    pt(mut out, content[last..start])
+    pt(mut out, reps[i].2)
+    last = end
+  }
+  pt(mut out, content[last..])
+  out
 }
 priv fn om(a: u64, b: u64) -> str {
-    let lo: u64 = if a < b { a } else { b }
-    let hi: u64 = if a < b { b } else { a }
-    let out: str = bf(100)
-    pt(mut out, "edit ")
-    pn(mut out, lo)
-    pt(mut out, " overlaps edit ")
-    pn(mut out, hi)
-    pt(mut out, "; make old_text ranges non-overlapping")
-    out
+  let lo: u64 = if a < b { a } else { b }
+  let hi: u64 = if a < b { b } else { a }
+  let out: str = bf(100)
+  pt(mut out, "edit ")
+  pn(mut out, lo)
+  pt(mut out, " overlaps edit ")
+  pn(mut out, hi)
+  pt(mut out, "; make old_text ranges non-overlapping")
+  out
 }
 
 priv fn esp(content: str, old: str, all: bool) -> Vec<(u64, u64)> {
-    let out: Vec<(u64, u64)> = []
-    if old.len() == 0 || content.len() < old.len() { return out }
-    let pos: u64 = 0
-    while pos + old.len() <= content.len() {
-        let found: Option<u64> = try {
-            Option.Some(content.find_from(old, pos)?)
-        } catch {
-            std.NotFound { .. } => Option.None,
-        }
-        let .Some(at) = found else { break }
-        out.push((at, at + old.len()))
-        if !all && out.len() > 1 { break }
-        pos = at + old.len()
+  let out: Vec<(u64, u64)> = []
+  if old.len() == 0 || content.len() < old.len() { return out }
+  let pos: u64 = 0
+  while pos + old.len() <= content.len() {
+    let found: Option<u64> = try {
+      Option.Some(content.find_from(old, pos)?)
+    } catch {
+      std.NotFound { .. } => Option.None,
     }
-    out
+    let .Some(at) = found else { break }
+    out.push((at, at + old.len()))
+    if !all && out.len() > 1 { break }
+    pos = at + old.len()
+  }
+  out
 }
 
 priv fn dm(rel: str, content: str, spans: Vec<(u64, u64)>) -> str {
-    let msg: str = c2("old_text appears multiple times in ", rel)
-    pt(mut msg, " first at line ")
-    pn(mut msg, lna(content, spans[0].0))
-    pt(mut msg, ". Add surrounding lines or pass all=true.")
-    msg
+  let msg: str = "old_text appears multiple times in ${rel}"
+  pt(mut msg, " first at line ")
+  pn(mut msg, lna(content, spans[0].0))
+  pt(mut msg, ". Add surrounding lines or pass all=true.")
+  msg
 }
 
 priv fn ld(a: str, b: str) -> u64 {
-    let na: u64 = a.len()
-    let nb: u64 = b.len()
-    let d: u64 = if na > nb { na - nb } else { nb - na }
-    let lim: u64 = if na < nb { na } else { nb }
-    let k: u64 = 0
-    while k < lim && a.byte(k) == b.byte(k) { k += 1 }
-    d + (lim - k)
+  let na: u64 = a.len()
+  let nb: u64 = b.len()
+  let d: u64 = if na > nb { na - nb } else { nb - na }
+  let lim: u64 = if na < nb { na } else { nb }
+  let k: u64 = 0
+  while k < lim && a.byte(k) == b.byte(k) { k += 1 }
+  d + (lim - k)
 }
 
 priv fn cm(content: str, rel: str, old: str, old_lines: Vec<(u64, u64)>, file_lines: Vec<(u64, u64)>) -> str {
-    let msg: str = c3("old_text not found in ", rel, " (tried exact and whitespace-insensitive matching).\n")
-    if file_lines.len() == 0 || old_lines.len() == 0 {
-        pt(mut msg, "The file has no lines to compare.")
-        return msg
+  let msg: str = "old_text not found in ${rel} (tried exact and whitespace-insensitive matching).\n"
+  if file_lines.len() == 0 || old_lines.len() == 0 {
+    pt(mut msg, "The file has no lines to compare.")
+    return msg
+  }
+  let (o0, o1): (u64, u64) = trr(old, old_lines[0].0, old_lines[0].1)
+  let needle: view str = old[o0..o1]
+  let best_idx: u64 = 0
+  let best_d: u64 = 1_000_000_000
+  let lim: u64 = if file_lines.len() < 2000 { file_lines.len() } else { 2000 }
+  for i in 0..lim {
+    let (f0, f1): (u64, u64) = trr(content, file_lines[i].0, file_lines[i].1)
+    let cand: view str = content[f0..f1]
+    let d: u64 = ld(needle, cand)
+    if d < best_d {
+      best_d = d
+      best_idx = i
     }
-    let (o0, o1): (u64, u64) = trr(old, old_lines[0].0, old_lines[0].1)
-    let needle: view str = old[o0..o1]
-    let best_idx: u64 = 0
-    let best_d: u64 = 1_000_000_000
-    let lim: u64 = if file_lines.len() < 2000 { file_lines.len() } else { 2000 }
-    for i in 0..lim {
-        let (f0, f1): (u64, u64) = trr(content, file_lines[i].0, file_lines[i].1)
-        let cand: view str = content[f0..f1]
-        let d: u64 = ld(needle, cand)
-        if d < best_d {
-            best_d = d
-            best_idx = i
-        }
-    }
-    let from: u64 = if best_idx > 1 { best_idx - 1 } else { 0 }
-    let to: u64 = from + old_lines.len() + 3
-    if to > file_lines.len() { to = file_lines.len() }
-    if to > from + 8 { to = from + 8 }
-    pt(mut msg, "Closest lines:\n")
-    for i in from..to {
-        let a: u64 = file_lines[i].0
-        let b: u64 = file_lines[i].1
-        pn(mut msg, i + 1)
-        pc(mut msg, 9u8)
-        let end: u64 = b
-        if end > a && content.byte(end - 1) == '\r' { end -= 1 }
-        pt(mut msg, content[a..end])
-        pc(mut msg, 10u8)
-    }
-    msg
+  }
+  let from: u64 = if best_idx > 1 { best_idx - 1 } else { 0 }
+  let to: u64 = from + old_lines.len() + 3
+  if to > file_lines.len() { to = file_lines.len() }
+  if to > from + 8 { to = from + 8 }
+  pt(mut msg, "Closest lines:\n")
+  for i in from..to {
+    let a: u64 = file_lines[i].0
+    let b: u64 = file_lines[i].1
+    pn(mut msg, i + 1)
+    pc(mut msg, 9u8)
+    let end: u64 = b
+    if end > a && content.byte(end - 1) == '\r' { end -= 1 }
+    pt(mut msg, content[a..end])
+    pc(mut msg, 10u8)
+  }
+  msg
 }
 
 priv fn pfz(content: str, old: str, repl: str, all: bool, rel: str, owner: u64) -> Result<Vec<Rep>, str> {
-    let old_lines: Vec<(u64, u64)> = sls(old)
-    let file_lines: Vec<(u64, u64)> = sls(content)
-    if old_lines.len() == 0 || old_lines.len() > file_lines.len() {
-        return .Err(cm(content, rel, old, old_lines, file_lines))
+  let old_lines: Vec<(u64, u64)> = sls(old)
+  let file_lines: Vec<(u64, u64)> = sls(content)
+  if old_lines.len() == 0 || old_lines.len() > file_lines.len() {
+    return .Err(cm(content, rel, old, old_lines, file_lines))
+  }
+  let ends_nl: bool = old.len() > 0 && old.byte(old.len() - 1) == '\n'
+  let n: u64 = old_lines.len()
+  let matches: Vec<(u64, u64)> = []
+  let limit_start: u64 = file_lines.len() - n + 1
+  for start in 0..limit_start {
+    let matched: bool = for j in 0..n {
+      let fl: (u64, u64) = file_lines[start + j]
+      let ol: (u64, u64) = old_lines[j]
+      if !neq(content, fl.0, fl.1, old, ol.0, ol.1) { break false }
+    } else {
+      true
     }
-    let ends_nl: bool = old.len() > 0 && old.byte(old.len() - 1) == '\n'
-    let n: u64 = old_lines.len()
-    let matches: Vec<(u64, u64)> = []
-    let limit_start: u64 = file_lines.len() - n + 1
-    for start in 0..limit_start {
-        let matched: bool = for j in 0..n {
-            let fl: (u64, u64) = file_lines[start + j]
-            let ol: (u64, u64) = old_lines[j]
-            if !neq(content, fl.0, fl.1, old, ol.0, ol.1) { break false }
-        } else {
-            true
-        }
-        if matched {
-            let s: u64 = file_lines[start].0
-            let last_line: (u64, u64) = file_lines[start + n - 1]
-            let e: u64 = if ends_nl && last_line.1 < content.len() && content.byte(last_line.1) == '\n' {
-                last_line.1 + 1
-            } else {
-                last_line.1
-            }
-            matches.push((s, e))
-            if !all && matches.len() > 1 { break }
-        }
+    if matched {
+      let s: u64 = file_lines[start].0
+      let last_line: (u64, u64) = file_lines[start + n - 1]
+      let e: u64 = if ends_nl && last_line.1 < content.len() && content.byte(last_line.1) == '\n' {
+        last_line.1 + 1
+      } else {
+        last_line.1
+      }
+      matches.push((s, e))
+      if !all && matches.len() > 1 { break }
     }
-    if matches.len() == 0 {
-        return .Err(cm(content, rel, old, old_lines, file_lines))
-    }
-    if matches.len() > 1 && !all {
-        return .Err(dm(rel, content, matches))
-    }
-    let old_base: str = istr(old, old_lines[0].0, old_lines[0].1)
-    let reps: Vec<Rep> = []
-    let prev_end: u64 = 0
-    for i in 0..matches.len() {
-        let start: u64 = matches[i].0
-        let end: u64 = matches[i].1
-        if reps.len() > 0 && start < prev_end { continue }
-        let file_base: str = fli(content, start)
-        let rep: str = rind(repl, old_base, file_base)
-        if ends_nl && !rep.ends_with("\n") { pt(mut rep, "\n") }
-        reps.push(Rep { start: start, end: end, repl: rep, owner: owner })
-        prev_end = end
-    }
-    .Ok(reps)
+  }
+  if matches.len() == 0 {
+    return .Err(cm(content, rel, old, old_lines, file_lines))
+  }
+  if matches.len() > 1 && !all {
+    return .Err(dm(rel, content, matches))
+  }
+  let old_base: str = istr(old, old_lines[0].0, old_lines[0].1)
+  let reps: Vec<Rep> = []
+  let prev_end: u64 = 0
+  for i in 0..matches.len() {
+    let start: u64 = matches[i].0
+    let end: u64 = matches[i].1
+    if reps.len() > 0 && start < prev_end { continue }
+    let file_base: str = fli(content, start)
+    let rep: str = rind(repl, old_base, file_base)
+    if ends_nl && !rep.ends_with("\n") { pt(mut rep, "\n") }
+    reps.push(Rep { start: start, end: end, repl: rep, owner: owner })
+    prev_end = end
+  }
+  .Ok(reps)
 }
 
 priv fn po(content: str, e: Edit, rel: str, owner: u64) -> Result<Vec<Rep>, str> {
-    if e.old.len() == 0 { return .Err("old_text must not be empty") }
-    let old: str = fcr(e.old)
-    let repl: str = fcr(e.fresh)
-    if old == repl { return .Err("No change: old_text and new_text are identical") }
-    let spans: Vec<(u64, u64)> = esp(content, old, e.all)
-    if spans.len() > 0 {
-        if spans.len() > 1 && !e.all {
-            return .Err(dm(rel, content, spans))
-        }
-        let reps: Vec<Rep> = []
-        for i in 0..spans.len() {
-            reps.push(Rep { start: spans[i].0, end: spans[i].1, repl: repl.clone(), owner: owner })
-        }
-        return .Ok(reps)
+  if e.old.len() == 0 { return .Err("old_text must not be empty") }
+  let old: str = fcr(e.old)
+  let repl: str = fcr(e.fresh)
+  if old == repl { return .Err("No change: old_text and new_text are identical") }
+  let spans: Vec<(u64, u64)> = esp(content, old, e.all)
+  if spans.len() > 0 {
+    if spans.len() > 1 && !e.all {
+      return .Err(dm(rel, content, spans))
     }
-    pfz(content, old, repl, e.all, rel, owner)
+    let reps: Vec<Rep> = []
+    for i in 0..spans.len() {
+      reps.push(Rep { start: spans[i].0, end: spans[i].1, repl: repl.clone(), owner: owner })
+    }
+    return .Ok(reps)
+  }
+  pfz(content, old, repl, e.all, rel, owner)
 }
 
 priv fn aed(raw: str, folded: str, edits: Vec<Edit>, rel: str) -> Result<str, str> {
-    let total: u64 = edits.len()
-    let all_reps: Vec<Rep> = []
-    for i in 0..total {
-        match po(folded, edits[i], rel, i + 1) {
-            .Ok(rs) => {
-                for r in move rs { all_reps.push(r) }
-            },
-            .Err(msg) => {
-                if total > 1 { return .Err(im(i + 1, msg.clone())) }
-                return .Err(msg)
-            },
-        }
+  let total: u64 = edits.len()
+  let all_reps: Vec<Rep> = []
+  for i in 0..total {
+    match po(folded, edits[i], rel, i + 1) {
+      .Ok(rs) => {
+        for r in move rs { all_reps.push(r) }
+      },
+      .Err(msg) => {
+        if total > 1 { return .Err(im(i + 1, msg.clone())) }
+        return .Err(msg)
+      },
     }
-    if total > 1 {
-        let i: u64 = 1
-        while i < all_reps.len() {
-            let j: u64 = i
-            while j > 0 && all_reps[j].start < all_reps[j - 1].start {
-                all_reps.swap(j, j - 1)
-                j -= 1
-            }
-            i += 1
-        }
+  }
+  if total > 1 {
+    let i: u64 = 1
+    while i < all_reps.len() {
+      let j: u64 = i
+      while j > 0 && all_reps[j].start < all_reps[j - 1].start {
+        all_reps.swap(j, j - 1)
+        j -= 1
+      }
+      i += 1
     }
-    let reps: Vec<(u64, u64, str)> = []
-    let last_end: u64 = 0
-    let last_owner: u64 = 0
-    for i in 0..all_reps.len() {
-        let start: u64 = all_reps[i].start
-        let end: u64 = all_reps[i].end
-        if start < last_end {
-            if all_reps[i].owner != last_owner {
-                return .Err(om(all_reps[i].owner, last_owner))
-            }
-            continue
-        }
-        reps.push((start, end, all_reps[i].repl.clone()))
-        last_end = end
-        last_owner = all_reps[i].owner
+  }
+  let reps: Vec<(u64, u64, str)> = []
+  let last_end: u64 = 0
+  let last_owner: u64 = 0
+  for i in 0..all_reps.len() {
+    let start: u64 = all_reps[i].start
+    let end: u64 = all_reps[i].end
+    if start < last_end {
+      if all_reps[i].owner != last_owner {
+        return .Err(om(all_reps[i].owner, last_owner))
+      }
+      continue
     }
-    .Ok(arps(folded, reps))
+    reps.push((start, end, all_reps[i].repl.clone()))
+    last_end = end
+    last_owner = all_reps[i].owner
+  }
+  .Ok(arps(folded, reps))
 }
 
 priv fn im(n: u64, msg: str) -> str {
-    let out: str = bf(32 + msg.len())
-    pt(mut out, "edit ")
-    pn(mut out, n)
-    pt(mut out, ": ")
-    pt(mut out, msg)
-    out
+  let out: str = bf(32 + msg.len())
+  pt(mut out, "edit ")
+  pn(mut out, n)
+  pt(mut out, ": ")
+  pt(mut out, msg)
+  out
 }
 
 priv fn sws(s: str, i: u64) -> u64 {
-    let j: u64 = i
-    let n: u64 = s.len()
-    while j < n {
-        let c: u8 = s.byte(j)
-        if c != ' ' && c != '\t' && c != '\n' && c != '\r' { break }
-        j += 1
-    }
-    j
+  let j: u64 = i
+  let n: u64 = s.len()
+  while j < n {
+    let c: u8 = s.byte(j)
+    if c != ' ' && c != '\t' && c != '\n' && c != '\r' { break }
+    j += 1
+  }
+  j
 }
 
 priv fn sst(s: str, i: u64) -> u64 {
-    let j: u64 = i
-    let n: u64 = s.len()
-    while j < n {
-        let c: u8 = s.byte(j)
-        if c == '"' { return j + 1 }
-        if c == '\\' { j += 2 } else { j += 1 }
-    }
-    n
+  let j: u64 = i
+  let n: u64 = s.len()
+  while j < n {
+    let c: u8 = s.byte(j)
+    if c == '"' { return j + 1 }
+    if c == '\\' { j += 2 } else { j += 1 }
+  }
+  n
 }
 
 priv fn sit(s: str, i: u64) -> i64 {
-    let n: u64 = s.len()
-    if i >= n { return -1 }
-    let c: u8 = s.byte(i)
-    if c == '"' {
-        let e: u64 = sst(s, i + 1)
-        if e < i + 1 || e > n || s.byte(e - 1) != '"' { return -1 }
-        return e.to_i64()
+  let n: u64 = s.len()
+  if i >= n { return -1 }
+  let c: u8 = s.byte(i)
+  if c == '"' {
+    let e: u64 = sst(s, i + 1)
+    if e < i + 1 || e > n || s.byte(e - 1) != '"' { return -1 }
+    return e.to_i64()
+  }
+  if c != '{' && c != '[' {
+    let k: u64 = i
+    while k < n {
+      let d: u8 = s.byte(k)
+      if d == ',' || d == '}' || d == ']' || d == ' ' || d == '\t' || d == '\n' || d == '\r' { break }
+      k += 1
     }
-    if c != '{' && c != '[' {
-        let k: u64 = i
-        while k < n {
-            let d: u8 = s.byte(k)
-            if d == ',' || d == '}' || d == ']' || d == ' ' || d == '\t' || d == '\n' || d == '\r' { break }
-            k += 1
-        }
-        if k == i { return -1 }
-        return k.to_i64()
+    if k == i { return -1 }
+    return k.to_i64()
+  }
+  let level: u64 = 0
+  let j: u64 = i
+  while j < n {
+    let d: u8 = s.byte(j)
+    if d == '"' {
+      j = sst(s, j + 1)
+      if j < 1 || j > n || s.byte(j - 1) != '"' { return -1 }
+      continue
     }
-    let level: u64 = 0
-    let j: u64 = i
-    while j < n {
-        let d: u8 = s.byte(j)
-        if d == '"' {
-            j = sst(s, j + 1)
-            if j < 1 || j > n || s.byte(j - 1) != '"' { return -1 }
-            continue
-        }
-        if d == '{' || d == '[' {
-            level += 1
-        } else if d == '}' || d == ']' {
-            level -= 1
-            if level == 0 { return (j + 1).to_i64() }
-        }
-        j += 1
+    if d == '{' || d == '[' {
+      level += 1
+    } else if d == '}' || d == ']' {
+      level -= 1
+      if level == 0 { return (j + 1).to_i64() }
     }
-    -1
+    j += 1
+  }
+  -1
 }
 
 priv fn fe(args: str) -> Result<Option<(u64, u64)>, str> {
-    let n: u64 = args.len()
-    let i: u64 = sws(args, 0)
-    if i >= n || args.byte(i) != '{' { return .Err("arguments must be a JSON object") }
-    i += 1
-    loop {
-        let j: u64 = sws(args, i)
-        if j >= n { return .Ok(.None) }
-        let c: u8 = args.byte(j)
-        if c == '}' { return .Ok(.None) }
-        if c == ',' { i = j + 1; continue }
-        if c != '"' { return .Err("arguments must be a JSON object") }
-        let ke: u64 = sst(args, j + 1)
-        if ke < j + 1 || ke > n || args.byte(ke - 1) != '"' { return .Err("arguments must be a JSON object") }
-        let key: view str = args[j + 1..ke - 1]
-        let k: u64 = sws(args, ke)
-        if k >= n || args.byte(k) != ':' { return .Err("arguments must be a JSON object") }
-        let v: u64 = sws(args, k + 1)
-        if key == "edits" {
-            if v >= n || args.byte(v) != '[' { return .Err("edits must be an array of {old_text, new_text}") }
-            let end: i64 = sit(args, v)
-            if end < 0 { return .Err("edits must be an array of {old_text, new_text}") }
-            return .Ok(.Some((v, end.to_u64())))
-        }
-        let end: i64 = sit(args, v)
-        if end < 0 { return .Err("arguments must be a JSON object") }
-        i = end.to_u64()
+  let n: u64 = args.len()
+  let i: u64 = sws(args, 0)
+  if i >= n || args.byte(i) != '{' { return .Err("arguments must be a JSON object") }
+  i += 1
+  loop {
+    let j: u64 = sws(args, i)
+    if j >= n { return .Ok(.None) }
+    let c: u8 = args.byte(j)
+    if c == '}' { return .Ok(.None) }
+    if c == ',' { i = j + 1; continue }
+    if c != '"' { return .Err("arguments must be a JSON object") }
+    let ke: u64 = sst(args, j + 1)
+    if ke < j + 1 || ke > n || args.byte(ke - 1) != '"' { return .Err("arguments must be a JSON object") }
+    let key: view str = args[j + 1..ke - 1]
+    let k: u64 = sws(args, ke)
+    if k >= n || args.byte(k) != ':' { return .Err("arguments must be a JSON object") }
+    let v: u64 = sws(args, k + 1)
+    if key == "edits" {
+      if v >= n || args.byte(v) != '[' { return .Err("edits must be an array of {old_text, new_text}") }
+      let end: i64 = sit(args, v)
+      if end < 0 { return .Err("edits must be an array of {old_text, new_text}") }
+      return .Ok(.Some((v, end.to_u64())))
     }
+    let end: i64 = sit(args, v)
+    if end < 0 { return .Err("arguments must be a JSON object") }
+    i = end.to_u64()
+  }
 }
 
 priv fn efm(idx: u64, field: str) -> str {
-    let out: str = bf(48 + field.len())
-    pt(mut out, "edits[")
-    pn(mut out, idx)
-    pt(mut out, "].")
-    pt(mut out, field)
-    pt(mut out, " must be a string")
-    out
+  let out: str = bf(48 + field.len())
+  pt(mut out, "edits[")
+  pn(mut out, idx)
+  pt(mut out, "].")
+  pt(mut out, field)
+  pt(mut out, " must be a string")
+  out
 }
 
 priv fn ae(args: str) -> Result<Vec<Edit>, str> {
-    let span: (u64, u64) = match fe(args) {
-        .Ok(.Some(v)) => v,
-        .Ok(.None) => return .Err("edit requires old_text and new_text, or an edits array of {old_text, new_text}"),
-        .Err(msg) => return .Err(msg.clone()),
-    }
-    let stop: u64 = span.1 - 1
-    let j: u64 = span.0 + 1
-    let out: Vec<Edit> = []
-    loop {
-        j = sws(args, j)
-        if j >= stop { break }
-        let c: u8 = args.byte(j)
-        if c == ',' { j += 1; continue }
-        if c != '{' { return .Err("edits must contain {old_text, new_text} objects") }
-        let end_i: i64 = sit(args, j)
-        if end_i < 0 || end_i.to_u64() > stop { return .Err("edits contains an invalid object") }
-        let el: view str = args[j..end_i.to_u64()]
-        let old_opt: Option<str> = app.json.text_at(el, "old_text")
-        let new_opt: Option<str> = app.json.text_at(el, "new_text")
-        let all_opt: Option<bool> = app.json.bool_at(el, "all")
-        let .Some(old) = old_opt else { return .Err(efm(out.len(), "old_text")) }
-        let .Some(fresh) = new_opt else { return .Err(efm(out.len(), "new_text")) }
-        out.push(Edit { old: old, fresh: fresh, all: all_opt ?? false })
-        j = end_i.to_u64()
-    }
-    if out.len() == 0 { return .Err("edits must not be empty") }
-    .Ok(out)
+  let span: (u64, u64) = match fe(args) {
+    .Ok(.Some(v)) => v,
+    .Ok(.None) => return .Err("edit requires old_text and new_text, or an edits array of {old_text, new_text}"),
+    .Err(msg) => return .Err(msg.clone()),
+  }
+  let stop: u64 = span.1 - 1
+  let j: u64 = span.0 + 1
+  let out: Vec<Edit> = []
+  loop {
+    j = sws(args, j)
+    if j >= stop { break }
+    let c: u8 = args.byte(j)
+    if c == ',' { j += 1; continue }
+    if c != '{' { return .Err("edits must contain {old_text, new_text} objects") }
+    let end_i: i64 = sit(args, j)
+    if end_i < 0 || end_i.to_u64() > stop { return .Err("edits contains an invalid object") }
+    let el: view str = args[j..end_i.to_u64()]
+    let old_opt: Option<str> = app.json.text_at(el, "old_text")
+    let new_opt: Option<str> = app.json.text_at(el, "new_text")
+    let all_opt: Option<bool> = app.json.bool_at(el, "all")
+    let .Some(old) = old_opt else { return .Err(efm(out.len(), "old_text")) }
+    let .Some(fresh) = new_opt else { return .Err(efm(out.len(), "new_text")) }
+    out.push(Edit { old: old, fresh: fresh, all: all_opt ?? false })
+    j = end_i.to_u64()
+  }
+  if out.len() == 0 { return .Err("edits must not be empty") }
+  .Ok(out)
 }
 
 priv fn efa(args: str) -> Result<Vec<Edit>, str> {
-    let old_opt: Option<str> = app.json.text_at(args, "old_text")
-    let new_opt: Option<str> = app.json.text_at(args, "new_text")
-    if old_opt is .Some(_) || new_opt is .Some(_) {
-        let .Some(old) = old_opt else { return .Err("edit requires old_text and new_text") }
-        let .Some(fresh) = new_opt else { return .Err("edit requires old_text and new_text") }
-        let all: bool = app.json.bool_at(args, "all") ?? false
-        let out: Vec<Edit> = []
-        out.push(Edit { old: old, fresh: fresh, all: all })
-        return .Ok(out)
-    }
-    ae(args)
+  let old_opt: Option<str> = app.json.text_at(args, "old_text")
+  let new_opt: Option<str> = app.json.text_at(args, "new_text")
+  if old_opt is .Some(_) || new_opt is .Some(_) {
+    let .Some(old) = old_opt else { return .Err("edit requires old_text and new_text") }
+    let .Some(fresh) = new_opt else { return .Err("edit requires old_text and new_text") }
+    let all: bool = app.json.bool_at(args, "all") ?? false
+    let out: Vec<Edit> = []
+    out.push(Edit { old: old, fresh: fresh, all: all })
+    return .Ok(out)
+  }
+  ae(args)
 }
 
 priv fn wbom(s: str) -> str {
-    let out: str = bf(s.len() + 3)
-    pt(mut out, "\u{feff}")
-    pt(mut out, s)
-    out
+  let out: str = bf(s.len() + 3)
+  pt(mut out, "\u{feff}")
+  pt(mut out, s)
+  out
 }
 
 priv struct EO {
-    tgt: str
-    orig: str
-    upd: str
+  tgt: str
+  orig: str
+  upd: str
 }
 
 priv fn med(path: str, cwd: str, rel: str, edits: Vec<Edit>) -> Result<EO, str> needs { std.sys.Fs } {
-    let tgt: str = match rtg(path, cwd) {
-        .Ok(t) => t,
-        .Err(why) => return .Err(why.clone()),
-    }
-    let orig: str = match ltext(tgt) {
-        .Ok(.Some(t)) => t,
-        .Ok(.None) => return .Err(mm(rel, tgt)),
-        .Err(why) => return .Err(cs("edit", rel, why)),
-    }
-    let bom: bool = hb(orig)
-    let body: str = if bom { orig[3..].clone() } else { orig.clone() }
-    let folded: str = fcr(body)
-    let next: str = match aed(body, folded, edits, rel) {
-        .Ok(s) => s,
-        .Err(msg) => return .Err(msg.clone()),
-    }
-    let fixed: str = if body.contains("\r\n") { tcr(next) } else { next }
-    let upd: str = if bom { wbom(fixed) } else { fixed }
-    if upd == orig {
-        return .Err(c3("No change: the edit leaves ", rel, " the same"))
-    }
-    .Ok(EO { tgt: tgt, orig: orig, upd: upd })
+  let tgt: str = match rtg(path, cwd) {
+    .Ok(t) => t,
+    .Err(why) => return .Err(why.clone()),
+  }
+  let orig: str = match ltext(tgt) {
+    .Ok(.Some(t)) => t,
+    .Ok(.None) => return .Err(mm(rel, tgt)),
+    .Err(why) => return .Err("Cannot edit ${rel}: ${why}"),
+  }
+  let bom: bool = hb(orig)
+  let body: str = if bom { orig[3..].clone() } else { orig.clone() }
+  let folded: str = fcr(body)
+  let next: str = match aed(body, folded, edits, rel) {
+    .Ok(s) => s,
+    .Err(msg) => return .Err(msg.clone()),
+  }
+  let fixed: str = if body.contains("\r\n") { tcr(next) } else { next }
+  let upd: str = if bom { wbom(fixed) } else { fixed }
+  if upd == orig {
+    return .Err("No change: the edit leaves ${rel} the same")
+  }
+  .Ok(EO { tgt: tgt, orig: orig, upd: upd })
 }
 
 priv fn stxt(path: str, content: str) -> Option<str> needs { std.sys.Fs } {
-    try {
-        std.sys.Fs.write_atomic(path, content)?
-        .None
-    } catch {
-        std.sys.IoError { kind, .. } => .Some(std.sys.IoKind.message(kind)),
-    }
+  try {
+    std.sys.Fs.write_atomic(path, content)?
+    .None
+  } catch {
+    std.sys.IoError { kind, .. } => .Some(std.sys.IoKind.message(kind)),
+  }
 }
 
 priv fn pu(mut u: Undo, path: str, move old: Option<str>) {
-    u.paths.push(path.clone())
-    u.olds.push(old)
-    if u.paths.len() > MAX_UNDO {
-        u.paths.drop_front(1)
-        u.olds.drop_front(1)
-    }
+  u.paths.push(path.clone())
+  u.olds.push(old)
+  if u.paths.len() > MAX_UNDO {
+    u.paths.drop_front(1)
+    u.olds.drop_front(1)
+  }
 }
 
 priv fn wl(rel: str, added: u64, removed: u64, existed: bool) -> str {
-    let out: str = bf(64)
-    pt(mut out, "Wrote ")
-    pt(mut out, rel)
-    pt(mut out, " +")
-    pn(mut out, added)
-    if existed {
-        pt(mut out, "/-")
-        pn(mut out, removed)
-    }
-    out
+  if existed { return "Wrote ${rel} +${added}/-${removed}" }
+  "Wrote ${rel} +${added}"
 }
 
 priv fn el(rel: str, added: u64, removed: u64) -> str {
-    let out: str = bf(64)
-    pt(mut out, "Edited ")
-    pt(mut out, rel)
-    pt(mut out, " +")
-    pn(mut out, added)
-    pt(mut out, "/-")
-    pn(mut out, removed)
-    out
+  "Edited ${rel} +${added}/-${removed}"
+}
+
+priv fn ww(head: str, warn: str) -> str {
+  let out: str = head.clone()
+  if warn.len() > 0 {
+    if out.len() > 0 && out.byte(out.len() - 1) != '\n' { pc(mut out, '\n') }
+    pt(mut out, "${warn}\n")
+  }
+  out
 }
 
 pub fn write(args: str, cwd: str, mut u: Undo) -> app.types.ToolResult needs { std.sys.Fs, std.sys.Env } {
-    let .Some(raw_path) = app.json.text_at(args, "path") else {
-        return flr(.Write, "Write", "write requires a string path")
-    }
-    let .Some(content) = app.json.text_at(args, "content") else {
-        return flr(.Write, "Write", "write requires a string content")
-    }
-    if raw_path.len() == 0 {
-        return flr(.Write, "Write", "write requires a non-empty path")
-    }
-    if content.len() > LOAD_MAX {
-        return flr(.Write, "Write", "write content is too large")
-    }
-    let path: str = resolve(raw_path, cwd)
-    let rel: str = dpath(path, cwd)
-    let label: str = c2("Write ", rel)
-    if den("write", args, cwd) { return ct(.Write, label, rel, "it is not safe to write") }
-    let tgt: str = match rtg(path, cwd) {
-        .Ok(t) => t,
-        .Err(why) => return ct(.Write, label, rel, why),
-    }
+  let .Some(raw_path) = app.json.text_at(args, "path") else {
+    return flr(.Write, "Write", "write requires a string path")
+  }
+  let .Some(content) = app.json.text_at(args, "content") else {
+    return flr(.Write, "Write", "write requires a string content")
+  }
+  if raw_path.len() == 0 {
+    return flr(.Write, "Write", "write requires a non-empty path")
+  }
+  if content.len() > LOAD_MAX {
+    return flr(.Write, "Write", "write content is too large")
+  }
+  let path: str = resolve(raw_path, cwd)
+  let rel: str = dpath(path, cwd)
+  let label: str = "Write ${rel}"
+  if den("write", args, cwd) { return ct(.Write, label, rel, "it is not safe to write") }
+  let tgt: str = match rtg(path, cwd) {
+    .Ok(t) => t,
+    .Err(why) => return ct(.Write, label, rel, why),
+  }
 
-    let old_opt: Option<str> = match ltext(tgt) {
-        .Ok(v) => v,
-        .Err(why) => return ct(.Write, label, rel, why),
+  let old_opt: Option<str> = match ltext(tgt) {
+    .Ok(v) => v,
+    .Err(why) => return ct(.Write, label, rel, why),
+  }
+  let existed: bool = old_opt is .Some(_)
+  if !existed {
+    let parent: str = std.path.parent(tgt) ?? "."
+    if parent != "." {
+      try {
+        std.sys.Fs.make_dir_all(parent)?
+      } catch {
+        std.sys.IoError { kind, .. } => {
+          return flr(.Write, move label, "Cannot create folder for ${rel}: ${std.sys.IoKind.message(kind)}")
+        },
+      }
     }
-    let existed: bool = old_opt is .Some(_)
-    if !existed {
-        let parent: str = std.path.parent(tgt) ?? "."
-        if parent != "." {
-            try {
-                std.sys.Fs.make_dir_all(parent)?
-            } catch {
-                std.sys.IoError { kind, .. } => {
-                    let msg: str = c4("Cannot create folder for ", rel, ": ", std.sys.IoKind.message(kind))
-                    return flr(.Write, move label, msg)
-                },
-            }
-        }
-    }
-    let old_for_diff: str = match old_opt {
-        .Some(t) => t.clone(),
-        .None => "",
-    }
-    let stat: app.diff.Stat = app.diff.stat(old_for_diff, content)
-    let diff: str = app.diff.unified(old_for_diff, content, rel)
-    match stxt(tgt, content) {
-        .Some(why) => return ct(.Write, label, rel, why),
-        .None => {},
-    }
-    pu(mut u, tgt, move old_opt)
-    let final_label: str = wl(rel, stat.added, stat.removed, existed)
-    let out: str = c2("Wrote ", rel)
-    pt(mut out, "\n")
-    pt(mut out, diff)
-    let warn: str = app.syntax.quick(rel, old_for_diff, content)
-    if warn.len() > 0 {
-        if out.len() > 0 && out.byte(out.len() - 1) != '\n' { pc(mut out, '\n') }
-        pt(mut out, warn)
-        pc(mut out, '\n')
-    }
-    app.types.ToolResult {
-        ok: true,
-        output: out,
-        act: .Write,
-        label: final_label,
-        added: stat.added,
-        removed: stat.removed,
-        path: tgt,
-    }
+  }
+  let old_for_diff: str = match old_opt {
+    .Some(t) => t.clone(),
+    .None => "",
+  }
+  let stat: app.diff.Stat = app.diff.stat(old_for_diff, content)
+  let diff: str = app.diff.unified(old_for_diff, content, rel)
+  match stxt(tgt, content) {
+    .Some(why) => return ct(.Write, label, rel, why),
+    .None => {},
+  }
+  pu(mut u, tgt, move old_opt)
+  let final_label: str = wl(rel, stat.added, stat.removed, existed)
+  let warn: str = app.syntax.quick(rel, old_for_diff, content)
+  let out: str = ww("Wrote ${rel}\n${diff}", warn)
+  app.types.ToolResult {
+    ok: true,
+    output: out,
+    act: .Write,
+    label: final_label,
+    added: stat.added,
+    removed: stat.removed,
+    path: tgt,
+  }
 }
 
 pub fn edit(args: str, cwd: str, mut u: Undo) -> app.types.ToolResult needs { std.sys.Fs, std.sys.Env } {
-    let .Some(raw_path) = app.json.text_at(args, "path") else {
-        return flr(.Edit, "Edit", "edit requires a string path")
-    }
-    if raw_path.len() == 0 {
-        return flr(.Edit, "Edit", "edit requires a non-empty path")
-    }
-    let path: str = resolve(raw_path, cwd)
-    let rel: str = dpath(path, cwd)
-    let label: str = c2("Edit ", rel)
-    if den("edit", args, cwd) { return ct(.Edit, label, rel, "it is not safe to edit") }
-    let edits: Vec<Edit> = match efa(args) {
-        .Ok(v) => v,
-        .Err(msg) => return flr(.Edit, move label, msg),
-    }
-    let outcome: EO = match med(path, cwd, rel, edits) {
-        .Ok(o) => o,
-        .Err(msg) => return flr(.Edit, move label, msg),
-    }
-    let stat: app.diff.Stat = app.diff.stat(outcome.orig, outcome.upd)
-    let diff: str = app.diff.unified(outcome.orig, outcome.upd, rel)
-    let warn: str = app.syntax.quick(rel, outcome.orig, outcome.upd.clone())
-    match stxt(outcome.tgt, outcome.upd) {
-        .Some(why) => return ct(.Edit, label, rel, why),
-        .None => {},
-    }
-    pu(mut u, outcome.tgt, .Some(outcome.orig))
-    let final_label: str = el(rel, stat.added, stat.removed)
-    let out: str = c2("Edited ", rel)
-    pt(mut out, "\n")
-    pt(mut out, diff)
-    if warn.len() > 0 {
-        if out.len() > 0 && out.byte(out.len() - 1) != '\n' { pc(mut out, '\n') }
-        pt(mut out, warn)
-        pc(mut out, '\n')
-    }
-    app.types.ToolResult {
-        ok: true,
-        output: out,
-        act: .Edit,
-        label: final_label,
-        added: stat.added,
-        removed: stat.removed,
-        path: outcome.tgt,
-    }
+  let .Some(raw_path) = app.json.text_at(args, "path") else {
+    return flr(.Edit, "Edit", "edit requires a string path")
+  }
+  if raw_path.len() == 0 {
+    return flr(.Edit, "Edit", "edit requires a non-empty path")
+  }
+  let path: str = resolve(raw_path, cwd)
+  let rel: str = dpath(path, cwd)
+  let label: str = "Edit ${rel}"
+  if den("edit", args, cwd) { return ct(.Edit, label, rel, "it is not safe to edit") }
+  let edits: Vec<Edit> = match efa(args) {
+    .Ok(v) => v,
+    .Err(msg) => return flr(.Edit, move label, msg),
+  }
+  let outcome: EO = match med(path, cwd, rel, edits) {
+    .Ok(o) => o,
+    .Err(msg) => return flr(.Edit, move label, msg),
+  }
+  let stat: app.diff.Stat = app.diff.stat(outcome.orig, outcome.upd)
+  let diff: str = app.diff.unified(outcome.orig, outcome.upd, rel)
+  let warn: str = app.syntax.quick(rel, outcome.orig, outcome.upd.clone())
+  match stxt(outcome.tgt, outcome.upd) {
+    .Some(why) => return ct(.Edit, label, rel, why),
+    .None => {},
+  }
+  pu(mut u, outcome.tgt, .Some(outcome.orig))
+  let final_label: str = el(rel, stat.added, stat.removed)
+  let out: str = ww("Edited ${rel}\n${diff}", warn)
+  app.types.ToolResult {
+    ok: true,
+    output: out,
+    act: .Edit,
+    label: final_label,
+    added: stat.added,
+    removed: stat.removed,
+    path: outcome.tgt,
+  }
 }
 
 /// What `write` or `edit` would do, as diff rows for the approval panel.
 pub fn preview(name: str, args: str, cwd: str, cols: u64) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
-    let is_write: bool = name == "write" || name == "Write"
-    let is_edit: bool = name == "edit" || name == "Edit"
-    if !is_write && !is_edit { return [] }
-    let .Some(raw_path) = app.json.text_at(args, "path") else { return [] }
-    if raw_path.len() == 0 { return [] }
-    let path: str = resolve(raw_path, cwd)
-    let rel: str = dpath(path, cwd)
-    if den(name, args, cwd) { return [] }
-    if is_write {
-        let .Some(content) = app.json.text_at(args, "content") else { return [] }
-        let .Ok(tgt) = rtg(path, cwd) else { return [] }
-        let old: str = match ltext(tgt) {
-            .Ok(.Some(t)) => t,
-            .Ok(.None) => "",
-            .Err(_) => return [],
-        }
-        return app.diff.rows(old, content, cols, PREVIEW_MAX_ROWS)
+  let is_write: bool = name == "write" || name == "Write"
+  let is_edit: bool = name == "edit" || name == "Edit"
+  if !is_write && !is_edit { return [] }
+  let .Some(raw_path) = app.json.text_at(args, "path") else { return [] }
+  if raw_path.len() == 0 { return [] }
+  let path: str = resolve(raw_path, cwd)
+  let rel: str = dpath(path, cwd)
+  if den(name, args, cwd) { return [] }
+  if is_write {
+    let .Some(content) = app.json.text_at(args, "content") else { return [] }
+    let .Ok(tgt) = rtg(path, cwd) else { return [] }
+    let old: str = match ltext(tgt) {
+      .Ok(.Some(t)) => t,
+      .Ok(.None) => "",
+      .Err(_) => return [],
     }
-    let edits: Vec<Edit> = match efa(args) {
-        .Ok(v) => v,
-        .Err(_) => return [],
-    }
-    match med(path, cwd, rel, edits) {
-        .Ok(o) => app.diff.rows(o.orig, o.upd, cols, PREVIEW_MAX_ROWS),
-        .Err(_) => [],
-    }
+    return app.diff.rows(old, content, cols, PREVIEW_MAX_ROWS)
+  }
+  let edits: Vec<Edit> = match efa(args) {
+    .Ok(v) => v,
+    .Err(_) => return [],
+  }
+  match med(path, cwd, rel, edits) {
+    .Ok(o) => app.diff.rows(o.orig, o.upd, cols, PREVIEW_MAX_ROWS),
+    .Err(_) => [],
+  }
 }
 
 /// Contents before each change, newest last. `None` means the file did not exist.
@@ -1055,30 +972,30 @@ pub struct Undo { pub paths: Vec<str> = [], pub olds: Vec<Option<str>> = [] }
 
 /// Restores the latest change and returns a line about it, or None when there is nothing to undo.
 pub fn Undo.pop(mut u: Undo) -> Option<str> needs { std.sys.Fs } {
-    if u.paths.len() == 0 || u.olds.len() != u.paths.len() { return .None }
-    let idx: u64 = u.paths.len() - 1
-    let path: str = u.paths[idx].clone()
-    let old_opt: Option<str> = u.olds[idx].clone()
-    let _ = u.paths.try_pop()
-    let _ = u.olds.try_pop()
-    match old_opt {
-        .Some(old) => {
-            match stxt(path, old) {
-                .Some(why) => .Some(c4("Could not undo ", path, ": ", why)),
-                .None => .Some(c2("Undid ", path)),
-            }
+  if u.paths.len() == 0 || u.olds.len() != u.paths.len() { return .None }
+  let idx: u64 = u.paths.len() - 1
+  let path: str = u.paths[idx].clone()
+  let old_opt: Option<str> = u.olds[idx].clone()
+  let _ = u.paths.try_pop()
+  let _ = u.olds.try_pop()
+  match old_opt {
+    .Some(old) => {
+      match stxt(path, old) {
+        .Some(why) => .Some("Could not undo ${path}: ${why}"),
+        .None => .Some("Undid ${path}"),
+      }
+    },
+    .None => {
+      try {
+        std.sys.Fs.remove(path)?
+      } catch {
+        std.sys.IoError { kind, .. } => {
+          if !(kind is .NotFound) {
+            return .Some("Could not undo ${path}: ${std.sys.IoKind.message(kind)}")
+          }
         },
-        .None => {
-            try {
-                std.sys.Fs.remove(path)?
-            } catch {
-                std.sys.IoError { kind, .. } => {
-                    if !(kind is .NotFound) {
-                        return .Some(c4("Could not undo ", path, ": ", std.sys.IoKind.message(kind)))
-                    }
-                },
-            }
-            .Some(c2("Undid ", path))
-        },
-    }
+      }
+      .Some("Undid ${path}")
+    },
+  }
 }
