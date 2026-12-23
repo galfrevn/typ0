@@ -24,9 +24,11 @@ priv struct Row { start: u64 = 0, end: u64 = 0, ts: u64 = 0, te: u64 = 0, indent
 @derive(Copy)
 priv struct Act { row: u64 = 0, base: u64 = 0, kind: u8 = 0 }
 
-priv const EXT: str = "rs 1 blood 1 zig 2 c 3 h 3 cc 3 cpp 3 cxx 3 hpp 3 hh 3 hxx 3 go 4 js 5 mjs 5 cjs 5 jsx 5 ts 5 mts 5 cts 5 tsx 5 java 6 kt 7 kts 7 swift 8 py 9 pyi 9 rb 10 rake 10 php 11 cs 12 sh 13 bash 13 zsh 13 ksh 13 md 14 markdown 14 mdx 14 css 15 scss 15 sql 16"
+priv const EXTL: [u8; 40] = [1,1,2,3,3,3,3,3,3,3,3,4,5,5,5,5,5,5,5,5,6,7,7,8,9,9,10,10,11,12,13,13,13,13,14,14,14,15,15,16]
+priv const EXTS: [str; 40] = ["rs","blood","zig","c","h","cc","cpp","cxx","hpp","hh","hxx","go","js","mjs","cjs","jsx","ts","mts","cts","tsx","java","kt","kts","swift","py","pyi","rb","rake","php","cs","sh","bash","zsh","ksh","md","markdown","mdx","css","scss","sql"]
 priv const EV: [u8; 16] = b"\x00\x00\x00\x00\x9c\xa0\x00\x00\x00\x00\x00\x10\x01\x00\x00\x00"
 priv const SF: [u8; 17] = b"\x00\x23\x03\x03\x0b\x0b\x13\x13\x13\x14\x0c\x0f\x13\x0c\x00\x02\x0a"
+priv const AF: [u8; 17] = b"\x00\x01\x00\x00\x00\x02\x02\x02\x02\x02\x00\x08\x04\x00\x00\x00\x00"
 
 priv const RUST_MODS: str = "async auto default extern linear priv pub unsafe"
 priv const RUST_DEFS: str = "class const enum fn impl interface layer macro_rules mod namespace service static struct test trait type typedef union"
@@ -53,6 +55,7 @@ priv const BAD_NAME: str = "as assert await catch delete do else for function if
 priv const KMOD: [str; 17] = ["", RUST_MODS, ZIG_MODS, C_MODS, "", JS_MODS, JAVA_MODS, KT_MODS, SWIFT_MODS, "async", RUBY_MODS, PHP_MODS, CS_MODS, "", "", "", ""]
 priv const KDEF: [str; 17] = ["", RUST_DEFS, ZIG_DEFS, C_DEFS, "const func type var", JS_DEFS, JAVA_DEFS, KT_DEFS, SWIFT_DEFS, "class def", "class def module", PHP_DEFS, CS_DEFS, "", "", "", ""]
 priv const KFUN: [str; 17] = ["", "fn test", "fn test", "", "func", "function", "", "fun", "deinit func init subscript", "def", "", "function", "", "", "", "", ""]
+priv const IMP: [str; 17] = ["", "", "", "", "import", "import", "import", "import", "import", "from import", "load require require_relative", "include include_once require require_once use", "", "", "", "", ""]
 priv const KTYP: [str; 17] = ["", "class enum interface struct trait", "", "class enum namespace struct union", "type", JS_TYPES, JAVA_DEFS, "class interface object", SWIFT_TYPES, "class", "", "class enum interface namespace trait", CS_DEFS, "", "", "", ""]
 
 @overflow(wrap)
@@ -166,29 +169,19 @@ priv fn lang_of(path: str) -> u8 {
     if dot + 1 >= n { return L_NONE }
     let es: u64 = dot + 1
     let el: u64 = n - es
-    let m: u64 = EXT.len()
-    let p: u64 = 0
-    while p < m {
-        let ts: u64 = p
-        while p < m && EXT.byte(p) != ' ' { p += 1 }
-        let te: u64 = p
-        p += 1
-        let q: u64 = p
-        let lang: u8 = 0
-        while q < m && EXT.byte(q) != ' ' {
-            lang = lang * 10u8 + (EXT.byte(q) - '0')
-            q += 1
-        }
-        p = q + 1
-        if te > ts && te - ts == el {
+    let k: u64 = 0
+    while k < 40 {
+        let e: str = EXTS[k]
+        if e.len() == el {
+            let z: u64 = 0
             let ok: bool = true
-            let k: u64 = 0
-            while k < el {
-                if lower(path.byte(es + k)) != EXT.byte(ts + k) { ok = false; break }
-                k += 1
+            while z < el {
+                if lower(path.byte(es + z)) != e.byte(z) { ok = false; break }
+                z += 1
             }
-            if ok { return lang }
+            if ok { return EXTL[k] }
         }
+        k += 1
     }
     L_NONE
 }
@@ -488,28 +481,27 @@ priv fn kw_head(b: [u8], start: u64, n: u64, lang: u8) -> u8 {
 @overflow(wrap)
 priv fn skip_attrs(lang: u8, b: [u8], start: u64, n: u64) -> u64 {
     let p: u64 = start
+    let af: u8 = if lang < 17u8 { AF[lang.to_u64()] } else { 0 }
     while p < n {
         let c: u8 = at(b, p)
-        if lang == L_RUST && c == '#' {
+        if c == '#' && (af & 9) != 0 {
             let q: u64 = p + 1
-            if q < n && at(b, q) == '!' { q += 1 }
+            if (af & 1) != 0 && q < n && at(b, q) == '!' { q += 1 }
             if q < n && at(b, q) == '[' { p = skip_ws(b, skip_group(b, q, n, '[', ']'), n); continue }
             break
         }
-        if (lang == L_JAVA || lang == L_KT || lang == L_SWIFT || lang == L_PY || lang == L_JS) && c == '@' {
+        if c == '[' && (af & 4) != 0 {
+            p = skip_ws(b, skip_group(b, p, n, '[', ']'), n)
+            continue
+        }
+        if c == '@' && (af & 2) != 0 {
+            if lang == L_JAVA && eq(b, p + 1, tok_end(b, p + 1, n), "interface", false) { break }
             let q: u64 = p + 1
-            let te: u64 = tok_end(b, p + 1, n)
-            if lang == L_JAVA && eq(b, p + 1, te, "interface", false) { break }
             while q < n && (is_idc(at(b, q)) || at(b, q) == '.' || at(b, q) == ':') { q += 1 }
             if q == p + 1 { break }
             q = skip_ws(b, q, n)
             if q < n && at(b, q) == '(' { q = skip_ws(b, skip_group(b, q, n, '(', ')'), n) }
             p = q
-            continue
-        }
-        if (lang == L_CS && c == '[') || (lang == L_PHP && c == '#' && p + 1 < n && at(b, p + 1) == '[') {
-            let q: u64 = if c == '#' { p + 1 } else { p }
-            p = skip_ws(b, skip_group(b, q, n, '[', ']'), n)
             continue
         }
         break
@@ -544,14 +536,8 @@ priv fn implicit_func(b: [u8], start: u64, n: u64, min_ids: u64) -> bool {
         }
         if op && c != '(' { p += 1; continue }
         if c == '<' && found {
-            let gd: u64 = 1
-            let z: u64 = p + 1
-            while z < n && gd > 0 {
-                let x: u8 = at(b, z)
-                if x == '<' { gd += 1 } else if x == '>' { gd -= 1 }
-                z += 1
-            }
-            if gd != 0 { return false }
+            let z: u64 = skip_group(b, p, n, '<', '>')
+            if z >= n { return false }
             p = z
             continue
         }
@@ -560,14 +546,8 @@ priv fn implicit_func(b: [u8], start: u64, n: u64, min_ids: u64) -> bool {
             if !op && in_words(b, ps, pe, BAD_NAME, false) { return false }
             let q: u64 = skip_ws(b, p + 1, n)
             if q < n && at(b, q) == '*' { return false }
-            let d: u64 = 1
-            let z: u64 = p + 1
-            while z < n && d > 0 {
-                let x: u8 = at(b, z)
-                if x == '(' { d += 1 } else if x == ')' { d -= 1 }
-                z += 1
-            }
-            if d > 0 || z >= n { return true }
+            let z: u64 = skip_group(b, p, n, '(', ')')
+            if z >= n { return true }
             let a: u64 = skip_ws(b, z, n)
             if a >= n { return true }
             let nx: u8 = at(b, a)
@@ -716,12 +696,8 @@ priv fn is_import(lang: u8, b: [u8]) -> bool {
         if word(b, p, "use") { return true }
         return word(b, p, "extern") && word(b, skip_ws(b, p + 6, n), "crate")
     }
-    let w: str = if lang == L_PY { "from import" }
-        else if lang == L_RUBY { "load require require_relative" }
-        else if lang == L_PHP { "include include_once require require_once use" }
-        else if lang == L_GO || lang == L_JS || lang == L_JAVA || lang == L_KT || lang == L_SWIFT { "import" }
-        else { "" }
-    in_words(b, s, tok_end(b, s, n), w, false)
+    if lang >= 17u8 { return false }
+    in_words(b, s, tok_end(b, s, n), IMP[lang.to_u64()], false)
 }
 
 @overflow(wrap)
@@ -771,6 +747,38 @@ priv fn settle(mut rows: Vec<Row>, mut act: Vec<Act>, row: u64, base: u64, kind:
     } else {
         finish_row(mut rows, row - 1, line)
     }
+}
+
+priv fn close_acts(mut rows: Vec<Row>, mut act: Vec<Act>, base: u64, line: u64) {
+    let k: u64 = act.len()
+    while k > 0 {
+        let a: Act = act[k - 1]
+        if a.base < base { break }
+        finish_row(mut rows, a.row, line)
+        k -= 1
+    }
+    act.truncate(k)
+}
+
+priv fn imp_line(mut rows: Vec<Row>, max_rows: u64, src: [u8], ls: u64, le: u64, line: u64, ind: u64, imp_r: u64) -> u64 {
+    if imp_r == 0 {
+        if rows.len() < max_rows {
+            let (ts, te): (u64, u64) = trim_line(src, ls, le)
+            if te > ts {
+                let nr: u64 = push_row(mut rows, max_rows, line, line, ts, te, ind)
+                if nr != 0 { return nr }
+            }
+        }
+        return 0
+    }
+    if imp_r <= rows.len() { rows[imp_r - 1].end = line }
+    imp_r
+}
+
+priv fn add_def(mut rows: Vec<Row>, mut act: Vec<Act>, max_rows: u64, line: u64, end: u64, ts: u64, te: u64, ind: u64, base: u64, kind: u8) -> u64 {
+    let nr: u64 = push_row(mut rows, max_rows, line, end, ts, te, ind)
+    if nr != 0 { act.push(Act { row: nr - 1, base: base, kind: kind }) }
+    nr
 }
 
 priv fn render(rows: Vec<Row>, text: str) -> str {
@@ -855,16 +863,9 @@ priv fn scan(lang: u8, text: str, max_rows: u64) -> str {
                 while q < blen && at(b, q) == '#' { q += 1 }
                 let lvl: u64 = q - p
                 if lvl <= 6 && (q == blen || at(b, q) == ' ' || at(b, q) == '\t') {
-                    let prev: u64 = last
-                    while act.len() > 0 {
-                        let a: Act = act_last(act)
-                        if a.base < lvl { break }
-                        let _ = act.pop() ?? Act {}
-                        finish_row(mut rows, a.row, prev)
-                    }
+                    close_acts(mut rows, mut act, lvl, last)
                     let (ts, te): (u64, u64) = trim_line(src, ls, le)
-                    let nr: u64 = push_row(mut rows, max_rows, line, 0, ts, te, act.len())
-                    if nr != 0 { act.push(Act { row: nr - 1, base: lvl, kind: 0 }) }
+                    let _ = add_def(mut rows, mut act, max_rows, line, 0, ts, te, act.len(), lvl, 0)
                 }
             }
             if ne { last = line }
@@ -877,33 +878,16 @@ priv fn scan(lang: u8, text: str, max_rows: u64) -> str {
                         if at(b, p) == '\t' { ind += 4 } else { ind += 1 }
                         p += 1
                     }
-                    let prev: u64 = last
-                    while act.len() > 0 {
-                        let a: Act = act_last(act)
-                        if a.base < ind { break }
-                        let _ = act.pop() ?? Act {}
-                        finish_row(mut rows, a.row, prev)
-                    }
+                    close_acts(mut rows, mut act, ind, last)
                     if is_import(L_PY, b) {
-                        if imp_r == 0 {
-                            if rows.len() < max_rows {
-                                let (ts, te): (u64, u64) = trim_line(src, ls, le)
-                                if te > ts {
-                                    let nr: u64 = push_row(mut rows, max_rows, line, line, ts, te, act.len())
-                                    if nr != 0 { imp_r = nr }
-                                }
-                            }
-                        } else if imp_r <= rows.len() {
-                            rows[imp_r - 1].end = line
-                        }
+                        imp_r = imp_line(mut rows, max_rows, src, ls, le, line, act.len(), imp_r)
                     } else {
                         imp_r = 0
                         let flags: u8 = classify(L_PY, b, 3, 0, false)
                         if (flags & 1) != 0 {
                             let (ts, te): (u64, u64) = trim_line(src, ls, le)
                             let kind: u8 = if (flags & 2) != 0 { 1 } else { 0 }
-                            let nr: u64 = push_row(mut rows, max_rows, line, 0, ts, te, act.len())
-                            if nr != 0 { act.push(Act { row: nr - 1, base: ind, kind: kind }) }
+                            let _ = add_def(mut rows, mut act, max_rows, line, 0, ts, te, act.len(), ind, kind)
                         }
                     }
                 } else if imp_r != 0 && imp_r <= rows.len() {
@@ -927,17 +911,7 @@ priv fn scan(lang: u8, text: str, max_rows: u64) -> str {
         } else if lang == L_RUBY {
             if ne {
                 if is_import(L_RUBY, b) {
-                    if imp_r == 0 {
-                        if rows.len() < max_rows {
-                            let (ts, te): (u64, u64) = trim_line(src, ls, le)
-                            if te > ts {
-                                let nr: u64 = push_row(mut rows, max_rows, line, line, ts, te, 0)
-                                if nr != 0 { imp_r = nr }
-                            }
-                        }
-                    } else if imp_r <= rows.len() {
-                        rows[imp_r - 1].end = line
-                    }
+                    imp_r = imp_line(mut rows, max_rows, src, ls, le, line, 0, imp_r)
                 } else {
                     imp_r = 0
                     let q: u64 = s
@@ -950,42 +924,45 @@ priv fn scan(lang: u8, text: str, max_rows: u64) -> str {
                         if is_id0(c) && c != '$' {
                             let ts: u64 = q
                             let te: u64 = tok_end(b, q, blen)
-                            let prev_ok: bool = ts == 0 || (at(b, ts - 1) != ':' && at(b, ts - 1) != '.' && at(b, ts - 1) != '@' && at(b, ts - 1) != '$')
-                            let next_ok: bool = te >= blen || (at(b, te) != ':' && at(b, te) != '?' && at(b, te) != '!')
-                            let kw_ok: bool = prev_ok && next_ok
-                            if kw_ok && stmt && in_words(b, ts, te, RUBY_MODS, false) { q = te; continue }
-                            if kw_ok && stmt && in_words(b, ts, te, "class def module", false) {
-                                let (txt_s, txt_e): (u64, u64) = trim_line(src, ls, le)
-                                let endless: bool = eq(b, ts, te, "def", false) && ruby_endless(b, te, blen)
-                                let nr: u64 = push_row(mut rows, max_rows, line, if endless { line } else { 0 }, txt_s, txt_e, def_depth)
-                                if !endless {
-                                    if nr != 0 {
-                                        act.push(Act { row: nr - 1, base: 0, kind: 1 })
-                                        def_depth += 1
-                                    } else { act.push(Act { row: 0, base: 0, kind: 0 }) }
-                                }
-                                stmt = false; q = te; continue
-                            }
-                            if kw_ok && stmt && in_words(b, ts, te, "begin case for if unless until while", false) {
-                                act.push(Act { row: 0, base: 0, kind: 0 })
-                                if in_words(b, ts, te, "for until while", false) { looped = true }
-                                stmt = false; q = te; continue
-                            }
-                            if kw_ok && eq(b, ts, te, "do", false) {
-                                if !looped { act.push(Act { row: 0, base: 0, kind: 0 }) }
-                                stmt = false; q = te; continue
-                            }
-                            if kw_ok && eq(b, ts, te, "end", false) {
-                                if act.len() > 0 {
-                                    let blk: Act = act.pop() ?? Act {}
-                                    if blk.kind != 0 {
-                                        finish_row(mut rows, blk.row, line)
-                                        def_depth = std.u64.saturating_sub(def_depth, 1)
+                            let pv: u8 = if ts > 0 { at(b, ts - 1) } else { 0u8 }
+                            let nx: u8 = if te < blen { at(b, te) } else { 0u8 }
+                            let kw: bool = !has_byte(":.@$", pv) && !has_byte(":?!", nx)
+                            if kw && stmt && in_words(b, ts, te, RUBY_MODS, false) { q = te; continue }
+                            if kw {
+                                if stmt && in_words(b, ts, te, "class def module", false) {
+                                    let (txt_s, txt_e): (u64, u64) = trim_line(src, ls, le)
+                                    let endless: bool = eq(b, ts, te, "def", false) && ruby_endless(b, te, blen)
+                                    let nr: u64 = push_row(mut rows, max_rows, line, if endless { line } else { 0 }, txt_s, txt_e, def_depth)
+                                    if !endless {
+                                        if nr != 0 {
+                                            act.push(Act { row: nr - 1, base: 0, kind: 1 })
+                                            def_depth += 1
+                                        } else { act.push(Act { row: 0, base: 0, kind: 0 }) }
                                     }
+                                    stmt = false; q = te; continue
                                 }
-                                stmt = false; q = te; continue
+                                if stmt && in_words(b, ts, te, "begin case for if unless until while", false) {
+                                    act.push(Act { row: 0, base: 0, kind: 0 })
+                                    if in_words(b, ts, te, "for until while", false) { looped = true }
+                                    stmt = false; q = te; continue
+                                }
+                                if stmt && eq(b, ts, te, "do", false) {
+                                    if !looped { act.push(Act { row: 0, base: 0, kind: 0 }) }
+                                    stmt = false; q = te; continue
+                                }
+                                if eq(b, ts, te, "end", false) {
+                                    if act.len() > 0 {
+                                        let blk: Act = act_last(act)
+                                        act.truncate(act.len() - 1)
+                                        if blk.kind != 0 {
+                                            finish_row(mut rows, blk.row, line)
+                                            def_depth = std.u64.saturating_sub(def_depth, 1)
+                                        }
+                                    }
+                                    stmt = false; q = te; continue
+                                }
+                                if in_words(b, ts, te, "else ensure then", false) { stmt = true; q = te; continue }
                             }
-                            if kw_ok && in_words(b, ts, te, "else ensure then", false) { stmt = true; q = te; continue }
                             stmt = false; q = te; continue
                         }
                         if c == ';' { q += 1; stmt = true; looped = false; continue }
@@ -1077,31 +1054,27 @@ priv fn scan(lang: u8, text: str, max_rows: u64) -> str {
             let r: u64 = rtrim(b, 0, blen)
             let lc: u8 = if r > 0 { at(b, r - 1) } else { 0u8 }
             let eop: bool = lc != 0 && has_byte("=,+-*/&|?:<([{>", lc)
-            let top_kind: u8 = if act.len() > 0 { act_last(act).kind } else { 3 }
-            let imp_ok: u8 = if lang == L_C && act.len() == 0 { 2 }
-                else if act.len() > 0 {
-                    let top: Act = act_last(act)
-                    if top.kind == 0 && d0 > top.base && d0 - top.base == 1 { 1 } else { 0 }
-                } else { 0 }
+            let has_act: bool = act.len() > 0
+            let top: Act = if has_act { act_last(act) } else { Act {} }
+            let top_kind: u8 = if has_act { top.kind } else { 3 }
+            let imp_ok: u8 = if lang == L_C && !has_act { 2 }
+                else if has_act && top.kind == 0 && d0 > top.base && d0 - top.base == 1 { 1 } else { 0 }
             let flags: u8 = if pend_r != 0 || rows.len() < max_rows { classify(lang, b, top_kind, imp_ok, hp) } else { 0 }
             let handled: bool = false
             if pend_r != 0 {
+                let body: bool = ho && d > pend_base
                 if pend_pp > 0 {
                     pend_pp = add_sub(pend_pp, po, pc)
                     if pend_pp == 0 {
                         if ho || hs {
-                            let body: bool = ho && d > pend_base
                             settle(mut rows, mut act, pend_r, pend_base, pend_kind, body, line)
                             pend_r = 0
-                        } else {
-                            pend_cont = false
-                        }
+                        } else { pend_cont = false }
                     }
                     last = line
                     handled = true
                 } else if lang == L_CSS {
                     if ho || hs || at(b, s) == '}' {
-                        let body: bool = ho && d > pend_base
                         settle(mut rows, mut act, pend_r, pend_base, pend_kind, body, if ho || hs { line } else { last })
                         pend_r = 0
                     }
@@ -1109,17 +1082,11 @@ priv fn scan(lang: u8, text: str, max_rows: u64) -> str {
                     handled = true
                 } else {
                     let go: bool = pend_cont || (pend_kind == 2 && (s > pend_ind || word(b, s, "else")))
-                    if flags != 0 || at(b, s) == '}' || at(b, s) == '#' || (at(b, s) == '@' && !go) {
+                    let sc: u8 = at(b, s)
+                    if flags != 0 || sc == '}' || sc == '#' || (sc == '@' && !go) {
                         finish_row(mut rows, pend_r - 1, last)
                         pend_r = 0
-                    } else if at(b, s) == '{' {
-                        let body: bool = ho && d > pend_base
-                        settle(mut rows, mut act, pend_r, pend_base, pend_kind, body, line)
-                        pend_r = 0
-                        last = line
-                        handled = true
-                    } else if go && ho {
-                        let body: bool = ho && d > pend_base
+                    } else if sc == '{' || (go && ho) {
                         settle(mut rows, mut act, pend_r, pend_base, pend_kind, body, line)
                         pend_r = 0
                         last = line
@@ -1142,43 +1109,20 @@ priv fn scan(lang: u8, text: str, max_rows: u64) -> str {
             if !handled {
                 if imp_depth > 0 || is_import(lang, b) {
                     depth = d0
-                    if imp_r == 0 {
-                        if rows.len() < max_rows {
-                            let (ts, te): (u64, u64) = trim_line(src, ls, le)
-                            if te > ts {
-                                let nr: u64 = push_row(mut rows, max_rows, line, line, ts, te, act.len())
-                                if nr != 0 { imp_r = nr }
-                            }
-                        }
-                    } else if imp_r <= rows.len() {
-                        rows[imp_r - 1].end = line
-                    }
+                    imp_r = imp_line(mut rows, max_rows, src, ls, le, line, act.len(), imp_r)
                     imp_depth = add_sub(imp_depth, io, ic)
-                    while act.len() > 0 {
-                        let a: Act = act_last(act)
-                        if d0 <= a.base {
-                            let _ = act.pop() ?? Act {}
-                            finish_row(mut rows, a.row, line)
-                        } else { break }
-                    }
+                    close_acts(mut rows, mut act, d0, line)
                     last = line
                 } else {
                     imp_r = 0
-                    while act.len() > 0 {
-                        let a: Act = act_last(act)
-                        if d <= a.base {
-                            let _ = act.pop() ?? Act {}
-                            finish_row(mut rows, a.row, line)
-                        } else { break }
-                    }
+                    close_acts(mut rows, mut act, d, line)
                     if (flags & 1) != 0 && rows.len() < max_rows {
                         let (ts, te): (u64, u64) = trim_line(src, ls, le)
                         let kind: u8 = if (flags & 2) != 0 { 1 } else if (flags & 4) != 0 { 0 } else { 2 }
-                        let pnet: u64 = if po > pc { po - pc } else { 0 }
+                        let pnet: u64 = std.u64.saturating_sub(po, pc)
                         let body: bool = ho && d > d0
                         if body {
-                            let nr: u64 = push_row(mut rows, max_rows, line, 0, ts, te, act.len())
-                            if nr != 0 { act.push(Act { row: nr - 1, base: d0, kind: kind }) }
+                            let _ = add_def(mut rows, mut act, max_rows, line, 0, ts, te, act.len(), d0, kind)
                         } else if pnet == 0 && (ho || hs) {
                             let _ = push_row(mut rows, max_rows, line, line, ts, te, act.len())
                         } else {
