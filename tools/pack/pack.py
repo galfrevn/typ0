@@ -76,13 +76,14 @@ def compress_lzma2_arm64(data):
         return lzma.compress(data, format=lzma.FORMAT_XZ, check=lzma.CHECK_NONE, filters=filt)
 
 
-def macos_trim_and_split(data):
+def macos_memory_image(data):
+    """Return the Mach-O memory image (vm offsets from __TEXT) with zero-fill."""
     if len(data) < 32:
         raise SystemExit("bad Mach-O")
     ncmds = struct.unpack_from("<I", data, 16)[0]
     off = 32
-    split = None
-    fix_end = 0
+    segs = []
+    fixup = None
     for _ in range(ncmds):
         if off + 8 > len(data):
             raise SystemExit("bad Mach-O load commands")
@@ -91,28 +92,53 @@ def macos_trim_and_split(data):
             raise SystemExit("bad Mach-O load command size")
         if cmd == 0x19:
             segname = data[off + 8:off + 24].split(b"\0", 1)[0]
-            nsects = struct.unpack_from("<I", data, off + 64)[0]
-            sec = off + 72
-            for _s in range(nsects):
-                if sec + 80 > off + cmdsize:
-                    raise SystemExit("bad Mach-O section")
-                sectname = data[sec:sec + 16].split(b"\0", 1)[0]
-                size = struct.unpack_from("<Q", data, sec + 40)[0]
-                soff = struct.unpack_from("<I", data, sec + 48)[0]
-                if segname == b"__TEXT" and sectname == b"__text":
-                    split = soff + size
-                sec += 80
+            vmaddr, vmsize, fileoff, filesize = struct.unpack_from("<QQQQ", data, off + 24)
+            segs.append((segname, vmaddr, vmsize, fileoff, filesize, off))
         elif cmd == 0x80000034:
             doff, dsize = struct.unpack_from("<II", data, off + 8)
-            fix_end = max(fix_end, doff + dsize)
+            fixup = [doff, dsize, off]
         off += cmdsize
-    if split is None or split <= 0 or split >= len(data):
-        raise SystemExit("no Mach-O split point")
-    # Launcher reads only sections and chained fixups, so blank the rest of __LINKEDIT.
-    out = bytearray(data)
-    if fix_end and fix_end < len(out):
-        out[fix_end:] = b"\0" * (len(out) - fix_end)
-    return bytes(out[:split]), bytes(out[split:])
+    text = [s for s in segs if s[0] == b"__TEXT"]
+    if not text:
+        raise SystemExit("no __TEXT segment")
+    base = text[0][1]
+    total = 0
+    for segname, vmaddr, vmsize, fileoff, filesize, _ in segs:
+        if segname == b"__PAGEZERO":
+            continue
+        if vmaddr < base:
+            raise SystemExit("segment below __TEXT")
+        total = max(total, vmaddr - base + vmsize)
+    if total == 0 or total > (1 << 31):
+        raise SystemExit("bad Mach-O image size")
+    image = bytearray(total)
+    for segname, vmaddr, vmsize, fileoff, filesize, _ in segs:
+        if segname == b"__PAGEZERO" or filesize == 0:
+            continue
+        if fileoff + filesize > len(data):
+            raise SystemExit("segment past end of file")
+        dst = vmaddr - base
+        if segname == b"__LINKEDIT":
+            # Only the chained fixups blob is needed by the launcher.
+            continue
+        end = min(dst + filesize, total)
+        image[dst:end] = data[fileoff:fileoff + (end - dst)]
+    if fixup is None:
+        raise SystemExit("no chained fixups")
+    doff, dsize, cmdoff = fixup
+    linkedit = [s for s in segs if s[0] == b"__LINKEDIT"]
+    if not linkedit:
+        raise SystemExit("no __LINKEDIT segment")
+    _, lvm, _, lfo, _, _ = linkedit[0]
+    if doff < lfo or dsize > len(data) - doff:
+        raise SystemExit("bad chained fixups range")
+    fdst = lvm - base + (doff - lfo)
+    if fdst + dsize > total:
+        raise SystemExit("chained fixups past image")
+    image[fdst:fdst + dsize] = data[doff:doff + dsize]
+    # Rewrite dataoff to the vm offset inside the memory image.
+    struct.pack_into("<I", image, cmdoff + 8, fdst)
+    return bytes(image)
 
 
 def compress_macos(data, algo):
@@ -141,23 +167,42 @@ def pack_macos(inp, out, algo):
         data = f.read()
     if data[:4] != b"\xcf\xfa\xed\xfe":
         raise SystemExit("input is not a 64-bit Mach-O")
-    head, tail = macos_trim_and_split(data)
-    c0 = compress_macos(head, algo)
-    c1 = compress_macos(tail, algo)
+    image = macos_memory_image(data)
+    n = len(image)
+    nblocks = 4
+    bounds = [n * i // nblocks for i in range(nblocks + 1)]
+    blocks = []
+    payload_parts = []
+    src = 0
+    for i in range(nblocks):
+        raw = image[bounds[i]:bounds[i + 1]]
+        if not raw:
+            continue
+        comp = compress_macos(raw, algo)
+        blocks.append((src, len(comp), bounds[i], len(raw)))
+        payload_parts.append(comp)
+        src += len(comp)
+    nblocks = len(blocks)
+    desc = bytearray(256)
+    struct.pack_into("<IIIII", desc, 0, 0x4b434150, n, nblocks, 0, min(nblocks, 8))
+    for i, (s, c, d, r) in enumerate(blocks):
+        struct.pack_into("<IIII", desc, 56 + i * 16, s, c, d, r)
+    payload_bytes = b"".join(payload_parts)
     with tempfile.TemporaryDirectory() as tmp:
         payload = os.path.join(tmp, "payload")
         with open(payload, "wb") as f:
-            f.write(struct.pack("<QI", len(data), len(head)) + c0)
-        payload_data = os.path.join(tmp, "payload_data")
-        with open(payload_data, "wb") as f:
-            f.write(c1)
+            f.write(payload_bytes)
+        desc_c = os.path.join(tmp, "desc.c")
+        with open(desc_c, "w") as f:
+            f.write("const unsigned char pack_desc[256] __attribute__((section(\"__TEXT,__pack\"), aligned(4))) = {")
+            f.write(",".join(str(b) for b in desc))
+            f.write("};\n")
         launcher = os.path.join(tmp, "launcher")
         cmd = [
             "cc", "-target", "arm64-apple-macosx15.0", "-Oz", "-Wall", "-Wextra",
             "-Wl,-dead_strip", "-Wl,-x",
             "-Wl,-sectcreate,__TEXT,__payload," + payload,
-            "-Wl,-sectcreate,__DATA_CONST,__payload_data," + payload_data,
-            os.path.join(HERE, "macos.c"), "-lcompression", "-o", launcher,
+            os.path.join(HERE, "macos.c"), desc_c, "-lcompression", "-o", launcher,
         ]
         if algo == "lzfse":
             cmd.insert(3, "-DPACK_LZFSE")
@@ -169,7 +214,7 @@ def pack_macos(inp, out, algo):
         shutil.copyfile(launcher, tmp_out)
         os.chmod(tmp_out, 0o755)
         os.replace(tmp_out, out)
-    print(f"{os.path.basename(out)}: {os.path.getsize(out)} bytes ({algo}, payload {len(c0) + len(c1)} bytes)")
+    print(f"{os.path.basename(out)}: {os.path.getsize(out)} bytes ({algo}, payload {len(payload_bytes)} bytes)")
 
 
 def find_lld():
