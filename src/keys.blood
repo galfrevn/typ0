@@ -22,6 +22,19 @@ pub enum Key {
     WordLeft
     WordRight
     DeleteWord
+    CtrlLeft
+    CtrlRight
+    CtrlUp
+    CtrlDown
+    ShiftLeft
+    ShiftRight
+    ShiftUp
+    ShiftDown
+    CtrlO
+    CtrlG
+    AltEnter
+    WheelUp
+    WheelDown
     /// Lower-case letter pressed with Ctrl.
     Ctrl(u8)
     FocusIn
@@ -227,7 +240,10 @@ priv fn key_one(mut p: Parser, mut out: Vec<Key>) -> u64 {
     if c == '\t' { out.push(Key.Tab); return 1 }
     if c == 0x7f || c == 0x08 { out.push(Key.Backspace); return 1 }
     if c >= 0x01 && c <= 0x1a {
-        if c == 0x17 { out.push(Key.DeleteWord) } else { out.push(Key.Ctrl(c + 96)) }
+        if c == 0x17 { out.push(Key.DeleteWord) }
+        else if c == 0x0f { out.push(Key.CtrlO) }
+        else if c == 0x07 { out.push(Key.CtrlG) }
+        else { out.push(Key.Ctrl(c + 96)) }
         return 1
     }
     if c >= 0x20 { return key_text(p, mut out) }
@@ -255,7 +271,7 @@ priv fn key_escape(mut p: Parser, mut out: Vec<Key>) -> u64 {
     if n < 2 { return 0 }
     let c = b[1]
     if c == ESC { out.push(Key.Esc); return 1 }
-    if c == '\r' || c == '\n' { out.push(Key.Newline); return 2 }
+    if c == '\r' || c == '\n' { out.push(Key.AltEnter); return 2 }
     if c == 0x7f || c == 0x08 { out.push(Key.DeleteWord); return 2 }
     if c == 'b' { out.push(Key.WordLeft); return 2 }
     if c == 'f' { out.push(Key.WordRight); return 2 }
@@ -313,13 +329,37 @@ priv fn key_ss3(mut out: Vec<Key>, b: [u8]) -> u64 {
     3
 }
 
+priv fn key_arrow(mut out: Vec<Key>, letter: u8, mods: u64) {
+    let ctrl = (mods & 4) != 0
+    let shift = (mods & 1) != 0
+    let alt = (mods & 2) != 0
+    if ctrl {
+        if letter == 'A' { out.push(Key.CtrlUp) }
+        else if letter == 'B' { out.push(Key.CtrlDown) }
+        else if letter == 'C' { out.push(Key.CtrlRight) }
+        else if letter == 'D' { out.push(Key.CtrlLeft) }
+        return
+    }
+    if shift {
+        if letter == 'A' { out.push(Key.ShiftUp) }
+        else if letter == 'B' { out.push(Key.ShiftDown) }
+        else if letter == 'C' { out.push(Key.ShiftRight) }
+        else if letter == 'D' { out.push(Key.ShiftLeft) }
+        return
+    }
+    if alt && (letter == 'C' || letter == 'D') {
+        out.push(if letter == 'C' { Key.WordRight } else { Key.WordLeft })
+        return
+    }
+    if letter == 'A' { out.push(Key.Up) }
+    else if letter == 'B' { out.push(Key.Down) }
+    else if letter == 'C' { out.push(Key.Right) }
+    else if letter == 'D' { out.push(Key.Left) }
+}
+
 priv fn key_nav(mut out: Vec<Key>, letter: u8, mods: u64) {
-    let word = (mods & 6) != 0
     match letter {
-        'A' => out.push(Key.Up),
-        'B' => out.push(Key.Down),
-        'C' => if word { out.push(Key.WordRight) } else { out.push(Key.Right) },
-        'D' => if word { out.push(Key.WordLeft) } else { out.push(Key.Left) },
+        'A' | 'B' | 'C' | 'D' => key_arrow(mut out, letter, mods),
         'F' => out.push(Key.End),
         'H' => out.push(Key.Home),
         'Z' => out.push(Key.BackTab),
@@ -351,8 +391,44 @@ priv fn key_csi(mut p: Parser, mut out: Vec<Key>, b: [u8]) -> u64 {
     0
 }
 
+priv fn key_mouse(mut out: Vec<Key>, b: [u8], end: u64) {
+    if end < 5 || b[2] != '<' { return }
+    let last = b[end]
+    if last != 'M' && last != 'm' { return }
+    let p0: u64 = 0
+    let p1: u64 = 0
+    let p2: u64 = 0
+    let field: u64 = 0
+    let i: u64 = 3
+    let ok: bool = true
+    while i < end {
+        let c = b[i]
+        if c == ';' {
+            field += 1
+        } else if c >= '0' && c <= '9' {
+            let d = (c - '0').to_u64()
+            if field == 0 { p0 = key_num(p0, d) }
+            else if field == 1 { p1 = key_num(p1, d) }
+            else if field == 2 { p2 = key_num(p2, d) }
+        } else {
+            ok = false
+            break
+        }
+        i += 1
+    }
+    if !ok || field != 2 || last != 'M' { return }
+    if (p0 & 64) == 0 || (p0 & 32) != 0 { return }
+    let btn = p0 & 3
+    if btn == 0 { out.push(Key.WheelUp) }
+    else if btn == 1 { out.push(Key.WheelDown) }
+}
+
 priv fn key_csi_done(mut p: Parser, mut out: Vec<Key>, b: [u8], end: u64) -> u64 {
     let used = end + 1
+    if end > 2 && b[2] == '<' {
+        key_mouse(mut out, b, end)
+        return used
+    }
     let a = key_args(b[2..end])
     if !key_event_ok(a) { return used }
     let last = b[end]
@@ -427,7 +503,9 @@ priv fn key_kitty(mut out: Vec<Key>, raw: u64, mods: u64) {
     } else if c == 27 {
         out.push(Key.Esc)
     } else if c == 13 {
-        out.push(if (mods & 3) != 0 { Key.Newline } else { Key.Enter })
+        if (mods & 2) != 0 { out.push(Key.AltEnter) }
+        else if (mods & 1) != 0 { out.push(Key.Newline) }
+        else { out.push(Key.Enter) }
     } else if c == 9 {
         out.push(if (mods & 1) != 0 { Key.BackTab } else { Key.Tab })
     } else if c == 127 || c == 8 {
@@ -436,7 +514,10 @@ priv fn key_kitty(mut out: Vec<Key>, raw: u64, mods: u64) {
         let lower = if c >= 65 && c <= 90 { c + 32 } else { c }
         if (mods & 4) != 0 {
             if lower >= 97 && lower <= 122 {
-                out.push(if lower == 119 { Key.DeleteWord } else { Key.Ctrl(lower.to_u8()) })
+                if lower == 119 { out.push(Key.DeleteWord) }
+                else if lower == 111 { out.push(Key.CtrlO) }
+                else if lower == 103 { out.push(Key.CtrlG) }
+                else { out.push(Key.Ctrl(lower.to_u8())) }
             }
         } else if (mods & 2) != 0 {
             if lower == 98 { out.push(Key.WordLeft) }
