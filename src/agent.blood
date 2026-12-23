@@ -23,7 +23,7 @@ pub enum Event {
 
 const MAX_STEPS: u64 = 200
 const RETRY_WAITS: [u64; 4] = [500, 1000, 2000, 4000]
-const READ_BUF: u64 = 65536
+const READ_BUF: u64 = 8192
 const FETCH_TEXT_MAX: u64 = 40 * 1024
 const FETCH_RAW_MAX: u64 = 512 * 1024
 const FETCH_TIMEOUT_MS: u64 = 20_000
@@ -87,7 +87,7 @@ pub struct Agent {
     net_h: i32 = -1
     job: Job = .None
     sd: app.stream.Decoder = app.stream.Decoder.new()
-    buf: [u8; 65536] = [0; 65536]
+    buf: [u8; 8192] = [0; 8192]
     decoded: Vec<app.types.StreamEvent> = []
     http_body: std.bytes.Bytes = std.bytes.Bytes.new()
     stream_text: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -406,12 +406,10 @@ priv fn agent_save_new(mut a: Agent) needs { std.sys.Fs, std.sys.Env } {
         a.saved = a.msgs.len()
         return
     }
-    let new_msgs: Vec<app.types.Msg> = []
-    for i in a.saved..a.msgs.len() {
-        new_msgs.push(a.msgs[i].clone())
-    }
-    app.session.append(a.session, a.cwd, new_msgs)
-    a.saved = a.msgs.len()
+    let n = a.msgs.len()
+    let fresh: [app.types.Msg] = a.msgs.view_of()[a.saved..n]
+    app.session.append(a.session, a.cwd, fresh)
+    a.saved = n
 }
 
 priv fn agent_append_queued(mut a: Agent) {
@@ -526,15 +524,10 @@ priv fn agent_open_net(mut a: Agent, job: Job) -> str needs { app.sys.C } {
         let _ = app.prune.run(mut a.msgs, context, idle)
     }
     a.last_req_ms = now
-    let tmp: Vec<app.types.Msg> = []
-    for i in 0..a.msgs.len() {
-        tmp.push(a.msgs[i].clone())
-    }
     if job == .Chat && a.hub == 0 {
         a.hub = agent_mcp_new(a.cwd)
     }
     let tools: str = if job == .Compact {
-        tmp.push(app.types.Msg { role: .User, text: app.compact.request() })
         ""
     } else {
         let base = app.tools.schemas()
@@ -555,7 +548,15 @@ priv fn agent_open_net(mut a: Agent, job: Job) -> str needs { app.sys.C } {
         effort: a.cfg.effort.clone(),
         tools: tools,
     }
-    let body = app.request.body(tmp, opts)
+    let body = if job == .Compact {
+        let n = a.msgs.len()
+        a.msgs.push(app.types.Msg { role: .User, text: app.compact.request() })
+        let b = app.request.body(a.msgs, opts)
+        a.msgs.truncate(n)
+        b
+    } else {
+        app.request.body(a.msgs, opts)
+    }
     let headers = app.request.headers(a.cfg.key)
     let url = std.text.concat(a.cfg.base, "/chat/completions")
     let h = app.sys.C.net_open(url, headers, body)
@@ -680,8 +681,9 @@ priv fn agent_commit_stream_partial(mut a: Agent) -> bool {
     }
     for i in 0..a.calls.len() {
         if a.calls[i].done {
-            let output = if a.calls[i].result is .Some(r) {
-                r.output.clone()
+            let res = std.mem.take(mut a.calls[i].result)
+            let output = if res is .Some(r) {
+                r.output
             } else {
                 "Interrupted by the user".clone()
             }
@@ -707,8 +709,9 @@ priv fn agent_mark_interrupted(mut a: Agent) {
 
 priv fn agent_append_tool_results(mut a: Agent) {
     for i in 0..a.calls.len() {
-        let output = if a.calls[i].result is .Some(r) {
-            r.output.clone()
+        let res = std.mem.take(mut a.calls[i].result)
+        let output = if res is .Some(r) {
+            r.output
         } else {
             "Interrupted by the user".clone()
         }
@@ -881,10 +884,18 @@ needs { std.sys.Fs, std.sys.Env } {
             if p.len() > 0 && !a.seen_paths.contains(p) { a.seen_paths.push(p) }
         }
     }
+    a.results.push(app.types.ToolResult {
+        ok: r.ok,
+        output: "",
+        act: r.act,
+        label: r.label.clone(),
+        added: r.added,
+        removed: r.removed,
+        path: r.path.clone(),
+    })
     a.calls[pos].result = .Some(r.clone())
     a.calls[pos].done = true
     a.calls[pos].complete = true
-    a.results.push(r.clone())
     out.push(.CallDone(r.clone()))
 }
 
