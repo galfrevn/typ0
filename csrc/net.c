@@ -195,6 +195,7 @@ static int fail_transfer(Slot *s, const char *msg) {
 }
 static void set_common(CURL *e) {
     OPT(e, NOSIGNAL, 1L); OPT(e, TCP_NODELAY, 1L); OPT(e, TCP_KEEPALIVE, 1L); OPT(e, CONNECTTIMEOUT, 15L);
+    OPT(e, BUFFERSIZE, 8192L);
     OPT(e, HTTP_VERSION, (long)CURL_HTTP_VERSION_2TLS);
     OPT(e, PROTOCOLS, (long)(CURLPROTO_HTTP | CURLPROTO_HTTPS));
     OPT(e, REDIR_PROTOCOLS, (long)(CURLPROTO_HTTP | CURLPROTO_HTTPS));
