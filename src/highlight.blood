@@ -446,6 +446,14 @@ priv fn var_end(text: str, i: u64, limit: u64) -> u64 {
     }
 }
 
+@overflow(wrap)
+priv fn hl_step(text: str, at: u64, limit: u64) -> u64 {
+    if at >= limit { return limit }
+    let n = std.text.scalar_len(text.byte(at))
+    let e = at + if n == 0 { 1 } else { n }
+    if e > limit { limit } else { e }
+}
+
 @inline(never)
 priv fn emit_string(mut out: std.text.Builder, text: str, a: u64, b: u64, esc: u64, interp: u64, paint: str) {
     let seg = a
@@ -462,7 +470,7 @@ priv fn emit_string(mut out: std.text.Builder, text: str, a: u64, b: u64, esc: u
         }
         if esc == 1 && c == '\\' {
             if i > seg { push_styled(mut out, paint, text, seg, i) }
-            let e = if i + 1 < b { i + 2 } else { b }
+            let e = if i + 1 < b { hl_step(text, i + 1, b) } else { b }
             push_styled(mut out, app.style.ESCAPE, text, i, e)
             i = e
             seg = i
@@ -686,8 +694,9 @@ priv fn md_inline(mut out: std.text.Builder, text: str, from: u64, n: u64) {
         }
         if c == '\\' && i + 1 < n {
             if i > run { out.push_str_range(text, run, i - run) }
-            push_styled(mut out, app.style.ESCAPE, text, i, i + 2)
-            i += 2
+            let e = hl_step(text, i + 1, n)
+            push_styled(mut out, app.style.ESCAPE, text, i, e)
+            i = e
             run = i
             continue
         }
@@ -839,8 +848,9 @@ priv fn markup(mut out: std.text.Builder, text: str, start: u64, n: u64, jsx: bo
             push_styled(mut out, app.style.ATTR_NAME, text, ns2, j)
             continue
         }
-        out.push_str_range(text, j, 1)
-        j += 1
+        let e = hl_step(text, j, n)
+        out.push_str_range(text, j, e - j)
+        j = e
     }
     n
 }
