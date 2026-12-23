@@ -58,16 +58,96 @@ priv fn is_read_tool(name: [u8]) -> bool {
     b_eq(name, b"read") || b_eq(name, b"grep") || b_eq(name, b"glob") || b_eq(name, b"list")
 }
 
-priv fn text_arg(args: str, key: str) -> str {
-    let c = std.json.Cursor.new(args)
-    let o = c.opt_str(key) catch { std.json.Bad { .. } => .None }
-    match o {
-        .Some(v) => v,
-        .None => {
-            let empty: str = ""
-            empty
-        }
+priv fn json_ws(b: [u8], i0: u64) -> u64 {
+    let i = i0
+    while i < b.len() {
+        let c = b[i]
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' { i += 1 } else { break }
     }
+    i
+}
+
+priv fn json_str_end(b: [u8], at: u64) -> u64 {
+    let n = b.len()
+    if at >= n || b[at] != '"' { return 0 }
+    let i = at + 1
+    while i < n {
+        let c = b[i]
+        if c == '\\' { i += 2; continue }
+        if c == '"' { return i + 1 }
+        if c < 0x20 { return 0 }
+        i += 1
+    }
+    0
+}
+
+priv fn json_skip_value(b: [u8], start: u64) -> u64 {
+    let n = b.len()
+    let i = start
+    let depth: u64 = 0
+    while i < n {
+        let c = b[i]
+        if c == '"' {
+            let e = json_str_end(b, i)
+            if e == 0 { return n }
+            if depth == 0 { return e }
+            i = e
+            continue
+        }
+        if c == '{' || c == '[' { depth += 1; i += 1; continue }
+        if c == '}' || c == ']' {
+            if depth == 0 { return i }
+            depth -= 1
+            i += 1
+            if depth == 0 { return i }
+            continue
+        }
+        if depth == 0 && (c == ',' || c == ' ' || c == '\t' || c == '\n' || c == '\r') { return i }
+        i += 1
+    }
+    i
+}
+
+priv fn text_arg(args: str, key: str) -> str {
+    let b: [u8] = args
+    let kb: [u8] = key
+    let n = b.len()
+    let i = json_ws(b, 0)
+    if i >= n || b[i] != '{' { return "" }
+    i += 1
+    while i < n {
+        i = json_ws(b, i)
+        if i >= n || b[i] != '"' { break }
+        let ke = json_str_end(b, i)
+        if ke == 0 { break }
+        let raw = b[i + 1..ke - 1]
+        let hit = if b_eq(raw, kb) {
+            true
+        } else if b_has(raw, '\\') {
+            let kat = i
+            let kv = std.json.get_str_bytes(b, mut kat) catch { std.json.Bad { .. } => std.bytes.Bytes.new() }
+            b_eq(kv.view_of(), kb)
+        } else {
+            false
+        }
+        i = json_ws(b, ke)
+        if i >= n || b[i] != ':' { break }
+        i = json_ws(b, i + 1)
+        if hit {
+            if i < n && b[i] == '"' {
+                let at = i
+                let out = std.json.get_str_bytes(b, mut at) catch { std.json.Bad { .. } => std.bytes.Bytes.new() }
+                return out.to_str() ?? ""
+            }
+            return ""
+        }
+        let nxt = json_skip_value(b, i)
+        if nxt <= i { break }
+        i = json_ws(b, nxt)
+        if i < n && b[i] == ',' { i += 1; continue }
+        break
+    }
+    ""
 }
 
 priv fn path_tool_secret(call: app.types.ToolCall) -> bool {
