@@ -26,6 +26,7 @@ priv struct Act { row: u64 = 0, base: u64 = 0, kind: u8 = 0 }
 
 priv const EXT: str = "rs 1 blood 1 zig 2 c 3 h 3 cc 3 cpp 3 cxx 3 hpp 3 hh 3 hxx 3 go 4 js 5 mjs 5 cjs 5 jsx 5 ts 5 mts 5 cts 5 tsx 5 java 6 kt 7 kts 7 swift 8 py 9 pyi 9 rb 10 rake 10 php 11 cs 12 sh 13 bash 13 zsh 13 ksh 13 md 14 markdown 14 mdx 14 css 15 scss 15 sql 16"
 priv const EV: [u8; 16] = b"\x00\x00\x00\x00\x9c\xa0\x00\x00\x00\x00\x00\x10\x01\x00\x00\x00"
+priv const SF: [u8; 17] = b"\x00\x23\x03\x03\x0b\x0b\x13\x13\x13\x14\x0c\x0f\x13\x0c\x00\x02\x0a"
 
 priv const RUST_MODS: str = "async auto default extern linear priv pub unsafe"
 priv const RUST_DEFS: str = "class const enum fn impl interface layer macro_rules mod namespace service static struct test trait type typedef union"
@@ -49,6 +50,10 @@ priv const SWIFT_DEFS: str = "actor class deinit enum extension func init protoc
 priv const SWIFT_TYPES: str = "actor class enum extension protocol struct"
 priv const RUBY_MODS: str = "module_function private private_class_method protected public public_class_method"
 priv const BAD_NAME: str = "as assert await catch delete do else for function if in is new operator out return sizeof switch throw try typeof using when while with yield"
+priv const KMOD: [str; 17] = ["", RUST_MODS, ZIG_MODS, C_MODS, "", JS_MODS, JAVA_MODS, KT_MODS, SWIFT_MODS, "async", RUBY_MODS, PHP_MODS, CS_MODS, "", "", "", ""]
+priv const KDEF: [str; 17] = ["", RUST_DEFS, ZIG_DEFS, C_DEFS, "const func type var", JS_DEFS, JAVA_DEFS, KT_DEFS, SWIFT_DEFS, "class def", "class def module", PHP_DEFS, CS_DEFS, "", "", "", ""]
+priv const KFUN: [str; 17] = ["", "fn test", "fn test", "", "func", "function", "", "fun", "deinit func init subscript", "def", "", "function", "", "", "", "", ""]
+priv const KTYP: [str; 17] = ["", "class enum interface struct trait", "", "class enum namespace struct union", "type", JS_TYPES, JAVA_DEFS, "class interface object", SWIFT_TYPES, "class", "", "class enum interface namespace trait", CS_DEFS, "", "", "", ""]
 
 @overflow(wrap)
 priv fn lower(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32u8 } else { c } }
@@ -241,12 +246,13 @@ priv fn sanitize(text: str, lang: u8, mut ob: [u8]) {
     if lang == L_MD || lang == L_NONE { return }
     let src: [u8] = text
     let n: u64 = src.len()
-    let slash: bool = lang != L_CSS && lang != L_SQL && lang != L_PY && lang != L_RUBY && lang != L_SH
-    let block: bool = lang != L_PY && lang != L_RUBY && lang != L_SH
-    let hash: bool = lang == L_PY || lang == L_RUBY || lang == L_PHP || lang == L_SH
-    let backtick: bool = lang == L_JS || lang == L_GO || lang == L_SH || lang == L_RUBY || lang == L_SQL || lang == L_PHP
-    let tri: bool = lang == L_PY || lang == L_KT || lang == L_SWIFT || lang == L_JAVA || lang == L_CS
-    let raw: bool = lang == L_RUST
+    let sf: u8 = if lang < 17u8 { SF[lang.to_u64()] } else { 0 }
+    let slash: bool = (sf & 1) != 0
+    let block: bool = (sf & 2) != 0
+    let hash: bool = (sf & 4) != 0
+    let backtick: bool = (sf & 8) != 0
+    let tri: bool = (sf & 16) != 0
+    let raw: bool = (sf & 32) != 0
     let i: u64 = 0
     let st: u8 = 0
     let qc: u8 = 0
@@ -256,73 +262,47 @@ priv fn sanitize(text: str, lang: u8, mut ob: [u8]) {
     while i < n {
         let c: u8 = at(src, i)
         if st != 0 {
+            let done: bool = false
             if st == 1 {
-                while i < n {
-                    if at(src, i) == '*' && i + 1 < n && at(src, i + 1) == '/' { i += 2; break }
-                    i += 1
-                }
+                if c == '*' && i + 1 < n && at(src, i + 1) == '/' { i += 2; done = true } else { i += 1 }
             } else if st == 2 {
-                while i < n {
-                    if at(src, i) == qc && i + 2 < n && at(src, i + 1) == qc && at(src, i + 2) == qc { i += 3; break }
-                    i += 1
-                }
+                if c == qc && i + 2 < n && at(src, i + 1) == qc && at(src, i + 2) == qc { i += 3; done = true } else { i += 1 }
             } else if st == 3 {
-                while i < n {
-                    let x: u8 = at(src, i)
-                    if x == '\\' && lang != L_GO && i + 1 < n { i += 2; continue }
-                    i += 1
-                    if x == '`' { break }
-                }
+                if c == '\\' && lang != L_GO && i + 1 < n { i += 2 } else { i += 1; if c == '`' { done = true } }
             } else if st == 4 {
-                while i < n {
-                    if at(src, i) == '"' {
-                        let h: u64 = 0
-                        while h < a && i + 1 + h < n && at(src, i + 1 + h) == '#' { h += 1 }
-                        if h == a { i += 1 + a; break }
-                    }
-                    i += 1
+                if c == '"' {
+                    let h: u64 = 0
+                    while h < a && i + 1 + h < n && at(src, i + 1 + h) == '#' { h += 1 }
+                    if h == a { i += 1 + a; done = true }
                 }
+                if !done { i += 1 }
             } else if st == 5 {
-                while i < n {
-                    let x: u8 = at(src, i)
-                    if x == '"' {
-                        if i + 1 < n && at(src, i + 1) == '"' { i += 2; continue }
-                        i += 1
-                        break
-                    }
-                    i += 1
-                }
+                if c == '"' {
+                    if i + 1 < n && at(src, i + 1) == '"' { i += 2 } else { i += 1; done = true }
+                } else { i += 1 }
             } else if st == 6 {
-                while i < n {
-                    if at(src, i) == '$' && i + bl <= n {
-                        let h: u64 = 0
-                        while h < bl {
-                            if at(src, i + h) != at(src, a + h) { break }
-                            h += 1
-                        }
-                        if h == bl { i += bl; break }
+                if c == '$' && i + bl <= n {
+                    let h: u64 = 0
+                    while h < bl {
+                        if at(src, i + h) != at(src, a + h) { break }
+                        h += 1
                     }
-                    i += 1
+                    if h == bl { i += bl; done = true }
                 }
+                if !done { i += 1 }
             } else {
-                while i < n {
-                    let x: u8 = at(src, i)
-                    if x == '\n' { break }
-                    if x == '\\' && i + 1 < n {
-                        if at(src, i + 1) == '\n' { i += 1; break }
-                        i += 2
-                        continue
-                    }
-                    if x == qc {
-                        if lang == L_SQL && i + 1 < n && at(src, i + 1) == qc { i += 2; continue }
-                        i += 1
-                        break
-                    }
-                    i += 1
-                }
+                if c == '\n' { done = true }
+                else if c == '\\' && i + 1 < n {
+                    if at(src, i + 1) == '\n' { i += 1; done = true } else { i += 2 }
+                } else if c == qc {
+                    if lang == L_SQL && i + 1 < n && at(src, i + 1) == qc { i += 2 }
+                    else { i += 1; done = true }
+                } else { i += 1 }
             }
-            if st == 7 { blank_fast(mut ob, m, i) } else { blank_nl(mut ob, m, i) }
-            st = 0
+            if done {
+                if st == 7 { blank_fast(mut ob, m, i) } else { blank_nl(mut ob, m, i) }
+                st = 0
+            }
             continue
         }
         if !is_ev(c) { i += 1; continue }
@@ -447,6 +427,7 @@ priv fn sanitize(text: str, lang: u8, mut ob: [u8]) {
         }
         i += 1
     }
+    if st != 0 { blank_nl(mut ob, m, i) }
 }
 
 @overflow(wrap)
@@ -477,7 +458,10 @@ priv fn skip_group(b: [u8], start: u64, n: u64, open: u8, close: u8) -> u64 {
 }
 
 @overflow(wrap)
-priv fn kw_head(b: [u8], start: u64, n: u64, mods: str, defs: str, funcs: str, types: str) -> u8 {
+priv fn kw_head(b: [u8], start: u64, n: u64, lang: u8) -> u8 {
+    let li: u64 = if lang < 17u8 { lang.to_u64() } else { 0 }
+    let mods: str = KMOD[li]
+    let defs: str = KDEF[li]
     let p: u64 = start
     while p < n {
         p = skip_ws(b, p, n)
@@ -486,8 +470,8 @@ priv fn kw_head(b: [u8], start: u64, n: u64, mods: str, defs: str, funcs: str, t
         if te - p > 16 { return 0 }
         if in_words(b, p, te, defs, false) {
             let f: u8 = 1
-            if in_words(b, p, te, funcs, false) { f = f | 2 }
-            if in_words(b, p, te, types, false) { f = f | 4 }
+            if in_words(b, p, te, KFUN[li], false) { f = f | 2 }
+            if in_words(b, p, te, KTYP[li], false) { f = f | 4 }
             return f
         }
         if in_words(b, p, te, mods, false) {
@@ -626,7 +610,7 @@ priv fn hit_c(b: [u8], imp_level: u8, hp: bool) -> u8 {
             if !is_type { return if hp && implicit_func(b, p0, n, min_ids) { 3 } else { 0 } }
         }
     }
-    let f: u8 = kw_head(b, p, n, C_MODS, C_DEFS, "", "class enum namespace struct union")
+    let f: u8 = kw_head(b, p, n, L_C)
     if f != 0 { return f }
     if imp_level != 0 && hp && implicit_func(b, p0, n, min_ids) { return 3 }
     0
@@ -682,32 +666,7 @@ priv fn classify(lang: u8, b: [u8], top_kind: u8, imp_ok: u8, hp: bool) -> u8 {
             if q < n && at(b, q) == '(' { return 0 }
         }
     }
-    let mods: str = ""
-    let defs: str = ""
-    let funcs: str = ""
-    let types: str = ""
-    if lang == L_RUST {
-        mods = RUST_MODS; defs = RUST_DEFS; funcs = "fn test"; types = "class enum interface struct trait"
-    } else if lang == L_ZIG {
-        mods = ZIG_MODS; defs = ZIG_DEFS; funcs = "fn test"
-    } else if lang == L_GO {
-        defs = "const func type var"; funcs = "func"; types = "type"
-    } else if lang == L_JS {
-        mods = JS_MODS; defs = JS_DEFS; funcs = "function"; types = JS_TYPES
-    } else if lang == L_JAVA {
-        mods = JAVA_MODS; defs = JAVA_DEFS; types = JAVA_DEFS
-    } else if lang == L_CS {
-        mods = CS_MODS; defs = CS_DEFS; types = CS_DEFS
-    } else if lang == L_PHP {
-        mods = PHP_MODS; defs = PHP_DEFS; funcs = "function"; types = "class enum interface namespace trait"
-    } else if lang == L_KT {
-        mods = KT_MODS; defs = KT_DEFS; funcs = "fun"; types = "class interface object"
-    } else if lang == L_SWIFT {
-        mods = SWIFT_MODS; defs = SWIFT_DEFS; funcs = "deinit func init subscript"; types = SWIFT_TYPES
-    } else if lang == L_PY {
-        mods = "async"; defs = "class def"; funcs = "def"; types = "class"
-    }
-    let f: u8 = kw_head(b, s, n, mods, defs, funcs, types)
+    let f: u8 = kw_head(b, s, n, lang)
     if f == 0 {
         let fs: u64 = if lang == L_JS && at(b, s) == '#' { s + 1 } else { s }
         if (lang == L_JS || lang == L_JAVA || lang == L_CS) && imp_ok != 0 && hp && implicit_func(b, fs, n, 1) { return 3 }
