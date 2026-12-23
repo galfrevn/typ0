@@ -1,119 +1,221 @@
-/// Syntax colors for fenced code.
+/// Data-driven syntax highlighting for fenced code.
 namespace app.highlight
 
-priv const L_CODE: u8 = 1
-priv const L_PY: u8 = 2
-priv const L_RUBY: u8 = 3
-priv const L_SH: u8 = 4
-priv const L_JSON: u8 = 5
-priv const L_YAML: u8 = 6
-priv const L_TOML: u8 = 7
-priv const L_SQL: u8 = 8
-priv const L_HTML: u8 = 9
-priv const L_CSS: u8 = 10
-priv const L_DIFF: u8 = 11
+priv const F_SLASH: u64 = 0x1
+priv const F_HASH: u64 = 0x2
+priv const F_HASH_WS: u64 = 0x4
+priv const F_DASH: u64 = 0x8
+priv const F_BLOCK: u64 = 0x10
+priv const F_TRIPLE: u64 = 0x20
+priv const F_TMPL: u64 = 0x40
+priv const F_BTICK: u64 = 0x80
+priv const F_SQUOTE: u64 = 0x100
+priv const F_DQUOTE: u64 = 0x200
+priv const F_RAW: u64 = 0x400
+priv const F_HEREDOC: u64 = 0x800
+priv const F_FOLD: u64 = 0x1000
+priv const F_ATTR: u64 = 0x2000
+priv const F_HASHBR: u64 = 0x4000
+priv const F_SHELL: u64 = 0x8000
+priv const F_HTML: u64 = 0x10000
+priv const F_JSX: u64 = 0x20000
+priv const F_CSS: u64 = 0x40000
+priv const F_YAML: u64 = 0x80000
+priv const F_TOML: u64 = 0x100000
+priv const F_INI: u64 = 0x200000
+priv const F_JSON: u64 = 0x400000
+priv const F_MD: u64 = 0x800000
+priv const F_DIFF: u64 = 0x1000000
+priv const F_MAKE: u64 = 0x2000000
+priv const F_DOCKER: u64 = 0x4000000
+priv const F_HBLOCK: u64 = 0x8000000
+priv const F_LUA: u64 = 0x10000000
 
-priv const KW_CODE: str = "fn func function fun let mut const var pub public private protected static struct enum union class interface trait impl type typedef using namespace package import mod use from export extends implements return if else elif match switch case default for while loop break continue in range try catch throw throws finally defer errdefer async await yield new delete this self super nil null true false void int char bool float double long short unsigned signed string anytype comptime where as is and or not sizeof extern volatile inline template typename virtual override record data sealed suspend object companion guard protocol extension go select chan map auto do goto register restrict noexcept decltype constexpr crate val when"
-priv const KW_PY: str = "def class return if elif else for while in import from as try except finally with lambda async await pass raise yield match case and or not is self global nonlocal assert del break continue True False"
-priv const KW_RUBY: str = "def class module end return if elsif else unless case when do while for in begin rescue ensure require attr_reader attr_accessor attr_writer true false nil self and or not yield super then include extend"
-priv const KW_SH: str = "if then elif else fi for while until do done case esac in function return select time export local readonly declare typeset unset set source true false break continue echo ls printf cd pwd rm cp mv mkdir cat grep sed awk"
-priv const KW_SQL: str = "select from where join left right inner outer on insert into values update set delete create alter drop table index view group by order having limit offset as and or not distinct union all case when then else end null true false primary key foreign references default unique check constraint with returning exists like in is between asc desc database schema trigger procedure begin commit rollback grant revoke"
-priv const KW_CSS: str = "color background display position margin padding border font width height flex grid align justify transition transform animation media content top right bottom left opacity overflow cursor gap none auto inherit important at keyframes import"
-priv const KW_DATA: str = "true false null yes no on off none"
+priv const POOLS: [str; 31] = [
+    "and as async await begin break case catch continue default defer do done elif else elsif end ensure finally for go goto if in is loop match not of or repeat rescue return select switch then throw try unless until when where while with yield", // 0 CTL
+    "False NULL None Self True false nil no none null nullptr off on self super this true undefined yes", // 1 CONST
+    "any bigint bool boolean byte char double f32 f64 float i16 i32 i64 i8 int isize long number object rune short signed str string symbol u16 u32 u64 u8 uint uintptr unsigned usize void", // 2 TYPES
+    "abstract auto class const data def enum export extern final fn from fun func function impl import inline interface internal let mod module mut namespace new open override package priv private protected pub public record register sealed sizeof static struct trait type typedef union use using val var virtual volatile", // 3 BASE
+    "alignas alignof asm const_cast decltype delete dynamic_cast explicit friend mutable noexcept operator reinterpret_cast restrict static_assert static_cast template thread_local typename wchar_t", // 4 C
+    "box crate dyn move ref unsafe", // 5 RUST
+    "dyn errdefer fails layer needs provide ref service test unsafe", // 6 BLOOD
+    "align allowzero comptime errdefer error noalias opaque orelse packed resume suspend test", // 7 ZIG
+    "assert extends implements instanceof native permits strictfp synchronized throws transient", // 8 JAVA
+    "annotation by companion constructor init inner lateinit suspend tailrec vararg", // 9 KOTLIN
+    "add delegate event fixed foreach get lock out params partial readonly ref remove set unchecked", // 10 CS
+    "actor associatedtype convenience extension fileprivate guard indirect mutating protocol required rethrows some subscript throws typealias unowned weak", // 11 SWIFT
+    "chan const fallthrough func import interface map package range struct type var", // 12 GO
+    "class const delete export extends from function get import instanceof let new set static typeof var", // 13 JS
+    "abstract asserts declare enum implements infer interface keyof namespace private protected public readonly satisfies type", // 14 TS
+    "assert class cls def del except from global import lambda nonlocal pass raise", // 15 PY
+    "alias attr_accessor attr_reader attr_writer class def extend include module next redo require retry undef", // 16 RUBY
+    "abstract array class const echo extends final fn foreach function global implements interface isset namespace print private protected public static trait unset use", // 17 PHP
+    "elseif function local require", // 18 LUA
+    "alias cond def defmodule defp fn import require use", // 19 ELIXIR
+    "class data deriving import infix infixl infixr instance let module newtype qualified type", // 20 HASKELL
+    "alias declare esac export fi function local readonly source time typeset unset", // 21 SH
+    "builtin command function set set_color status test", // 22 FISH
+    "all alter asc between by check commit constraint create database delete desc distinct drop exists foreign from grant group having index inner insert into join key left like limit offset order outer primary procedure references returning revoke right rollback schema set table trigger union unique update values view", // 23 SQL
+    "align animation auto background border bottom color content cursor display flex font gap grid height important inherit justify left margin media opacity overflow padding position right top transform transition width", // 24 CSS
+    "at-root debug each error extend forward function include mixin use warn", // 25 SCSS
+    "directive enum extend fragment implements input interface mutation query repeatable scalar schema subscription type union", // 26 GRAPHQL
+    "enum extend import map message oneof option optional package repeated required reserved returns rpc service stream syntax", // 27 PROTO
+    "add arg cmd copy entrypoint env expose from healthcheck label maintainer onbuild run shell stopsignal user volume workdir", // 28 DOCKER
+    "define endef endif export ifdef ifeq ifndef ifneq include override phony unexport", // 29 MAKE
+    "NO YES autoreleasepool dynamic implementation optional property protocol required selector synthesize", // 30 OBJC
+]
+priv const LANG_TABLE: str = "rust rs|blood|zig|c h|cpp c++ cc cxx hpp hh hxx|objc objective-c m mm|c# cs csharp|java|kotlin kt kts|swift|go golang|js javascript mjs cjs|ts typescript mts cts|jsx|tsx|python py pyi|ruby rb rake|php|lua|elixir ex exs|haskell hs|sh shell|bash|zsh|fish|json|yaml yml|toml|ini cfg|sql|html htm|xml svg|css|scss|dockerfile docker|make makefile gnumakefile mk|markdown md mdx|diff patch|graphql gql|proto protobuf"
+priv const NAMES: [str; 41] = ["", "rust", "blood", "zig", "c", "cpp", "objc", "c#", "java", "kotlin", "swift", "go", "js", "ts", "jsx", "tsx", "python", "ruby", "php", "lua", "elixir", "haskell", "sh", "bash", "zsh", "fish", "json", "yaml", "toml", "ini", "sql", "html", "xml", "css", "scss", "dockerfile", "make", "markdown", "diff", "graphql", "proto"]
+priv const FLAGS: [u64; 41] = [
+    0, 0x6711, 0x2731, 0x2301, 0x4311, 0x4311, 0x6311, 0x4311, 0x2311, 0x2331, 0x2231, 0x391,
+    0x351, 0x351, 0x20351, 0x20351, 0x2322, 0x2b02, 0xb13, 0x10000308, 0x2322, 0x8000308,
+    0x8b04, 0x8b04, 0x8b04, 0x8304, 0x400200, 0x80304, 0x100324, 0x200304, 0x1318, 0x10200,
+    0x10200, 0x40310, 0x42311, 0x4009b04, 0x2008b02, 0x800000, 0x1000000, 0x2222, 0x311,
+]
+priv const KM: [u64; 41] = [
+    0, 0x2f, 0x4f, 0x8f, 0x1f, 0x1f, 0x4000001f, 0x41f, 0x11f, 0x21f, 0x81f, 0x1007, 0x2007,
+    0x6007, 0x2007, 0x6007, 0x8007, 0x10007, 0x20007, 0x40007, 0x80007, 0x100007, 0x200003,
+    0x200003, 0x200003, 0x400003, 0x2, 0x2, 0x2, 0x2, 0x800007, 0x2, 0x2, 0x1000003, 0x3000003,
+    0x10000002, 0x20000003, 0, 0, 0x4000007, 0x8000007,
+]
 
-priv fn language(lang: str) -> u8 {
-    if lang == "rust" || lang == "rs" || lang == "blood" || lang == "zig" || lang == "c" || lang == "h" || lang == "cpp" || lang == "c++" || lang == "cc" || lang == "cxx" || lang == "hpp" || lang == "go" || lang == "js" || lang == "jsx" || lang == "javascript" || lang == "ts" || lang == "tsx" || lang == "typescript" || lang == "java" || lang == "kotlin" || lang == "kt" || lang == "kts" || lang == "swift" {
-        return L_CODE
-    }
-    if lang == "python" || lang == "py" {
-        return L_PY
-    }
-    if lang == "ruby" || lang == "rb" {
-        return L_RUBY
-    }
-    if lang == "sh" || lang == "bash" || lang == "zsh" || lang == "shell" {
-        return L_SH
-    }
-    if lang == "json" {
-        return L_JSON
-    }
-    if lang == "yaml" || lang == "yml" {
-        return L_YAML
-    }
-    if lang == "toml" {
-        return L_TOML
-    }
-    if lang == "sql" {
-        return L_SQL
-    }
-    if lang == "html" || lang == "htm" {
-        return L_HTML
-    }
-    if lang == "css" {
-        return L_CSS
-    }
-    if lang == "diff" || lang == "patch" {
-        return L_DIFF
-    }
-    0
+priv fn lower(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+priv fn is_alpha(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+priv fn is_ident_start(c: u8) -> bool { is_alpha(c) || c == '_' || c == '$' }
+priv fn is_ident_continue(c: u8) -> bool { is_ident_start(c) || is_digit(c) }
+priv fn is_ws(c: u8) -> bool { c == ' ' || c == '\t' || c == '\r' || c == '\n' }
+priv fn is_op(c: u8) -> bool {
+    c == '+' || c == '-' || c == '*' || c == '/' || c == '%' || c == '=' || c == '<' || c == '>' ||
+    c == '!' || c == '&' || c == '|' || c == '^' || c == '~' || c == '?' || c == ':'
 }
 
-priv fn keyword_set(code: u8) -> str {
-    if code == L_CODE { return KW_CODE }
-    if code == L_PY { return KW_PY }
-    if code == L_RUBY { return KW_RUBY }
-    if code == L_SH { return KW_SH }
-    if code == L_SQL { return KW_SQL }
-    if code == L_CSS { return KW_CSS }
-    if code == L_JSON || code == L_YAML || code == L_TOML { return KW_DATA }
-    ""
-}
-
-priv fn lower(b: u8) -> u8 {
-    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
-}
-
-priv fn word_eq(a: str, a_start: u64, b: str, b_start: u64, n: u64, fold: bool) -> bool {
+priv fn eqi(a: str, ai: u64, b: str, bi: u64, n: u64) -> bool {
     for k in 0..n {
-        let x = a.byte(a_start + k)
-        let y = b.byte(b_start + k)
-        if fold {
-            if lower(x) != lower(y) { return false }
-        } else if x != y {
-            return false
-        }
+        if lower(a.byte(ai + k)) != lower(b.byte(bi + k)) { return false }
     }
     true
 }
 
-priv fn word_in(token: str, start: u64, end: u64, words: str, fold: bool) -> bool {
-    if end <= start || words.len() == 0 { return false }
-    let n: u64 = end - start
-    let total: u64 = words.len()
+priv fn lid(s: str, a: u64, b: u64) -> u8 {
+    if b <= a || b - a > 24 { return 0 }
+    let t = LANG_TABLE
+    let n = t.len()
     let i: u64 = 0
-    while i < total {
-        while i < total && words.byte(i) == ' ' { i += 1 }
-        let ws: u64 = i
-        while i < total && words.byte(i) != ' ' { i += 1 }
-        let wn: u64 = i - ws
-        if wn == n && word_eq(token, start, words, ws, n, fold) { return true }
+    let g: u8 = 1
+    while i < n && g <= 40 {
+        let gs = i
+        while i < n && t.byte(i) != '|' { i += 1 }
+        let ge = i
+        if i < n { i += 1 }
+        let p = gs
+        while p < ge {
+            while p < ge && t.byte(p) == ' ' { p += 1 }
+            let ws = p
+            while p < ge && t.byte(p) != ' ' { p += 1 }
+            if p > ws && p - ws == b - a && eqi(s, a, t, ws, p - ws) { return g }
+        }
+        g += 1
+    }
+    0
+}
+
+/// Language name from a file path, or "" when unknown.
+pub fn lang_of(path: str) -> str {
+    let n = path.len()
+    if n == 0 { return "" }
+    let base: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let c = path.byte(i)
+        if c == '/' || c == '\\' { base = i + 1 }
+        i += 1
+    }
+    let dot: u64 = n
+    let j = n
+    while j > base {
+        j -= 1
+        if path.byte(j) == '.' { dot = j; break }
+    }
+    let id: u8 = if dot < n && dot + 1 < n { lid(path, dot + 1, n) } else { 0 }
+    let id2: u8 = if id != 0 { id } else { lid(path, base, n) }
+    if id2 == 0 { return "" }
+    NAMES[id2.to_u64()]
+}
+
+@inline(never)
+priv fn word_in(p: str, text: str, s: u64, e: u64, fold: bool) -> bool {
+    if e <= s { return false }
+    let n = p.len()
+    let m = e - s
+    let tf = text.byte(s)
+    let tl = if fold { lower(tf) } else { tf }
+    let i: u64 = 0
+    while i < n {
+        let ws = i
+        while i < n && p.byte(i) != ' ' { i += 1 }
+        let wn = i - ws
+        let wf = p.byte(ws)
+        if !fold && wf > tf { return false }
+        if wn == m {
+            let ok = true
+            let k: u64 = 0
+            while k < m {
+                let x = text.byte(s + k)
+                let y = p.byte(ws + k)
+                let xx = if fold { lower(x) } else { x }
+                let yy = if fold { lower(y) } else { y }
+                if xx != yy { ok = false; break }
+                k += 1
+            }
+            if ok && (fold || wf == tf) { return true }
+        }
+        if i < n { i += 1 }
     }
     false
 }
 
-priv fn is_ident_start(b: u8) -> bool {
-    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b == '$'
+priv fn role_paint(p: u64) -> str {
+    if p == 0 { app.style.CONTROL }
+    else if p == 1 { app.style.CONSTANT }
+    else if p == 2 { app.style.TYPE }
+    else { app.style.KEYWORD }
 }
 
-priv fn is_ident_continue(b: u8) -> bool {
-    is_ident_start(b) || (b >= '0' && b <= '9')
+priv fn kw_paint(text: str, s: u64, e: u64, mask: u64, fold: bool) -> str {
+    let m = mask
+    let p: u64 = 0
+    while m != 0 {
+        if (m & 1) != 0 && p < 31 {
+            if word_in(POOLS[p], text, s, e, fold) { return role_paint(p) }
+        }
+        m >>= 1
+        p += 1
+    }
+    ""
 }
 
+@inline(never)
+priv fn push_styled(mut out: std.text.Builder, paint: str, text: str, a: u64, b: u64) {
+    if b <= a { return }
+    out.push_str(paint)
+    out.push_str_range(text, a, b - a)
+    out.push_str(app.style.RESET)
+}
+
+@inline(never)
+priv fn tok(mut out: std.text.Builder, text: str, run: u64, a: u64, b: u64, paint: str) {
+    if b <= a { return }
+    if a > run && a >= run { out.push_str_range(text, run, a - run) }
+    push_styled(mut out, paint, text, a, b)
+}
+
+@inline(never)
 priv fn find_plain(text: str, start: u64, needle: str) -> u64 {
-    let n: u64 = text.len()
-    let m: u64 = needle.len()
+    let n = text.len()
+    let m = needle.len()
     if m == 0 || start >= n { return n }
-    let j: u64 = start
+    let j = start
     while j < n {
         if m <= n - j && text.matches_at(j, needle) { return j }
         j += 1
@@ -121,11 +223,12 @@ priv fn find_plain(text: str, start: u64, needle: str) -> u64 {
     n
 }
 
+@inline(never)
 priv fn find_unescaped(text: str, start: u64, needle: str) -> u64 {
-    let n: u64 = text.len()
-    let m: u64 = needle.len()
+    let n = text.len()
+    let m = needle.len()
     if m == 0 || start >= n { return n }
-    let j: u64 = start
+    let j = start
     while j < n {
         if text.byte(j) == '\\' {
             if j + 1 < n { j += 2 } else { return n }
@@ -138,258 +241,1157 @@ priv fn find_unescaped(text: str, start: u64, needle: str) -> u64 {
     n
 }
 
-priv fn line_comment(text: str, i: u64, code: u8) -> bool {
-    if code == L_CODE { return text.matches_at(i, "//") }
-    if code == L_PY || code == L_RUBY { return text.byte(i) == '#' }
-    if code == L_SH || code == L_YAML || code == L_TOML {
-        if text.byte(i) != '#' { return false }
-        if i == 0 { return true }
-        let p = text.byte(i - 1)
-        return p == ' ' || p == '\t' || p == '\r' || p == '\n'
+@inline(never)
+priv fn find_str(text: str, start: u64, q: u8, esc: u64) -> u64 {
+    let n = text.len()
+    let j = start
+    while j < n {
+        let c = text.byte(j)
+        if esc == 1 && c == '\\' {
+            if j + 1 < n { j += 2 } else { return n }
+        } else if esc == 2 && c == q && j + 1 < n && text.byte(j + 1) == q {
+            j += 2
+        } else if c == q {
+            return j
+        } else {
+            j += 1
+        }
     }
-    if code == L_SQL { return text.matches_at(i, "--") }
-    false
+    n
 }
 
-priv fn push_styled(mut out: std.text.Builder, paint: str, text: str, start: u64, end: u64) {
-    if end <= start { return }
-    out.push_str(paint)
-    out.push_str_range(text, start, end - start)
-    out.push_str(app.style.RESET)
-}
-
-priv fn needs_ticks(lang: str) -> bool {
-    lang == "go" || lang == "js" || lang == "jsx" || lang == "javascript" || lang == "ts" || lang == "tsx" || lang == "typescript"
-}
-
-priv fn diff_line(text: str) -> str {
-    if text.starts_with("+++") || text.starts_with("---") {
-        return app.style.paint(app.style.DIM, text)
+@inline(never)
+priv fn raw_close(text: str, start: u64, hashes: u64) -> u64 {
+    let n = text.len()
+    let j = start
+    while j < n {
+        if text.byte(j) == '"' {
+            if j + 1 + hashes <= n {
+                let ok = true
+                let k: u64 = 0
+                while k < hashes {
+                    if text.byte(j + 1 + k) != '#' { ok = false; break }
+                    k += 1
+                }
+                if ok { return j + 1 + hashes }
+            }
+        }
+        j += 1
     }
-    if text.starts_with("@@") {
-        return app.style.paint(app.style.SOFT, text)
-    }
-    text.clone()
+    n
 }
 
-priv fn shell_string(mut out: std.text.Builder, text: str, start: u64, close: u64) {
-    // A double-quoted shell string keeps its variables accented.
-    let seg: u64 = start
-    let i: u64 = start + 1
-    while i < close {
-        if text.byte(i) == '$' && i + 1 < close && is_ident_start(text.byte(i + 1)) {
-            if i > seg { push_styled(mut out, app.style.STRING, text, seg, i) }
-            let end: u64 = i + 1
-            while end < close && is_ident_continue(text.byte(end)) { end += 1 }
-            push_styled(mut out, app.style.SOFT, text, i, end)
-            i = end
+@inline(never)
+priv fn find_brace(text: str, start: u64, limit: u64) -> u64 {
+    let j = start
+    let depth: u64 = 1
+    while j < limit && depth > 0 {
+        let c = text.byte(j)
+        if c == '{' { depth += 1 }
+        else if c == '}' { depth -= 1 }
+        j += 1
+    }
+    j
+}
+
+@inline(never)
+priv fn var_end(text: str, i: u64, limit: u64) -> u64 {
+    if i >= limit || text.byte(i) != '$' { return i }
+    if i + 1 >= limit { return i + 1 }
+    let b = text.byte(i + 1)
+    if b == '{' {
+        let j = i + 2
+        while j < limit && text.byte(j) != '}' { j += 1 }
+        if j < limit { j + 1 } else { limit }
+    } else if b == '(' {
+        let j = i + 2
+        let depth: u64 = 1
+        while j < limit && depth > 0 {
+            let c = text.byte(j)
+            if c == '(' { depth += 1 } else if c == ')' { depth -= 1 }
+            j += 1
+        }
+        j
+    } else if is_ident_start(b) || is_digit(b) || b == '?' || b == '#' || b == '@' || b == '*' || b == '!' || b == '-' || b == '$' {
+        let j = i + 2
+        while j < limit && is_ident_continue(text.byte(j)) { j += 1 }
+        j
+    } else {
+        i + 1
+    }
+}
+
+@inline(never)
+priv fn emit_string(mut out: std.text.Builder, text: str, a: u64, b: u64, esc: u64, interp: u64, paint: str) {
+    let seg = a
+    let i = a
+    while i < b {
+        let c = text.byte(i)
+        if esc == 1 && c == '\\' {
+            if i > seg { push_styled(mut out, paint, text, seg, i) }
+            let e = if i + 1 < b { i + 2 } else { b }
+            push_styled(mut out, app.style.ESCAPE, text, i, e)
+            i = e
+            seg = i
+            continue
+        }
+        if esc == 2 && c == '"' && i + 1 < b && text.byte(i + 1) == '"' {
+            if i > seg { push_styled(mut out, paint, text, seg, i) }
+            push_styled(mut out, app.style.ESCAPE, text, i, i + 2)
+            i += 2
+            seg = i
+            continue
+        }
+        if (interp & 1) != 0 && c == '#' && i + 1 < b && text.byte(i + 1) == '{' {
+            if i > seg { push_styled(mut out, paint, text, seg, i) }
+            let e = find_brace(text, i + 2, b)
+            push_styled(mut out, app.style.INTERP, text, i, e)
+            i = e
+            seg = i
+            continue
+        }
+        if (interp & 2) != 0 && c == '$' && i + 1 < b && text.byte(i + 1) == '{' {
+            if i > seg { push_styled(mut out, paint, text, seg, i) }
+            let e = find_brace(text, i + 2, b)
+            push_styled(mut out, app.style.INTERP, text, i, e)
+            i = e
+            seg = i
+            continue
+        }
+        if (interp & 4) != 0 && c == '$' {
+            let e = var_end(text, i, b)
+            if e > i {
+                if i > seg { push_styled(mut out, paint, text, seg, i) }
+                push_styled(mut out, app.style.INTERP, text, i, e)
+                i = e
+                seg = i
+                continue
+            }
+        }
+        if (interp & 8) != 0 && c == '{' {
+            if i + 1 < b && text.byte(i + 1) == '{' { i += 2; continue }
+            if i > seg { push_styled(mut out, paint, text, seg, i) }
+            let e = find_brace(text, i + 1, b)
+            push_styled(mut out, app.style.INTERP, text, i, e)
+            i = e
             seg = i
             continue
         }
         i += 1
     }
-    push_styled(mut out, app.style.STRING, text, seg, close + 1)
+    if seg < b { push_styled(mut out, paint, text, seg, b) }
+}
+
+priv fn hash16(text: str, a: u64, b: u64) -> u64 {
+    let h: u64 = 5381
+    let i = a
+    while i < b {
+        h = ((h << 5) + h + text.byte(i).to_u64()) & 0xffff
+        i += 1
+    }
+    h
+}
+
+@inline(never)
+priv fn scan_num(text: str, i: u64, n: u64, toml: bool, css: bool) -> u64 {
+    let j = i
+    let c = text.byte(j)
+    if c == '-' || c == '+' { j += 1 }
+    let d: u64 = if j < n { text.byte(j).to_u64() } else { 0 }
+    if d == '0' && j + 1 < n {
+        let x = lower(text.byte(j + 1))
+        if x == 'x' {
+            j += 2
+            while j < n && (is_digit(text.byte(j)) || (lower(text.byte(j)) >= 'a' && lower(text.byte(j)) <= 'f') || text.byte(j) == '_') { j += 1 }
+            return j
+        }
+        if x == 'b' {
+            j += 2
+            while j < n && (text.byte(j) == '0' || text.byte(j) == '1' || text.byte(j) == '_') { j += 1 }
+            return j
+        }
+        if x == 'o' {
+            j += 2
+            while j < n && ((text.byte(j) >= '0' && text.byte(j) <= '7') || text.byte(j) == '_') { j += 1 }
+            return j
+        }
+    }
+    while j < n && (is_digit(text.byte(j)) || text.byte(j) == '_') { j += 1 }
+    if j + 1 < n && text.byte(j) == '.' && is_digit(text.byte(j + 1)) {
+        j += 1
+        while j < n && (is_digit(text.byte(j)) || text.byte(j) == '_') { j += 1 }
+    }
+    if j < n && (text.byte(j) == 'e' || text.byte(j) == 'E') {
+        let k = j + 1
+        if k < n && (text.byte(k) == '+' || text.byte(k) == '-') { k += 1 }
+        if k < n && is_digit(text.byte(k)) {
+            j = k + 1
+            while j < n && (is_digit(text.byte(j)) || text.byte(j) == '_') { j += 1 }
+        }
+    }
+    while j < n && (is_alpha(text.byte(j)) || text.byte(j) == '_' || is_digit(text.byte(j))) { j += 1 }
+    if css && j < n && text.byte(j) == '%' { j += 1 }
+    if toml && j > i && j < n && (text.byte(j) == '-' || text.byte(j) == ':') {
+        while j < n {
+            let x = text.byte(j)
+            if is_digit(x) || x == '-' || x == ':' || x == '.' || x == 'T' || x == 'Z' || x == '+' { j += 1 } else { break }
+        }
+    }
+    j
+}
+
+priv fn all_caps(text: str, s: u64, e: u64) -> bool {
+    if e - s < 2 { return false }
+    let f = text.byte(s)
+    if f < 'A' || f > 'Z' { return false }
+    let i = s
+    while i < e {
+        let c = text.byte(i)
+        if (c >= 'A' && c <= 'Z') || is_digit(c) || c == '_' { i += 1 } else { return false }
+    }
+    true
+}
+
+priv fn at_bol(text: str, i: u64) -> bool {
+    let j = i
+    while j > 0 {
+        j -= 1
+        let c = text.byte(j)
+        if c == '\n' || c == '\r' { return true }
+        if c != ' ' && c != '\t' { return false }
+    }
+    true
+}
+
+priv fn next_ns(text: str, i: u64, n: u64) -> u64 {
+    let j = i
+    while j < n && (text.byte(j) == ' ' || text.byte(j) == '\t') { j += 1 }
+    j
+}
+
+priv fn key_end(text: str, i: u64, n: u64, fl: u64) -> u64 {
+    let j = i
+    while j < n {
+        let c = text.byte(j)
+        if is_alpha(c) || is_digit(c) || c == '_' || c == '-' || c == '.' || c == '/' { j += 1 } else { break }
+    }
+    if j == i { return i }
+    let k = next_ns(text, j, n)
+    if k >= n { return i }
+    let c = text.byte(k)
+    if (fl & F_YAML) != 0 && c == ':' {
+        if k + 1 < n && text.byte(k + 1) == ':' { return i }
+        if k + 1 < n && !is_ws(text.byte(k + 1)) { return i }
+        return j
+    }
+    if (fl & (F_TOML | F_INI)) != 0 && c == '=' { return j }
+    if (fl & F_INI) != 0 && c == ':' { return j }
+    i
+}
+
+priv fn key_string_after(text: str, from: u64, n: u64, fl: u64) -> bool {
+    let k = next_ns(text, from, n)
+    if k >= n { return false }
+    let c = text.byte(k)
+    if (fl & (F_JSON | F_YAML)) != 0 && c == ':' {
+        if (fl & F_YAML) != 0 && k + 1 < n && !is_ws(text.byte(k + 1)) { return false }
+        return true
+    }
+    if (fl & (F_TOML | F_INI)) != 0 && (c == '=' || (c == ':' && (fl & F_INI) != 0)) { return true }
+    false
+}
+
+priv fn bare_key(text: str, i: u64, n: u64, fl: u64) -> u64 {
+    if i >= n { return 0 }
+    if (fl & (F_TOML | F_INI)) != 0 && text.byte(i) == '.' { return 0 }
+    let e = key_end(text, i, n, fl)
+    if e > i { e } else { 0 }
+}
+
+@inline(never)
+priv fn md_inline(mut out: std.text.Builder, text: str, from: u64, n: u64) {
+    let run = from
+    let i = from
+    while i < n {
+        let c = text.byte(i)
+        if c == '`' {
+            let close = find_plain(text, i + 1, "`")
+            if close < n {
+                if i > run { out.push_str_range(text, run, i - run) }
+                push_styled(mut out, app.style.STRING, text, i, close + 1)
+                i = close + 1
+                run = i
+                continue
+            }
+        }
+        if c == '[' || (c == '!' && i + 1 < n && text.byte(i + 1) == '[') {
+            let b = if c == '!' { i + 2 } else { i + 1 }
+            let rb = find_plain(text, b, "]")
+            if rb < n && rb + 1 < n && text.byte(rb + 1) == '(' {
+                let rp = find_plain(text, rb + 2, ")")
+                if rp < n {
+                    if i > run { out.push_str_range(text, run, i - run) }
+                    push_styled(mut out, app.style.LINK, text, i, rp + 1)
+                    i = rp + 1
+                    run = i
+                    continue
+                }
+            }
+        }
+        if (c == '*' || c == '_') && i + 1 < n && text.byte(i + 1) == c {
+            let needle = if c == '*' { "**" } else { "__" }
+            let close = find_plain(text, i + 2, needle)
+            if close < n {
+                if i > run { out.push_str_range(text, run, i - run) }
+                push_styled(mut out, app.style.KEYWORD, text, i, close + 2)
+                i = close + 2
+                run = i
+                continue
+            }
+        }
+        if c == '\\' && i + 1 < n {
+            if i > run { out.push_str_range(text, run, i - run) }
+            push_styled(mut out, app.style.ESCAPE, text, i, i + 2)
+            i += 2
+            run = i
+            continue
+        }
+        if c == '&' {
+            let j = i + 1
+            while j < n && j - i < 12 && (is_alpha(text.byte(j)) || is_digit(text.byte(j)) || text.byte(j) == '#') { j += 1 }
+            if j < n && text.byte(j) == ';' {
+                if i > run { out.push_str_range(text, run, i - run) }
+                push_styled(mut out, app.style.CONSTANT, text, i, j + 1)
+                i = j + 1
+                run = i
+                continue
+            }
+        }
+        i += 1
+    }
+    if run < n { out.push_str_range(text, run, n - run) }
+}
+
+priv fn md_line(text: str) -> str {
+    let n = text.len()
+    let out = std.text.Builder.with_capacity(n + 32)
+    let s = next_ns(text, 0, n)
+    if s >= n {
+        out.push_str_range(text, 0, n)
+        return out.finish()
+    }
+    let b = text.byte(s)
+    if (b == '`' || b == '~') && s + 2 < n && text.byte(s + 1) == b && text.byte(s + 2) == b {
+        push_styled(mut out, app.style.ATTRIBUTE, text, 0, n)
+        return out.finish()
+    }
+    if b == '#' {
+        let j = s
+        while j < n && text.byte(j) == '#' { j += 1 }
+        if j - s <= 6 && (j >= n || text.byte(j) == ' ' || text.byte(j) == '\t') {
+            if s > 0 { out.push_str_range(text, 0, s) }
+            let he = if j < n { next_ns(text, j, n) } else { j }
+            push_styled(mut out, app.style.KEYWORD, text, s, he)
+            md_inline(mut out, text, he, n)
+            return out.finish()
+        }
+    }
+    if b == '>' {
+        push_styled(mut out, app.style.COMMENT, text, 0, n)
+        return out.finish()
+    }
+    if (b == '-' || b == '*' || b == '_') {
+        let j = s
+        let cnt: u64 = 0
+        while j < n && (text.byte(j) == b || text.byte(j) == ' ') {
+            if text.byte(j) == b { cnt += 1 }
+            j += 1
+        }
+        if j >= n && cnt >= 3 {
+            push_styled(mut out, app.style.ATTRIBUTE, text, 0, n)
+            return out.finish()
+        }
+    }
+    let mark: u64 = if (b == '-' || b == '*' || b == '+') && s + 1 < n && text.byte(s + 1) == ' ' { s + 1 }
+        else if is_digit(b) {
+            let j = s
+            while j < n && is_digit(text.byte(j)) { j += 1 }
+            if j < n && text.byte(j) == '.' && j + 1 < n && text.byte(j + 1) == ' ' { j + 1 } else { 0 }
+        } else { 0 }
+    if mark > s {
+        if s > 0 { out.push_str_range(text, 0, s) }
+        push_styled(mut out, app.style.OPERATOR, text, s, mark)
+        md_inline(mut out, text, mark, n)
+        return out.finish()
+    }
+    md_inline(mut out, text, 0, n)
+    out.finish()
+}
+
+priv fn diff_line(text: str) -> str {
+    let n = text.len()
+    if n == 0 { return text.clone() }
+    let b = text.byte(0)
+    let paint: str = if b == '+' && !text.starts_with("+++") { app.style.GREEN }
+        else if b == '-' && !text.starts_with("---") { app.style.RED }
+        else if b == '@' { app.style.CONTROL }
+        else if b == '!' || b == '?' { app.style.YELLOW }
+        else if text.starts_with("+++") || text.starts_with("---") { app.style.DIM }
+        else if text.starts_with("diff ") || text.starts_with("index ") || text.starts_with("new file") || text.starts_with("deleted file") || text.starts_with("similarity") || text.starts_with("rename") || text.starts_with("Binary") { app.style.ATTRIBUTE }
+        else { "" }
+    if paint == "" { return text.clone() }
+    let out = std.text.Builder.with_capacity(n + 20)
+    push_styled(mut out, paint, text, 0, n)
+    out.finish()
+}
+
+@inline(never)
+priv fn markup(mut out: std.text.Builder, text: str, start: u64, n: u64, jsx: bool) -> u64 {
+    let j0 = start + 1
+    if j0 < n && text.byte(j0) == '!' {
+        let close = find_plain(text, j0 + 1, ">")
+        let end = if close < n { close + 1 } else { n }
+        push_styled(mut out, app.style.ATTRIBUTE, text, start, end)
+        return end
+    }
+    if j0 < n && text.byte(j0) == '?' {
+        let close = find_plain(text, j0 + 1, ">")
+        let end = if close < n { close + 1 } else { n }
+        push_styled(mut out, app.style.ATTRIBUTE, text, start, end)
+        return end
+    }
+    let j = if j0 < n && text.byte(j0) == '/' { j0 + 1 } else { j0 }
+    if start < j { out.push_str_range(text, start, j - start) }
+    let ns = j
+    while j < n {
+        let c = text.byte(j)
+        if is_alpha(c) || is_digit(c) || c == '_' || c == '-' || c == ':' || c == '.' { j += 1 } else { break }
+    }
+    if j > ns { push_styled(mut out, app.style.TAG, text, ns, j) }
+    while j < n {
+        let c = text.byte(j)
+        if c == '>' { out.push_str_range(text, j, 1); return j + 1 }
+        if c == '/' && j + 1 < n && text.byte(j + 1) == '>' { out.push_str_range(text, j, 2); return j + 2 }
+        if c == '"' || c == '\'' {
+            let esc: u64 = if jsx { 1 } else { 0 }
+            let close = find_str(text, j + 1, c, esc)
+            let end = if close < n { close + 1 } else { n }
+            emit_string(mut out, text, j, end, esc, 0, app.style.STRING)
+            j = end
+            continue
+        }
+        if jsx && c == '{' {
+            let end = find_brace(text, j + 1, n)
+            push_styled(mut out, app.style.INTERP, text, j, end)
+            j = end
+            continue
+        }
+        if is_alpha(c) || c == '_' || c == ':' || c == '@' {
+            let ns2 = j
+            while j < n {
+                let x = text.byte(j)
+                if is_alpha(x) || is_digit(x) || x == '_' || x == '-' || x == ':' || x == '.' || x == '@' { j += 1 } else { break }
+            }
+            push_styled(mut out, app.style.ATTR_NAME, text, ns2, j)
+            continue
+        }
+        out.push_str_range(text, j, 1)
+        j += 1
+    }
+    n
+}
+
+priv fn jsx_ok(text: str, i: u64, n: u64) -> bool {
+    if i + 1 >= n { return false }
+    let n1 = text.byte(i + 1)
+    if !(is_alpha(n1) || n1 == '/' || n1 == '>') { return false }
+    let j = i
+    while j > 0 {
+        j -= 1
+        let c = text.byte(j)
+        if c == ' ' || c == '\t' || c == '\r' || c == '\n' { continue }
+        if c == '(' || c == '{' || c == '[' || c == ',' || c == ';' || c == '=' || c == '>' || c == ':' || c == '?' || c == '&' || c == '|' || c == '!' { return true }
+        if is_alpha(c) || c == '_' {
+            let e = j + 1
+            while j > 0 {
+                let p = text.byte(j - 1)
+                if is_alpha(p) || p == '_' || is_digit(p) { j -= 1 } else { break }
+            }
+            let ln = e - j
+            if ln == 6 && eqi(text, j, "return", 0, 6) { return true }
+            if ln == 5 && eqi(text, j, "yield", 0, 5) { return true }
+            return false
+        }
+        return false
+    }
+    true
+}
+
+priv fn is_def_kw(text: str, s: u64, e: u64) -> bool {
+    let m = e - s
+    if m == 2 { return (text.matches_at(s, "fn") || text.matches_at(s, "def")) && e - s == 2 }
+    if m == 3 { return text.matches_at(s, "func") || text.matches_at(s, "fun") || text.matches_at(s, "sub") }
+    if m == 4 { return text.matches_at(s, "defp") || text.matches_at(s, "func") }
+    if m == 8 { return text.matches_at(s, "function") }
+    false
 }
 
 /// Colors one line. `state` carries an open block comment or string between lines; start with 0.
 @inline(never)
 pub fn line(text: str, lang: str, mut state: u64) -> str {
-    let code: u8 = language(lang)
-    if code == 0 { return text.clone() }
-    if code == L_DIFF {
-        state = 0
-        return diff_line(text)
-    }
-    if state > 5 { state = 0 }
-    let n: u64 = text.len()
-    let ticks: bool = needs_ticks(lang)
-    let triple: bool = code == L_PY || code == L_TOML
-    let single: bool = code != L_JSON
-    let fold: bool = code == L_SQL
-    let words: str = keyword_set(code)
-    let out = std.text.Builder.with_capacity(n + 32)
+    let id = lid(lang, 0, lang.len())
+    if id == 0 { return text.clone() }
+    let fl = FLAGS[id.to_u64()]
+    if (fl & F_DIFF) != 0 { state = 0; return diff_line(text) }
+    if (fl & F_MD) != 0 { state = 0; return md_line(text) }
+    let n = text.len()
+    let out = std.text.Builder.with_capacity(n + (n >> 1) + 48)
+    let kmask = KM[id.to_u64()]
+    let fold = (fl & F_FOLD) != 0
+    let is_py = id == 16
+    let is_rust = id == 1
+    let is_blood = id == 2
+    let is_ruby = id == 17
+    let is_php = id == 18
+    let is_shell = (fl & F_SHELL) != 0
+    let is_css = (fl & F_CSS) != 0
+    let is_sql = id == 30
+    let is_json = (fl & F_JSON) != 0
+    let is_yaml = (fl & F_YAML) != 0
+    let is_toml = (fl & F_TOML) != 0
+    let is_ini = (fl & F_INI) != 0
+    let is_proto = id == 40
+    let is_gql = id == 39
+    let is_docker = (fl & F_DOCKER) != 0
+    let is_make = (fl & F_MAKE) != 0
+    let is_html = (fl & F_HTML) != 0
+    let is_jsx = (fl & F_JSX) != 0
+    let is_sh = id >= 22 && id <= 25
     let i: u64 = 0
     let run: u64 = 0
+    let after_fn: bool = false
+    let cmd: bool = true
 
     while i < n {
         if state != 0 {
-            if i > run { out.push_str_range(text, run, i - run) }
-            let close: u64 = if state == 1 {
-                find_plain(text, i, "*/")
-            } else if state == 2 {
-                find_plain(text, i, "-->")
-            } else if state == 3 {
-                find_unescaped(text, i, "'''")
-            } else if state == 4 {
-                find_unescaped(text, i, "\"\"\"")
-            } else {
-                find_unescaped(text, i, "`")
-            }
-            if close < n {
-                let step: u64 = if state == 2 { 3 } else if state == 1 { 2 } else if state <= 4 { 3 } else { 1 }
-                if state <= 2 {
-                    push_styled(mut out, app.style.DIM, text, i, close + step)
-                } else {
-                    push_styled(mut out, app.style.STRING, text, i, close + step)
+            let kind = state & 15
+            let par = state >> 4
+            if kind == 1 {
+                let paint = if (par & 1) != 0 { app.style.DOC } else { app.style.COMMENT }
+                let close = find_plain(text, i, "*/")
+                if close < n {
+                    tok(mut out, text, run, i, close + 2, paint)
+                    i = close + 2
+                    state = 0
+                    run = i
+                    continue
                 }
-                i = close + step
+                tok(mut out, text, run, i, n, paint)
+                i = n
+                run = n
+                break
+            } else if kind == 2 {
+                let close = find_plain(text, i, "-->")
+                if close < n {
+                    tok(mut out, text, run, i, close + 3, app.style.COMMENT)
+                    i = close + 3
+                    state = 0
+                    run = i
+                    continue
+                }
+                tok(mut out, text, run, i, n, app.style.COMMENT)
+                i = n
+                run = n
+                break
+            } else if kind == 3 || kind == 4 {
+                let needle = if kind == 3 { "'''" } else { "\"\"\"" }
+                let close = find_unescaped(text, i, needle)
+                let end = if close + 3 <= n { close + 3 } else { n }
+                let im = par & 255
+                let es = (par >> 8) & 3
+                if i > run { out.push_str_range(text, run, i - run) }
+                emit_string(mut out, text, i, end, es, im, app.style.STRING)
+                i = end
+                run = i
+                if close + 3 <= n { state = 0; continue }
+                break
+            } else if kind == 5 {
+                let esc: u64 = if (fl & F_TMPL) != 0 { 1 } else { 0 }
+                let im: u64 = if (fl & F_TMPL) != 0 { 2 } else { 0 }
+                let close = find_str(text, i, '`', esc)
+                let end = if close < n { close + 1 } else { n }
+                if i > run { out.push_str_range(text, run, i - run) }
+                emit_string(mut out, text, i, end, esc, im, app.style.STRING)
+                i = end
+                run = i
+                if close < n { state = 0; continue }
+                break
+            } else if kind == 6 {
+                let hashes = par & 255
+                let end = raw_close(text, i, hashes)
+                if end < n {
+                    tok(mut out, text, run, i, end, app.style.STRING)
+                    i = end
+                    state = 0
+                    run = i
+                    continue
+                }
+                tok(mut out, text, run, i, n, app.style.STRING)
+                i = n
+                run = n
+                break
+            } else if kind == 7 {
+                let h = par & 0xffff
+                let dash = (par & 0x10000) != 0
+                let im = (par >> 17) & 255
+                let a = if dash { next_ns(text, 0, n) } else { 0 }
+                let b = n
+                let e = if b > 0 && text.byte(b - 1) == '\r' { b - 1 } else { b }
+                let ok = e > a && hash16(text, a, e) == h
+                let k = a
+                if ok {
+                    while k < e && is_ident_continue(text.byte(k)) { k += 1 }
+                    if k < e { ok = false }
+                }
+                if ok {
+                    tok(mut out, text, run, 0, n, app.style.STRING)
+                    state = 0
+                    i = n
+                    run = n
+                    break
+                }
+                emit_string(mut out, text, 0, n, 0, im, app.style.STRING)
+                i = n
+                run = n
+                break
+            } else if kind == 8 {
+                let close = find_plain(text, i, "-}")
+                let paint = if (par & 1) != 0 { app.style.DOC } else { app.style.COMMENT }
+                if close < n {
+                    tok(mut out, text, run, i, close + 2, paint)
+                    i = close + 2
+                    state = 0
+                    run = i
+                    continue
+                }
+                tok(mut out, text, run, i, n, paint)
+                i = n
+                run = n
+                break
+            } else if kind == 9 || kind == 10 {
+                let close = find_plain(text, i, "]]")
+                let paint = if kind == 9 { app.style.COMMENT } else { app.style.STRING }
+                if close < n {
+                    tok(mut out, text, run, i, close + 2, paint)
+                    i = close + 2
+                    state = 0
+                    run = i
+                    continue
+                }
+                tok(mut out, text, run, i, n, paint)
+                i = n
+                run = n
+                break
+            } else {
                 state = 0
+                continue
+            }
+        }
+
+        let b = text.byte(i)
+
+        if is_html {
+            if b == '<' && text.matches_at(i, "<!--") {
+                let close = find_plain(text, i + 4, "-->")
+                if close < n {
+                    tok(mut out, text, run, i, close + 3, app.style.COMMENT)
+                    i = close + 3
+                    run = i
+                    continue
+                }
+                tok(mut out, text, run, i, n, app.style.COMMENT)
+                state = 2
+                i = n
+                run = n
+                break
+            }
+            if b == '<' && i + 1 < n {
+                let nb = text.byte(i + 1)
+                if is_alpha(nb) || nb == '/' || nb == '!' || nb == '?' {
+                    if i > run { out.push_str_range(text, run, i - run) }
+                    let end = markup(mut out, text, i, n, false)
+                    i = end
+                    run = i
+                    continue
+                }
+            }
+            if b == '&' {
+                let j = i + 1
+                while j < n && j - i < 12 && (is_alpha(text.byte(j)) || is_digit(text.byte(j)) || text.byte(j) == '#') { j += 1 }
+                if j < n && text.byte(j) == ';' {
+                    tok(mut out, text, run, i, j + 1, app.style.CONSTANT)
+                    i = j + 1
+                    run = i
+                    continue
+                }
+            }
+            i += 1
+            continue
+        }
+
+        if (fl & F_SLASH) != 0 && b == '/' && i + 1 < n && text.byte(i + 1) == '/' {
+            let doc = i + 2 < n && (text.byte(i + 2) == '/' || text.byte(i + 2) == '!')
+            let paint = if doc { app.style.DOC } else { app.style.COMMENT }
+            tok(mut out, text, run, i, n, paint)
+            i = n
+            run = n
+            break
+        }
+        if (fl & F_HASH) != 0 && b == '#' {
+            tok(mut out, text, run, i, n, app.style.COMMENT)
+            i = n
+            run = n
+            break
+        }
+        if (fl & F_HASH_WS) != 0 && b == '#' && (i == 0 || is_ws(text.byte(i - 1))) {
+            tok(mut out, text, run, i, n, app.style.COMMENT)
+            i = n
+            run = n
+            break
+        }
+        if is_ini && b == ';' && (i == 0 || is_ws(text.byte(i - 1))) {
+            tok(mut out, text, run, i, n, app.style.COMMENT)
+            i = n
+            run = n
+            break
+        }
+        if (fl & F_DASH) != 0 && b == '-' && i + 1 < n && text.byte(i + 1) == '-' {
+            if (fl & F_LUA) != 0 && i + 3 < n && text.matches_at(i, "--[[") {
+                let close = find_plain(text, i + 4, "]]")
+                if close < n {
+                    tok(mut out, text, run, i, close + 2, app.style.COMMENT)
+                    i = close + 2
+                    run = i
+                    continue
+                }
+                tok(mut out, text, run, i, n, app.style.COMMENT)
+                state = 9
+                i = n
+                run = n
+                break
+            }
+            let doc = (id == 21) && i + 2 < n && text.byte(i + 2) == '|'
+            let paint = if doc { app.style.DOC } else { app.style.COMMENT }
+            tok(mut out, text, run, i, n, paint)
+            i = n
+            run = n
+            break
+        }
+        if (fl & F_BLOCK) != 0 && b == '/' && i + 1 < n && text.byte(i + 1) == '*' {
+            let doc = i + 2 < n && (text.byte(i + 2) == '*' || text.byte(i + 2) == '!')
+            let paint = if doc { app.style.DOC } else { app.style.COMMENT }
+            let close = find_plain(text, i + 2, "*/")
+            if close < n {
+                tok(mut out, text, run, i, close + 2, paint)
+                i = close + 2
                 run = i
                 continue
             }
-            if state <= 2 { push_styled(mut out, app.style.DIM, text, i, n) } else { push_styled(mut out, app.style.STRING, text, i, n) }
+            tok(mut out, text, run, i, n, paint)
+            state = 1 | (if doc { 16 } else { 0 })
+            i = n
+            run = n
+            break
+        }
+        if (fl & F_HBLOCK) != 0 && b == '{' && i + 1 < n && text.byte(i + 1) == '-' {
+            let doc = i + 2 < n && text.byte(i + 2) == '|'
+            let paint = if doc { app.style.DOC } else { app.style.COMMENT }
+            let close = find_plain(text, i + 2, "-}")
+            if close < n {
+                tok(mut out, text, run, i, close + 2, paint)
+                i = close + 2
+                run = i
+                continue
+            }
+            tok(mut out, text, run, i, n, paint)
+            state = 8 | (if doc { 16 } else { 0 })
             i = n
             run = n
             break
         }
 
-        let b: u8 = text.byte(i)
-        if code == L_HTML && text.matches_at(i, "<!--") {
-            if i > run { out.push_str_range(text, run, i - run) }
-            let close = find_plain(text, i + 4, "-->")
-            if close < n {
-                push_styled(mut out, app.style.DIM, text, i, close + 3)
-                i = close + 3
-            } else {
-                push_styled(mut out, app.style.DIM, text, i, n)
-                state = 2
-                i = n
+        if (fl & F_HASHBR) != 0 && b == '#' {
+            if (is_rust || is_blood) && ((i + 1 < n && text.byte(i + 1) == '[') || (i + 2 < n && text.byte(i + 1) == '!' && text.byte(i + 2) == '[')) {
+                let j = i + 1
+                while j < n && text.byte(j) != '[' { j += 1 }
+                let mut_close = j
+                let depth: u64 = 0
+                while mut_close < n {
+                    let c = text.byte(mut_close)
+                    if c == '[' { depth += 1 }
+                    else if c == ']' { depth -= 1; if depth == 0 { mut_close += 1; break } }
+                    mut_close += 1
+                }
+                let end = if mut_close > j { mut_close } else { n }
+                tok(mut out, text, run, i, end, app.style.ATTRIBUTE)
+                i = end
+                run = i
+                continue
             }
+            if at_bol(text, i) {
+                let j = next_ns(text, i + 1, n)
+                let ds = j
+                while j < n && (is_alpha(text.byte(j)) || is_digit(text.byte(j)) || text.byte(j) == '_') { j += 1 }
+                if j > ds {
+                    tok(mut out, text, run, i, j, app.style.ATTRIBUTE)
+                    i = j
+                    run = i
+                    continue
+                }
+            }
+        }
+
+        if b == '@' {
+            if is_ruby {
+                let j = i + 1
+                if j < n && text.byte(j) == '@' { j += 1 }
+                let vs = j
+                while j < n && is_ident_continue(text.byte(j)) { j += 1 }
+                if j > vs {
+                    tok(mut out, text, run, i, j, app.style.VARIABLE)
+                    i = j
+                    run = i
+                    continue
+                }
+            } else if (fl & F_ATTR) != 0 || is_css {
+                let j = i + 1
+                while j < n && is_ident_continue(text.byte(j)) { j += 1 }
+                if j > i + 1 {
+                    tok(mut out, text, run, i, j, app.style.ATTRIBUTE)
+                    i = j
+                    run = i
+                    continue
+                }
+            }
+        }
+
+        if is_shell && b == '$' {
+            let j = var_end(text, i, n)
+            if j > i {
+                tok(mut out, text, run, i, j, app.style.VARIABLE)
+                i = j
+                run = i
+                continue
+            }
+        }
+        if b == '$' && (is_php || is_css || is_gql) && i + 1 < n && is_ident_start(text.byte(i + 1)) {
+            let j = i + 2
+            while j < n && is_ident_continue(text.byte(j)) { j += 1 }
+            tok(mut out, text, run, i, j, app.style.VARIABLE)
+            i = j
             run = i
             continue
         }
-        if (code == L_CODE || code == L_SQL || code == L_CSS) && text.matches_at(i, "/*") {
-            if i > run { out.push_str_range(text, run, i - run) }
-            let close = find_plain(text, i + 2, "*/")
-            if close < n {
-                push_styled(mut out, app.style.DIM, text, i, close + 2)
-                i = close + 2
-            } else {
-                push_styled(mut out, app.style.DIM, text, i, n)
-                state = 1
-                i = n
-            }
+
+        if is_shell && b == '-' && i + 1 < n && (is_alpha(text.byte(i + 1)) || text.byte(i + 1) == '-') {
+            let j = i + 1
+            while j < n && (is_ident_continue(text.byte(j)) || text.byte(j) == '-') { j += 1 }
+            tok(mut out, text, run, i, j, app.style.OPTION)
+            i = j
             run = i
             continue
         }
-        if line_comment(text, i, code) {
+        if is_shell && cmd && (b == '/' || b == '~' || (b == '.' && i + 1 < n && (text.byte(i + 1) == '/' || is_alpha(text.byte(i + 1))))) {
+            let j = i + 1
+            while j < n && (is_ident_continue(text.byte(j)) || text.byte(j) == '/' || text.byte(j) == '.' || text.byte(j) == '-' || text.byte(j) == '~' || text.byte(j) == ':') { j += 1 }
+            tok(mut out, text, run, i, j, app.style.FUNCTION)
+            i = j
+            run = i
+            cmd = false
+            continue
+        }
+
+        if (fl & F_HEREDOC) != 0 && b == '<' && i + 1 < n && text.byte(i + 1) == '<' {
+            let j = i + 2
+            let ok = if is_php {
+                if j < n && text.byte(j) == '<' { j += 1; true } else { false }
+            } else {
+                !(j < n && text.byte(j) == '<')
+            }
+            if ok {
+                let dash = j < n && (text.byte(j) == '-' || text.byte(j) == '~')
+                if dash { j += 1 }
+                let quote = if j < n && (text.byte(j) == '\'' || text.byte(j) == '"' || text.byte(j) == '`') { text.byte(j) } else { 0 }
+                if quote != 0 { j += 1 }
+                let ds = j
+                while j < n && is_ident_continue(text.byte(j)) { j += 1 }
+                if j > ds {
+                    let h = hash16(text, ds, j)
+                    if quote != 0 && j < n && text.byte(j) == quote { j += 1 }
+                    let im: u64 = if quote != 0 { 0 } else if is_ruby { 1 } else { 6 }
+                    tok(mut out, text, run, i, j, app.style.OPERATOR)
+                    state = 7 | (h << 4) | (if dash { 1 << 20 } else { 0 }) | (im << 21)
+                    i = j
+                    run = i
+                    i = n
+                    break
+                }
+            }
+        }
+
+        if (fl & F_YAML) != 0 || (fl & F_TOML) != 0 || (fl & F_INI) != 0 {
+            if (is_ini || is_toml) && b == '[' && at_bol(text, i) {
+                let close = find_plain(text, i + 1, "]")
+                let end = if close < n { close + 1 } else { n }
+                tok(mut out, text, run, i, end, app.style.ATTRIBUTE)
+                i = end
+                run = i
+                continue
+            }
+            let ke = bare_key(text, i, n, fl)
+            if ke > i {
+                tok(mut out, text, run, i, ke, app.style.PROPERTY)
+                i = ke
+                run = i
+                continue
+            }
+        }
+
+        if is_css && b == '#' {
+            let j = i + 1
+            let hs = j
+            while j < n && (is_digit(text.byte(j)) || (lower(text.byte(j)) >= 'a' && lower(text.byte(j)) <= 'f')) { j += 1 }
+            if j - hs >= 3 && j - hs <= 8 && (j >= n || !is_ident_continue(text.byte(j))) {
+                tok(mut out, text, run, i, j, app.style.CONSTANT)
+                i = j
+                run = i
+                continue
+            }
+            while j < n && (is_ident_continue(text.byte(j)) || text.byte(j) == '-') { j += 1 }
+            if j > hs {
+                tok(mut out, text, run, i, j, app.style.TAG)
+                i = j
+                run = i
+                continue
+            }
+        }
+
+        if is_jsx && b == '<' && jsx_ok(text, i, n) {
             if i > run { out.push_str_range(text, run, i - run) }
-            push_styled(mut out, app.style.DIM, text, i, n)
-            i = n
-            run = n
+            let end = markup(mut out, text, i, n, true)
+            i = end
+            run = i
+            continue
+        }
+
+        if (fl & F_RAW) != 0 && (is_rust || is_blood) && b == 'r' && (i == 0 || !is_ident_continue(text.byte(i - 1))) {
+            let j = i + 1
+            let hashes_s = j
+            while j < n && text.byte(j) == '#' && j - hashes_s < 32 { j += 1 }
+            let hashes = j - hashes_s
+            if j < n && text.byte(j) == '"' {
+                let end = raw_close(text, j + 1, hashes)
+                if end < n {
+                    tok(mut out, text, run, i, end, app.style.STRING)
+                    i = end
+                    run = i
+                } else {
+                    tok(mut out, text, run, i, n, app.style.STRING)
+                    state = 6 | (hashes << 4)
+                    i = n
+                    run = n
+                    break
+                }
+                continue
+            }
+        }
+
+        if is_py && is_alpha(b) && (i == 0 || !is_ident_continue(text.byte(i - 1))) {
+            let j = i
+            let raw = false
+            let fmt = false
+            while j < n && j - i < 2 {
+                let c = lower(text.byte(j))
+                if c == 'r' { raw = true; j += 1 }
+                else if c == 'f' { fmt = true; j += 1 }
+                else if c == 'b' || c == 'u' { j += 1 }
+                else { break }
+            }
+            if j > i && j < n && (text.byte(j) == '"' || text.byte(j) == '\'') {
+                    let q = text.byte(j)
+                    let triple = j + 2 < n && text.byte(j + 1) == q && text.byte(j + 2) == q
+                    let esc: u64 = if raw { 0 } else { 1 }
+                    let im: u64 = if fmt { 8 } else { 0 }
+                    if triple {
+                        let close = if raw { find_plain(text, j + 3, if q == '"' { "\"\"\"" } else { "'''" }) } else { find_unescaped(text, j + 3, if q == '"' { "\"\"\"" } else { "'''" }) }
+                        if close < n {
+                            let end = close + 3
+                            if i > run { out.push_str_range(text, run, i - run) }
+                            emit_string(mut out, text, i, end, esc, im, app.style.STRING)
+                            i = end
+                            run = i
+                            continue
+                        }
+                        let paint = app.style.STRING
+                        if i > run { out.push_str_range(text, run, i - run) }
+                        emit_string(mut out, text, i, n, esc, im, paint)
+                        state = (if q == '\'' { 3 } else { 4 }) | ((im | (esc << 8)) << 4)
+                        i = n
+                        run = n
+                        break
+                    }
+                    let close = find_str(text, j + 1, q, esc)
+                    let end = if close < n { close + 1 } else { n }
+                    if i > run { out.push_str_range(text, run, i - run) }
+                    emit_string(mut out, text, i, end, esc, im, app.style.STRING)
+                    i = end
+                    run = i
+                    continue
+                }
+        }
+
+        if (fl & F_TMPL) != 0 && b == '`' {
+            let close = find_str(text, i + 1, '`', 1)
+            let end = if close < n { close + 1 } else { n }
+            if i > run { out.push_str_range(text, run, i - run) }
+            emit_string(mut out, text, i, end, 1, 2, app.style.STRING)
+            i = end
+            run = i
+            if close < n { continue }
+            state = 5
             break
         }
-        if code == L_HTML && b == '<' && i + 1 < n {
-            let nb = text.byte(i + 1)
-            if (nb >= 'a' && nb <= 'z') || (nb >= 'A' && nb <= 'Z') {
-                let end: u64 = i + 1
-                while end < n && is_ident_continue(text.byte(end)) { end += 1 }
-                if i > run { out.push_str_range(text, run, i - run) }
-                push_styled(mut out, app.style.SOFT, text, i + 1, end)
-                i = end
-                run = i
-                continue
-            }
-        }
-        if triple && (text.matches_at(i, "'''") || text.matches_at(i, "\"\"\"")) {
+        if (fl & F_BTICK) != 0 && b == '`' {
+            let close = find_plain(text, i + 1, "`")
+            let end = if close < n { close + 1 } else { n }
             if i > run { out.push_str_range(text, run, i - run) }
-            let close_q: str = if b == '\'' { "'''" } else { "\"\"\"" }
-            let close = find_unescaped(text, i + 3, close_q)
-            if close < n {
-                push_styled(mut out, app.style.STRING, text, i, close + 3)
-                i = close + 3
-            } else {
-                push_styled(mut out, app.style.STRING, text, i, n)
-                state = if b == '\'' { 3 } else { 4 }
-                i = n
-            }
+            emit_string(mut out, text, i, end, 0, 0, app.style.STRING)
+            i = end
             run = i
-            continue
+            if close < n { continue }
+            state = 5
+            break
         }
-        if ticks && b == '`' {
+
+        if (fl & F_TRIPLE) != 0 && (b == '\'' || b == '"') && i + 2 < n && text.byte(i + 1) == b && text.byte(i + 2) == b {
+            let needle = if b == '\'' { "'''" } else { "\"\"\"" }
+            let esc: u64 = if b == '\'' { 0 } else { 1 }
+            let im: u64 = if id == 20 || id == 34 { 1 } else if is_py && b == '"' { 0 } else { 0 }
+            let close = find_unescaped(text, i + 3, needle)
+            let end = if close + 3 <= n { close + 3 } else { n }
             if i > run { out.push_str_range(text, run, i - run) }
-            let close = find_unescaped(text, i + 1, "`")
-            if close < n {
-                push_styled(mut out, app.style.STRING, text, i, close + 1)
-                i = close + 1
-            } else {
-                push_styled(mut out, app.style.STRING, text, i, n)
-                state = 5
-                i = n
-            }
+            emit_string(mut out, text, i, end, esc, im, app.style.STRING)
+            i = end
             run = i
-            continue
+            if close + 3 <= n { continue }
+            state = (if b == '\'' { 3 } else { 4 }) | ((im | (esc << 8)) << 4)
+            break
         }
-        if b == '"' || (single && b == '\'') {
-            if i > run { out.push_str_range(text, run, i - run) }
-            let q: str = if b == '"' { "\"" } else { "'" }
-            let close = find_unescaped(text, i + 1, q)
-            if code == L_SH && b == '"' {
-                if close < n {
-                    shell_string(mut out, text, i, close)
-                    i = close + 1
-                } else {
-                    shell_string(mut out, text, i, n - 1)
-                    i = n
+        if (b == '"' && (fl & F_DQUOTE) != 0) || (b == '\'' && (fl & F_SQUOTE) != 0) {
+            let q = b
+            if q == '\'' && (is_rust || is_blood) {
+                let close = find_unescaped(text, i + 1, "'")
+                if close >= n {
+                    let j = i + 1
+                    while j < n && is_ident_continue(text.byte(j)) { j += 1 }
+                    tok(mut out, text, run, i, j, app.style.TYPE)
+                    i = j
+                    run = i
+                    continue
                 }
+            }
+            let esc: u64 = if is_sql && q == '\'' { 2 }
+                else if is_yaml && q == '\'' { 2 }
+                else if q == '\'' && (is_sh || is_toml) { 0 }
+                else { 1 }
+            let close = find_str(text, i + 1, q, esc)
+            let end = if close < n { close + 1 } else { n }
+            let im: u64 = if q == '"' {
+                if is_ruby || id == 20 || id == 34 { 1 }
+                else if is_shell || is_php { 6 }
+                else { 0 }
+            } else { 0 }
+            if (is_json || is_yaml || is_toml || is_ini) && key_string_after(text, if close < n { close + 1 } else { n }, n, fl) {
+                tok(mut out, text, run, i, end, app.style.PROPERTY)
+                i = end
                 run = i
                 continue
             }
-            if close < n {
-                push_styled(mut out, app.style.STRING, text, i, close + 1)
-                i = close + 1
-            } else {
-                push_styled(mut out, app.style.STRING, text, i, n)
-                i = n
-            }
+            if i > run { out.push_str_range(text, run, i - run) }
+            emit_string(mut out, text, i, end, esc, im, app.style.STRING)
+            i = end
             run = i
             continue
         }
-        if code == L_SH && b == '-' && i + 1 < n {
-            let nb = text.byte(i + 1)
-            if (nb >= 'a' && nb <= 'z') || (nb >= 'A' && nb <= 'Z') || nb == '-' {
-                let end: u64 = i + 1
-                while end < n && is_ident_continue(text.byte(end)) || (end < n && text.byte(end) == '-') { end += 1 }
-                if i > run { out.push_str_range(text, run, i - run) }
-                push_styled(mut out, app.style.STRING, text, i, end)
+
+        let prev_ok = i == 0 || (!is_ident_continue(text.byte(i - 1)) && text.byte(i - 1) != ')')
+        if (is_digit(b) || (b == '.' && i + 1 < n && is_digit(text.byte(i + 1)) && prev_ok) || (b == '-' && i + 1 < n && is_digit(text.byte(i + 1)) && prev_ok)) {
+            let end = scan_num(text, i, n, is_toml, is_css)
+            if end > i {
+                tok(mut out, text, run, i, end, app.style.NUMBER)
                 i = end
                 run = i
                 continue
             }
         }
-        if code == L_SH && b == '&' && i + 1 < n && text.byte(i + 1) == '&' {
-            if i > run { out.push_str_range(text, run, i - run) }
-            push_styled(mut out, app.style.SOFT, text, i, i + 2)
-            i += 2
-            run = i
-            continue
-        }
-        if code == L_JSON && ((b >= '0' && b <= '9') || (b == '-' && i + 1 < n && text.byte(i + 1) >= '0' && text.byte(i + 1) <= '9')) {
-            let end: u64 = i + 1
-            while end < n {
-                let cb = text.byte(end)
-                if (cb >= '0' && cb <= '9') || cb == '.' || cb == 'e' || cb == 'E' || cb == '+' || cb == '-' { end += 1 } else { break }
-            }
-            if i > run { out.push_str_range(text, run, i - run) }
-            push_styled(mut out, app.style.STRING, text, i, end)
-            i = end
-            run = i
-            continue
-        }
-        if is_ident_start(b) && !(code == L_SH && b == '$') {
-            let end: u64 = i + 1
+
+        if is_ident_start(b) {
+            let end = i + 1
             while end < n && is_ident_continue(text.byte(end)) { end += 1 }
-            let is_word = word_in(text, i, end, words, fold)
-            let is_str_const = (code == L_JSON && (word_in(text, i, end, "true false null", false))) || (code == L_YAML && is_word) || (code == L_TOML && is_word) || (code == L_PY && word_in(text, i, end, "None True False", false))
-            if is_str_const || is_word {
-                if i > run { out.push_str_range(text, run, i - run) }
-                let paint: str = if is_str_const { app.style.STRING } else { app.style.SOFT }
-                push_styled(mut out, paint, text, i, end)
-                run = end
+            if id == 21 {
+                while end < n && text.byte(end) == '\'' { end += 1 }
             }
+            let kp = kw_paint(text, i, end, kmask, fold)
+            if kp != "" {
+                tok(mut out, text, run, i, end, kp)
+                if is_def_kw(text, i, end) { after_fn = true }
+                if is_docker {
+                    cmd = false
+                } else if is_shell {
+                    cmd = (end - i <= 6 && (text.matches_at(i, "if") || text.matches_at(i, "then") || text.matches_at(i, "else") || text.matches_at(i, "elif") || text.matches_at(i, "while") || text.matches_at(i, "until") || text.matches_at(i, "do") || text.matches_at(i, "time") || text.matches_at(i, "sudo") || text.matches_at(i, "env") || text.matches_at(i, "command")))
+                }
+                i = end
+                run = i
+                continue
+            }
+            let after = next_ns(text, end, n)
+            let paint: str = if is_make && after < n && (text.byte(after) == ':' || text.byte(after) == '=') && !(after + 1 < n && text.byte(after) == ':' && text.byte(after + 1) == '=') {
+                    if text.byte(after) == '=' || (after + 1 < n && text.byte(after) == ':' && text.byte(after + 1) == '=') { app.style.PROPERTY } else { app.style.FUNCTION }
+                }
+                else if is_css && after < n && text.byte(after) == ':' && !(after + 1 < n && text.byte(after + 1) == ':') { app.style.PROPERTY }
+                else if is_proto && after < n && text.byte(after) == '=' { app.style.PROPERTY }
+                else if is_gql && after < n && text.byte(after) == ':' { app.style.PROPERTY }
+                else if after_fn || (after < n && text.byte(after) == '(') { app.style.FUNCTION }
+                else if is_shell && cmd && b != '$' { app.style.FUNCTION }
+                else if is_shell && end < n && text.byte(end) == '=' { app.style.VARIABLE }
+                else if all_caps(text, i, end) { app.style.CONSTANT }
+                else if b >= 'A' && b <= 'Z' { app.style.TYPE }
+                else { "" }
+            if paint != "" { tok(mut out, text, run, i, end, paint); run = end }
+            after_fn = false
+            if is_shell && cmd && !(end < n && text.byte(end) == '=') { cmd = false }
             i = end
             continue
         }
+
+        if is_shell && b == ';' {
+            tok(mut out, text, run, i, i + 1, app.style.OPERATOR)
+            i += 1
+            run = i
+            cmd = true
+            continue
+        }
+        if is_op(b) {
+            let j = i + 1
+            while j < n && is_op(text.byte(j)) { j += 1 }
+            tok(mut out, text, run, i, j, app.style.OPERATOR)
+            i = j
+            run = i
+            if is_shell && (b == '|' || b == '&') { cmd = true }
+            continue
+        }
+        if is_shell && b == '(' { cmd = true }
+        if after_fn && !is_ws(b) { after_fn = false }
         i += 1
     }
 
