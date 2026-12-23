@@ -2,7 +2,6 @@
 namespace app.skills
 
 priv const HEAD: u64 = 4096
-priv const LOAD_MAX: u64 = 256 * 1024
 priv const PROMPT_MAX: u64 = 6 * 1024
 priv const DESC_MAX: u64 = 200
 
@@ -36,40 +35,20 @@ priv fn trim_end(b: [u8], from: u64, s: u64) -> u64 {
     i
 }
 
-priv fn fence(b: [u8], ls: u64, le: u64) -> bool {
-    let e = trim_end(b, le, ls)
-    e == ls + 3 && b[ls] == '-' && b[ls + 1] == '-' && b[ls + 2] == '-'
-}
-
-priv fn read_block(text: str, b: [u8], mut at: u64, fold: bool) -> str {
+priv fn read_block(text: str, b: [u8], mut at: u64) -> str {
     let n = b.len()
-    let base: u64 = n + 1
-    let blank: u64 = 0
     let out: str = ""
     while at < n {
         let ls = at
         let le = std.bytes.next_line(b, mut at)
         let s = skip_ws(b, ls, le)
-        if s >= le {
-            if !out.is_empty() { blank += 1 }
-            continue
-        }
+        if s >= le { continue }
         if s == ls {
             at = ls
             break
         }
-        let ind = s - ls
-        if base > n { base = ind }
-        if !out.is_empty() {
-            if fold && blank == 0 {
-                cat(mut out, " ")
-            } else {
-                let k = if fold { blank } else { blank + 1 }
-                for _ in 0..k { cat(mut out, "\n") }
-            }
-        }
-        blank = 0
-        cat(mut out, text[(if ind >= base { ls + base } else { s })..le])
+        if !out.is_empty() { out.push(" ") }
+        out.push(text[s..le])
     }
     out
 }
@@ -95,7 +74,7 @@ priv fn scalar(text: str, b: [u8], vs: u64, ve: u64) -> str {
             } else if q == '"' && c == '\\' && i + 1 < ve {
                 cat(mut out, text[seg..i])
                 let n: u8 = b[i + 1]
-                let esc = if n == 'n' { '\n' } else { n }
+                let esc = if n == 'n' { ' ' } else { n }
                 if esc < 128 { out.push_byte(esc) }
                 i += 2
                 seg = i
@@ -125,7 +104,7 @@ priv fn parse_front(text: str) -> Option<Front> {
     if n < 4 { return .None }
     let at: u64 = 0
     let first_end = std.bytes.next_line(b, mut at)
-    if !fence(b, 0, first_end) { return .None }
+    if !(first_end == 3 && b[0] == '-' && b[1] == '-' && b[2] == '-') { return .None }
     let name: str = ""
     let desc: str = ""
     let hidden: bool = false
@@ -133,13 +112,10 @@ priv fn parse_front(text: str) -> Option<Front> {
     while at < n {
         let ls = at
         let le = std.bytes.next_line(b, mut at)
-        if fence(b, ls, le) {
+        if le == ls + 3 && b[ls] == '-' && b[ls + 1] == '-' && b[ls + 2] == '-' {
             body = at
             break
         }
-        if le <= ls { continue }
-        let c0: u8 = b[ls]
-        if c0 == ' ' || c0 == '\t' { continue }
         let e = trim_end(b, le, ls)
         if e <= ls { continue }
         let colon = ls
@@ -159,7 +135,7 @@ priv fn parse_front(text: str) -> Option<Front> {
         let vs = skip_ws(b, colon + 1, e)
         let ve = trim_end(b, e, vs)
         let val: str = if vs < ve && (b[vs] == '|' || b[vs] == '>') {
-            read_block(text, b, mut at, b[vs] == '>')
+            read_block(text, b, mut at)
         } else {
             scalar(text, b, vs, ve)
         }
@@ -167,28 +143,21 @@ priv fn parse_front(text: str) -> Option<Front> {
             name = val
         } else if what == 2 {
             desc = val
-        } else if std.text.eq_ignore_ascii_case(val.trim(), "true") {
+        } else if std.text.eq_ignore_ascii_case(val, "true") {
             hidden = true
         }
     }
     if body > n { return .None }
-    name = name.trim()
-    desc = desc.trim()
     if name.is_empty() || desc.is_empty() { return .None }
     .Some(Front { name: name, desc: desc, hidden: hidden, body: body })
 }
 
-priv fn read_head(path: str, cap: u64, mut buf: std.bytes.Bytes) -> Option<str> needs { std.sys.Fs } {
+priv fn read_head(path: str, mut buf: std.bytes.Bytes) -> Option<str> needs { std.sys.Fs } {
     let fd = std.sys.Fs.open(path, .ReadNonBlock) ?? return .None
     defer std.sys.Fs.close_quiet(move fd)
     buf.clear()
-    while buf.len() < cap {
-        let part = std.sys.Fs.read_at(fd, buf.len(), cap - buf.len(), mut buf) ?? return .None
-        if part == 0 { break }
-    }
-    if buf.is_empty() { return .None }
-    let safe = std.bytes.utf8_safe_prefix_len(buf.view_of(), buf.len())
-    .Some(std.text.from_utf8_slice(buf.view_of()[0..safe]) ?? return .None)
+    let _ = std.sys.Fs.read_at(fd, 0, HEAD, mut buf) ?? return .None
+    .Some(std.text.from_utf8_lossy(buf.view_of()))
 }
 
 priv fn scan_dir(root: str, mut buf: std.bytes.Bytes, mut out: Vec<Skill>) needs { std.sys.Fs } {
@@ -196,7 +165,7 @@ priv fn scan_dir(root: str, mut buf: std.bytes.Bytes, mut out: Vec<Skill>) needs
     for e in entries {
         if e.name.starts_with(".") || (!(e.kind is .Dir) && !(e.kind is .Symlink)) { continue }
         let folder = std.path.join(root, e.name)
-        let head = read_head(std.path.join(folder, "SKILL.md"), HEAD, mut buf) ?? continue
+        let head = read_head(std.path.join(folder, "SKILL.md"), mut buf) ?? continue
         let f = parse_front(head) ?? continue
         let dup = false
         for i in 0..out.len() {
@@ -215,9 +184,9 @@ priv fn discover(cwd: str) -> Vec<Skill> needs { std.sys.Fs, std.sys.Env } {
     let out: Vec<Skill> = []
     let buf = std.bytes.Bytes.with_capacity(HEAD)
     let dir = if cwd.is_empty() { "." } else { std.path.normalize(cwd) }
+    let subs = [".agents/skills", ".claude/skills"]
     while true {
-        scan_dir(std.path.join(dir, ".agents/skills"), mut buf, mut out)
-        scan_dir(std.path.join(dir, ".claude/skills"), mut buf, mut out)
+        for sub in subs { scan_dir(std.path.join(dir, sub), mut buf, mut out) }
         if std.sys.Fs.exists(std.path.join(dir, ".git")) ?? false { break }
         let up = std.path.parent(dir) ?? ""
         if up.is_empty() || up == dir { break }
@@ -225,37 +194,15 @@ priv fn discover(cwd: str) -> Vec<Skill> needs { std.sys.Fs, std.sys.Env } {
     }
     let home = std.sys.Env.var("HOME") ?? ""
     if !home.is_empty() {
-        scan_dir(std.path.join(home, ".agents/skills"), mut buf, mut out)
-        scan_dir(std.path.join(home, ".${app.NAME}/skills"), mut buf, mut out)
-        scan_dir(std.path.join(home, ".claude/skills"), mut buf, mut out)
+        let roots = [".agents/skills", ".${app.NAME}/skills", ".claude/skills"]
+        for sub in roots { scan_dir(std.path.join(home, sub), mut buf, mut out) }
     }
     out
 }
 
-priv fn push_clean(mut out: str, s: str, max: u64) {
-    let b: [u8] = s
-    let i: u64 = 0
-    let count: u64 = 0
-    let space: bool = false
-    while i < b.len() && count < max {
-        let c: u8 = b[i]
-        if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
-            space = count > 0
-            i += 1
-            continue
-        }
-        if space {
-            if count + 2 > max { break }
-            cat(mut out, " ")
-            count += 1
-            space = false
-        }
-        let end = i + (std.bytes.utf8_step(b, i) ?? 1)
-        if end > b.len() { break }
-        cat(mut out, s[i..end])
-        i = end
-        count += 1
-    }
+priv fn capped(s: str) -> view str {
+    let n = s.len()
+    if n > DESC_MAX { s[0..s.floor_char_boundary(DESC_MAX)] } else { s[0..n] }
 }
 
 /// A system prompt section listing the model-visible skills, or "" when there are none.
@@ -275,7 +222,6 @@ pub fn index(cwd: str) -> str needs { std.sys.Fs, std.sys.Env } {
     let out = std.text.with_capacity(head.len() + names_cost)
     cat(mut out, head)
     let spare = PROMPT_MAX - head.len() - names_cost
-    let desc: str = ""
     let seen: u64 = 0
     for i in 0..skills.len() {
         if seen >= keep { break }
@@ -284,12 +230,11 @@ pub fn index(cwd: str) -> str needs { std.sys.Fs, std.sys.Env } {
         seen += 1
         cat(mut out, "- ")
         cat(mut out, s.name)
-        std.text.clear(mut desc)
-        push_clean(mut desc, s.desc, DESC_MAX)
-        let cost = 2 + desc.len()
-        if desc.len() > 0 && cost <= spare {
+        let part = capped(s.desc)
+        let cost = 2 + part.len()
+        if cost <= spare {
             cat(mut out, ": ")
-            cat(mut out, desc)
+            cat(mut out, part)
             spare -= cost
         }
         cat(mut out, "\n")
@@ -298,8 +243,7 @@ pub fn index(cwd: str) -> str needs { std.sys.Fs, std.sys.Env } {
 }
 
 priv fn load_one(s: Skill, move label: str) -> app.types.ToolResult needs { std.sys.Fs } {
-    let buf = std.bytes.Bytes.with_capacity(HEAD)
-    let text = read_head(std.path.join(s.folder, "SKILL.md"), LOAD_MAX, mut buf) ?? ""
+    let text = std.sys.Fs.read_text(std.path.join(s.folder, "SKILL.md")) ?? ""
     let .Some(f) = parse_front(text) else {
         return app.types.ToolResult { ok: false, output: "Could not load skill.", act: .Read, label: label }
     }
@@ -333,66 +277,51 @@ priv fn edit_dist(a: str, b: str) -> u64 {
     let y: [u8] = b
     let nx = if x.len() < 31 { x.len() } else { 31 }
     let ny = if y.len() < 31 { y.len() } else { 31 }
-    let prev: [u64; 32] = [0; 32]
-    let cur: [u64; 32] = [0; 32]
-    for j in 0..(ny + 1) { prev[j] = j }
+    let row: [u64; 32] = [0; 32]
+    for j in 0..(ny + 1) { row[j] = j }
     for i in 1..(nx + 1) {
-        cur[0] = i
+        let diag = row[0]
+        row[0] = i
         for j in 1..(ny + 1) {
+            let old = row[j]
             let cost: u64 = if x[i - 1] == y[j - 1] { 0 } else { 1 }
-            let del = prev[j] + 1
-            let ins = cur[j - 1] + 1
-            let sub = prev[j - 1] + cost
+            let del = row[j] + 1
+            let ins = row[j - 1] + 1
+            let sub = diag + cost
             let m = if del < ins { del } else { ins }
-            cur[j] = if sub < m { sub } else { m }
+            row[j] = if sub < m { sub } else { m }
+            diag = old
         }
-        for j in 0..(ny + 1) { prev[j] = cur[j] }
     }
-    prev[ny]
+    row[ny]
 }
 
 priv fn missing_text(name: str, skills: Vec<Skill>) -> str {
     let k1: i64 = -1
     let k2: i64 = -1
-    let k3: i64 = -1
     let d1: u64 = 9999
     let d2: u64 = 9999
-    let d3: u64 = 9999
     for i in 0..skills.len() {
         let d = edit_dist(name, skills[i].name)
         if d < d1 {
-            k3 = k2
-            d3 = d2
             k2 = k1
             d2 = d1
             k1 = i.to_i64()
             d1 = d
         } else if d < d2 {
-            k3 = k2
-            d3 = d2
             k2 = i.to_i64()
             d2 = d
-        } else if d < d3 {
-            k3 = i.to_i64()
-            d3 = d
         }
     }
     let out: str = "Unknown skill \""
     cat(mut out, name)
     cat(mut out, "\".")
-    if k1 < 0 {
-        cat(mut out, " No skills are available.")
-        return out
-    }
+    if k1 < 0 { return out }
     cat(mut out, " Closest: ")
     cat(mut out, skills[k1.to_u64()].name)
     if k2 >= 0 {
         cat(mut out, ", ")
         cat(mut out, skills[k2.to_u64()].name)
-    }
-    if k3 >= 0 {
-        cat(mut out, ", ")
-        cat(mut out, skills[k3.to_u64()].name)
     }
     out
 }
@@ -402,10 +331,8 @@ pub fn load(args: str, cwd: str) -> app.types.ToolResult needs { std.sys.Fs, std
     let raw = app.json.text_at(args, "name") ?? ""
     let name = raw.trim()
     let label: str = "Read skill"
-    if !name.is_empty() {
-        cat(mut label, " ")
-        cat(mut label, name)
-    }
+    cat(mut label, " ")
+    cat(mut label, name)
     let skills = discover(cwd)
     for i in 0..skills.len() {
         if skills[i].name == name {
@@ -421,8 +348,7 @@ pub fn items(cwd: str) -> Vec<app.menu.Item> needs { std.sys.Fs, std.sys.Env } {
     let out: Vec<app.menu.Item> = []
     let skills = discover(cwd)
     for s in move skills {
-        let about: str = ""
-        push_clean(mut about, s.desc, DESC_MAX)
+        let about = capped(s.desc).to_owned()
         let name_copy = s.name.clone()
         out.push(app.menu.Item { name: name_copy, about: about, value: s.name })
     }
