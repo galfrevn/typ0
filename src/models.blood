@@ -16,7 +16,8 @@ pub fn parse(body: [u8]) -> Vec<app.types.Model> {
             let .Some(items) = items_opt else { return out }
             for item in items {
                 if item.0 < item.1 && body[item.0] == '{' {
-                    if !parse_entry(body, item.0, item.1, mut out) { return out }
+                    let raw: str = std.text.from_utf8_slice(body[item.0..item.1]) ?? return out
+                    parse_entry(raw, mut out)
                 }
             }
         }
@@ -61,13 +62,16 @@ pub fn tokens_text(n: u64) -> str {
     let unit: u64 = if n % 1024 == 0 && n % 1000 != 0 { 1024 } else { 1000 }
     let thousands = n.saturating_add(unit / 2) / unit
     if thousands < 1000 {
-        return "${thousands}K"
+        let out = std.bytes.Bytes.with_capacity(24u64)
+        out.push_u64(thousands)
+        out.push_byte('K')
+        return out.into_str_lossy()
     }
     let sq = unit * unit
     let hundredths = n.saturating_mul(100).saturating_add(sq / 2) / sq
     let whole = hundredths / 100
     let fraction = hundredths % 100
-    let out = std.text.with_capacity(24u64)
+    let out = std.bytes.Bytes.with_capacity(24u64)
     out.push_u64(whole)
     if fraction != 0 {
         out.push_byte('.')
@@ -79,7 +83,7 @@ pub fn tokens_text(n: u64) -> str {
         }
     }
     out.push_byte('M')
-    out
+    out.into_str_lossy()
 }
 
 /// The price of `u` in millionths of a dollar when the gateway sent no cost.
@@ -96,113 +100,35 @@ priv fn is_digit(c: u8) -> bool {
 }
 
 @overflow(wrap)
-priv fn parse_entry(body: [u8], start: u64, end: u64, mut out: Vec<app.types.Model>) -> bool {
-    if start >= end || end > body.len() { return false }
-    let sub: [u8] = body[start..end]
-    let id: str = ""
-    let has_id = false
-    let context: u64 = 0
-    let max_output: u64 = 0
-    let price_in: u64 = 0
-    let price_out: u64 = 0
-    let is_language = false
-    let has_tool = false
-    let has_reasoning = false
-    let pos: u64 = 0
-    loop {
-        let step_opt = app.json.next_field(sub, pos)
-        let .Some(step) = step_opt else { return false }
-        let .Some(f) = step.0 else { break }
-        pos = step.1
-        if app.json.key_is(sub, f.key_start, f.key_end, "id") {
-            if f.val_start < f.val_end && sub[f.val_start] == '"' {
-                if app.json.string_span(sub, f.val_start, f.val_end) is .Some(v) {
-                    id = v
-                    has_id = true
-                } else { return false }
-            }
-        } else if app.json.key_is(sub, f.key_start, f.key_end, "type") {
-            if f.val_start < f.val_end && sub[f.val_start] == '"' {
-                is_language = app.json.key_is(sub, f.val_start, f.val_end, "language")
-            }
-        } else if app.json.key_is(sub, f.key_start, f.key_end, "tags") {
-            if f.val_start < f.val_end && sub[f.val_start] == '[' {
-                let items_opt = app.json.array_items(sub, f.val_start, f.val_end)
-                let .Some(items) = items_opt else { return false }
-                for item in items {
-                    if item.0 < item.1 && sub[item.0] == '"' {
-                        if app.json.key_is(sub, item.0, item.1, "tool-use") { has_tool = true }
-                        if app.json.key_is(sub, item.0, item.1, "reasoning") { has_reasoning = true }
-                    }
-                }
-            }
-        } else if app.json.key_is(sub, f.key_start, f.key_end, "context_window") {
-            context = parse_u64(sub, f.val_start, f.val_end)
-        } else if app.json.key_is(sub, f.key_start, f.key_end, "max_tokens") {
-            max_output = parse_u64(sub, f.val_start, f.val_end)
-        } else if app.json.key_is(sub, f.key_start, f.key_end, "pricing") {
-            if f.val_start < f.val_end && sub[f.val_start] == '{' {
-                let pp_opt = parse_pricing(sub, f.val_start, f.val_end)
-                let .Some(pp) = pp_opt else { return false }
-                price_in = pp.0
-                price_out = pp.1
-            }
-        }
-    }
-    if has_id && is_language && has_tool {
-        out.push(app.types.Model {
-            id: id
-            context: context
-            max_output: max_output
-            price_in: price_in
-            price_out: price_out
-            reasoning: has_reasoning
-        })
-    }
-    true
+priv fn parse_entry(raw: str, mut out: Vec<app.types.Model>) {
+    let .Some(id) = app.json.text_at(raw, "id") else { return }
+    if (app.json.text_at(raw, "type") ?? "") != "language" { return }
+    if !raw.contains("\"tool-use\"") { return }
+    out.push(app.types.Model {
+        id: id
+        context: app.json.num_at(raw, "context_window") ?? 0u64
+        max_output: app.json.num_at(raw, "max_tokens") ?? 0u64
+        price_in: price_after(raw, "\"input\""),
+        price_out: price_after(raw, "\"output\""),
+        reasoning: raw.contains("\"reasoning\""),
+    })
 }
 
 @overflow(wrap)
-priv fn parse_pricing(body: [u8], start: u64, end: u64) -> Option<(u64, u64)> {
-    let sub: [u8] = body[start..end]
-    let inp: u64 = 0
-    let outp: u64 = 0
-    let pos: u64 = 0
-    loop {
-        let step_opt = app.json.next_field(sub, pos)
-        let .Some(step) = step_opt else { return .None }
-        let .Some(f) = step.0 else { return .Some((inp, outp)) }
-        pos = step.1
-        if app.json.key_is(sub, f.key_start, f.key_end, "input") {
-            inp = price_value(sub, f.val_start, f.val_end)
-        } else if app.json.key_is(sub, f.key_start, f.key_end, "output") {
-            outp = price_value(sub, f.val_start, f.val_end)
-        }
+priv fn price_after(raw: str, key: str) -> u64 {
+    let at = raw.find(key) ?? raw.len()
+    if at >= raw.len() { return 0 }
+    let bytes: [u8] = raw
+    let n = bytes.len
+    let i = at + key.len()
+    while i < n && (bytes[i] == ':' || bytes[i] <= ' ') { i += 1 }
+    if i >= n { return 0 }
+    if bytes[i] == '"' {
+        let j = i + 1
+        while j < n && bytes[j] != '"' { j += 1 }
+        return parse_price(bytes, i + 1, j)
     }
-}
-
-@overflow(wrap)
-priv fn price_value(sub: [u8], start: u64, end: u64) -> u64 {
-    if start >= end || end > sub.len { return 0 }
-    if sub[start] == '"' {
-        if end < start + 2 { return 0 }
-        return parse_price(sub, start + 1, end - 1)
-    }
-    parse_price(sub, start, end)
-}
-
-@overflow(wrap)
-priv fn parse_u64(body: [u8], start: u64, end: u64) -> u64 {
-    if start > end || end > body.len { return 0 }
-    let i = start
-    let v: u64 = 0
-    while i < end {
-        let c = body[i]
-        if !is_digit(c) { break }
-        v = v.saturating_mul(10).saturating_add((c - '0').to_u64())
-        i += 1
-    }
-    v
+    parse_price(bytes, i, n)
 }
 
 @overflow(wrap)

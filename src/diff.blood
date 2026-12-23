@@ -219,17 +219,20 @@ pub fn stat(old: str, new: str) -> Stat {
 }
 
 @overflow(wrap)
-priv fn include_flags(ops: [Op]) -> Vec<u8> {
+priv fn change_flags(ops: [Op]) -> Option<Vec<u8>> {
     let flags = Vec.filled<u8>(ops.len(), 0)
+    let any = false
     for i in 0..ops.len() {
         if ops[i].kind is .Equal { continue }
+        any = true
         let lo = if i > CONTEXT { i - CONTEXT } else { 0 }
         let hi = std.num.min(ops.len(), i + CONTEXT + 1)
         for j in lo..hi {
             flags[j] = 1
         }
     }
-    flags
+    if !any { return .None }
+    .Some(flags)
 }
 
 @overflow(wrap)
@@ -341,12 +344,8 @@ pub fn rows(old: str, new: str, cols: u64, max_rows: u64) -> Vec<str> {
     split_lines(old, mut old_lines)
     split_lines(new, mut new_lines)
     let ops = build_ops(old_lines, old, new_lines, new)
-    let has_change = false
-    for op in ops {
-        if op.kind is .Add | .Remove { has_change = true }
-    }
-    if !has_change { return out_rows }
-    let flags = include_flags(ops)
+    let flags_opt = change_flags(ops)
+    let .Some(flags) = flags_opt else { return out_rows }
     let total = count_row_slots(flags)
     if total == 0 { return out_rows }
     let keep = if total > max_rows { max_rows - 1 } else { total }
@@ -410,12 +409,8 @@ pub fn unified(old: str, new: str, path: str) -> str {
     split_lines(old, mut old_lines)
     split_lines(new, mut new_lines)
     let ops = build_ops(old_lines, old, new_lines, new)
-    let has_change = false
-    for op in ops {
-        if op.kind is .Add | .Remove { has_change = true }
-    }
-    if !has_change { return "" }
-    let flags = include_flags(ops)
+    let flags_opt = change_flags(ops)
+    let .Some(flags) = flags_opt else { return "" }
     let out = std.bytes.Bytes.new()
     out.push_str("--- a/")
     out.push_str(path)

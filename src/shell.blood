@@ -295,7 +295,7 @@ priv fn append_programs(mut out: std.bytes.Bytes, command: str) {
 }
 
 @overflow(wrap)
-priv fn listed(w: [u8], table: str, prefix: bool) -> bool {
+priv fn listed(w: [u8], table: str) -> bool {
     let t: [u8] = table
     let tn = t.len
     let wn = w.len
@@ -303,7 +303,9 @@ priv fn listed(w: [u8], table: str, prefix: bool) -> bool {
     while i < tn {
         let s = i
         while i < tn && t[i] != 0 { i += 1 }
-        let m = i - s
+        let e = i
+        let prefix = e > s && t[e - 1] == '*'
+        let m = if prefix { e - s - 1u64 } else { e - s }
         if (!prefix && wn == m) || (prefix && wn >= m) {
             let k: u64 = 0
             while k < m && w[k] == t[s + k] { k += 1 }
@@ -330,7 +332,7 @@ priv fn var_prefix(w: [u8]) -> bool {
 }
 
 priv fn wrapper_word(w: [u8]) -> bool {
-    listed(w, "env\x00time\x00nohup", false)
+    listed(w, "env\x00time\x00nohup")
 }
 
 priv fn next_word(s: [u8], mut pos: u64, mut out: std.bytes.Bytes) -> bool {
@@ -385,7 +387,7 @@ priv fn program_of(seg: [u8]) -> Option<str> {
     while next_word(seg, mut pos, mut buf) {
         let w = buf.view_of()
         if var_prefix(w) || wrapper_word(w) { continue }
-        if listed(w, "cd", false) { return .None }
+        if listed(w, "cd") { return .None }
         if w.len == 0 { continue }
         let b = base_start(w)
         return .Some(std.text.from_utf8_lossy(w[b..]))
@@ -482,13 +484,36 @@ priv fn unsafe_syntax(b: [u8]) -> bool {
                 if d == ' ' || d == '\t' || d == ';' || d == '|' || d == '&' || d == '<' || d == '>' { break }
                 j += 1
             }
-            if !listed(b[start..j], "/dev/null", false) { return true }
+            if !listed(b[start..j], "/dev/null") { return true }
             i = j
             continue
         }
         i += 1
     }
     false
+}
+
+priv const READ_PROGS: str = "1find\x002git\x003sort\x004tree\x005uniq\x006date\x007rg\x000ls\x000cat\x000head\x000tail\x000wc\x000grep\x000pwd\x000echo\x000which\x000file\x000stat\x000du\x000df\x000cut\x000jq\x000uname"
+
+priv fn read_kind(w: [u8]) -> u8 {
+    let t: [u8] = READ_PROGS
+    let tn = t.len
+    let wn = w.len
+    let i: u64 = 0
+    while i < tn {
+        let kind = t[i] - '0'
+        i += 1
+        let s = i
+        while i < tn && t[i] != 0 { i += 1 }
+        let m = i - s
+        if wn == m {
+            let k: u64 = 0
+            while k < m && w[k] == t[s + k] { k += 1 }
+            if k == m { return kind }
+        }
+        i += 1
+    }
+    8
 }
 
 priv fn segment_read_only(seg: [u8], mut buf: std.bytes.Bytes) -> bool {
@@ -498,15 +523,9 @@ priv fn segment_read_only(seg: [u8], mut buf: std.bytes.Bytes) -> bool {
         let w = buf.view_of()
         if var_prefix(w) || wrapper_word(w) { continue }
         let base = w[base_start(w)..]
-        if listed(base, "find", false) { kind = 1 }
-        else if listed(base, "git", false) { kind = 2 }
-        else if listed(base, "sort", false) { kind = 3 }
-        else if listed(base, "tree", false) { kind = 4 }
-        else if listed(base, "uniq", false) { kind = 5 }
-        else if listed(base, "date", false) { kind = 6 }
-        else if listed(base, "rg", false) { kind = 7 }
-        else if listed(base, "ls\x00cat\x00head\x00tail\x00wc\x00grep\x00pwd\x00echo\x00which\x00file\x00stat\x00du\x00df\x00cut\x00jq\x00uname", false) { return true }
-        else { return false }
+        kind = read_kind(base)
+        if kind == 8 { return false }
+        if kind == 0 { return true }
         break
     }
     if kind == 0 { return false }
@@ -517,37 +536,36 @@ priv fn segment_read_only(seg: [u8], mut buf: std.bytes.Bytes) -> bool {
         let w = buf.view_of()
         if skip { skip = false; continue }
         if kind == 1 {
-            if listed(w, "-delete", false) || listed(w, "-exec\x00-ok\x00-fprint\x00-fls", true) { return false }
+            if listed(w, "-delete\x00-exec*\x00-ok*\x00-fprint*\x00-fls*") { return false }
         } else if kind == 2 {
             if sub == 0 {
                 if w.len > 0u64 && w[0] == '-' {
-                    if listed(w, "-C\x00-c", false) { skip = true }
+                    if listed(w, "-C\x00-c") { skip = true }
                     continue
                 }
-                if listed(w, "status\x00log\x00diff\x00show\x00branch", false) {
-                    sub = if listed(w, "branch", false) { 1 } else { 2 }
+                if listed(w, "status\x00log\x00diff\x00show\x00branch") {
+                    sub = if listed(w, "branch") { 1 } else { 2 }
                     continue
                 }
                 return false
             }
             if sub == 1 {
-                if !listed(w, "-a\x00-r\x00-v\x00-vv\x00--list\x00--show-current\x00--all\x00--no-color\x00--color\x00--no-column", false) { return false }
+                if !listed(w, "-a\x00-r\x00-v\x00-vv\x00--list\x00--show-current\x00--all\x00--no-color\x00--color\x00--no-column") { return false }
             } else {
-                if listed(w, "--output\x00-o\x00--ext-diff", false) || listed(w, "--output=", true) { return false }
+                if listed(w, "--output\x00--output=*\x00-o\x00--ext-diff") { return false }
             }
         } else if kind == 3 {
-            if listed(w, "-o\x00--output\x00-T\x00--compress-program", true) { return false }
+            if listed(w, "-o*\x00--output*\x00-T*\x00--compress-program*") { return false }
         } else if kind == 4 {
-            if listed(w, "-o\x00--output", true) { return false }
+            if listed(w, "-o*\x00--output*") { return false }
         } else if kind == 5 {
-            if listed(w, "-f\x00-s\x00-w", false) { skip = true }
+            if listed(w, "-f\x00-s\x00-w") { skip = true }
             else if w.len == 0u64 || w[0] != '-' { positional += 1 }
         } else if kind == 6 {
-            if listed(w, "-s", false) || listed(w, "--set", true) { return false }
+            if listed(w, "-s\x00--set*") { return false }
             if w.len == 0u64 || (w[0] != '-' && w[0] != '+') { return false }
         } else if kind == 7 {
-            if listed(w, "--pre", false) || listed(w, "--pre=", true) ||
-               listed(w, "--hostname-bin", false) || listed(w, "--hostname-bin=", true) { return false }
+            if listed(w, "--pre\x00--pre=*\x00--hostname-bin\x00--hostname-bin=*") { return false }
         }
     }
     if kind == 2 { return sub != 0 }
