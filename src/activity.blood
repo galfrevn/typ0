@@ -1,38 +1,16 @@
 /// Transcript rows that are not Markdown: header, prompt card, tool groups, spinner, summary, status line.
 namespace app.activity
 
-// Counts of tool work by kind: edit/write, run, read, search, list, fetch, other.
-@derive(Copy)
-priv struct Work {
-    counts: [u64; 8] = [0; 8]
-}
-
-priv fn Work.total(w: Work) -> u64 {
-    let total: u64 = 0
-    for i in 0..8 {
-        total = std.u64.saturating_add(total, w.counts[i])
-    }
-    total
-}
-
-priv fn Work.amount(w: Work, k: u64) -> u64 {
-    if k == 0 {
-        std.u64.saturating_add(w.counts[0], w.counts[1])
-    } else {
-        w.counts[k + 1]
-    }
-}
-
 priv fn activity_act_index(a: app.types.Act) -> u64 {
     match a {
         .Edit => 0
-        .Write => 1
-        .Run => 2
-        .Read => 3
-        .Search => 4
-        .List => 5
-        .Fetch => 6
-        .Other => 7
+        .Write => 0
+        .Run => 1
+        .Read => 2
+        .Search => 3
+        .List => 4
+        .Fetch => 5
+        .Other => 6
     }
 }
 
@@ -47,100 +25,21 @@ priv const WORK_MANY: [str; 7] = [
     " files", " commands", " files", " times", " directories", " pages", " tools",
 ]
 
-priv fn activity_work_phrase(w: Work, k: u64, cap: bool) -> str {
-    let n = w.amount(k)
-    let out: str = ""
-    if k == 0 {
-        if cap {
-            out.push(if w.counts[0] == 0 { "Wrote" } else { "Edited" })
-        } else {
-            out.push(if w.counts[0] == 0 { "wrote" } else { "edited" })
-        }
-    } else {
-        out.push(WORK_HEAD[if cap { k + 7 } else { k }])
-    }
-    if n != 1 {
-        out.push(" ")
-        std.text.push_u64(mut out, n)
-        out.push(WORK_MANY[k])
-    } else {
-        out.push(WORK_ONE[k])
-    }
-    out
-}
-
-priv fn activity_work_order(w: Work) -> Vec<u64> {
-    let order: Vec<u64> = []
-    if w.total() == 0 {
-        return order
-    }
-    let mask: u64 = 0
-    if w.amount(0) > 0 {
-        order.push(0)
-        mask = mask | 1
-    }
-    let guard: u64 = 0
-    while order.len() < 3 && guard < 7 {
-        guard += 1
-        let best: u64 = 7
-        let best_n: u64 = 0
-        for k in 1..7 {
-            if ((mask >> k) & 1) == 0 {
-                let n = w.amount(k)
-                if n > best_n {
-                    best = k
-                    best_n = n
-                }
-            }
-        }
-        if best == 7 {
-            break
-        }
-        order.push(best)
-        mask = mask | (1 << best)
-    }
-    order
-}
-
 priv fn activity_count_text(n: u64) -> str {
-    let out = std.text.with_capacity(6)
-    if n < 1000 {
-        std.text.push_u64(mut out, n)
-        return out
-    }
+    if n < 1000 { return "$n" }
     let whole = n / 1000
     let tenths = (n % 1000) / 100
-    std.text.push_u64(mut out, whole)
-    if whole < 10 && tenths > 0 {
-        out.push(".")
-        std.text.push_u64(mut out, tenths)
-    }
-    out.push("k")
-    out
+    if whole < 10 && tenths > 0 { return "${whole}.${tenths}k" }
+    "${whole}k"
 }
 
 priv fn activity_time_text(ms: u64) -> str {
-    let out = std.text.with_capacity(12)
     let total = ms / 1000
-    if total < 60 {
-        std.text.push_u64(mut out, total)
-        out.push("s")
-        return out
-    }
-    if total < 3600 {
-        std.text.push_u64(mut out, total / 60)
-        out.push("m ")
-        std.text.push_u64(mut out, total % 60)
-        out.push("s")
-        return out
-    }
+    if total < 60 { return "${total}s" }
+    if total < 3600 { return "${total / 60}m ${total % 60}s" }
     let minutes = (total % 3600) / 60
-    std.text.push_u64(mut out, total / 3600)
-    out.push("h ")
-    if minutes < 10 { out.push("0") }
-    std.text.push_u64(mut out, minutes)
-    out.push("m")
-    out
+    let pad = if minutes < 10 { "0" } else { "" }
+    "${total / 3600}h ${pad}${minutes}m"
 }
 
 priv fn activity_pad4(mut out: str, n: u64) {
@@ -178,9 +77,7 @@ priv fn activity_cost_text(cost: u64) -> str {
 }
 
 pub fn header(version: str) -> str {
-    let out = app.style.paint(app.style.BLOOD, "Ø")
-    out.push(app.style.paint(app.style.DIM, " v$version · Run /help for commands"))
-    out
+    "${app.style.BLOOD}Ø${app.style.RESET}${app.style.DIM} v${version} · Run /help for commands${app.style.RESET}"
 }
 
 /// The user's prompt: rail and bold text.
@@ -189,16 +86,11 @@ pub fn prompt_card(text: str, cols: u64) -> Vec<str> {
     if text.is_empty() || cols == 0 {
         return rows
     }
-    let prefix = app.style.paint(app.style.BRIGHT, "┃")
-    prefix.push(" ")
+    let prefix = "${app.style.BRIGHT}┃${app.style.RESET} "
     let body = app.style.paint(app.style.BOLD, text)
     let room = if cols > 2 { cols - 2 } else { 1 }
-    let wrapped = app.width.wrap(body, room, "", "")
-    for row in wrapped {
-        let line = ""
-        line.push(prefix)
-        line.push(row)
-        rows.push(app.width.fit(line, cols))
+    for row in app.width.wrap(body, room, "", "") {
+        rows.push(app.width.fit("$prefix$row", cols))
     }
     rows
 }
@@ -210,67 +102,71 @@ pub fn tool_group(results: Vec<app.types.ToolResult>, running: bool, cols: u64) 
     if n == 0 || cols == 0 {
         return rows
     }
-    let w = Work {}
+    let counts: [u64; 7] = [0; 7]
+    let present: u64 = 0
     let failed = false
-    for i in 0..n {
-        if results.get_view(i) is .Some(r) {
-            if !r.ok {
-                failed = true
-            }
-            let k = activity_act_index(r.act)
-            w.counts[k] = std.u64.saturating_add(w.counts[k], 1)
-        }
+    let has_edit = false
+    for r in results {
+        if !r.ok { failed = true }
+        if r.act == .Edit { has_edit = true }
+        let k = activity_act_index(r.act)
+        counts[k] = std.u64.saturating_add(counts[k], 1)
+        present = present | (1u64 << k)
     }
-    let order = activity_work_order(w)
     let summary = ""
-    let named: u64 = 0
-    for k in order {
-        if named > 0 {
-            summary.push(", ")
-        }
-        summary.push(activity_work_phrase(w, k, named == 0))
-        named += 1
-    }
-    let total_kinds: u64 = 0
-    for k in 0..7 {
-        if w.amount(k) > 0 {
-            total_kinds += 1
-        }
-    }
-    if total_kinds > named {
-        summary.push(", and more")
-    }
-    if !running {
-        if failed {
-            summary.push(" ✗")
+    let idx: u64 = 0
+    let mask: u64 = 0
+    if counts[0] > 0 {
+        summary.push(if has_edit { "Edited" } else { "Wrote" })
+        if counts[0] != 1 {
+            summary.push(" ")
+            std.text.push_u64(mut summary, counts[0])
+            summary.push(WORK_MANY[0])
         } else {
-            summary.push(" ✓")
+            summary.push(WORK_ONE[0])
         }
+        mask = 1
+        idx = 1
     }
-    let head = app.style.paint(app.style.BRIGHT, "●")
-    head.push(" ")
-    head.push(app.style.paint(app.style.DIM, summary))
+    while idx < 3u64 {
+        let best: u64 = 7
+        let best_n: u64 = 0
+        let k: u64 = 1
+        while k < 7u64 {
+            if ((mask >> k) & 1u64) == 0 && counts[k] > best_n {
+                best = k
+                best_n = counts[k]
+            }
+            k += 1
+        }
+        if best == 7 { break }
+        if idx > 0 { summary.push(", ") }
+        summary.push(WORK_HEAD[if idx == 0 { best + 7 } else { best }])
+        if best_n != 1 {
+            summary.push(" ")
+            std.text.push_u64(mut summary, best_n)
+            summary.push(WORK_MANY[best])
+        } else {
+            summary.push(WORK_ONE[best])
+        }
+        mask = mask | (1u64 << best)
+        idx += 1
+    }
+    if mask != present { summary.push(", and more") }
+    if !running {
+        summary.push(if failed { " ✗" } else { " ✓" })
+    }
+    let head = "${app.style.BRIGHT}●${app.style.RESET} ${app.style.DIM}${summary}${app.style.RESET}"
     rows.push(app.width.fit(head, cols))
 
-    let shown = n
-    let more: u64 = 0
-    if n > 6 {
-        shown = 5
-        more = n - 5
-    }
+    let shown = if n > 6 { 5 } else { n }
+    let more_n = if n > 6 { n - 5 } else { 0 }
     for i in 0..shown {
-        let label = ""
-        if results.get_view(i) is .Some(r) {
-            label.push(r.label)
-        }
-        let glyph = if i + 1 == shown && more == 0 { "└ " } else { "├ " }
-        let text = "$glyph$label"
-        let row = app.style.paint(app.style.DIM, text)
-        rows.push(app.width.fit(row, cols))
+        let glyph = if i + 1 == shown && more_n == 0 { "└ " } else { "├ " }
+        rows.push(app.width.fit("${app.style.DIM}$glyph${results[i].label}${app.style.RESET}", cols))
     }
-    if more > 0 {
-        let more_row = "└ $more more"
-        rows.push(app.width.fit(app.style.paint(app.style.DIM, more_row), cols))
+    if more_n > 0 {
+        rows.push(app.width.fit("${app.style.DIM}└ $more_n more${app.style.RESET}", cols))
     }
     rows
 }
@@ -377,11 +273,7 @@ pub fn status(mode: app.types.Mode, model: str, effort: str, note: str, cols: u6
 }
 
 pub fn cancelled() -> str {
-    let out = app.style.paint(app.style.SOFT, "▪")
-    out.push(" ")
-    out.push(app.style.paint(app.style.BRIGHT, "Cancelled"))
-    out.push(" · What can I do differently?")
-    out
+    "${app.style.SOFT}▪${app.style.RESET} ${app.style.BRIGHT}Cancelled${app.style.RESET} · What can I do differently?"
 }
 
 pub fn notice(text: str, bad: bool, cols: u64) -> Vec<str> {
@@ -389,34 +281,18 @@ pub fn notice(text: str, bad: bool, cols: u64) -> Vec<str> {
     if text.is_empty() || cols == 0 {
         return rows
     }
-    let lines = std.text.split(text, "\n")
-    let first = true
-    let first_row = true
     let room = if cols > 2 { cols - 2 } else { 1 }
-    for raw in lines {
+    for raw in std.text.split(text, "\n") {
         let line = raw.trim_end()
-        if !line.is_empty() {
-            let head = if first { "▪ " } else { "  " }
-            let wrapped = app.width.wrap(line, room, "", "")
-            let row_i: u64 = 0
-            for chunk in wrapped {
-                let row_head = if row_i == 0 { head } else { "  " }
-                let styled = if bad && first_row {
-                    let out = app.style.paint(app.style.RED, "▪")
-                    out.push(" ")
-                    out.push(app.style.paint(app.style.DIM, chunk))
-                    out
-                } else {
-                    let plain = ""
-                    plain.push(row_head)
-                    plain.push(chunk)
-                    app.style.paint(app.style.DIM, plain)
-                }
-                rows.push(app.width.fit(styled, cols))
-                first_row = false
-                row_i += 1
+        if line.is_empty() { continue }
+        for chunk in app.width.wrap(line, room, "", "") {
+            let styled = if bad && rows.is_empty() {
+                "${app.style.RED}▪${app.style.RESET} ${app.style.DIM}${chunk}${app.style.RESET}"
+            } else {
+                let pre = if rows.is_empty() { "▪ " } else { "  " }
+                "${app.style.DIM}${pre}${chunk}${app.style.RESET}"
             }
-            first = false
+            rows.push(app.width.fit(styled, cols))
         }
     }
     rows

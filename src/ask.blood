@@ -23,149 +23,60 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
         return 1
     }
     let start_ms = app.sys.C.now_ms()
-    let msgs: Vec<app.types.Msg> = []
-    let saved: u64 = 0
+    let agent = app.agent.Agent.new(move cfg, cwd, sid.clone())
     if resuming {
         match app.session.load(sid) {
-            .Some(loaded) => {
-                msgs = loaded
-                saved = msgs.len()
-            }
+            .Some(loaded) => { agent.msgs = loaded }
             .None => {
                 std.sys.Stdio.eprintln("no such conversation: $sid")
                 return 1
             }
         }
     }
-    let warm = std.text.concat(cfg.base.clone(), "/models")
+    let warm = std.text.concat(agent.cfg.base, "/models")
     app.sys.C.net_warm(warm)
-    if msgs.len() == 0 || msgs[0].role != .System {
-        msgs.push(app.types.Msg { role: .System, text: app.prompt.system(cwd, cfg.model.clone()) })
-    }
-    msgs.push(app.types.Msg { role: .User, text: prompt })
-    saved = save_msgs(sid, cwd, msgs, saved)
-
+    agent.submit(prompt)
+    let events: Vec<app.agent.Event> = []
     let out = std.bytes.Bytes.new()
+    let pending: Vec<app.types.ToolResult> = []
     let steps: u64 = 0
-    let ok = false
+    let ok = true
     let finished = false
     let stderr_tty = std.sys.Stdio.is_tty(2)
-    let used = app.types.Usage {}
-    let results: Vec<app.types.ToolResult> = []
-    let undo = app.files.Undo {}
-    let seen: Vec<str> = []
-    let calls: Vec<AskCall> = []
-    let last_req_ms: u64 = 0
     while !finished {
-        let now_ms = app.sys.C.now_ms()
-        let idle_ms = if last_req_ms > 0 && now_ms > last_req_ms { now_ms - last_req_ms } else { 0 }
-        let _ = app.prune.run(mut msgs, 0, idle_ms)
-        last_req_ms = now_ms
-        let run = chat_step(mut cfg, cwd, msgs, mut out, mut used, mut calls)
-        if (run.kind & 1) != 0 {
+        let ev = app.sys.C.wait(app.agent.Agent.timeout_ms(agent))
+        if (ev & app.sys.EV_QUIT) != 0 {
+            agent.cancel()
             if !args.json { write_out(std.text.from_utf8_lossy(out.view_of())) }
             return 130
         }
-        if run.kind == 2 {
-            let why = run.why
-            if !why.is_empty() { std.sys.Stdio.eprintln("error: $why") }
-            finished = true
-            continue
-        }
-        if calls.len() == 0 {
-            ok = true
-            finished = true
-            continue
-        }
-        let tool_calls: Vec<app.types.ToolCall> = []
-        for c in calls {
-            tool_calls.push(app.types.ToolCall { id: c.id.clone(), name: c.name.clone(), args: c.args.clone() })
-        }
-        msgs.push(app.types.Msg {
-            role: .Assistant,
-            text: run.text,
-            reasoning: run.reasoning,
-            calls: tool_calls,
-        })
-        saved = save_msgs(sid, cwd, msgs, saved)
-        for i in 0..calls.len() {
-            let call = app.types.ToolCall {
-                id: calls[i].id.clone(),
-                name: calls[i].name.clone(),
-                args: calls[i].args.clone(),
-            }
-            let verdict = app.permit.check(cfg.mode, call.clone(), cwd)
-            let quit_task = false
-            let r = if verdict == .Ask {
-                flush_step(mut out, stderr_tty)
-                decline_line(call.name)
-                app.types.ToolResult {
-                    ok: false,
-                    output: "The user declined this call",
-                    act: .Other,
-                    label: "Declined ${call.name}",
+        agent.poll(mut events)
+        let evs = std.mem.take(mut events)
+        for e in move evs {
+            match e {
+                .Text(t) => { out.push_str(t) }
+                .TextEnd => { steps += 1 }
+                .CallDone(r) => { pending.push(r) }
+                .StepEnd => {
+                    flush_pending(mut pending, agent.msgs, mut out, stderr_tty)
                 }
-            } else if call.name == "bash" {
-                run_bash(call, cwd)
-            } else if call.name == "fetch" {
-                run_fetch(call)
-            } else if call.name == "script" {
-                run_script(call, cwd, cfg.mode, mut undo, stderr_tty)
-            } else if call.name == "task" {
-                let sub_cfg = app.config.Config {
-                    model: cfg.model.clone(),
-                    effort: cfg.effort.clone(),
-                    mode: cfg.mode,
-                    base: cfg.base.clone(),
-                    key: cfg.key.clone(),
+                .NeedApproval(_) => { agent.answer(2) }
+                .TurnEnd => { finished = true }
+                .Failed(why) => {
+                    ok = false
+                    if !why.is_empty() { std.sys.Stdio.eprintln("error: $why") }
                 }
-                let pair = run_task(call.clone(), sub_cfg, cwd, mut used)
-                quit_task = pair.1
-                pair.0
-            } else {
-                app.tools.run(call, cwd, mut undo)
+                .Reasoning(_) => {}
+                .CallBegan(_) => {}
+                .Compacted => {}
             }
-            if quit_task {
-                if !args.json { write_out(std.text.from_utf8_lossy(out.view_of())) }
-                return 130
-            }
-            let n = call.name
-            let hinted = n == "grep" || n == "glob" || n == "list" || n == "read" ||
-                ((n == "bash" || n == "shell") && !r.ok)
-            if hinted {
-                let hint = app.hints.after(call, r, cwd, seen)
-                if hint.len() > 0 {
-                    let ob = std.bytes.Bytes.with_capacity(r.output.len() + hint.len() + 2)
-                    ob.push_str(r.output)
-                    if r.output.len() > 0 && r.output.byte(r.output.len() - 1) != '\n' { ob.push_byte('\n') }
-                    ob.push_str(hint)
-                    r.output = ob.into_str() ?? ""
-                }
-            }
-            if r.ok && (n == "read" || n == "write" || n == "edit") {
-                if app.json.text_at(call.args, "path") is .Some(p) {
-                    if p.len() > 0 && !seen.contains(p) { seen.push(p) }
-                }
-            }
-            flush_step(mut out, stderr_tty)
-            call_line(r.label, r.ok, stderr_tty)
-            msgs.push(app.types.Msg { role: .Tool, text: r.output.clone(), call_id: calls[i].id.clone() })
-            results.push(r)
-        }
-        calls.clear()
-        saved = save_msgs(sid, cwd, msgs, saved)
-        steps += 1
-        if steps >= 200 {
-            std.sys.Stdio.eprintln("error: Stopped after 200 steps")
-            finished = true
-            continue
         }
     }
     let now = app.sys.C.now_ms()
     let duration = if now >= start_ms { now - start_ms } else { 0 }
     let final_text = std.text.from_utf8_lossy(out.view_of())
     if args.json {
-        let obj = json_result(sid, final_text, ok, steps, used, results, duration)
+        let obj = json_result(sid, final_text, ok, steps, agent.used, agent.results, duration)
         write_out(obj)
         write_out("\n")
     } else {
@@ -174,389 +85,54 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     if ok { 0 } else { 1 }
 }
 
-priv struct AskCall {
-    index: u64,
-    id: str,
-    name: str,
-    args: str,
-}
-
-priv fn run_task(call: app.types.ToolCall, cfg: app.config.Config, cwd: str, mut used: app.types.Usage)
--> (app.types.ToolResult, bool) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
-    let pool = app.subagent.Pool.new()
-    let why = app.subagent.Pool.start(mut pool, call.args.clone(), cfg, cwd)
-    if why is .Some(err) {
-        let r = app.types.ToolResult { ok: false, output: err, act: .Other, label: "Tasks not started" }
-        return (r, false)
-    }
-    let last = app.types.Usage {}
-    loop {
-        let res = app.subagent.Pool.poll(mut pool)
-        let cur = app.subagent.Pool.used(pool)
-        if cur.input != last.input || cur.output != last.output || cur.cached != last.cached || cur.cost != last.cost {
-            used.input = std.u64.saturating_add(used.input, std.u64.saturating_sub(cur.input, last.input))
-            used.output = std.u64.saturating_add(used.output, std.u64.saturating_sub(cur.output, last.output))
-            used.cached = std.u64.saturating_add(used.cached, std.u64.saturating_sub(cur.cached, last.cached))
-            used.cost = std.u64.saturating_add(used.cost, std.u64.saturating_sub(cur.cost, last.cost))
-            last = cur
-        }
-        if res is .Some(r) { return (r, false) }
-        let t = app.subagent.Pool.timeout_ms(pool)
-        let ev = app.sys.C.wait(t)
-        if (ev & app.sys.EV_QUIT) != 0 {
-            app.subagent.Pool.cancel(mut pool)
-            let r = app.types.ToolResult { ok: false, output: "The user cancelled", act: .Other, label: "Cancelled" }
-            return (r, true)
-        }
-    }
-}
-
-priv fn run_script(call: app.types.ToolCall, cwd: str, mode: app.types.Mode, mut u: app.files.Undo, styled: bool)
--> app.types.ToolResult needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
-    let s: app.script.Script = match app.script.Script.parse(call.args) {
-        .Ok(x) => x,
-        .Err(e) => return app.types.ToolResult { ok: false, output: e, act: .Other, label: "Bad script" },
-    }
-    loop {
-        let nxt = app.script.Script.next(mut s)
-        let .Some(inner) = nxt else { break }
-        let verdict = app.permit.check(mode, inner.clone(), cwd)
-        let r = if verdict == .Ask {
-            decline_line(inner.name.clone())
-            app.types.ToolResult {
-                ok: false,
-                output: "The user declined this call",
-                act: .Other,
-                label: std.text.concat("Declined ", inner.name.clone()),
-            }
-        } else if inner.name == "bash" {
-            run_bash(inner.clone(), cwd)
-        } else if inner.name == "fetch" {
-            run_fetch(inner.clone())
-        } else {
-            app.tools.run(inner.clone(), cwd, mut u)
-        }
-        call_line(r.label.clone(), r.ok, styled)
-        app.script.Script.give(mut s, r)
-    }
-    app.script.Script.result(move s)
-}
-
-/// 0 ok, 1 quit, 2 failed.
-priv struct StepOut {
-    kind: u8,
-    why: str = "",
-    text: str = "",
-    reasoning: str = "",
-}
-
-priv fn save_msgs(sid: str, cwd: str, msgs: Vec<app.types.Msg>, from: u64) -> u64
-needs { std.sys.Fs, std.sys.Env } {
-    if msgs.len() <= from { return from }
-    let fresh: Vec<app.types.Msg> = []
-    for i in from..msgs.len() {
-        fresh.push(msgs[i].clone())
-    }
-    app.session.append(sid, cwd, fresh)
-    msgs.len()
-}
-
-priv fn chat_step(
-    mut cfg: app.config.Config,
-    cwd: str,
+priv fn flush_pending(
+    mut pending: Vec<app.types.ToolResult>,
     msgs: Vec<app.types.Msg>,
     mut out: std.bytes.Bytes,
-    mut used: app.types.Usage,
-    mut calls: Vec<AskCall>,
-) -> StepOut needs { app.sys.C, std.sys.Fs, std.sys.Env } {
-    let opts = app.request.Options {
-        model: cfg.model.clone(),
-        effort: cfg.effort.clone(),
-        tools: app.tools.schemas(),
-    }
-    let body = app.request.body(msgs, opts)
-    let headers = app.request.headers(cfg.key.clone())
-    let url = std.text.concat(cfg.base.clone(), "/chat/completions")
-    let h = app.sys.C.net_open(url, headers, body)
-    if h < 0 {
-        return StepOut { kind: 2, why: "Network error" }
-    }
-    let buf: [u8; 16384] = [0; 16384]
-    let dec = app.stream.Decoder.new()
-    let events: Vec<app.types.StreamEvent> = []
-    let text = std.text.with_capacity(256)
-    let reasoning = std.text.with_capacity(64)
-    let finish_seen = false
-    let failed = false
-    let fail_msg = ""
-    let status: i32 = 0
-    let eof = false
-    let body_err = std.bytes.Bytes.with_capacity(1024)
-    while !eof {
-        let ev = app.sys.C.wait(-1)
-        if (ev & app.sys.EV_QUIT) != 0 {
-            app.sys.C.net_close(h)
-            return StepOut { kind: 1 }
-        }
-        status = app.sys.C.net_status(h)
-        if status < 0 {
-            let n = app.sys.C.net_error(h, mut buf)
-            let len = clamp_len(n, 16384)
-            if len > 0 {
-                fail_msg = std.text.from_utf8_lossy(buf[0..len])
-            } else {
-                fail_msg = "Network error"
-            }
-            failed = true
-            eof = true
+    styled: bool,
+) needs { std.sys.Stdio } {
+    if pending.is_empty() { return }
+    let used: Vec<u8> = Vec.with_capacity<u8>(pending.len())
+    for i in 0..pending.len() { used.push(0) }
+    let matched: Vec<u64> = []
+    let ai: u64 = msgs.len()
+    let found = false
+    while ai > 0 {
+        ai -= 1
+        if msgs[ai].role == app.types.Role.Assistant {
+            found = true
             break
         }
-        if status == 0 { continue }
-        if status == 200 {
-            loop {
-                let n = app.sys.C.net_read(h, mut buf)
-                if n <= 0 {
-                    if n < 0 { eof = true }
+    }
+    if found {
+        let calls = msgs[ai].calls
+        let ti = ai + 1
+        for ci in 0..calls.len() {
+            if ti + ci >= msgs.len() { break }
+            let text = msgs[ti + ci].text
+            for pi in 0..pending.len() {
+                if used[pi] == 0 && pending[pi].output == text {
+                    used[pi] = 1
+                    matched.push(pi)
                     break
                 }
-                let len = clamp_len(n, 16384)
-                dec.feed(buf[0..len], mut events)
-                let got = std.mem.take(mut events)
-                for e in move got {
-                    match e {
-                        .Text(t) => {
-                            out.push_str(t)
-                            text.push(t)
-                        }
-                        .Reasoning(t) => {
-                            reasoning.push(t)
-                        }
-                        .CallStart { index, id, name } => {
-                            calls.push(AskCall { index: index, id: id, name: name, args: "" })
-                        }
-                        .CallArgs { index, part } => {
-                            for i in 0..calls.len() {
-                                if calls[i].index == index {
-                                    calls[i].args.push(part)
-                                    break
-                                }
-                            }
-                        }
-                        .Finish(_) => { finish_seen = true }
-                        .Used(u) => {
-                            used.input = std.u64.saturating_add(used.input, u.input)
-                            used.output = std.u64.saturating_add(used.output, u.output)
-                            used.cached = std.u64.saturating_add(used.cached, u.cached)
-                            used.cost = std.u64.saturating_add(used.cost, u.cost)
-                        }
-                        .Failed(m) => {
-                            failed = true
-                            fail_msg = m
-                        }
-                    }
-                }
-            }
-            continue
-        }
-        loop {
-            let n = app.sys.C.net_read(h, mut buf)
-            if n <= 0 {
-                if n < 0 { eof = true }
-                break
-            }
-            let len = clamp_len(n, 16384)
-            if body_err.len() < 16384 {
-                let room = 16384 - body_err.len()
-                let take = if len > room { room } else { len }
-                body_err.push_bytes(buf[0..take])
-            }
-        }
-        if eof {
-            app.sys.C.net_close(h)
-            return StepOut { kind: 2, why: gateway_error(status, body_err.view_of()) }
-        }
-    }
-    if status < 0 {
-        app.sys.C.net_close(h)
-        return StepOut { kind: 2, why: fail_msg }
-    }
-    app.sys.C.net_close(h)
-    if failed {
-        return StepOut { kind: 2, why: fail_msg }
-    }
-    if !finish_seen {
-        return StepOut { kind: 2, why: "Connection closed before the response finished" }
-    }
-    StepOut { kind: 0, text: text, reasoning: reasoning }
-}
-
-priv fn gateway_error(status: i32, body: [u8]) -> str {
-    let lead = if status == 401 {
-        "The gateway did not accept the key"
-    } else if status == 402 {
-        "Out of credits"
-    } else if status == 429 {
-        "Rate limited"
-    } else if status >= 500 && status <= 599 {
-        "The gateway had a problem"
-    } else {
-        "The gateway returned status $status"
-    }
-    if body.len() == 0 { return lead }
-    let text = std.text.from_utf8_lossy(body)
-    let detail = app.json.text_at(text, "message") ?? ""
-    if detail.is_empty() {
-        let cut = if text.len() > 300 { text.floor_char_boundary(300) } else { text.len() }
-        let head: view str = text[0..cut]
-        let trimmed = head.trim()
-        if trimmed.is_empty() { return lead }
-        return "$lead: $trimmed"
-    }
-    "$lead: $detail"
-}
-
-priv fn clamp_len(n: i64, cap: u64) -> u64 {
-    if n <= 0 { return 0 }
-    let u = n.to_u64()
-    if u > cap { cap } else { u }
-}
-
-priv fn run_bash(call: app.types.ToolCall, cwd: str) -> app.types.ToolResult needs { app.sys.C } {
-    let parsed = app.shell.parse(call.args)
-    if parsed is .None {
-        return app.types.ToolResult { ok: false, output: "bash needs a command", act: .Run, label: "Invalid command" }
-    }
-    let spec = parsed.unwrap_or(app.shell.Spec { command: "", timeout_ms: 0 })
-    let command = spec.command.clone()
-    let timeout = if spec.timeout_ms == 0 { 120000 } else { spec.timeout_ms }
-    let h = app.sys.C.proc_spawn(command, cwd)
-    if h < 0 {
-        return app.types.ToolResult { ok: false, output: "Could not start command", act: .Run, label: "Could not run command" }
-    }
-    let out = app.shell.Output.new()
-    let buf: [u8; 16384] = [0; 16384]
-    let now = app.sys.C.now_ms()
-    let deadline = std.u64.saturating_add(now, timeout)
-    let timed_out = false
-    let eof = false
-    let code: i32 = -1
-    while !((eof || timed_out) && code != -1) {
-        let now2 = app.sys.C.now_ms()
-        let left = if deadline <= now2 { 0 } else { deadline - now2 }
-        let wait_ms = if left > 20 { 20 } else { left.to_i32() }
-        let _ = app.sys.C.wait(wait_ms)
-        let going = true
-        while going {
-            let n = app.sys.C.proc_read(h, mut buf)
-            if n > 0 {
-                let len = clamp_len(n, 16384)
-                out.push(buf[0..len])
-            } else if n < 0 {
-                eof = true
-                going = false
-            } else {
-                going = false
-            }
-        }
-        code = app.sys.C.proc_exit(h)
-        let now3 = app.sys.C.now_ms()
-        if !timed_out && code == -1 && deadline > 0 && now3 >= deadline {
-            app.sys.C.proc_kill(h)
-            timed_out = true
-            deadline = std.u64.saturating_add(now3, 50)
-        } else if timed_out {
-            deadline = std.u64.saturating_add(now3, 50)
-        }
-    }
-    app.sys.C.proc_close(h)
-    let why = if timed_out { "timed out" } else { "" }
-    app.shell.finish(move out, command, code, why)
-}
-
-priv fn fetch_host(url: str) -> str {
-    let start: u64 = if url.starts_with("https://") {
-        8
-    } else if url.starts_with("http://") {
-        7
-    } else {
-        return ""
-    }
-    if start >= url.len() { return "" }
-    let rest: view str = url[start..]
-    let end = rest.len()
-    let scanning = true
-    for i in 0..rest.len() {
-        if !scanning { break }
-        let b = rest.byte(i)
-        if b == '/' || b == '?' || b == '#' {
-            end = i
-            scanning = false
-        }
-    }
-    let authority: view str = rest[0..end]
-    let at: u64 = 0
-    let has_at = false
-    for i in 0..authority.len() {
-        if authority.byte(i) == '@' {
-            at = i + 1
-            has_at = true
-        }
-    }
-    let host: view str = if has_at { authority[at..] } else { authority }
-    host.to_owned()
-}
-
-priv fn run_fetch(call: app.types.ToolCall) -> app.types.ToolResult needs { app.sys.C } {
-    let url = app.json.text_at(call.args, "url") ?? ""
-    if !url.starts_with("http://") && !url.starts_with("https://") {
-        return app.types.ToolResult { ok: false, output: "Only http and https URLs can be fetched", act: .Fetch, label: "Invalid URL" }
-    }
-    let host = fetch_host(url)
-    if host.len() == 0 {
-        return app.types.ToolResult { ok: false, output: "Invalid URL", act: .Fetch, label: "Invalid URL" }
-    }
-    let empty = std.bytes.Bytes.new()
-    let h = app.sys.C.net_open(url, "User-Agent: agent/0.1.0\n", empty)
-    if h < 0 {
-        let label = "Could not fetch ${host}"
-        return app.types.ToolResult { ok: false, output: label.clone(), act: .Fetch, label: label }
-    }
-    let body = std.bytes.Bytes.with_capacity(4096)
-    let buf: [u8; 16384] = [0; 16384]
-    let eof = false
-    while !eof {
-        let _ = app.sys.C.wait(-1)
-        let going = true
-        while going {
-            let n = app.sys.C.net_read(h, mut buf)
-            if n > 0 {
-                let len = clamp_len(n, 16384)
-                if body.len() < 524288 {
-                    let room = 524288 - body.len()
-                    let take = if len > room { room } else { len }
-                    body.push_bytes(buf[0..take])
-                }
-            } else if n < 0 {
-                eof = true
-                going = false
-            } else {
-                going = false
             }
         }
     }
-    let status = app.sys.C.net_status(h)
-    app.sys.C.net_close(h)
-    if status == 200 {
-        let text = app.html.to_text(body.view_of(), 40960)
-        let label = "Fetched ${host}"
-        return app.types.ToolResult { ok: true, output: text, act: .Fetch, label: label }
+    for pi in 0..pending.len() {
+        if used[pi] == 0 { print_result(pending[pi], styled) }
     }
-    if status <= 0 {
-        return app.types.ToolResult { ok: false, output: "Fetch failed", act: .Fetch, label: "Fetch failed" }
+    flush_step(mut out, styled)
+    for pi in matched { print_result(pending[pi], styled) }
+    pending.clear()
+}
+
+priv fn print_result(r: app.types.ToolResult, styled: bool) needs { std.sys.Stdio } {
+    if r.label.starts_with("Declined ") {
+        let name: view str = r.label[9..]
+        decline_line(name)
     }
-    let msg = "HTTP $status"
-    let label = "Could not fetch ${host}"
-    app.types.ToolResult { ok: false, output: msg, act: .Fetch, label: label }
+    call_line(r.label, r.ok, styled)
 }
 
 priv fn collect_prompt(arg: str) -> str needs { std.sys.Stdio } {
@@ -578,60 +154,9 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env } {
 }
 
 priv fn last_id(cwd: str) -> str needs { std.sys.Fs, std.sys.Env } {
-    let home = std.sys.Env.var("HOME") ?? "."
-    let dir = std.path.join(std.path.join(home, ".typ0"), "sessions")
-    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return "" }
-    let best = ""
-    let best_cid = ""
-    let best_ns: i64 = 0
-    let found = false
-    for e in entries {
-        if e.kind != std.sys.FileKind.File { continue }
-        let name = e.name
-        if !name.ends_with(".jsonl") { continue }
-        let cid = name[0..name.len() - 6]
-        if cid.is_empty() || cid.contains("/") || cid.contains("..") { continue }
-        let path = std.path.join(dir, name)
-        let st = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => continue }
-        if found {
-            if st.modified.ns < best_ns { continue }
-            if st.modified.ns == best_ns && !(std.text.cmp(cid, best_cid) is std.Ordering.Greater) { continue }
-        }
-        let id = header_id(path, cwd)
-        if id.is_empty() { continue }
-        best = id
-        best_cid = cid.clone()
-        best_ns = st.modified.ns
-        found = true
-    }
-    best
-}
-
-priv fn header_id(path: str, cwd: str) -> str needs { std.sys.Fs } {
-    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Read) ?? return ""
-    let buf = std.bytes.Bytes.with_capacity(512)
-    let scan: u64 = 0
-    let hit: u64 = std.u64.MAX
-    while hit == std.u64.MAX {
-        let got = try { std.sys.Fs.read_some(fd, mut buf)? } catch { std.sys.IoError { .. } => 0 }
-        if got == 0 { break }
-        let view = buf.view_of()
-        while scan < view.len && view[scan] != '\n' { scan += 1 }
-        if scan < view.len { hit = scan }
-        if buf.len() >= 8192 { break }
-    }
-    std.sys.Fs.close_quiet(move fd)
-    if hit != std.u64.MAX { buf.truncate(hit) }
-    if buf.is_empty() { return "" }
-    let text = buf.to_str() ?? return ""
-    if !app.json.is_object(text) { return "" }
-    let id = app.json.text_at(text, "id") ?? return ""
-    if id.is_empty() { return "" }
-    if cwd.len() > 0 {
-        let head_cwd = app.json.text_at(text, "cwd") ?? ""
-        if head_cwd != cwd { return "" }
-    }
-    id
+    let list = app.session.recent(cwd, 1)
+    if list.len() > 0 { return list[0].id.clone() }
+    ""
 }
 
 priv fn write_out(text: str) needs { app.sys.C } {
@@ -679,7 +204,7 @@ priv fn call_line(label: str, ok: bool, styled: bool) needs { std.sys.Stdio } {
     std.sys.Stdio.write_err_bytes(out.view_of()) ?? ()
 }
 
-priv fn decline_line(name: str) needs { std.sys.Stdio } {
+priv fn decline_line(name: view str) needs { std.sys.Stdio } {
     let line = "declined "
     line.push(name)
     line.push("; use --mode full to allow tool calls")
