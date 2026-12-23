@@ -1224,24 +1224,99 @@ priv fn agent_sd_value_str(src: [u8], mut at: u64) -> str {
     ""
 }
 
-priv fn agent_sd_value_f64(src: [u8], mut at: u64) -> f64 {
+priv fn agent_sd_cost_at(src: [u8], mut at: u64) -> u64 {
     let n = src.len()
     let i = agent_sd_ws(src, at)
-    if i >= n { at = n; return 0.0 }
-    let j = i
-    while j < n {
-        let c = src[j]
-        let num_byte = (c >= '0' && c <= '9') || c == '-' || c == '+' || c == '.' || c == 'e' || c == 'E'
-        if !num_byte || j - i > 40 { break }
-        j += 1
-    }
-    if j == i {
+    if i >= n || (src[i] != '-' && (src[i] < '0' || src[i] > '9')) {
+        at = n
         let e = agent_sd_skip(src, i)
-        at = if e is .Some(v) { v } else { n }
-        return 0.0
+        if e is .Some(v) { at = v }
+        return 0
     }
-    at = j
-    std.num.parse_f64_bytes(src[i..j]) catch { std.Malformed { .. } => 0.0 }
+    let neg: bool = src[i] == '-'
+    if neg { i += 1 }
+    let mant: u64 = 0
+    let nd: u64 = 0
+    let e: i64 = 0
+    while i < n && src[i] >= '0' && src[i] <= '9' {
+        let d: u64 = (src[i] - '0').to_u64()
+        if !(mant == 0 && d == 0) {
+            if nd < 19 {
+                mant = mant * 10 + d
+                nd += 1
+            } else if e < 1000 {
+                e += 1
+            }
+        }
+        i += 1
+    }
+    if i < n && src[i] == '.' {
+        i += 1
+        while i < n && src[i] >= '0' && src[i] <= '9' {
+            let d: u64 = (src[i] - '0').to_u64()
+            if nd == 0 {
+                if e > -1000 { e -= 1 }
+                if d != 0 {
+                    mant = d
+                    nd = 1
+                }
+            } else if nd < 19 {
+                mant = mant * 10 + d
+                nd += 1
+                if e > -1000 { e -= 1 }
+            }
+            i += 1
+        }
+    }
+    if i < n && (src[i] == 'e' || src[i] == 'E') {
+        i += 1
+        let eneg: bool = i < n && src[i] == '-'
+        if i < n && (src[i] == '-' || src[i] == '+') { i += 1 }
+        let ex: u64 = 0
+        while i < n && src[i] >= '0' && src[i] <= '9' {
+            if ex < 1000 {
+                ex = ex * 10 + (src[i] - '0').to_u64()
+                if ex > 1000 { ex = 1000 }
+            }
+            i += 1
+        }
+        if eneg {
+            if e > -2000 { e -= ex.to_i64() }
+        } else {
+            if e < 2000 { e += ex.to_i64() }
+        }
+    }
+    at = i
+    if neg || mant == 0 { return 0 }
+    let p: i64 = e + 6
+    if p >= 0 {
+        let lim: u64 = 10000000000000000000
+        let v: u64 = mant
+        let k: u64 = p.to_u64()
+        let j: u64 = 0
+        while j < k {
+            if v >= lim / 10 { return std.u64.MAX }
+            v *= 10
+            j += 1
+        }
+        v
+    } else {
+        let q: u64 = (0i64 - p).to_u64()
+        if q > 19 { return 0 }
+        let div: u64 = 1
+        let j: u64 = 0
+        while j < q {
+            if div > std.u64.MAX / 10 { return 0 }
+            div *= 10
+            j += 1
+        }
+        let quo: u64 = mant / div
+        let rem: u64 = mant % div
+        if rem >= div / 2 {
+            if quo == std.u64.MAX { return quo }
+            quo + 1
+        } else { quo }
+    }
 }
 
 priv fn agent_sd_parse(mut d: StreamDecode, src: [u8], mut out: Vec<app.types.StreamEvent>) {
@@ -1491,13 +1566,6 @@ priv fn agent_sd_details(src: [u8], at: u64, mut cached: u64) -> u64 {
     n
 }
 
-priv fn agent_sd_cost(dollars: f64) -> u64 {
-    if !(dollars > 0.0) { return 0 }
-    let scaled = dollars * 1000000.0
-    if !(scaled < 10000000000000000000.0) { return std.u64.MAX }
-    (scaled + 0.5).to_u64()
-}
-
 priv fn agent_sd_usage(src: [u8], at: u64, mut out: Vec<app.types.StreamEvent>) -> u64 {
     let n = src.len()
     let i = agent_sd_ws(src, at)
@@ -1526,7 +1594,9 @@ priv fn agent_sd_usage(src: [u8], at: u64, mut out: Vec<app.types.StreamEvent>) 
         } else if key == "completion_tokens" {
             output = agent_sd_value_uint(src, mut i)
         } else if key == "cost" {
-            cost = agent_sd_cost(agent_sd_value_f64(src, mut i))
+            let p = i
+            cost = agent_sd_cost_at(src, mut p)
+            i = p
         } else if key == "prompt_tokens_details" {
             i = agent_sd_details(src, i, mut cached)
         } else {
