@@ -15,6 +15,7 @@ type RunState = {
   toolSentAt: number | null;
   toolGapMs: number | null;
   rcLoads: number | null;
+  grepFound: boolean | null;
 };
 const runs = new Map<string, RunState>();
 const knownModels = new Set<string>(["bench-model"]);
@@ -23,7 +24,7 @@ const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 function newState(id: string, kind: string, params: Record<string, any>): RunState {
   return {
     id, kind, params, arrivals: [], deltaTimes: [], firstRequestBytes: null,
-    requests: [], done: false, toolSentAt: null, toolGapMs: null, rcLoads: null,
+    requests: [], done: false, toolSentAt: null, toolGapMs: null, rcLoads: null, grepFound: null,
   };
 }
 
@@ -225,8 +226,9 @@ Bun.serve({
     state.requests.push({ bytes: rawBuf.byteLength, at: now });
     if (state.firstRequestBytes === null) state.firstRequestBytes = rawBuf.byteLength;
     const step = state.arrivals.length - 1;
-    if (state.kind === "grep" && step === 1 && state.toolSentAt !== null) {
-      state.toolGapMs = now - state.toolSentAt;
+    if (state.kind === "grep" && step === 1) {
+      if (state.toolSentAt !== null) state.toolGapMs = now - state.toolSentAt;
+      state.grepFound = rawText.includes("needle.py");
     }
     let response: Response;
     if (state.kind === "capture") {

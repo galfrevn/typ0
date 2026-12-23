@@ -1555,6 +1555,8 @@ def measure_grep(agents, cfg, rng, suite_tmp, gw):
                     last_reason = "grep tool turn did not finish"
                 elif gap is None or len(arrivals) < 2:
                     last_reason = "agent did not return a tool result to the model"
+                elif state.get("grepFound") is not True:
+                    last_reason = "agent grep result did not include the needle file"
                 else:
                     scan_samples.append(float(gap))
             scan_summary = summary_or_na(scan_samples, last_reason)
