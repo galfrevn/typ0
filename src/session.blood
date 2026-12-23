@@ -45,7 +45,7 @@ priv fn push_b58(mut out: str, value: u64, digits: u64) {
 }
 
 @overflow(wrap)
-pub fn append(id: str, cwd: str, msgs: Vec<app.types.Msg>) needs { std.sys.Fs, std.sys.Env } {
+pub fn append(id: str, cwd: str, msgs: [app.types.Msg]) needs { std.sys.Fs, std.sys.Env } {
     if bad_id(id) { return }
     let .Some(home) = std.sys.home_dir() else { return }
     let base: str = std.path.join(home, ".typ0")
@@ -69,8 +69,49 @@ pub fn append(id: str, cwd: str, msgs: Vec<app.types.Msg>) needs { std.sys.Fs, s
     append_locked(dir, id, cwd, msgs)
 }
 
+/// Rewrites the whole log, used after compaction replaces old messages.
 @overflow(wrap)
-priv fn append_locked(dir: str, id: str, cwd: str, msgs: Vec<app.types.Msg>) needs { std.sys.Fs } {
+pub fn replace(id: str, cwd: str, msgs: [app.types.Msg]) needs { std.sys.Fs, std.sys.Env } {
+    if bad_id(id) { return }
+    let .Some(home) = std.sys.home_dir() else { return }
+    let base: str = std.path.join(home, ".typ0")
+    let dir: str = std.path.join(base, "sessions")
+    if !ensure_dir(base, 448u32) { return }
+    if !ensure_dir(dir, 448u32) { return }
+    let lock_path: str = std.path.join(dir, ".lock")
+    let lfd: std.os.Fd = try {
+        std.sys.Fs.open_mode_os(std.path.OsPath.from_str(lock_path), std.sys.OpenHow.ReadWriteCreate, 384u32)?
+    } catch {
+        std.sys.IoError { .. } => return,
+    }
+    defer std.sys.Fs.close_quiet(move lfd)
+    let locked: bool = try {
+        std.sys.Fs.lock(lfd, std.os.FlockMode.Exclusive)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !locked { return }
+    let path: str = std.path.join(dir, file_name(id))
+    let at_ms: u64 = 0u64
+    let title: str = title_of(msgs)
+    if read_head(path) is .Some(old) {
+        at_ms = old.at_ms
+        title = old.title.clone()
+    }
+    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    write_header(mut body, id, cwd, at_ms, title)
+    push_messages(mut body, msgs)
+    let _ = try {
+        std.sys.Fs.write_atomic(path, body.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+@overflow(wrap)
+priv fn append_locked(dir: str, id: str, cwd: str, msgs: [app.types.Msg]) needs { std.sys.Fs } {
     let path: str = std.path.join(dir, file_name(id))
     let fd: std.os.Fd = try {
         std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.ReadWriteCreate, 384u32)?
@@ -143,10 +184,30 @@ pub fn load(id: str) -> Option<Vec<app.types.Msg>> needs { std.sys.Fs, std.sys.E
     loop {
         let n: u64 = msgs.len()
         if n == 0u64 { break }
-        let last = msgs[n - 1u64]
-        if last.role == app.types.Role.Assistant && last.calls.len() > 0u64 {
-            msgs.truncate(n - 1u64)
+        let at: u64 = last_call_msg(msgs, n)
+        if at >= n { break }
+        let calls = msgs[at].calls
+        let kept: Vec<app.types.ToolCall> = []
+        for c in calls {
+            if call_answered(msgs, at, c.id) {
+                kept.push(app.types.ToolCall {
+                    id: c.id.clone(),
+                    name: c.name.clone(),
+                    args: c.args.clone(),
+                })
+            }
+        }
+        if kept.len() == calls.len() { break }
+        if kept.len() == 0u64 {
+            msgs.truncate(at)
         } else {
+            let old = msgs[at]
+            let msg = app.types.Msg { role: old.role, text: old.text, reasoning: old.reasoning, calls: kept, call_id: old.call_id }
+            try {
+                std.Vec.set(mut msgs, at, move msg)?
+            } catch {
+                std.NotFound { .. } => msgs.truncate(at),
+            }
             break
         }
     }
@@ -312,7 +373,7 @@ priv fn ensure_dir(path: str, mode: u32) -> bool needs { std.sys.Fs } {
 }
 
 @overflow(wrap)
-priv fn title_of(msgs: Vec<app.types.Msg>) -> str {
+priv fn title_of(msgs: [app.types.Msg]) -> str {
     for m in msgs {
         if m.role == app.types.Role.User {
             return first_line_cut(m.text)
@@ -367,7 +428,7 @@ priv fn role_name(r: app.types.Role) -> str {
 }
 
 @overflow(wrap)
-priv fn push_messages(mut out: std.bytes.Bytes, msgs: Vec<app.types.Msg>) {
+priv fn push_messages(mut out: std.bytes.Bytes, msgs: [app.types.Msg]) {
     for m in msgs {
         if m.role != app.types.Role.System {
             out.push_bytes(b"{\"role\":")
@@ -445,6 +506,28 @@ priv fn read_head(path: str) -> Option<Info> needs { std.sys.Fs } {
     let info = read_head_fd(fd)
     std.sys.Fs.close_quiet(move fd)
     info
+}
+
+@overflow(wrap)
+priv fn last_call_msg(msgs: Vec<app.types.Msg>, n: u64) -> u64 {
+    let i: u64 = n
+    while i > 0u64 {
+        i -= 1u64
+        let m = msgs[i]
+        if m.role == app.types.Role.Assistant && m.calls.len() > 0u64 { return i }
+        if m.role == app.types.Role.User { break }
+    }
+    n
+}
+
+@overflow(wrap)
+priv fn call_answered(msgs: Vec<app.types.Msg>, at: u64, id: str) -> bool {
+    let i: u64 = at + 1u64
+    while i < msgs.len() {
+        if msgs[i].role == app.types.Role.Tool && msgs[i].call_id == id { return true }
+        i += 1u64
+    }
+    false
 }
 
 @overflow(wrap)

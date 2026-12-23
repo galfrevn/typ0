@@ -25,7 +25,7 @@ pub enum Event {
 
 const MAX_STEPS: u64 = 200
 const RETRY_WAITS: [u64; 4] = [500, 1000, 2000, 4000]
-const READ_BUF: u64 = 65536
+const READ_BUF: u64 = 8192
 const FETCH_TEXT_MAX: u64 = 40 * 1024
 const FETCH_RAW_MAX: u64 = 512 * 1024
 const FETCH_TIMEOUT_MS: u64 = 20_000
@@ -89,7 +89,7 @@ pub struct Agent {
     net_h: i32 = -1
     job: Job = .None
     sd: app.stream.Decoder = app.stream.Decoder.new()
-    buf: [u8; 65536] = [0; 65536]
+    buf: [u8; 8192] = [0; 8192]
     decoded: Vec<app.types.StreamEvent> = []
     http_body: std.bytes.Bytes = std.bytes.Bytes.new()
     stream_text: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -285,9 +285,15 @@ pub fn Agent.cancel(mut a: Agent) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
         agent_interrupt_calls(mut a)
     } else if phase == .Streaming || phase == .Waiting {
         if a.job == .Chat {
-            let has_stuff = a.stream_text.len() > 0 || a.stream_reason.len() > 0 || a.calls.len() > 0
+            let has_stuff = a.stream_text.len() > 0 || a.calls.len() > 0
             if has_stuff {
                 agent_interrupt_open_stream(mut a)
+            } else {
+                let n = a.msgs.len()
+                if n == 0u64 || a.msgs[n - 1u64].role != .Assistant {
+                    a.msgs.push(app.types.Msg { role: .Assistant, text: "Interrupted by the user" })
+                }
+                agent_save_new(mut a)
             }
         }
     }
@@ -387,7 +393,10 @@ priv fn agent_clamp_len(n: i64, cap: u64) -> u64 {
 
 priv fn agent_prepare_turn(mut a: Agent) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     if a.msgs.len() == 0 || a.msgs[0].role != .System {
-        a.msgs.push(app.types.Msg { role: .System, text: app.prompt.system(a.cwd, a.cfg.model) })
+        let sys = app.types.Msg { role: .System, text: app.prompt.system(a.cwd, a.cfg.model) }
+        let old = std.mem.take(mut a.msgs)
+        a.msgs.push(sys)
+        std.Vec.append_move(mut a.msgs, move old)
     }
     a.step = 0
     a.used = app.types.Usage {}
@@ -404,6 +413,7 @@ priv fn agent_save_new(mut a: Agent) needs { std.sys.Fs, std.sys.Env } {
             let existing: Vec<app.types.Msg> = app.session.load(a.session) ?? []
             if existing.len() <= a.msgs.len() {
                 a.saved = existing.len()
+                if a.msgs.len() > 0u64 && a.msgs[0].role == .System { a.saved += 1u64 }
             }
         }
     }
@@ -412,12 +422,10 @@ priv fn agent_save_new(mut a: Agent) needs { std.sys.Fs, std.sys.Env } {
         a.saved = a.msgs.len()
         return
     }
-    let new_msgs: Vec<app.types.Msg> = []
-    for i in a.saved..a.msgs.len() {
-        new_msgs.push(a.msgs[i].clone())
-    }
-    app.session.append(a.session, a.cwd, new_msgs)
-    a.saved = a.msgs.len()
+    let n = a.msgs.len()
+    let fresh: [app.types.Msg] = a.msgs.view_of()[a.saved..n]
+    app.session.append(a.session, a.cwd, fresh)
+    a.saved = n
 }
 
 priv fn agent_append_queued(mut a: Agent) {
@@ -534,15 +542,10 @@ priv fn agent_open_net(mut a: Agent, job: Job) -> str needs { app.sys.C, std.sys
         let _ = app.prune.run(mut a.msgs, context, idle)
     }
     a.last_req_ms = now
-    let tmp: Vec<app.types.Msg> = []
-    for i in 0..a.msgs.len() {
-        tmp.push(a.msgs[i].clone())
-    }
     if job == .Chat && a.hub.is_empty() {
         a.hub.push(app.mcp.Hub.new(a.cwd))
     }
     let tools: str = if job == .Compact {
-        tmp.push(app.types.Msg { role: .User, text: app.compact.request() })
         ""
     } else {
         let base = app.tools.schemas()
@@ -563,7 +566,15 @@ priv fn agent_open_net(mut a: Agent, job: Job) -> str needs { app.sys.C, std.sys
         effort: a.cfg.effort.clone(),
         tools: tools,
     }
-    let body = app.request.body(tmp, opts)
+    let body = if job == .Compact {
+        let n = a.msgs.len()
+        a.msgs.push(app.types.Msg { role: .User, text: app.compact.request() })
+        let b = app.request.body(a.msgs, opts)
+        a.msgs.truncate(n)
+        b
+    } else {
+        app.request.body(a.msgs, opts)
+    }
     let headers = app.request.headers(a.cfg.key)
     let url = std.text.concat(a.cfg.base, "/chat/completions")
     let h = app.sys.C.net_open(url, headers, body)
@@ -609,6 +620,12 @@ priv fn agent_fail_turn(mut a: Agent, mut out: Vec<Event>, msg: str) needs { app
                 out.push(.TextEnd)
             }
             agent_save_new(mut a)
+        } else {
+            let n = a.msgs.len()
+            if n == 0u64 || a.msgs[n - 1u64].role != .Assistant {
+                a.msgs.push(app.types.Msg { role: .Assistant, text: "Request failed: $msg" })
+            }
+            agent_save_new(mut a)
         }
     }
     out.push(.Failed(msg.clone()))
@@ -626,11 +643,35 @@ priv fn agent_handle_transport_error(mut a: Agent, mut out: Vec<Event>, msg: str
     agent_fail_turn(mut a, mut out, msg)
 }
 
+priv fn agent_merge_assistant(mut a: Agent, calls: Vec<app.types.ToolCall>) -> bool {
+    let n: u64 = a.msgs.len()
+    if n == 0u64 { return false }
+    let prev = a.msgs[n - 1u64]
+    if prev.role != .Assistant { return false }
+    let text = std.text.concat(prev.text, a.stream_text.to_str() ?? "")
+    let reasoning = std.text.concat(prev.reasoning, a.stream_reason.to_str() ?? "")
+    let merged: Vec<app.types.ToolCall> = []
+    for i in 0..prev.calls.len() {
+        merged.push(prev.calls[i].clone())
+    }
+    for c in calls {
+        merged.push(c.clone())
+    }
+    let msg = app.types.Msg { role: .Assistant, text: text, reasoning: reasoning, calls: merged }
+    try {
+        std.Vec.set(mut a.msgs, n - 1u64, move msg)?
+    } catch {
+        std.NotFound { .. } => return false,
+    }
+    true
+}
+
 priv fn agent_commit_assistant(mut a: Agent) {
     let calls: Vec<app.types.ToolCall> = []
     for i in 0..a.calls.len() {
         calls.push(agent_call_of(a.calls[i]))
     }
+    if a.cut_retry_used && agent_merge_assistant(mut a, calls) { return }
     a.msgs.push(app.types.Msg {
         role: .Assistant,
         text: a.stream_text.to_str() ?? "",
@@ -648,16 +689,19 @@ priv fn agent_commit_stream_partial(mut a: Agent) -> bool {
     }
     let has_msg = a.stream_text.len() > 0 || calls.len() > 0
     if !has_msg { return false }
-    a.msgs.push(app.types.Msg {
-        role: .Assistant,
-        text: a.stream_text.to_str() ?? "",
-        reasoning: a.stream_reason.to_str() ?? "",
-        calls: calls,
-    })
+    if !(a.cut_retry_used && agent_merge_assistant(mut a, calls)) {
+        a.msgs.push(app.types.Msg {
+            role: .Assistant,
+            text: a.stream_text.to_str() ?? "",
+            reasoning: a.stream_reason.to_str() ?? "",
+            calls: calls,
+        })
+    }
     for i in 0..a.calls.len() {
         if a.calls[i].done {
-            let output = if a.calls[i].result is .Some(r) {
-                r.output.clone()
+            let res = std.mem.take(mut a.calls[i].result)
+            let output = if res is .Some(r) {
+                r.output
             } else {
                 "Interrupted by the user".clone()
             }
@@ -683,8 +727,9 @@ priv fn agent_mark_interrupted(mut a: Agent) {
 
 priv fn agent_append_tool_results(mut a: Agent) {
     for i in 0..a.calls.len() {
-        let output = if a.calls[i].result is .Some(r) {
-            r.output.clone()
+        let res = std.mem.take(mut a.calls[i].result)
+        let output = if res is .Some(r) {
+            r.output
         } else {
             "Interrupted by the user".clone()
         }
@@ -705,12 +750,14 @@ priv fn agent_interrupt_open_stream(mut a: Agent) needs { std.sys.Fs, std.sys.En
     for i in 0..a.calls.len() {
         calls.push(agent_call_of(a.calls[i]))
     }
-    a.msgs.push(app.types.Msg {
-        role: .Assistant,
-        text: a.stream_text.to_str() ?? "",
-        reasoning: a.stream_reason.to_str() ?? "",
-        calls: calls,
-    })
+    if !(a.cut_retry_used && agent_merge_assistant(mut a, calls)) {
+        a.msgs.push(app.types.Msg {
+            role: .Assistant,
+            text: a.stream_text.to_str() ?? "",
+            reasoning: a.stream_reason.to_str() ?? "",
+            calls: calls,
+        })
+    }
     agent_append_tool_results(mut a)
     agent_save_new(mut a)
 }
@@ -856,10 +903,18 @@ needs { std.sys.Fs, std.sys.Env } {
             if p.len() > 0 && !a.seen_paths.contains(p) { a.seen_paths.push(p) }
         }
     }
+    a.results.push(app.types.ToolResult {
+        ok: r.ok,
+        output: "",
+        act: r.act,
+        label: r.label.clone(),
+        added: r.added,
+        removed: r.removed,
+        path: r.path.clone(),
+    })
     a.calls[pos].result = .Some(r.clone())
     a.calls[pos].done = true
     a.calls[pos].complete = true
-    a.results.push(r.clone())
     out.push(.CallDone(r.clone()))
 }
 
@@ -1098,7 +1153,6 @@ priv fn agent_handle_chat_eof(mut a: Agent, mut out: Vec<Event>) needs { app.sys
                 out.push(.TextEnd)
             }
             agent_commit_stream_partial(mut a)
-            agent_save_new(mut a)
             agent_reopen_job(mut a, mut out, .Chat)
             return
         }
@@ -1118,7 +1172,10 @@ priv fn agent_handle_chat_eof(mut a: Agent, mut out: Vec<Event>) needs { app.sys
         agent_commit_assistant(mut a)
     }
     if a.calls.len() == 0 {
-        if a.stream_text.len() > 0 {
+        if a.stream_text.len() > 0 || a.cut_retry_used {
+            agent_save_new(mut a)
+        } else {
+            a.msgs.push(app.types.Msg { role: .Assistant, text: "Empty response" })
             agent_save_new(mut a)
         }
         agent_reset_attempt(mut a)
@@ -1201,6 +1258,9 @@ priv fn agent_handle_compact_eof(mut a: Agent, mut out: Vec<Event>) needs { app.
     let summary = a.stream_text.to_str() ?? ""
     let old = std.mem.take(mut a.msgs)
     a.msgs = app.compact.apply(move old, summary)
+    if !a.session.is_empty() {
+        app.session.replace(a.session, a.cwd, a.msgs)
+    }
     a.saved = a.msgs.len()
     agent_reset_attempt(mut a)
     a.job = .None
@@ -1345,64 +1405,24 @@ priv fn agent_script_advance(mut a: Agent, mut out: Vec<Event>) needs { app.sys.
             out.push(.CallBegan(call.clone()))
         }
         if call.name == "bash" {
-            let parsed = app.shell.parse(call.args.clone())
-            if parsed is .None {
-                let r = app.types.ToolResult { ok: false, output: "bash needs a command", act: .Run, label: "Invalid command" }
-                agent_script_deliver(mut a, mut r, mut out)
-                continue
+            match agent_begin_bash(call, a.cwd, SCRIPT_SLOT, false) {
+                .Err(r) => { agent_script_deliver(mut a, mut r, mut out); continue },
+                .Ok(job) => {
+                    a.proc_jobs.push(move job)
+                    a.script_inflight = true
+                    return
+                },
             }
-            let spec = parsed.unwrap_or(app.shell.Spec { command: "", timeout_ms: 0 })
-            let command = spec.command.clone()
-            let timeout = if spec.timeout_ms == 0 { DEFAULT_BASH_TIMEOUT_MS } else { spec.timeout_ms }
-            let h = app.sys.C.proc_spawn(command.clone(), a.cwd)
-            if h < 0 {
-                let r = app.types.ToolResult { ok: false, output: "Could not start command", act: .Run, label: "Could not run command" }
-                agent_script_deliver(mut a, mut r, mut out)
-                continue
-            }
-            let now = app.sys.C.now_ms()
-            a.proc_jobs.push(ProcJob {
-                slot: SCRIPT_SLOT,
-                handle: h,
-                command: command,
-                deadline_ms: std.u64.saturating_add(now, timeout),
-                parallel: false,
-            })
-            a.script_inflight = true
-            return
         }
         if call.name == "fetch" {
-            let url = app.json.text_at(call.args.clone(), "url") ?? ""
-            if !url.starts_with("http://") && !url.starts_with("https://") {
-                let r = app.types.ToolResult { ok: false, output: "Only http and https URLs can be fetched", act: .Fetch, label: "Invalid URL" }
-                agent_script_deliver(mut a, mut r, mut out)
-                continue
+            match agent_begin_fetch(call, SCRIPT_SLOT) {
+                .Err(r) => { agent_script_deliver(mut a, mut r, mut out); continue },
+                .Ok(job) => {
+                    a.fetch_jobs.push(move job)
+                    a.script_inflight = true
+                    return
+                },
             }
-            let host = agent_fetch_host(url.clone())
-            if host.len() == 0 {
-                let r = app.types.ToolResult { ok: false, output: "Invalid URL", act: .Fetch, label: "Invalid URL" }
-                agent_script_deliver(mut a, mut r, mut out)
-                continue
-            }
-            let headers = "User-Agent: agent/0.1.0\n"
-            let empty = std.bytes.Bytes.new()
-            let h = app.sys.C.net_open(url.clone(), headers, empty)
-            if h < 0 {
-                let msg = std.text.concat("Could not fetch ", host)
-                let r = app.types.ToolResult { ok: false, output: msg.clone(), act: .Fetch, label: msg }
-                agent_script_deliver(mut a, mut r, mut out)
-                continue
-            }
-            let now = app.sys.C.now_ms()
-            a.fetch_jobs.push(FetchJob {
-                slot: SCRIPT_SLOT,
-                handle: h,
-                url: url,
-                host: host,
-                deadline_ms: std.u64.saturating_add(now, FETCH_TIMEOUT_MS),
-            })
-            a.script_inflight = true
-            return
         }
         let r = app.tools.run(call, a.cwd, mut a.undo)
         agent_script_deliver(mut a, mut r, mut out)
@@ -1507,36 +1527,39 @@ needs { std.sys.Fs, std.sys.Env } {
     }
 }
 
-priv fn agent_start_bash(mut a: Agent, pos: u64, call: app.types.ToolCall, parallel: bool, mut out: Vec<Event>) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+@inline(never)
+priv fn agent_begin_bash(call: app.types.ToolCall, cwd: str, slot: u64, parallel: bool) -> Result<ProcJob, app.types.ToolResult> needs { app.sys.C } {
     let parsed = app.shell.parse(call.args)
-    if parsed is .None {
-        let r = app.types.ToolResult { ok: false, output: "bash needs a command", act: .Run, label: "Invalid command" }
-        agent_record_result(mut a, pos, mut r, mut out)
-        return
+    let .Some(spec) = parsed else {
+        return .Err(app.types.ToolResult { ok: false, output: "bash needs a command", act: .Run, label: "Invalid command" })
     }
-    let spec = parsed.unwrap_or(app.shell.Spec { command: "", timeout_ms: 0 })
-    let command = spec.command.clone()
     let timeout = if spec.timeout_ms == 0 { DEFAULT_BASH_TIMEOUT_MS } else { spec.timeout_ms }
-    let h = app.sys.C.proc_spawn(command, a.cwd)
+    let h = app.sys.C.proc_spawn(spec.command, cwd)
     if h < 0 {
-        let r = app.types.ToolResult { ok: false, output: "Could not start command", act: .Run, label: "Could not run command" }
-        agent_record_result(mut a, pos, mut r, mut out)
-        return
-    }
-    if !a.calls[pos].begun {
-        a.calls[pos].begun = true
-        out.push(.CallBegan(call.clone()))
+        return .Err(app.types.ToolResult { ok: false, output: "Could not start command", act: .Run, label: "Could not run command" })
     }
     let now = app.sys.C.now_ms()
-    a.proc_jobs.push(ProcJob {
-        slot: pos,
+    .Ok(ProcJob {
+        slot: slot,
         handle: h,
-        command: command,
+        command: spec.command,
         deadline_ms: std.u64.saturating_add(now, timeout),
         parallel: parallel,
     })
 }
 
+priv fn agent_start_bash(mut a: Agent, pos: u64, call: app.types.ToolCall, parallel: bool, mut out: Vec<Event>) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    match agent_begin_bash(call.clone(), a.cwd, pos, parallel) {
+        .Err(r) => agent_record_result(mut a, pos, mut r, mut out),
+        .Ok(job) => {
+            if !a.calls[pos].begun {
+                a.calls[pos].begun = true
+                out.push(.CallBegan(call.clone()))
+            }
+            a.proc_jobs.push(move job)
+        },
+    }
+}
 priv fn agent_fetch_host(url: str) -> str {
     let start: u64 = if url.starts_with("https://") {
         8
@@ -1570,35 +1593,26 @@ priv fn agent_fetch_host(url: str) -> str {
     return host.to_owned()
 }
 
-priv fn agent_start_fetch(mut a: Agent, pos: u64, call: app.types.ToolCall, mut out: Vec<Event>) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+@inline(never)
+priv fn agent_begin_fetch(call: app.types.ToolCall, slot: u64) -> Result<FetchJob, app.types.ToolResult> needs { app.sys.C } {
     let url = app.json.text_at(call.args, "url") ?? ""
     if !url.starts_with("http://") && !url.starts_with("https://") {
-        let r = app.types.ToolResult { ok: false, output: "Only http and https URLs can be fetched", act: .Fetch, label: "Invalid URL" }
-        agent_record_result(mut a, pos, mut r, mut out)
-        return
+        return .Err(app.types.ToolResult { ok: false, output: "Only http and https URLs can be fetched", act: .Fetch, label: "Invalid URL" })
     }
     let host = agent_fetch_host(url)
     if host.len() == 0 {
-        let r = app.types.ToolResult { ok: false, output: "Invalid URL", act: .Fetch, label: "Invalid URL" }
-        agent_record_result(mut a, pos, mut r, mut out)
-        return
+        return .Err(app.types.ToolResult { ok: false, output: "Invalid URL", act: .Fetch, label: "Invalid URL" })
     }
     let headers = "User-Agent: agent/0.1.0\n"
     let empty = std.bytes.Bytes.new()
     let h = app.sys.C.net_open(url, headers, empty)
     if h < 0 {
         let msg = std.text.concat("Could not fetch ", host)
-        let r = app.types.ToolResult { ok: false, output: msg.clone(), act: .Fetch, label: msg }
-        agent_record_result(mut a, pos, mut r, mut out)
-        return
-    }
-    if !a.calls[pos].begun {
-        a.calls[pos].begun = true
-        out.push(.CallBegan(call.clone()))
+        return .Err(app.types.ToolResult { ok: false, output: msg.clone(), act: .Fetch, label: msg })
     }
     let now = app.sys.C.now_ms()
-    a.fetch_jobs.push(FetchJob {
-        slot: pos,
+    .Ok(FetchJob {
+        slot: slot,
         handle: h,
         url: url,
         host: host,
@@ -1606,6 +1620,18 @@ priv fn agent_start_fetch(mut a: Agent, pos: u64, call: app.types.ToolCall, mut 
     })
 }
 
+priv fn agent_start_fetch(mut a: Agent, pos: u64, call: app.types.ToolCall, mut out: Vec<Event>) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    match agent_begin_fetch(call.clone(), pos) {
+        .Err(r) => agent_record_result(mut a, pos, mut r, mut out),
+        .Ok(job) => {
+            if !a.calls[pos].begun {
+                a.calls[pos].begun = true
+                out.push(.CallBegan(call.clone()))
+            }
+            a.fetch_jobs.push(move job)
+        },
+    }
+}
 priv fn agent_job_result(mut a: Agent, slot: u64, mut r: app.types.ToolResult, mut out: Vec<Event>)
 needs { std.sys.Fs, std.sys.Env } {
     if slot == SCRIPT_SLOT {

@@ -93,6 +93,25 @@ static void on_fatal_signal(int sig) {
     _exit(128 + sig);
 }
 
+static void on_stop_signal(int sig) {
+    int saved = errno;
+    if (g_raw_on) {
+        (void)tcsetattr(STDIN_FILENO, TCSANOW, &g_orig);
+        write_all_fd(STDOUT_FILENO, RESTORE_SEQ, sizeof(RESTORE_SEQ) - 1);
+    }
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = SIG_DFL;
+    sigemptyset(&sa.sa_mask);
+    (void)sigaction(sig, &sa, NULL);
+    sigset_t ss;
+    sigemptyset(&ss);
+    sigaddset(&ss, sig);
+    (void)sigprocmask(SIG_UNBLOCK, &ss, NULL);
+    (void)raise(sig);
+    errno = saved;
+}
+
 static int set_handler(int sig, void (*fn)(int)) {
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
@@ -150,10 +169,12 @@ int32_t sys_term_raw(void) {
              set_handler(SIGINT, on_wake_signal) == 0 &&
              set_handler(SIGCONT, on_wake_signal) == 0 &&
              set_handler(SIGSEGV, on_fatal_signal) == 0 &&
+             set_handler(SIGQUIT, on_fatal_signal) == 0 &&
              set_handler(SIGTRAP, on_fatal_signal) == 0 &&
              set_handler(SIGILL, on_fatal_signal) == 0 &&
              set_handler(SIGABRT, on_fatal_signal) == 0 &&
-             set_handler(SIGBUS, on_fatal_signal) == 0;
+             set_handler(SIGBUS, on_fatal_signal) == 0 &&
+             set_handler(SIGTSTP, on_stop_signal) == 0;
     if (!ok) {
         (void)tcsetattr(STDIN_FILENO, TCSANOW, &g_orig);
         return -1;
