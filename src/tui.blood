@@ -52,6 +52,8 @@ priv struct App {
     last_reply: str = ""
     commit: Vec<str> = []
     has_committed: bool = false
+    /// The last row above the live region is blank.
+    gap_above: bool = false
     turn_results: Vec<app.types.ToolResult> = []
     turn_started_ms: u64 = 0
     turn_input_tokens: u64 = 0
@@ -175,15 +177,14 @@ priv fn app_tail_blank(v: Vec<str>) -> bool {
 
 @inline(never)
 priv fn app_commit_row(mut ui: App, move row: str) {
-    if row.is_empty() && (ui.commit.len() == 0 || app_tail_blank(ui.commit)) { return }
+    if row.is_empty() && (ui.gap_above || !ui.has_committed && ui.commit.len() == 0) { return }
+    ui.gap_above = row.is_empty()
     app_push_row(mut ui.commit, move row)
 }
 
 priv fn app_commit_block(mut ui: App, move rows: Vec<str>) {
     if rows.len() == 0 { return }
-    if ui.has_committed && !app_tail_blank(ui.commit) {
-        app_push_row(mut ui.commit, "")
-    }
+    if ui.has_committed { app_commit_row(mut ui, "") }
     for row in move rows {
         app_commit_row(mut ui, move row)
     }
@@ -237,6 +238,7 @@ priv fn app_clear_transcript(mut ui: App) {
     ui.scr.at = 0
     ui.commit.clear()
     ui.has_committed = false
+    ui.gap_above = false
     ui.out.push_str("\x1b[0m\x1b[2J\x1b[3J\x1b[H")
     let header: Vec<str> = [app.activity.header(app.VERSION)]
     app_commit_block(mut ui, header)
@@ -346,7 +348,9 @@ priv fn app_build_frame(mut ui: App, now: u64) -> app.screen.Frame needs { app.s
         app_push_row(mut live, app.width.fit(app.style.paint(app.style.DIM, "  ↑↓ PgUp PgDn scroll · esc close"), cols))
         return app.screen.Frame { commit: commit, live: live, row: 0, col: 0, hidden: true }
     }
-    if ui.has_committed && !app_tail_blank(ui.commit) {
+    // A reply that goes on right below its settled rows brings its own blank rows.
+    let stream_tail = app.markdown.Live.tail(ui.live, cols)
+    if ui.has_committed && !ui.gap_above && !(ui.stream_block && stream_tail.len() > 0) {
         app_push_row(mut live, "")
     }
     if ui.prompt_search is .Some(search) {
@@ -355,7 +359,6 @@ priv fn app_build_frame(mut ui: App, now: u64) -> app.screen.Frame needs { app.s
         return app.screen.Frame { commit: commit, live: live, row: top, col: std.num.min(cols, 2 + app.width.cells(search.query)) }
     }
     let has_body = false
-    let stream_tail = app.markdown.Live.tail(ui.live, cols)
     if stream_tail.len() > 0 {
         app_live_add(mut live, move stream_tail)
         has_body = true
@@ -1981,9 +1984,7 @@ priv fn app_branch_head(raw: str) -> str {
 priv fn app_commit_stream_rows(mut ui: App, move rows: Vec<str>) {
     if rows.len() == 0 { return }
     if !ui.stream_block {
-        if ui.has_committed && !app_tail_blank(ui.commit) {
-            app_push_row(mut ui.commit, "")
-        }
+        if ui.has_committed { app_commit_row(mut ui, "") }
         ui.stream_block = true
     }
     for row in move rows {

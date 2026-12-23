@@ -830,8 +830,12 @@ priv fn render_paragraph(md: str, start: u64, first_end: u64, n: u64, cols: u64,
             while k > 0 && line.byte(k - 1) == '\\' { k -= 1 }
             if (mut_end - k) % 2 == 1 { mut_end -= 1 }
         }
+        let below = next_line_start(md, e, n)
+        let title = is_underline(trim_cr(md[below..line_end(md, below)]))
         let fn_at = footnote_at(line)
-        let styled = if fn_at > 0 {
+        let styled = if title {
+            inline_emit(std.text.trim_view(line), 9)
+        } else if fn_at > 0 {
             let marker: view str = line[leading_spaces(line)..fn_at]
             let body = inline_emit(std.text.trim_view(line[fn_at..mut_end]), 0)
             cat(cat(cat(cat(app.style.DIM.clone(), marker.to_owned()), app.style.RESET.clone()), " "), body)
@@ -840,9 +844,20 @@ priv fn render_paragraph(md: str, start: u64, first_end: u64, n: u64, cols: u64,
         }
         emit_wrapped(styled, cols, g.clone(), g.clone(), mut out)
         first = false
-        pos = next_line_start(md, e, n)
+        pos = below
+        if title { return next_line_start(md, line_end(md, below), n) }
     }
     pos
+}
+
+/// The "===" under a title.
+@overflow(wrap)
+priv fn is_underline(line: str) -> bool {
+    let text = std.text.trim_view(line)
+    for i in 0..text.len() {
+        if text.byte(i) != '=' { return false }
+    }
+    text.len() > 0
 }
 
 priv const H3_MARK: str = "\x1b[38;5;245m### \x1b[0m"
@@ -904,16 +919,16 @@ priv fn code_geom(cols: u64) -> (str, u64) {
 
 @overflow(wrap)
 priv fn code_header(g: str, lang: str, pw: u64) -> str {
-    if lang.len() == 0 { return cat(g, repeat("─", pw)) }
+    if lang.len() == 0 { return code_bottom(g, pw) }
     let limit = if pw > 4 { pw - 4 } else { 0 }
     let label = app.width.fit(lang, limit)
     let lw = app.width.cells(label)
     let edge = if pw > 3 + lw { pw - 3 - lw } else { 0 }
-    cat(cat(cat(cat(g.clone(), "─ "), label), " "), repeat("─", edge))
+    "$g${app.style.DIM}─ $label ${repeat("─", edge)}${app.style.RESET}"
 }
 
 @overflow(wrap)
-priv fn code_bottom(g: str, pw: u64) -> str { cat(g, repeat("─", pw)) }
+priv fn code_bottom(g: str, pw: u64) -> str { "$g${app.style.DIM}${repeat("─", pw)}${app.style.RESET}" }
 
 @overflow(wrap)
 priv fn code_emit(raw: str, lang: str, cols: u64, g: str, pw: u64, mut state: u64, mut out: Vec<str>) {
