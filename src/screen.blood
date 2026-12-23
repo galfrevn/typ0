@@ -21,7 +21,7 @@ pub struct Frame {
 /// Escapes that prepare the terminal: bracketed paste, wrap off, title, cursor at the bottom row.
 pub fn enter(rows: u64, title: str) -> str {
     let bottom: u64 = if rows == 0 { 1 } else { rows }
-    "\x1b[0m\x1b]8;;\x1b\\\x1b[?2004h\x1b[>1u\x1b[?7l\x1b]0;${title}\x1b\\\x1b[${bottom};1H"
+    "\x1b[0m\x1b]8;;\x1b\\\x1b[?2004h\x1b[>1u\x1b[?7l\x1b]0;${title}\x1b\\\x1b[${bottom};1H\r\n"
 }
 
 /// Undoes `enter` and leaves the cursor on a fresh row under the live area.
@@ -136,10 +136,36 @@ pub fn Screen.paint(mut s: Screen, move f: Frame, mut out: std.bytes.Bytes) {
         return
     }
 
+    let committed: u64 = commit.len()
+    if old_total == 0 && committed + new_n <= h {
+        let top: u64 = h - committed - new_n
+        out.push_str("\x1b[?2026h\x1b[?25l\x1b[")
+        out.push_u64(top + 1)
+        out.push_str(";1H")
+        for row in commit {
+            out.push_str(row)
+            out.push_str("\r\n")
+        }
+        let j0: u64 = 0
+        while j0 < new_n {
+            out.push_str(live[j0])
+            if j0 + 1 < new_n {
+                out.push_str("\r\n")
+            }
+            j0 += 1
+        }
+        if new_n > 0 {
+            screen_up(mut out, new_n - 1 - target_row)
+        }
+        screen_right(mut out, target_col)
+        out.push_str("\x1b[?25h\x1b[?2026l")
+        s.live = live
+        s.at = target_row
+        return
+    }
     out.push_str("\x1b[?2026h\x1b[?25l\r")
     screen_up(mut out, old_at)
     out.push_str("\x1b[J")
-    let committed: u64 = commit.len()
     for row in commit {
         out.push_str(row)
         out.push_str("\r\n")
