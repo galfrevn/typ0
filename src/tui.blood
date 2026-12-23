@@ -24,6 +24,7 @@ priv const MENU_EFFORT: u8 = 5
 priv const MENU_MODE: u8 = 6
 priv const MENU_HELP: u8 = 7
 priv const MENU_PROMPTS: u8 = 8
+priv const MENU_THEME: u8 = 9
 
 priv struct Mention {
     at: u64 = 0
@@ -70,6 +71,13 @@ priv struct App {
     want_models: bool = false
     credits_h: i32 = -1
     credits_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    theme: u64 = 0
+    theme_chosen: bool = false
+    theme_prev: u64 = 0
+    theme_chosen_prev: bool = false
+    truecolor: bool = false
+    tint: std.bytes.Bytes = std.bytes.Bytes.new()
+    focused: bool = true
     /// The user's own process: /diff, or a line that starts with "!".
     diff_h: i32 = -1
     diff_buf: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -573,6 +581,41 @@ priv fn app_open_mode_menu(mut ui: App) {
         .Full => { ui.menu.at = 2u64 }
     }
     ui.menu_kind = MENU_MODE
+}
+
+priv fn app_open_theme_menu(mut ui: App) {
+    let items: Vec<app.menu.Item> = []
+    for i in 0..app.theme.count() {
+        items.push(app.menu.Item {
+            name: app.theme.name(i).clone(),
+            about: app.theme.about(i).clone(),
+            tail: "",
+            value: app.theme.name(i).clone(),
+        })
+    }
+    ui.menu = app.menu.Menu {
+        title: "theme",
+        items: items,
+        hint: "↑↓ navigate     enter use     esc close",
+        rows: 9,
+    }
+    ui.theme_prev = ui.theme
+    ui.theme_chosen_prev = ui.theme_chosen
+    if ui.theme < app.theme.count() { ui.menu.at = ui.theme }
+    ui.menu_kind = MENU_THEME
+}
+
+priv fn app_preview_theme(mut ui: App) {
+    if ui.menu_kind != MENU_THEME { return }
+    if ui.menu.selected() is .Some(item) {
+        if app.theme.find(item.value) is .Some(i) {
+            if ui.theme != i {
+                ui.theme = i
+                ui.force_live = true
+                ui.paint_dirty = true
+            }
+        }
+    }
 }
 
 priv fn app_open_help_menu(mut ui: App) {
@@ -1123,6 +1166,23 @@ priv fn app_accept_prompt(mut ui: App, now: u64) needs { app.sys.C, std.sys.Fs, 
     }
 }
 
+priv fn app_accept_theme(mut ui: App, now: u64) needs { std.sys.Fs, std.sys.Env } {
+    if ui.menu.selected() is .Some(item) {
+        let name = if item.value.is_empty() { item.name.clone() } else { item.value.clone() }
+        if app.theme.find(name) is .Some(i) {
+            ui.theme = i
+            ui.theme_chosen = true
+            ui.force_live = true
+            if !app.config.save_theme(app.theme.name(i)) {
+                app_notice_block(mut ui, "Could not save the theme", true)
+            } else {
+                app_set_note(mut ui, "Theme set to ${app.theme.name(i)}", false, std.u64.saturating_add(now, NOTE_MS))
+            }
+        }
+    }
+    app_close_menu(mut ui)
+}
+
 priv fn app_menu_accept(mut ui: App, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     match ui.menu_kind {
         MENU_MODELS => app_accept_models(mut ui, now)
@@ -1130,6 +1190,7 @@ priv fn app_menu_accept(mut ui: App, now: u64) needs { app.sys.C, std.sys.Fs, st
         MENU_EFFORT => app_accept_effort(mut ui, now)
         MENU_MODE => app_accept_mode(mut ui, now)
         MENU_PROMPTS => app_accept_prompt(mut ui, now)
+        MENU_THEME => app_accept_theme(mut ui, now)
         MENU_HELP => app_close_menu(mut ui)
         _ => {}
     }
@@ -1351,7 +1412,9 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env } {
         .Credits => {
             app_start_credits(mut ui)
         }
-        .Theme => {}
+        .Theme => {
+            app_open_theme_menu(mut ui)
+        }
         .Version => {
             let text = "v"
             text.push(app.VERSION)
@@ -1613,6 +1676,11 @@ priv fn app_handle_composer_key(mut ui: App, k: app.keys.Key, now: u64) needs { 
 }
 
 priv fn app_handle_key(mut ui: App, k: app.keys.Key, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    match k {
+        .FocusIn => { ui.focused = true; return }
+        .FocusOut => { ui.focused = false; return }
+        _ => {}
+    }
     if ui.login {
         app_handle_login_key(mut ui, k, now)
         return
@@ -1888,6 +1956,11 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env } {
             let rows: Vec<str> = [summary]
             app_commit_block(mut ui, rows)
         }
+        if app.notify.worth(elapsed, ui.focused) {
+            let title = "${app.NAME} finished"
+            let body = "Turn ended in ${app.activity.time_text(elapsed)}"
+            app.notify.done(title, body, mut ui.out)
+        }
     }
     ui.turn_results.clear()
     ui.cancel_requested = false
@@ -1926,6 +1999,17 @@ priv fn app_read_keys(mut ui: App, mut keys: Vec<app.keys.Key>) needs { app.sys.
     }
 }
 
+priv fn app_flush_out(mut ui: App) needs { app.sys.C } {
+    if ui.out.len() == 0 { return }
+    if ui.theme != 0 && ui.truecolor {
+        ui.tint.clear()
+        app.theme.recolor(ui.theme, ui.out.view_of(), mut ui.tint)
+        let _ = app.sys.C.stdout_write(ui.tint.view_of())
+        return
+    }
+    let _ = app.sys.C.stdout_write(ui.out.view_of())
+}
+
 fn app_term_size() -> (u64, u64) needs { app.sys.C } {
     let sz = app.sys.C.term_size()
     let c0 = (sz >> 16).to_u64()
@@ -1960,6 +2044,20 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     let size = app_term_size()
     let scr = app.screen.Screen { cols: size.0, rows: size.1 }
     let ui = App { a: agent, cwd: cwd.clone(), scr: scr }
+    ui.truecolor = app.theme.truecolor()
+    match app.theme.find(app.config.theme()) {
+        .Some(i) => {
+            ui.theme = i
+            ui.theme_chosen = true
+        }
+        .None => {
+            let fg = std.sys.Env.var("COLORFGBG") ?? ""
+            let fb: [u8] = fg
+            if app.theme.is_light(fb) is .Some(true) {
+                ui.theme = app.theme.for_light()
+            }
+        }
+    }
     ui.paint_dirty = true
     ui.force_paint = true
     ui.has_committed = false
@@ -1969,8 +2067,12 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     title.push(app.VERSION)
     ui.out.clear()
     ui.out.push_str(app.screen.enter(ui.scr.rows, title))
+    ui.out.push_str(app.notify.FOCUS_ON)
+    if !ui.theme_chosen {
+        ui.out.push_str("\x1b]11;?\x07")
+    }
     app_paint(mut ui, start_ms)
-    let _ = app.sys.C.stdout_write(ui.out.view_of())
+    app_flush_out(mut ui)
     // First frame is on screen; start network and load the session after it.
     let warm = ui.a.cfg.base.clone()
     warm.push("/models")
@@ -2023,7 +2125,7 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
         ui.out.clear()
         app_paint(mut ui, app.sys.C.now_ms())
         if ui.out.len() > 0 {
-            let _ = app.sys.C.stdout_write(ui.out.view_of())
+            app_flush_out(mut ui)
         }
     }
     while !ui.quit {
@@ -2042,7 +2144,7 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
         if app_should_paint(ui, now0) {
             app_paint(mut ui, now0)
             if ui.out.len() > 0 {
-                let _ = app.sys.C.stdout_write(ui.out.view_of())
+                app_flush_out(mut ui)
             }
         }
         let timeout = app_timeout(ui, now0)
@@ -2078,6 +2180,21 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
         } else {
             ui.esc_deadline = 0
         }
+        if !ui.parser.reply.is_empty() {
+            let reply = ui.parser.reply.clone()
+            ui.parser.reply = ""
+            if !ui.theme_chosen {
+                let rb: [u8] = reply
+                if app.theme.is_light(rb) is .Some(light) {
+                    let next = if light { app.theme.for_light() } else { 0u64 }
+                    if next != ui.theme {
+                        ui.theme = next
+                        ui.force_live = true
+                        ui.paint_dirty = true
+                    }
+                }
+            }
+        }
         if keys.len() > 0 {
             for k in keys {
                 app_handle_key(mut ui, k, now2)
@@ -2099,7 +2216,7 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
             app_paint(mut ui, now2)
         }
         if ui.out.len() > 0 {
-            let _ = app.sys.C.stdout_write(ui.out.view_of());
+            app_flush_out(mut ui);
         }
     }
     if ui.diff_h >= 0 {
@@ -2129,7 +2246,8 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
         ui.out.push_str(session_id)
         ui.out.push_str("\r\n")
     }
-    let _ = app.sys.C.stdout_write(ui.out.view_of())
+    ui.out.push_str(app.notify.FOCUS_OFF)
+    app_flush_out(mut ui)
     app.sys.C.term_restore()
     let code = ui.exit_code
     code
