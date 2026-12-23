@@ -259,61 +259,145 @@ priv fn is_ignored(rules: Vec<IgnoreRule>, full: [u8], name: [u8], is_dir: bool,
     out
 }
 
-priv fn walk_dir(
-    root: str, rel: str, depth: u64,
-    mut rules: Vec<IgnoreRule>, mut sc: GlobScratch,
-    mut files: Vec<str>, cap: u64,
-) needs { std.sys.Fs } {
-    if cap > 0u64 && files.len() >= cap { return }
-    if depth > MAX_DEPTH { return }
-    let abs: str = if rel.is_empty() { root.clone() } else { std.path.join(root, rel) }
-    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(abs)? } catch { std.sys.IoError { .. } => return }
-    let saved: u64 = rules.len()
-    let has_gi: bool = false
-    for e in entries {
-        if e.kind is .File && e.name == ".gitignore" { has_gi = true }
+priv struct WalkFrame {
+    entries: Vec<std.sys.DirEntry> = []
+    next: u64 = 0
+    mark: u64 = 0
+    amark: u64 = 0
+    saved: u64 = 0
+}
+
+/// Incremental relative-path walker. `step` returns true when exhausted or at `cap`.
+pub struct Walk {
+    root: str = ""
+    cap: u64 = 0
+    buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    offs: Vec<u64> = []
+    scratch: std.bytes.Bytes = std.bytes.Bytes.new()
+    abs: std.bytes.Bytes = std.bytes.Bytes.new()
+    frames: Vec<WalkFrame> = []
+    rules: Vec<IgnoreRule> = []
+    sc: GlobScratch = GlobScratch {}
+    started: bool = false
+    done: bool = false
+}
+
+pub fn Walk.new(cwd: str, cap: u64) -> Walk {
+    let w: Walk = Walk { root: cwd.clone(), cap: cap }
+    w.abs.push_str(cwd)
+    w.offs.push(0u64)
+    w
+}
+
+pub fn Walk.len(w: Walk) -> u64 {
+    if w.offs.is_empty() { 0u64 } else { w.offs.len() - 1u64 }
+}
+
+pub fn Walk.path(w: Walk, i: u64) -> str {
+    if i >= Walk.len(w) { return "" }
+    let a: u64 = w.offs[i]
+    let b: u64 = w.offs[i + 1u64]
+    std.text.from_utf8_slice(w.buf.view_of()[a..b]) ?? ""
+}
+
+pub fn Walk.paths(w: Walk) -> Vec<str> {
+    let n: u64 = Walk.len(w)
+    let out: Vec<str> = Vec.with_capacity(n)
+    for i in 0..n { out.push(Walk.path(w, i)) }
+    out
+}
+
+pub fn Walk.step(mut w: Walk, budget_files: u64) -> bool needs { std.sys.Fs } {
+    if w.done { return true }
+    if budget_files == 0u64 { return false }
+    if !w.started {
+        w.started = true
+        let root_abs: str = w.root.clone()
+        let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(root_abs)? } catch {
+            std.sys.IoError { .. } => { w.done = true; return true }
+        }
+        let has_gi: bool = false
+        for e in entries {
+            if e.kind is .File && e.name == ".gitignore" { has_gi = true }
+        }
+        let saved: u64 = w.rules.len()
+        if has_gi { load_gitignore(w.root.clone(), "", mut w.rules) }
+        w.frames.push(WalkFrame { entries: entries, mark: 0u64, amark: w.abs.len(), saved: saved })
     }
-    if has_gi { load_gitignore(abs, rel, mut rules) }
-    let combo: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
-    if !rel.is_empty() { combo.push_str(rel) }
-    for e in entries {
-        let name: str = e.name
-        if name == ".git" { continue }
-        if e.kind is .Dir {
-            let mark: u64 = combo.len()
-            if combo.len() > 0u64 { combo.push_byte('/') }
-            combo.push_str(name)
-            if is_ignored(rules, combo.view_of(), name, true, mut sc) {
-                combo.truncate(mark)
+    let got: u64 = 0u64
+    while got < budget_files && !w.done {
+        if w.frames.is_empty() { w.done = true; break }
+        let f: WalkFrame = w.frames.pop() ?? WalkFrame {}
+        let flen: u64 = f.entries.len()
+        let descended: bool = false
+        let child: Vec<std.sys.DirEntry> = []
+        let cmark: u64 = 0u64
+        let camark: u64 = 0u64
+        let csaved: u64 = 0u64
+        while f.next < flen && got < budget_files && !descended {
+            let idx: u64 = f.next
+            f.next += 1u64
+            let name: view str = f.entries[idx].name
+            if name == ".git" { continue }
+            let mark: u64 = w.scratch.len()
+            if mark > 0u64 { w.scratch.push_byte('/') }
+            w.scratch.push_str(name)
+            let is_dir: bool = f.entries[idx].kind is .Dir
+            if w.rules.len() > 0u64 && is_ignored(w.rules, w.scratch.view_of(), name, is_dir, mut w.sc) {
+                w.scratch.truncate(mark)
                 continue
             }
-            let child: str = combo.to_str() ?? ""
-            combo.truncate(mark)
-            walk_dir(root, child, depth + 1u64, mut rules, mut sc, mut files, cap)
-            if cap > 0u64 && files.len() >= cap { break }
-        } else if e.kind is .File {
-            let mark: u64 = combo.len()
-            if combo.len() > 0u64 { combo.push_byte('/') }
-            combo.push_str(name)
-            if is_ignored(rules, combo.view_of(), name, false, mut sc) {
-                combo.truncate(mark)
-                continue
+            if is_dir {
+                let amark: u64 = w.abs.len()
+                if w.abs.len() > 0u64 && w.abs.byte(w.abs.len() - 1u64) != '/' { w.abs.push_byte('/') }
+                w.abs.push_str(name)
+                let abs_str: str = w.abs.to_str() ?? ""
+                let sub: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(abs_str)? } catch {
+                    std.sys.IoError { .. } => {
+                        w.scratch.truncate(mark)
+                        w.abs.truncate(amark)
+                        continue
+                    }
+                }
+                let child_gi: bool = false
+                for e in sub {
+                    if e.kind is .File && e.name == ".gitignore" { child_gi = true }
+                }
+                csaved = w.rules.len()
+                if child_gi { load_gitignore(abs_str, w.scratch.to_str() ?? "", mut w.rules) }
+                child = sub
+                cmark = mark
+                camark = amark
+                descended = true
+                break
+            } else if f.entries[idx].kind is .File {
+                w.buf.push_bytes(w.scratch.view_of())
+                w.offs.push(w.buf.len())
+                got += 1u64
+                if w.cap > 0u64 && (w.offs.len() - 1u64) >= w.cap {
+                    w.done = true
+                }
             }
-            let p: str = combo.to_str() ?? ""
-            combo.truncate(mark)
-            if !p.is_empty() { files.push(p) }
-            if cap > 0u64 && files.len() >= cap { break }
+            w.scratch.truncate(mark)
+        }
+        if descended {
+            w.frames.push(f)
+            w.frames.push(WalkFrame { entries: child, mark: cmark, amark: camark, saved: csaved })
+        } else if !w.done && f.next < flen {
+            w.frames.push(f)
+        } else if !w.done {
+            w.rules.truncate(f.saved)
+            w.scratch.truncate(f.mark)
+            w.abs.truncate(f.amark)
         }
     }
-    rules.truncate(saved)
+    w.done
 }
 
 priv fn collect_files(root: str, cap: u64) -> Vec<str> needs { std.sys.Fs } {
-    let files: Vec<str> = Vec.new<str>()
-    let rules: Vec<IgnoreRule> = Vec.new<IgnoreRule>()
-    let sc: GlobScratch = GlobScratch {}
-    walk_dir(root, "", 0u64, mut rules, mut sc, mut files, cap)
-    files
+    let w: Walk = Walk.new(root, cap)
+    while !Walk.step(mut w, 2048u64) {}
+    Walk.paths(w)
 }
 
 priv const OP_CHAR: u8 = 0
@@ -1212,7 +1296,9 @@ pub fn list(args: str, cwd: str) -> app.types.ToolResult needs { std.sys.Fs, std
 /// Paths relative to `cwd` for the @ finder, at most `cap`.
 pub fn index(cwd: str, cap: u64) -> Vec<str> needs { std.sys.Fs } {
     if cap == 0u64 { return [] }
-    collect_files(cwd, cap)
+    let w: Walk = Walk.new(cwd, cap)
+    while !Walk.step(mut w, 2048u64) {}
+    Walk.paths(w)
 }
 
 @derive(Copy)
@@ -1266,20 +1352,6 @@ priv fn fuzzy_scan(s: [u8], q: [u8], start: u64, bonus: i64, mut score: i64) -> 
     false
 }
 
-@inline(always) priv fn fuzzy_contains(s: [u8], q: [u8]) -> bool {
-    let qlen: u64 = q.len()
-    let qi: u64 = 0u64
-    for i in 0..s.len() {
-        let raw: u8 = s[i]
-        let b: u8 = if raw >= 'A' && raw <= 'Z' { raw + 32u8 } else { raw }
-        if b == q[qi] {
-            qi += 1u64
-            if qi == qlen { return true }
-        }
-    }
-    false
-}
-
 priv fn fuzzy_score(s: [u8], q: [u8], mut score: i64) -> bool {
     let fstart: u64 = fname_start_of(s)
     let sc1: i64 = 0i64
@@ -1295,37 +1367,89 @@ priv fn fuzzy_score(s: [u8], q: [u8], mut score: i64) -> bool {
     true
 }
 
-/// The best matches for `query` in `paths`, best first, at most `cap`.
-pub fn fuzzy(paths: Vec<str>, query: str, cap: u64) -> Vec<str> {
+priv fn path_mask(s: [u8]) -> u64 {
+    let m: u64 = 0u64
+    for i in 0..s.len() {
+        let b: u8 = s[i]
+        let f: u8 = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+        m |= 1u64 << (f.to_u64() & 63u64)
+    }
+    m
+}
+
+priv fn hit_worse(a: FuzzyHit, b: FuzzyHit) -> bool {
+    if a.score != b.score { return a.score < b.score }
+    if a.len != b.len { return a.len > b.len }
+    a.idx > b.idx
+}
+
+priv fn hit_add(mut h: Vec<FuzzyHit>, x: FuzzyHit, cap: u64) {
+    if h.len() < cap {
+        h.push(x)
+        let i: u64 = h.len() - 1u64
+        while i > 0u64 {
+            let p: u64 = (i - 1u64) >> 1u64
+            if !hit_worse(h[i], h[p]) { break }
+            let t: FuzzyHit = h[i]
+            h[i] = h[p]
+            h[p] = t
+            i = p
+        }
+        return
+    }
+    if !hit_worse(h[0u64], x) { return }
+    h[0u64] = x
+    let i: u64 = 0u64
+    loop {
+        let l: u64 = i * 2u64 + 1u64
+        if l >= h.len() { break }
+        let r: u64 = l + 1u64
+        let c: u64 = if r < h.len() && hit_worse(h[r], h[l]) { r } else { l }
+        if !hit_worse(h[c], h[i]) { break }
+        let t: FuzzyHit = h[c]
+        h[c] = h[i]
+        h[i] = t
+        i = c
+    }
+}
+
+/// Matching indexes into `paths`, best first, at most `cap`.
+pub fn fuzzy_ref(paths: Vec<str>, query: str, cap: u64) -> Vec<u64> {
     if cap == 0u64 || paths.is_empty() { return [] }
     let qlen: u64 = query.len()
-    if qlen == 0u64 {
-        let idxs: Vec<u64> = Vec.with_capacity(paths.len())
-        for i in 0..paths.len() { idxs.push(i) }
-        idxs.sort_by(|a: u64, b: u64| -> std.Ordering {
-            if paths[a].len() < paths[b].len() { .Less } else if paths[a].len() > paths[b].len() { .Greater } else { a.cmp(b) }
-        })
-        let out: Vec<str> = Vec.with_capacity(if paths.len() < cap { paths.len() } else { cap })
-        let n: u64 = if paths.len() < cap { paths.len() } else { cap }
-        for i in 0..n { out.push(paths[idxs[i]].clone()) }
-        return out
-    }
     let qv: Vec<u8> = Vec.with_capacity(qlen)
-    for i in 0..qlen { qv.push_byte(fold_byte(query.byte(i))) }
+    let qmask: u64 = 0u64
+    for i in 0..qlen {
+        let b: u8 = fold_byte(query.byte(i))
+        qv.push_byte(b)
+        qmask |= 1u64 << (b.to_u64() & 63u64)
+    }
     let q: [u8] = qv.view_of()
-    let hits: Vec<FuzzyHit> = Vec.new<FuzzyHit>()
+    let hits: Vec<FuzzyHit> = Vec.with_capacity(if cap < 64u64 { cap } else { 64u64 })
     for i in 0..paths.len() {
-        let p: str = paths[i]
+        let p: view str = paths[i]
+        if qlen == 0u64 {
+            hit_add(mut hits, FuzzyHit { idx: i, score: 0i64, len: p.len() }, cap)
+            continue
+        }
+        if (path_mask(p) & qmask) != qmask { continue }
         let score: i64 = 0i64
         if fuzzy_score(p, q, mut score) {
-            hits.push(FuzzyHit { idx: i, score: score, len: p.len() })
+            hit_add(mut hits, FuzzyHit { idx: i, score: score, len: p.len() }, cap)
         }
     }
     hits.sort_by(|a: FuzzyHit, b: FuzzyHit| -> std.Ordering {
-        if a.score > b.score { .Less } else if a.score < b.score { .Greater } else if a.len < b.len { .Less } else if a.len > b.len { .Greater } else if a.idx < b.idx { .Less } else if a.idx > b.idx { .Greater } else { .Equal }
+        if hit_worse(a, b) { .Greater } else if hit_worse(b, a) { .Less } else { .Equal }
     })
-    let n: u64 = if hits.len() < cap { hits.len() } else { cap }
-    let out: Vec<str> = Vec.with_capacity(n)
-    for i in 0..n { out.push(paths[hits[i].idx].clone()) }
+    let out: Vec<u64> = Vec.with_capacity(hits.len())
+    for h in hits { out.push(h.idx) }
+    out
+}
+
+/// The best matches for `query` in `paths`, best first, at most `cap`.
+pub fn fuzzy(paths: Vec<str>, query: str, cap: u64) -> Vec<str> {
+    let refs: Vec<u64> = fuzzy_ref(paths, query, cap)
+    let out: Vec<str> = Vec.with_capacity(refs.len())
+    for i in refs { out.push(paths[i].clone()) }
     out
 }
