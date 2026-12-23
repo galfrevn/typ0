@@ -103,6 +103,8 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
                 run_bash(call, cwd)
             } else if call.name == "fetch" {
                 run_fetch(call)
+            } else if call.name == "script" {
+                run_script(call, cwd, cfg.mode, mut undo, stderr_tty)
             } else {
                 app.tools.run(call, cwd, mut undo)
             }
@@ -156,6 +158,37 @@ priv struct AskCall {
     id: str,
     name: str,
     args: str,
+}
+
+priv fn run_script(call: app.types.ToolCall, cwd: str, mode: app.types.Mode, mut u: app.files.Undo, styled: bool)
+-> app.types.ToolResult needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let s: app.script.Script = match app.script.Script.parse(call.args) {
+        .Ok(x) => x,
+        .Err(e) => return app.types.ToolResult { ok: false, output: e, act: .Other, label: "Bad script" },
+    }
+    loop {
+        let nxt = app.script.Script.next(mut s)
+        let .Some(inner) = nxt else { break }
+        let verdict = app.permit.check(mode, inner.clone(), cwd)
+        let r = if verdict == .Ask {
+            decline_line(inner.name.clone())
+            app.types.ToolResult {
+                ok: false,
+                output: "The user declined this call",
+                act: .Other,
+                label: std.text.concat("Declined ", inner.name.clone()),
+            }
+        } else if inner.name == "bash" {
+            run_bash(inner.clone(), cwd)
+        } else if inner.name == "fetch" {
+            run_fetch(inner.clone())
+        } else {
+            app.tools.run(inner.clone(), cwd, mut u)
+        }
+        call_line(r.label.clone(), r.ok, styled)
+        app.script.Script.give(mut s, r)
+    }
+    app.script.Script.result(move s)
 }
 
 /// 0 ok, 1 quit, 2 failed.
