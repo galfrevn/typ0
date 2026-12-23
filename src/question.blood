@@ -1,208 +1,239 @@
 namespace app.question
-priv const MAXQ:u64=3
-priv const MAXO:u64=5
-priv const BAD:str="bad ask_user args"
-pub struct Ask{qx:Vec<str>=[]
-ls:Vec<str>=[]
-ab:Vec<str>=[]
-st:[u8;3]=[0;3]
-no:[u8;3]=[0;3]
-mu:[bool;3]=[false;3]
-ty:str=""
-jr:str=""
-lb:str=""
-qn:u64=0
-at:u64=0
-ch:u64=0
-pk:u64=0
-ca:bool=false
-dn:bool=false}
-pub fn schema()->str{r#"[{"type":"function","function":{"name":"ask_user","description":"Ask the user when they decide.","parameters":{"type":"object","properties":{"questions":{"type":"array","items":{"type":"object","properties":{"question":{"type":"string"},"options":{"type":"array","items":{"type":"object","properties":{"label":{"type":"string"},"about":{"type":"string"}}}},"multi":{"type":"boolean"}},"required":["question","options"]}}},"required":["questions"]}}}]"#
+
+priv const MAX_QUESTIONS: u64 = 3u64
+priv const MAX_OPTIONS: u64 = 5u64
+priv const MIN_OPTIONS: u64 = 2u64
+priv const BAD_ARGS: str = "bad ask_user args"
+priv const ANSWER_CAPACITY: u64 = 64u64
+priv const ROW_CAPACITY: u64 = 80u64
+priv const RULE_MAX_WIDTH: u64 = 400u64
+priv const SELECTED_PREFIX: str = "\x1b[38;5;255m\x1b[1m    "
+priv const DIMMED_PREFIX: str = "\x1b[38;5;245m    "
+
+pub struct Ask {
+    questions: Vec<str> = []
+    option_labels: Vec<str> = []
+    option_abouts: Vec<str> = []
+    option_starts: [u8; 3] = [0; 3]
+    option_counts: [u8; 3] = [0; 3]
+    multi: [bool; 3] = [false; 3]
+    typed: str = ""
+    journal: str = ""
+    label: str = ""
+    question_count: u64 = 0u64
+    current: u64 = 0u64
+    choice: u64 = 0u64
+    picked: u64 = 0u64
+    cancelled: bool = false
+    done: bool = false
 }
-priv fn qitem(sl:[u8],mut a:Ask)->bool{
-let o=std.text.from_utf8_lossy(sl)
-let t=(app.json.text_at(o,"question")??"").trim_view()
-if t.is_empty(){return false}
-let p:u64=0
-let n:u64=0
-let base=a.ls.len()
-loop{
-let .Some(x)=app.json.next_field(sl,p) else{return false}
-let .Some(d)=x.0 else{break}
-p=x.1
-if !app.json.key_is(sl,d.key_start,d.key_end,"options"){continue}
-let .Some(it)=app.json.array_items(sl,d.val_start,d.val_end) else{return false}
-n=it.len()
-if n<2||n>MAXO{return false}
-for i in 0..n{
-let sp=it[i]
-let so=std.text.from_utf8_lossy(sl[sp.0..sp.1])
-let v=(app.json.text_at(so,"label")??"").trim_view()
-if v.is_empty(){return false}
-a.ls.push(v.to_owned())
-a.ab.push((app.json.text_at(so,"about")??"").trim_view().to_owned())
+
+pub fn schema() -> str {
+    r#"[{"type":"function","function":{"name":"ask_user","description":"Ask the user when they decide.","parameters":{"type":"object","properties":{"questions":{"type":"array","items":{"type":"object","properties":{"question":{"type":"string"},"options":{"type":"array","items":{"type":"object","properties":{"label":{"type":"string"},"about":{"type":"string"}}}},"multi":{"type":"boolean"}},"required":["question","options"]}}},"required":["questions"]}}}]"#
 }
+
+priv fn parse_question_item(slice: [u8], mut ask: Ask) -> bool {
+    let object: str = std.text.from_utf8_lossy(slice)
+    let question = (app.json.text_at(object, "question") ?? "").trim_view()
+    if question.is_empty() { return false }
+    let pos: u64 = 0u64
+    let count: u64 = 0u64
+    let base: u64 = ask.option_labels.len()
+    loop {
+        let .Some(step) = app.json.next_field(slice, pos) else { return false }
+        let .Some(field) = step.0 else { break }
+        pos = step.1
+        if !app.json.key_is(slice, field.key_start, field.key_end, "options") { continue }
+        let .Some(items) = app.json.array_items(slice, field.val_start, field.val_end) else { return false }
+        count = items.len()
+        if count < MIN_OPTIONS || count > MAX_OPTIONS { return false }
+        for i in 0..count {
+            let span = items[i]
+            let option_object: str = std.text.from_utf8_lossy(slice[span.0..span.1])
+            let label = (app.json.text_at(option_object, "label") ?? "").trim_view()
+            if label.is_empty() { return false }
+            ask.option_labels.push(label.to_owned())
+            ask.option_abouts.push((app.json.text_at(option_object, "about") ?? "").trim_view().to_owned())
+        }
+    }
+    if count == 0 { return false }
+    ask.questions.push(question.to_owned())
+    ask.option_starts[ask.question_count] = base.to_u8()
+    ask.option_counts[ask.question_count] = count.to_u8()
+    ask.multi[ask.question_count] = app.json.bool_at(object, "multi") ?? false
+    ask.question_count += 1u64
+    true
 }
-if n==0{return false}
-a.qx.push(t.to_owned())
-a.st[a.qn]=base.to_u8()
-a.no[a.qn]=n.to_u8()
-a.mu[a.qn]=app.json.bool_at(o,"multi")??false
-a.qn+=1
-true
+
+pub fn Ask.parse(args: str) -> Result<Ask, str> {
+    if !app.json.is_object(args) { return .Err(BAD_ARGS) }
+    let bytes: [u8] = args
+    let pos: u64 = 0u64
+    let ask: Ask = Ask{}
+    let seen: bool = false
+    loop {
+        let .Some(step) = app.json.next_field(bytes, pos) else { return .Err(BAD_ARGS) }
+        let .Some(field) = step.0 else { break }
+        pos = step.1
+        if app.json.key_is(bytes, field.key_start, field.key_end, "questions") {
+            let .Some(spans) = app.json.array_items(bytes, field.val_start, field.val_end) else { return .Err(BAD_ARGS) }
+            let count: u64 = spans.len()
+            if count == 0 || count > MAX_QUESTIONS { return .Err(BAD_ARGS) }
+            for i in 0..count {
+                if !parse_question_item(bytes[spans[i].0..spans[i].1], mut ask) { return .Err(BAD_ARGS) }
+            }
+            seen = true
+        }
+    }
+    if !seen { return .Err(BAD_ARGS) }
+    ask.label = std.text.concat("Asked: ", ask.questions[0])
+    .Ok(ask)
 }
-pub fn Ask.parse(args:str)->Result<Ask,str>{
-if !app.json.is_object(args){return .Err(BAD)}
-let b:[u8]=args
-let p:u64=0
-let a=Ask{}
-let seen=false
-loop{
-let .Some(x)=app.json.next_field(b,p) else{return .Err(BAD)}
-let .Some(d)=x.0 else{break}
-p=x.1
-if app.json.key_is(b,d.key_start,d.key_end,"questions"){
-let .Some(sp)=app.json.array_items(b,d.val_start,d.val_end) else{return .Err(BAD)}
-let n=sp.len()
-if n==0||n>MAXQ{return .Err(BAD)}
-for i in 0..n{
-if !qitem(b[sp[i].0..sp[i].1],mut a){return .Err(BAD)}
+
+priv fn answer_question(mut ask: Ask, answer: str) {
+    let current: u64 = ask.current
+    ask.journal.push("Q: ")
+    ask.journal.push(ask.questions[current])
+    ask.journal.push("\nA: ")
+    ask.journal.push(answer)
+    ask.journal.push("\n")
+    ask.typed = ""
+    ask.picked = 0u64
+    ask.choice = 0u64
+    let next: u64 = current + 1u64
+    if next >= ask.question_count {
+        ask.done = true
+    } else {
+        ask.current = next
+    }
 }
-seen=true
+
+priv fn submit_answer(mut ask: Ask) -> bool {
+    let option_count: u64 = ask.option_counts[ask.current].to_u64()
+    let base: u64 = ask.option_starts[ask.current].to_u64()
+    if ask.choice >= option_count {
+        let typed_text = ask.typed.trim_view()
+        if typed_text.is_empty() { return false }
+        let answer: str = typed_text.to_owned()
+        answer_question(mut ask, answer)
+        return ask.done
+    }
+    if ask.multi[ask.current] {
+        if ask.picked == 0 { return false }
+        let selected: str = std.text.with_capacity(ANSWER_CAPACITY)
+        let first: bool = true
+        for j in 0..option_count {
+            if (ask.picked & (1u64 << j)) != 0 {
+                if !first { selected.push(", ") }
+                selected.push(ask.option_labels[base + j])
+                first = false
+            }
+        }
+        answer_question(mut ask, selected)
+        return ask.done
+    }
+    let answer: str = ask.option_labels[base + ask.choice].clone()
+    answer_question(mut ask, answer)
+    ask.done
 }
+
+priv fn handle_text(mut ask: Ask, input: str) -> bool {
+    if input.len() == 0 { return false }
+    let option_count: u64 = ask.option_counts[ask.current].to_u64()
+    let base: u64 = ask.option_starts[ask.current].to_u64()
+    if input.len() == 1 && ask.choice < option_count {
+        let c: u8 = input.byte(0)
+        if c == ' ' {
+            if ask.multi[ask.current] { ask.picked = ask.picked ^ (1u64 << ask.choice) }
+            return false
+        }
+        if c >= '1' && c <= '9' {
+            let k: u64 = (c - '1').to_u64()
+            if k < option_count {
+                ask.choice = k
+                if ask.multi[ask.current] {
+                    ask.picked = ask.picked ^ (1u64 << k)
+                    return false
+                }
+                let answer: str = ask.option_labels[base + k].clone()
+                answer_question(mut ask, answer)
+                return ask.done
+            }
+        }
+    }
+    if ask.choice < option_count { ask.choice = option_count }
+    ask.typed.push(input)
+    false
 }
-if !seen{return .Err(BAD)}
-a.lb=std.text.concat("Asked: ",a.qx[0])
-.Ok(a)
+
+pub fn Ask.key(mut a: Ask, k: app.keys.Key) -> bool {
+    if a.done { return true }
+    if a.cancelled { return false }
+    if a.current >= a.question_count {
+        a.done = true
+        return true
+    }
+    let option_count: u64 = a.option_counts[a.current].to_u64()
+    if a.choice > option_count { a.choice = option_count }
+    match k {
+        .Up | .Left | .BackTab => { a.choice = if a.choice == 0 { option_count } else { a.choice - 1 } },
+        .Down | .Right | .Tab => { a.choice = if a.choice >= option_count { 0 } else { a.choice + 1 } },
+        .Enter => { return submit_answer(mut a) },
+        .Esc => { a.cancelled = true },
+        .Backspace => {
+            if a.choice >= option_count && a.typed.len() > 0 {
+                a.typed = a.typed[0..std.text.floor_char_boundary(a.typed, a.typed.len() - 1)].clone()
+            }
+        },
+        .Text(s) => { return handle_text(mut a, s) },
+        _ => {}
+    }
+    false
 }
-priv fn ans(mut a:Ask,s:str){
-let i=a.at
-a.jr.push("Q: ")
-a.jr.push(a.qx[i])
-a.jr.push("\nA: ")
-a.jr.push(s)
-a.jr.push("\n")
-a.ty=""
-a.pk=0
-a.ch=0
-let n=i+1
-if n>=a.qn{a.dn=true}else{a.at=n}
+
+pub fn Ask.cancel(mut a: Ask) {
+    a.cancelled = true
 }
-priv fn enter(mut a:Ask)->bool{
-let nopt=a.no[a.at].to_u64()
-let base=a.st[a.at].to_u64()
-if a.ch>=nopt{
-let t=a.ty.trim_view()
-if t.is_empty(){return false}
-let v=t.to_owned()
-ans(mut a,v)
-return a.dn
+
+pub fn Ask.result(a: Ask) -> app.types.ToolResult {
+    let output: str = if a.cancelled || a.journal.is_empty() { "The user did not answer".clone() } else { a.journal.clone() }
+    app.types.ToolResult { ok: a.done, output: output, act: .Other, label: a.label.clone() }
 }
-if a.mu[a.at]{
-if a.pk==0{return false}
-let s=std.text.with_capacity(64)
-let first=true
-for j in 0..nopt{
-if (a.pk&(1u64<<j))!=0{
-if !first{s.push(", ")}
-s.push(a.ls[base+j])
-first=false
-}
-}
-ans(mut a,s)
-return a.dn
-}
-let v=a.ls[base+a.ch].clone()
-ans(mut a,v)
-a.dn
-}
-priv fn text(mut a:Ask,s:str)->bool{
-if s.len()==0{return false}
-let nopt=a.no[a.at].to_u64()
-let base=a.st[a.at].to_u64()
-if s.len()==1&&a.ch<nopt{
-let c=s.byte(0)
-if c==' '{
-if a.mu[a.at]{a.pk=a.pk^(1u64<<a.ch)}
-return false
-}
-if c>='1'&&c<='9'{
-let k=(c-'1').to_u64()
-if k<nopt{
-a.ch=k
-if a.mu[a.at]{
-a.pk=a.pk^(1u64<<k)
-return false
-}
-let v=a.ls[base+k].clone()
-ans(mut a,v)
-return a.dn
-}
-}
-}
-if a.ch<nopt{a.ch=nopt}
-a.ty.push(s)
-false
-}
-pub fn Ask.key(mut a:Ask,k:app.keys.Key)->bool{
-if a.dn{return true}
-if a.ca{return false}
-if a.at>=a.qn{
-a.dn=true
-return true
-}
-let nopt=a.no[a.at].to_u64()
-if a.ch>nopt{a.ch=nopt}
-match k{
-.Up|.Left|.BackTab=>{a.ch=if a.ch==0{nopt}else{a.ch-1}},
-.Down|.Right|.Tab=>{a.ch=if a.ch>=nopt{0}else{a.ch+1}},
-.Enter=>{return enter(mut a)},
-.Esc=>{a.ca=true},
-.Backspace=>{if a.ch>=nopt&&a.ty.len()>0{a.ty=a.ty[0..std.text.floor_char_boundary(a.ty,a.ty.len()-1)].clone()}},
-.Text(s)=>{return text(mut a,s)},
-_=>{}
-}
-false
-}
-pub fn Ask.cancel(mut a:Ask){a.ca=true}
-pub fn Ask.result(a:Ask)->app.types.ToolResult{
-let t=if a.ca||a.jr.is_empty(){"The user did not answer".clone()}else{a.jr.clone()}
-app.types.ToolResult{ok:a.dn,output:t,act:.Other,label:a.lb.clone()}
-}
-priv const SEL:str="\x1b[38;5;255m\x1b[1m    "
-priv const DIM:str="\x1b[38;5;245m    "
-pub fn Ask.view(a:Ask,cols:u64)->Vec<str>{
-let rows:Vec<str>=[]
-if cols==0||a.at>=a.qn{return rows}
-let n=a.no[a.at].to_u64()
-let mu=a.mu[a.at]
-let sel=if a.ch>n{n}else{a.ch}
-let base=a.st[a.at].to_u64()
-let rule=app.style.paint(app.style.RULE,std.text.repeat("─",std.num.min(cols,400)))
-rows.push(rule.clone())
-for l in app.width.wrap(a.qx[a.at],cols,"  ","  "){
-rows.push(app.style.paint(app.style.BOLD,l))
-}
-for i in 0..n+1{
-let lab=if i<n{a.ls[base+i].clone()}else if a.ty.is_empty(){"Other".clone()}else{a.ty.clone()}
-let ab=if i<n{a.ab[base+i].clone()}else{"".clone()}
-let b=std.bytes.Bytes.with_capacity(80)
-b.push_str(if sel==i{SEL}else{DIM})
-if i<n&&mu{b.push_str(if (a.pk&(1u64<<i))!=0{"[x] "}else{"[ ] "})}
-b.push_u64(i+1)
-b.push_str(") ")
-b.push_str(lab)
-b.push_str(app.style.RESET)
-if !ab.is_empty(){
-b.push_str("  ")
-b.push_str(app.style.DIM)
-b.push_str(ab)
-b.push_str(app.style.RESET)
-}
-rows.push(app.width.fit(b.to_str()??"",cols))
-}
-rows.push(rule)
-let h=if mu{"  ↑↓  space  enter  esc"}else{"  ↑↓  enter  esc"}
-rows.push(app.width.fit(app.style.paint(app.style.DIM,h),cols))
-rows
+
+pub fn Ask.view(a: Ask, cols: u64) -> Vec<str> {
+    let rows: Vec<str> = []
+    if cols == 0 || a.current >= a.question_count { return rows }
+    let option_count: u64 = a.option_counts[a.current].to_u64()
+    let multi: bool = a.multi[a.current]
+    let selected_index: u64 = if a.choice > option_count { option_count } else { a.choice }
+    let base: u64 = a.option_starts[a.current].to_u64()
+    let rule: str = app.style.paint(app.style.RULE, std.text.repeat("─", std.num.min(cols, RULE_MAX_WIDTH)))
+    rows.push(rule.clone())
+    for wrapped in app.width.wrap(a.questions[a.current], cols, "  ", "  ") {
+        rows.push(app.style.paint(app.style.BOLD, wrapped))
+    }
+    for i in 0..option_count + 1 {
+        let label: str = if i < option_count { a.option_labels[base + i].clone() } else if a.typed.is_empty() { "Other".clone() } else { a.typed.clone() }
+        let about: str = if i < option_count { a.option_abouts[base + i].clone() } else { "".clone() }
+        let buffer: std.bytes.Bytes = std.bytes.Bytes.with_capacity(ROW_CAPACITY)
+        buffer.push_str(if selected_index == i { SELECTED_PREFIX } else { DIMMED_PREFIX })
+        if i < option_count && multi {
+            buffer.push_str(if (a.picked & (1u64 << i)) != 0 { "[x] " } else { "[ ] " })
+        }
+        buffer.push_u64(i + 1u64)
+        buffer.push_str(") ")
+        buffer.push_str(label)
+        buffer.push_str(app.style.RESET)
+        if !about.is_empty() {
+            buffer.push_str("  ")
+            buffer.push_str(app.style.DIM)
+            buffer.push_str(about)
+            buffer.push_str(app.style.RESET)
+        }
+        rows.push(app.width.fit(buffer.to_str() ?? "", cols))
+    }
+    rows.push(rule)
+    let hint: str = if multi { "  ↑↓  space  enter  esc" } else { "  ↑↓  enter  esc" }
+    rows.push(app.width.fit(app.style.paint(app.style.DIM, hint), cols))
+    rows
 }
