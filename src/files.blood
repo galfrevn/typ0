@@ -7,10 +7,16 @@ const READ_MAX_BYTES: u64 = 60 * 1024
 const PREVIEW_MAX_ROWS: u64 = 200
 const OUTLINE_ROWS: u64 = 80
 const OUTLINE_LINES: u64 = 80
+const LOAD_MAX: u64 = 64 * 1024 * 1024
 
 priv struct Edit { old: str, fresh: str, all: bool }
 
 priv struct Rep { start: u64, end: u64, repl: str, owner: u64 }
+
+priv fn denied(name: str, args: str, cwd: str) -> bool {
+    let call = app.types.ToolCall { id: "", name: name.clone(), args: args.clone() }
+    app.permit.check(.Auto, call, cwd) == .Ask
+}
 
 /// Resolves a tool path against `cwd`; "~" is the home folder.
 pub fn resolve(path: str, cwd: str) -> str needs { std.sys.Env } {
@@ -108,27 +114,27 @@ priv fn to_crlf(s: str) -> str {
     s.replace("\n", "\r\n")
 }
 
-/// Follows a symlink in the final path component so saves update the target.
-priv fn follow_target(move path: str) -> str needs { std.sys.Fs } {
-    let cur: str = path
-    for _ in 0..40 {
-        let raw: str = try {
-            std.sys.Fs.read_link(cur)?
-        } catch {
-            std.sys.IoError { .. } => return cur,
-        }
-        cur = if raw.starts_with("/") {
-            raw
-        } else {
-            std.path.join(std.path.parent(cur) ?? ".", raw)
-        }
+priv fn inside(path: str, cwd: str) -> bool {
+    let w: str = std.path.normalize(cwd)
+    if w == "/" { return path.starts_with("/") }
+    if path == w { return true }
+    path.starts_with(w) && path.len() > w.len() && path.byte(w.len()) == '/'
+}
+
+/// Resolves symlinks and dot-dot, and refuses anything outside the workspace.
+priv fn real_target(path: str, cwd: str) -> Result<str, str> needs { std.sys.Fs } {
+    let r: str = try {
+        std.sys.Fs.resolve(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err(std.sys.IoKind.message(kind)),
     }
-    cur
+    if !inside(r, cwd) { return .Err("it is outside the workspace") }
+    .Ok(r)
 }
 
 priv fn load_text(path: str) -> Result<Option<str>, str> needs { std.sys.Fs } {
     let st: std.sys.Stat = try {
-        std.sys.Fs.stat(path)?
+        std.sys.Fs.lstat(path)?
     } catch {
         std.sys.IoError { kind, .. } => {
             if kind is .NotFound { return .Ok(.None) }
@@ -137,11 +143,15 @@ priv fn load_text(path: str) -> Result<Option<str>, str> needs { std.sys.Fs } {
     }
     if st.kind is .Dir { return .Err("it is a folder") }
     if !(st.kind is .File) { return .Err("it is not a regular file or symbolic links loop") }
-    if st.len > 64 * 1024 * 1024 { return .Err("file is too large") }
-    let text: str = try {
-        std.sys.Fs.read_text(path)?
+    if st.len > LOAD_MAX { return .Err("file is too large") }
+    let bytes: std.bytes.Bytes = try {
+        std.sys.Fs.read_regular_bounded_nofollow(path, LOAD_MAX)?
     } catch {
         std.sys.IoError { kind, .. } => return .Err(std.sys.IoKind.message(kind)),
+    }
+    let text: str = try {
+        std.text.from_utf8_slice(bytes.view_of())?
+    } catch {
         std.Malformed { .. } => return .Err("it is a binary file"),
     }
     if text.contains("\u{0}") { return .Err("it is a binary file") }
@@ -236,12 +246,16 @@ pub fn read(args: str, cwd: str) -> app.types.ToolResult needs { std.sys.Fs, std
     let path: str = resolve(raw_path, cwd)
     let rel: str = display_path(path, cwd)
     let label: str = cat2("Read ", rel)
+    if denied("read", args, cwd) { return cant(.Read, label, rel, "it is not safe to read") }
     let offset_raw: u64 = app.json.num_at(args, "offset") ?? 1
     let offset: u64 = if offset_raw == 0 { 1 } else { offset_raw }
     let limit_raw: u64 = app.json.num_at(args, "limit") ?? READ_MAX_LINES
     let limit: u64 = if limit_raw == 0 || limit_raw > READ_MAX_LINES { READ_MAX_LINES } else { limit_raw }
 
-    let target: str = follow_target(path.clone())
+    let target: str = match real_target(path, cwd) {
+        .Ok(t) => t,
+        .Err(why) => return cant(.Read, label, rel, why),
+    }
     let text: str = match load_text(target) {
         .Ok(.Some(t)) => t,
         .Ok(.None) => return failure(.Read, move label, missing_message(rel, target)),
@@ -815,8 +829,11 @@ priv struct EditOutcome {
     updated: str
 }
 
-priv fn make_edit(move path: str, rel: str, edits: Vec<Edit>) -> Result<EditOutcome, str> needs { std.sys.Fs } {
-    let target: str = follow_target(path)
+priv fn make_edit(path: str, cwd: str, rel: str, edits: Vec<Edit>) -> Result<EditOutcome, str> needs { std.sys.Fs } {
+    let target: str = match real_target(path, cwd) {
+        .Ok(t) => t,
+        .Err(why) => return .Err(why.clone()),
+    }
     let original: str = match load_text(target) {
         .Ok(.Some(t)) => t,
         .Ok(.None) => return .Err(missing_message(rel, target)),
@@ -839,12 +856,19 @@ priv fn make_edit(move path: str, rel: str, edits: Vec<Edit>) -> Result<EditOutc
 
 priv fn store_text(path: str, content: str) -> Option<str> needs { std.sys.Fs } {
     let fd: std.os.Fd = try {
-        std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?
+        std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreateNoFollow)?
     } catch {
         std.sys.IoError { kind, .. } => return .Some(std.sys.IoKind.message(kind)),
     }
     defer std.sys.Fs.close_quiet(move fd)
+    let st: std.sys.Stat = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Some(std.sys.IoKind.message(kind)),
+    }
+    if !(st.kind is .File) { return .Some("it is not a regular file") }
     try {
+        std.sys.Fs.truncate(fd, 0)?
         std.sys.Fs.write_all(fd, content)?
         .None
     } catch {
@@ -895,10 +919,17 @@ pub fn write(args: str, cwd: str, mut u: Undo) -> app.types.ToolResult needs { s
     if raw_path.len() == 0 {
         return failure(.Write, "Write", "write requires a non-empty path")
     }
+    if content.len() > LOAD_MAX {
+        return failure(.Write, "Write", "write content is too large")
+    }
     let path: str = resolve(raw_path, cwd)
     let rel: str = display_path(path, cwd)
     let label: str = cat2("Write ", rel)
-    let target: str = follow_target(path)
+    if denied("write", args, cwd) { return cant(.Write, label, rel, "it is not safe to write") }
+    let target: str = match real_target(path, cwd) {
+        .Ok(t) => t,
+        .Err(why) => return cant(.Write, label, rel, why),
+    }
 
     let old_opt: Option<str> = match load_text(target) {
         .Ok(v) => v,
@@ -960,11 +991,12 @@ pub fn edit(args: str, cwd: str, mut u: Undo) -> app.types.ToolResult needs { st
     let path: str = resolve(raw_path, cwd)
     let rel: str = display_path(path, cwd)
     let label: str = cat2("Edit ", rel)
+    if denied("edit", args, cwd) { return cant(.Edit, label, rel, "it is not safe to edit") }
     let edits: Vec<Edit> = match edits_from_args(args) {
         .Ok(v) => v,
         .Err(msg) => return failure(.Edit, move label, msg),
     }
-    let outcome: EditOutcome = match make_edit(path, rel, edits) {
+    let outcome: EditOutcome = match make_edit(path, cwd, rel, edits) {
         .Ok(o) => o,
         .Err(msg) => return failure(.Edit, move label, msg),
     }
@@ -1005,9 +1037,10 @@ pub fn preview(name: str, args: str, cwd: str, cols: u64) -> Vec<str> needs { st
     if raw_path.len() == 0 { return [] }
     let path: str = resolve(raw_path, cwd)
     let rel: str = display_path(path, cwd)
+    if denied(name, args, cwd) { return [] }
     if is_write {
         let .Some(content) = app.json.text_at(args, "content") else { return [] }
-        let target: str = follow_target(path)
+        let .Ok(target) = real_target(path, cwd) else { return [] }
         let old: str = match load_text(target) {
             .Ok(.Some(t)) => t,
             .Ok(.None) => "",
@@ -1019,7 +1052,7 @@ pub fn preview(name: str, args: str, cwd: str, cols: u64) -> Vec<str> needs { st
         .Ok(v) => v,
         .Err(_) => return [],
     }
-    match make_edit(path, rel, edits) {
+    match make_edit(path, cwd, rel, edits) {
         .Ok(o) => app.diff.rows(o.original, o.updated, cols, PREVIEW_MAX_ROWS),
         .Err(_) => [],
     }
