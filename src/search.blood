@@ -9,24 +9,6 @@ priv const MAX_OUTPUT: u64 = 40_960
 priv const MAX_DEPTH: u64 = 256
 priv const GITIGNORE_BYTES: u64 = 1_048_576
 
-priv fn json_loc(args: str, key: str) -> Option<str> {
-    let c: std.json.Cursor = std.json.Cursor.new(args)
-    let r: Option<str> = try { c.opt_str(key)? } catch { std.json.Bad { .. } => Option.None }
-    r
-}
-
-priv fn json_num(args: str, key: str) -> Option<u64> {
-    let c: std.json.Cursor = std.json.Cursor.new(args)
-    let r: Option<u64> = try { c.opt_u64(key)? } catch { std.json.Bad { .. } => Option.None }
-    r
-}
-
-priv fn json_flag(args: str, key: str) -> bool {
-    let c: std.json.Cursor = std.json.Cursor.new(args)
-    let r: Option<bool> = try { c.opt_bool(key)? } catch { std.json.Bad { .. } => Option.None }
-    r ?? false
-}
-
 priv fn resolve_path(path: str, cwd: str) -> str needs { std.sys.Env } {
     if path.is_empty() || path == "." { return cwd.clone() }
     if path == "~" {
@@ -44,10 +26,26 @@ priv fn resolve_path(path: str, cwd: str) -> str needs { std.sys.Env } {
     std.path.normalize(std.path.join(cwd, path))
 }
 
+priv fn same_str(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a.byte(i) != b.byte(i) { return false }
+    }
+    true
+}
+
 priv fn display_path(root: str, rel: str, cwd: str) -> str {
     let abs: str = if rel.is_empty() { root.clone() } else { std.path.join(root, rel) }
-    let r: str = std.path.relative(cwd, abs)
-    if r == ".." || r.starts_with("../") { abs } else { r }
+    let n: u64 = cwd.len()
+    if same_str(abs, cwd) { return ".".clone() }
+    if n > 0u64 && abs.len() > n && (n == 1u64 || abs.byte(n) == '/') {
+        let pref: bool = true
+        for i in 0..n {
+            if abs.byte(i) != cwd.byte(i) { pref = false }
+        }
+        if pref { return abs[n + 1u64..].clone() }
+    }
+    abs
 }
 
 priv struct GlobScratch {
@@ -124,16 +122,24 @@ priv fn unit_match(p: [u8], pi: u64, next: u64, c: u8) -> bool {
     c == k
 }
 
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len != b.len { return false }
+    for i in 0..a.len {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
 priv fn glob_match(p: [u8], t: [u8], mut sc: GlobScratch) -> bool {
     let plen: u64 = p.len()
     let tlen: u64 = t.len()
     if !has_glob_meta(p, 0u64, plen) {
         if plen != tlen { return false }
-        return std.bytes.eq(p, t)
+        return bytes_eq(p, t)
     }
     if plen >= 2u64 && p[0] == '*' && p[1] == '.' && !has_glob_meta(p, 1u64, plen) {
         if tlen < plen - 1u64 { return false }
-        return std.bytes.eq(p[1..plen], t[tlen - (plen - 1u64)..tlen])
+        return bytes_eq(p[1..plen], t[tlen - (plen - 1u64)..tlen])
     }
     sc.a.resize_u8(tlen + 1u64, 0u8)
     sc.b.resize_u8(tlen + 1u64, 0u8)
@@ -196,18 +202,6 @@ priv struct IgnoreRule {
     anchored: bool = false
 }
 
-priv fn is_default_skip(name: str) -> bool {
-    let list: [str; 18] = [
-        "node_modules", "target", "dist", "build", "out", ".venv", "venv",
-        "__pycache__", ".next", ".nuxt", ".cache", ".pytest_cache", ".mypy_cache",
-        ".tox", ".gradle", ".idea", ".svn", ".hg",
-    ]
-    for x in list {
-        if name == x { return true }
-    }
-    false
-}
-
 priv fn add_ignore_line(line: str, base: str, mut rules: Vec<IgnoreRule>) {
     let s: str = line.trim().clone()
     if s.is_empty() || s.starts_with("#") { return }
@@ -233,8 +227,8 @@ priv fn add_ignore_line(line: str, base: str, mut rules: Vec<IgnoreRule>) {
 
 priv fn load_gitignore(abs_dir: str, base: str, mut rules: Vec<IgnoreRule>) needs { std.sys.Fs } {
     let p: str = std.path.join(abs_dir, ".gitignore")
-    let b: std.bytes.Bytes = try { std.sys.Fs.read_regular_bounded(p, GITIGNORE_BYTES)? } catch { std.sys.IoError { .. } => return }
-    let text: str = try { move b.into_str()? } catch { std.Malformed { .. } => return }
+    let text: str = std.sys.Fs.read_text(p) ?? ""
+    if text.is_empty() || text.len() > GITIGNORE_BYTES { return }
     for line in text.lines() {
         add_ignore_line(line, base, mut rules)
     }
@@ -280,18 +274,16 @@ priv fn walk_dir(
         if e.kind is .File && e.name == ".gitignore" { has_gi = true }
     }
     if has_gi { load_gitignore(abs, rel, mut rules) }
-    let fallback: bool = rules.len() == 0u64
     let combo: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
     if !rel.is_empty() { combo.push_str(rel) }
     for e in entries {
         let name: str = e.name
         if name == ".git" { continue }
         if e.kind is .Dir {
-            if fallback && is_default_skip(name) { continue }
             let mark: u64 = combo.len()
             if combo.len() > 0u64 { combo.push_byte('/') }
             combo.push_str(name)
-            if !fallback && is_ignored(rules, combo.view_of(), name, true, mut sc) {
+            if is_ignored(rules, combo.view_of(), name, true, mut sc) {
                 combo.truncate(mark)
                 continue
             }
@@ -303,7 +295,7 @@ priv fn walk_dir(
             let mark: u64 = combo.len()
             if combo.len() > 0u64 { combo.push_byte('/') }
             combo.push_str(name)
-            if !fallback && is_ignored(rules, combo.view_of(), name, false, mut sc) {
+            if is_ignored(rules, combo.view_of(), name, false, mut sc) {
                 combo.truncate(mark)
                 continue
             }
@@ -351,6 +343,7 @@ priv struct Regex {
     sets: Vec<ClassSet> = []
     litb: Vec<u8> = []
     has_lit: bool = false
+    plain: bool = false
     icase: bool = false
     bad: bool = false
 }
@@ -691,29 +684,25 @@ priv fn compile_alt(p: [u8], mut at: u64, mut re: Regex) {
     }
 }
 
-@derive(Copy)
-priv struct LitFind {
-    start: u64 = 0
-    len: u64 = 0
-    best_start: u64 = 0
-    best_len: u64 = 0
-}
-
-priv fn lit_flush(mut f: LitFind) {
-    if f.len > f.best_len {
-        f.best_len = f.len
-        f.best_start = f.start
+priv fn lit_flush(mut best_len: u64, mut cur: std.bytes.Bytes, mut best: std.bytes.Bytes) {
+    let n: u64 = cur.len()
+    if n > best_len {
+        best_len = n
+        best.clear()
+        best.push_bytes(cur.view_of())
     }
-    f.len = 0u64
+    cur.clear()
 }
 
-/// A literal run that every match must contain, or "". Groups and alternation disable it.
-priv fn required_literal(p: [u8], icase: bool) -> str {
+/// A literal run that every match must contain, if any. Groups and alternation disable it.
+priv fn required_literal(p: [u8], icase: bool, mut re: Regex) {
     let plen: u64 = p.len()
     for i in 0..plen {
-        if p[i] == '(' || p[i] == '|' { return "" }
+        if p[i] == '(' || p[i] == '|' { return }
     }
-    let f: LitFind = LitFind {}
+    let best_len: u64 = 0u64
+    let cur: std.bytes.Bytes = std.bytes.Bytes.with_capacity(plen)
+    let best: std.bytes.Bytes = std.bytes.Bytes.with_capacity(plen)
     let i: u64 = 0u64
     while i < plen {
         let c: u8 = p[i]
@@ -721,75 +710,74 @@ priv fn required_literal(p: [u8], icase: bool) -> str {
             let d: u8 = p[i + 1u64]
             let low: u8 = fold_byte(d)
             if d == 'b' || low == 'd' || low == 'w' || low == 's' {
-                lit_flush(mut f)
+                lit_flush(mut best_len, mut cur, mut best)
             } else {
-                if f.len == 0u64 {
-                    f.start = i + 1u64
-                }
-                f.len += 1u64
+                let lit: u8 = if d == 'n' { '\n' } else if d == 't' { '\t' } else if d == 'r' { '\r' } else { d }
+                cur.push_byte(lit)
             }
             i += 2u64
             continue
         }
         if c == '*' || c == '?' {
-            if f.len > 0u64 { f.len -= 1u64 }
-            lit_flush(mut f)
+            if cur.len() > 0u64 { cur.truncate(cur.len() - 1u64) }
+            lit_flush(mut best_len, mut cur, mut best)
             i += 1u64
             continue
         }
         if c == '+' {
-            lit_flush(mut f)
+            lit_flush(mut best_len, mut cur, mut best)
             i += 1u64
             continue
         }
         if c == '[' {
-            lit_flush(mut f)
+            lit_flush(mut best_len, mut cur, mut best)
             i = scan_class_end(p, i)
             continue
         }
         if c == '{' {
-            lit_flush(mut f)
-            i += 1u64
-            while i < plen && p[i] != '}' { i += 1u64 }
-            if i < plen { i += 1u64 }
+            let q: Quant = quant_at(p, i)
+            if q.ok {
+                if q.min == 0u64 && cur.len() > 0u64 { cur.truncate(cur.len() - 1u64) }
+                lit_flush(mut best_len, mut cur, mut best)
+                i = q.next
+            } else {
+                lit_flush(mut best_len, mut cur, mut best)
+                i += 1u64
+            }
             continue
         }
         if c == '.' || c == ']' || c == '^' || c == '$' || c == '}' {
-            lit_flush(mut f)
+            lit_flush(mut best_len, mut cur, mut best)
             i += 1u64
             continue
         }
-        if f.len == 0u64 {
-            f.start = i
-        }
-        f.len += 1u64
+        cur.push_byte(c)
         i += 1u64
     }
-    lit_flush(mut f)
-    if f.best_len == 0u64 { return "" }
-    let raw: str = std.bytes.to_str(p[f.best_start..f.best_start + f.best_len]) ?? ""
-    if !icase { return raw }
-    let out: Vec<u8> = Vec.with_capacity(raw.len())
-    let rb: Vec<u8> = std.bytes.of_str(raw)
-    for b in rb {
-        out.push_byte(fold_byte(b))
+    lit_flush(mut best_len, mut cur, mut best)
+    if best_len == 0u64 { return }
+    for b in best.view_of() {
+        re.litb.push_byte(if icase { fold_byte(b) } else { b })
     }
-    std.bytes.to_str(out.view_of()) ?? raw
+    re.has_lit = true
 }
 
 priv fn compile_regex(pat: str, icase: bool) -> Regex {
     let re: Regex = Regex { icase: icase }
-    let pb: Vec<u8> = std.bytes.of_str(pat)
-    let p: [u8] = pb.view_of()
+    let p: [u8] = pat
     let at: u64 = 0u64
     compile_alt(p, mut at, mut re)
     emit(mut re, OP_MATCH, 0u64, 0u64)
-    if re.ops.len() > 4096u64 { re.bad = true }
+    let nops: u64 = re.ops.len()
+    if nops > 4096u64 { re.bad = true }
     if !re.bad {
-        let lit: str = required_literal(p, icase)
-        if !lit.is_empty() {
-            re.litb = std.bytes.of_str(lit)
-            re.has_lit = true
+        required_literal(p, icase, mut re)
+        if re.has_lit && re.litb.len() + 1u64 == nops {
+            let plain: bool = true
+            for i in 0..nops - 1u64 {
+                if re.ops[i].op != OP_CHAR { plain = false }
+            }
+            re.plain = plain && re.ops[nops - 1u64].op == OP_MATCH
         }
     }
     re
@@ -882,6 +870,29 @@ priv fn vm_match(re: Regex, line: [u8], mut vm: Vm) -> bool {
     false
 }
 
+priv fn find_lit(hay: [u8], from: u64, to: u64, needle: [u8]) -> u64 {
+    let n: u64 = needle.len()
+    if n == 0u64 { return from }
+    if n == 1u64 { return std.bytes.find_byte(hay, from, to, needle[0]) }
+    if n > to - from { return to }
+    let first: u8 = needle[0]
+    let last: u8 = needle[n - 1u64]
+    let at: u64 = from
+    while at <= to - n {
+        let c: u64 = std.bytes.find_byte(hay, at, to, first)
+        if c > to - n { return to }
+        if hay[c + n - 1u64] == last {
+            let j: u64 = 1u64
+            while j + 1u64 < n && hay[c + j] == needle[j] {
+                j += 1u64
+            }
+            if j + 1u64 >= n { return c }
+        }
+        at = c + 1u64
+    }
+    to
+}
+
 priv fn find_ci(hay: [u8], from: u64, to: u64, needle: [u8]) -> u64 {
     if needle.len() == 0u64 { return from }
     if needle.len() > to - from { return to }
@@ -901,8 +912,9 @@ priv fn find_ci(hay: [u8], from: u64, to: u64, needle: [u8]) -> u64 {
 priv fn line_matches(re: Regex, line: [u8], mut vm: Vm) -> bool {
     if re.has_lit {
         let lb: [u8] = re.litb.view_of()
-        let hit: u64 = if re.icase { find_ci(line, 0u64, line.len(), lb) } else { std.bytes.find(line, 0u64, line.len(), lb) }
+        let hit: u64 = if re.icase { find_ci(line, 0u64, line.len(), lb) } else { find_lit(line, 0u64, line.len(), lb) }
         if hit >= line.len() { return false }
+        if re.plain { return true }
     }
     vm_match(re, line, mut vm)
 }
@@ -954,13 +966,36 @@ priv fn grep_row(
 priv fn grep_file(
     abs: str, display: str, re: Regex, context: u64, maxn: u64,
     mut out: std.bytes.Bytes, mut shown: u64, mut trunc: bool,
-    mut vm: Vm, mut starts: Vec<u64>, mut ends: Vec<u64>,
+    mut vm: Vm, mut starts: Vec<u64>, mut ends: Vec<u64>, mut buf: std.bytes.Bytes,
 ) needs { std.sys.Fs } {
-    let b: std.bytes.Bytes = try { std.sys.Fs.read_regular_bounded(abs, MAX_FILE_BYTES)? } catch { std.sys.IoError { .. } => return }
-    let data: [u8] = b.view_of()
+    buf.clear()
+    try { std.sys.Fs.read_into(abs, mut buf)? } catch { std.sys.IoError { .. } => return }
+    if buf.len() > MAX_FILE_BYTES { return }
+    let data: [u8] = buf.view_of()
     let probe: u64 = if data.len() < BINARY_PROBE { data.len() } else { BINARY_PROBE }
-    for i in 0..probe {
-        if data[i] == 0u8 { return }
+    if std.bytes.find_byte(data, 0u64, probe, 0u8) < probe { return }
+    if re.has_lit {
+        let lb: [u8] = re.litb.view_of()
+        let hit: u64 = if re.icase { find_ci(data, 0u64, data.len(), lb) } else { find_lit(data, 0u64, data.len(), lb) }
+        if hit >= data.len() { return }
+    }
+    if context == 0u64 {
+        let at: u64 = 0u64
+        let lineno: u64 = 0u64
+        while at < data.len() {
+            let s: u64 = at
+            let e: u64 = std.bytes.next_line(data, mut at)
+            lineno += 1u64
+            let line: [u8] = data[s..e]
+            if !line_matches(re, line, mut vm) { continue }
+            if shown >= maxn {
+                trunc = true
+                return
+            }
+            if !grep_row(mut out, display, lineno, data, s, e, false, mut trunc) { return }
+            shown += 1u64
+        }
+        return
     }
     starts.clear()
     ends.clear()
@@ -984,47 +1019,47 @@ priv fn grep_file(
             trunc = true
             return
         }
-        if context > 0u64 {
-            let before: u64 = if li < context { 0u64 } else { li - context }
-            let k: u64 = before
-            while k < li {
-                if last_emit == std.u64.MAX || k > last_emit {
-                    if !grep_row(mut out, display, k + 1u64, data, starts[k], ends[k], true, mut trunc) { return }
-                    last_emit = k
-                }
-                k += 1u64
+        let before: u64 = if li < context { 0u64 } else { li - context }
+        let k: u64 = before
+        while k < li {
+            if last_emit == std.u64.MAX || k > last_emit {
+                if !grep_row(mut out, display, k + 1u64, data, starts[k], ends[k], true, mut trunc) { return }
+                last_emit = k
             }
+            k += 1u64
         }
         if !grep_row(mut out, display, li + 1u64, data, starts[li], ends[li], false, mut trunc) { return }
         last_emit = li
         shown += 1u64
-        if context > 0u64 {
-            let k: u64 = li + 1u64
-            let lim: u64 = li + context
-            if lim >= count { lim = count - 1u64 }
-            while k <= lim && k < count {
-                if last_emit == std.u64.MAX || k > last_emit {
-                    if !grep_row(mut out, display, k + 1u64, data, starts[k], ends[k], true, mut trunc) { return }
-                    last_emit = k
-                }
-                k += 1u64
+        let k: u64 = li + 1u64
+        let lim: u64 = li + context
+        if lim >= count { lim = count - 1u64 }
+        while k <= lim && k < count {
+            if last_emit == std.u64.MAX || k > last_emit {
+                if !grep_row(mut out, display, k + 1u64, data, starts[k], ends[k], true, mut trunc) { return }
+                last_emit = k
             }
+            k += 1u64
         }
         li += 1u64
     }
 }
 
 pub fn grep(args: str, cwd: str) -> app.types.ToolResult needs { std.sys.Fs, std.sys.Env } {
-    let pat: str = json_loc(args, "pattern") ?? ""
+    grep_run(args, cwd)
+}
+
+priv fn grep_run(args: str, cwd: str) -> app.types.ToolResult needs { std.sys.Fs, std.sys.Env } {
+    let pat: str = app.json.text_at(args, "pattern") ?? ""
     if pat.is_empty() {
         return app.types.ToolResult { ok: false, output: "grep needs a pattern", act: .Search, label: "Search failed" }
     }
-    let icase: bool = json_flag(args, "ignore_case")
-    let filt: str = json_loc(args, "glob") ?? ""
-    let p: str = json_loc(args, "path") ?? ""
-    let ctx0: u64 = json_num(args, "context") ?? 0u64
+    let icase: bool = app.json.bool_at(args, "ignore_case") ?? false
+    let filt: str = app.json.text_at(args, "glob") ?? ""
+    let p: str = app.json.text_at(args, "path") ?? ""
+    let ctx0: u64 = app.json.num_at(args, "context") ?? 0u64
     let context: u64 = if ctx0 > 5u64 { 5u64 } else { ctx0 }
-    let max0: u64 = json_num(args, "max") ?? MAX_MATCHES
+    let max0: u64 = app.json.num_at(args, "max") ?? MAX_MATCHES
     let maxn: u64 = if max0 == 0u64 || max0 > MAX_MATCHES { MAX_MATCHES } else { max0 }
     let root: str = resolve_path(p, cwd)
     let st: std.sys.Stat = try { std.sys.Fs.stat(root)? } catch {
@@ -1040,6 +1075,7 @@ pub fn grep(args: str, cwd: str) -> app.types.ToolResult needs { std.sys.Fs, std
     let vm: Vm = Vm {}
     let starts: Vec<u64> = Vec.new<u64>()
     let ends: Vec<u64> = Vec.new<u64>()
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
     let sc: GlobScratch = GlobScratch {}
     if st.kind is .Dir {
         let files: Vec<str> = collect_files(root, 0u64)
@@ -1047,12 +1083,12 @@ pub fn grep(args: str, cwd: str) -> app.types.ToolResult needs { std.sys.Fs, std
             if !filt.is_empty() && !path_matches(filt, rel, mut sc) { continue }
             let abs: str = std.path.join(root, rel)
             let disp: str = display_path(root, rel, cwd)
-            grep_file(abs, disp, re, context, maxn, mut out, mut shown, mut trunc, mut vm, mut starts, mut ends)
+            grep_file(abs, disp, re, context, maxn, mut out, mut shown, mut trunc, mut vm, mut starts, mut ends, mut buf)
         }
     } else if st.kind is .File {
         let disp: str = display_path(root, "", cwd)
         if filt.is_empty() || path_matches(filt, base_name(root), mut sc) {
-            grep_file(root, disp, re, context, maxn, mut out, mut shown, mut trunc, mut vm, mut starts, mut ends)
+            grep_file(root, disp, re, context, maxn, mut out, mut shown, mut trunc, mut vm, mut starts, mut ends, mut buf)
         }
     } else {
         return app.types.ToolResult { ok: false, output: "grep: not a regular file or folder: $root", act: .Search, label: "Search failed" }
@@ -1077,11 +1113,11 @@ priv struct GlobHit {
 }
 
 pub fn glob(args: str, cwd: str) -> app.types.ToolResult needs { std.sys.Fs, std.sys.Env } {
-    let pat: str = json_loc(args, "pattern") ?? ""
+    let pat: str = app.json.text_at(args, "pattern") ?? ""
     if pat.is_empty() {
         return app.types.ToolResult { ok: false, output: "glob needs a pattern", act: .Search, label: "Glob failed" }
     }
-    let p: str = json_loc(args, "path") ?? ""
+    let p: str = app.json.text_at(args, "path") ?? ""
     let root: str = resolve_path(p, cwd)
     let st: std.sys.Stat = try { std.sys.Fs.stat(root)? } catch {
         std.sys.IoError { .. } => return app.types.ToolResult { ok: false, output: "glob: path not found: $root", act: .Search, label: "Glob failed" }
@@ -1129,7 +1165,7 @@ pub fn glob(args: str, cwd: str) -> app.types.ToolResult needs { std.sys.Fs, std
 }
 
 pub fn list(args: str, cwd: str) -> app.types.ToolResult needs { std.sys.Fs, std.sys.Env } {
-    let p: str = json_loc(args, "path") ?? ""
+    let p: str = app.json.text_at(args, "path") ?? ""
     let root: str = resolve_path(p, cwd)
     let st: std.sys.Stat = try { std.sys.Fs.stat(root)? } catch {
         std.sys.IoError { .. } => return app.types.ToolResult { ok: false, output: "list: path not found: $root", act: .List, label: "List failed" }

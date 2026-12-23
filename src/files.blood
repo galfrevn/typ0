@@ -8,29 +8,14 @@ const PREVIEW_MAX_ROWS: u64 = 200
 
 priv struct Edit { old: str, fresh: str, all: bool }
 
-priv enum Loaded {
-    Text(str)
-    Missing
-    Dir
-    Other
-    Binary
-    Failed(str)
-}
-
-priv enum Changed {
-    Done(str)
-    Fail(str)
-}
+priv struct Rep { start: u64, end: u64, repl: str, owner: u64 }
 
 /// Resolves a tool path against `cwd`; "~" is the home folder.
 pub fn resolve(path: str, cwd: str) -> str needs { std.sys.Env } {
     let p: str = path.clone()
-    if p == "~" {
+    if p == "~" || p.starts_with("~/") {
         let home: str = std.sys.Env.var("HOME") ?? cwd
-        return std.path.normalize(home)
-    }
-    if p.starts_with("~/") {
-        let home: str = std.sys.Env.var("HOME") ?? cwd
+        if p == "~" { return std.path.normalize(home) }
         p = std.path.join(home, p[2..].clone())
     } else if !p.starts_with("/") {
         p = std.path.join(cwd, p)
@@ -44,196 +29,189 @@ priv fn display_path(path: str, cwd: str) -> str {
     if rel.len() == 0 { path.clone() } else { rel }
 }
 
-priv fn failure(act: app.types.Act, label: str, msg: str) -> app.types.ToolResult {
-    app.types.ToolResult { ok: false, output: msg.clone(), act: act, label: label.clone() }
+priv fn failure(act: app.types.Act, move label: str, move msg: str) -> app.types.ToolResult {
+    app.types.ToolResult { ok: false, output: msg, act: act, label: label }
 }
 
-priv fn io_text(e: std.sys.IoError) -> str {
-    std.sys.IoKind.message(e.kind)
+priv fn buf(cap: u64) -> str {
+    std.text.with_capacity(cap)
+}
+
+priv fn put(mut out: str, s: str) {
+    out.push(s)
+}
+
+priv fn putn(mut out: str, n: u64) {
+    out.push_u64(n)
+}
+
+priv fn putc(mut out: str, c: u8) {
+    out.push_byte(c)
+}
+
+priv fn cat2(a: str, b: str) -> str {
+    let out: str = buf(a.len() + b.len())
+    put(mut out, a)
+    put(mut out, b)
+    out
+}
+
+priv fn cat3(a: str, b: str, c: str) -> str {
+    let out: str = buf(a.len() + b.len() + c.len())
+    put(mut out, a)
+    put(mut out, b)
+    put(mut out, c)
+    out
+}
+
+priv fn cat4(a: str, b: str, c: str, d: str) -> str {
+    let out: str = buf(a.len() + b.len() + c.len() + d.len())
+    put(mut out, a)
+    put(mut out, b)
+    put(mut out, c)
+    put(mut out, d)
+    out
+}
+
+priv fn cant_str(verb: str, rel: str, why: str) -> str {
+    let out: str = buf(64)
+    put(mut out, "Cannot ")
+    put(mut out, verb)
+    put(mut out, " ")
+    put(mut out, rel)
+    put(mut out, ": ")
+    put(mut out, why)
+    out
+}
+
+priv fn cant(act: app.types.Act, move label: str, rel: str, why: str) -> app.types.ToolResult {
+    let verb: str = match act {
+        .Read => "read",
+        .Write => "write",
+        .Edit => "edit",
+        _ => "use",
+    }
+    failure(act, move label, cant_str(verb, rel, why))
 }
 
 priv fn has_bom(s: str) -> bool {
-    s.len() >= 3 && s.byte(0) == 0xEFu8 && s.byte(1) == 0xBBu8 && s.byte(2) == 0xBFu8
-}
-
-priv fn has_nul(s: str) -> bool {
-    for i in 0..s.len() {
-        if s.byte(i) == 0u8 { return true }
-    }
-    false
-}
-
-priv fn has_crlf(s: str) -> bool {
-    if s.len() < 2 { return false }
-    for i in 0..(s.len() - 1) {
-        if s.byte(i) == '\r' && s.byte(i + 1) == '\n' { return true }
-    }
-    false
+    s.starts_with("\u{feff}")
 }
 
 priv fn fold_crlf(s: str) -> str {
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
-    let i: u64 = 0
-    while i < s.len() {
-        let b: u8 = s.byte(i)
-        if b == '\r' && i + 1 < s.len() && s.byte(i + 1) == '\n' {
-            i += 1
-        } else {
-            out.push_byte(b)
-            i += 1
-        }
-    }
-    out.to_str() ?? ""
+    s.replace("\r\n", "\n")
 }
 
 priv fn to_crlf(s: str) -> str {
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len() + 16)
-    for i in 0..s.len() {
-        let b: u8 = s.byte(i)
-        if b == '\n' { out.push_byte('\r') }
-        out.push_byte(b)
-    }
-    out.to_str() ?? ""
+    s.replace("\n", "\r\n")
 }
 
 /// Follows a symlink in the final path component so saves update the target.
-priv fn follow_target(path: str) -> str needs { std.sys.Fs } {
-    let cur: str = path.clone()
+priv fn follow_target(move path: str) -> str needs { std.sys.Fs } {
+    let cur: str = path
     for _ in 0..40 {
-        let kind: Option<std.sys.FileKind> = try {
-            let st: std.sys.Stat = std.sys.Fs.stat(cur)?
-            Option.Some(st.kind)
+        let raw: str = try {
+            std.sys.Fs.read_link(cur)?
         } catch {
-            std.sys.IoError { .. } => Option.None,
+            std.sys.IoError { .. } => return cur,
         }
-        let .Some(k) = kind else { return cur }
-        if !(k is .Symlink) { return cur }
-        let link: Option<str> = try {
-            Option.Some(std.sys.Fs.read_link(cur)?)
-        } catch {
-            std.sys.IoError { .. } => Option.None,
-        }
-        let .Some(raw) = link else { return cur }
-        if raw.starts_with("/") {
-            cur = std.path.normalize(raw)
+        cur = if raw.starts_with("/") {
+            raw
         } else {
-            let parent: str = std.path.parent(cur) ?? "."
-            cur = std.path.normalize(std.path.join(parent, raw))
+            std.path.join(std.path.parent(cur) ?? ".", raw)
         }
     }
     cur
 }
 
-priv fn load_text(path: str) -> Loaded needs { std.sys.Fs } {
+priv fn load_text(path: str) -> Result<Option<str>, str> needs { std.sys.Fs } {
     let st: std.sys.Stat = try {
         std.sys.Fs.stat(path)?
     } catch {
         std.sys.IoError { kind, .. } => {
-            if kind is .NotFound { return .Missing }
-            return .Failed(std.sys.IoKind.message(kind))
+            if kind is .NotFound { return .Ok(.None) }
+            return .Err(std.sys.IoKind.message(kind))
         },
     }
-    if st.kind is .Dir { return .Dir }
-    if !(st.kind is .File) { return .Other }
-    if st.len > 64 * 1024 * 1024 { return .Failed("file is too large") }
+    if st.kind is .Dir { return .Err("it is a folder") }
+    if !(st.kind is .File) { return .Err("it is not a regular file or symbolic links loop") }
+    if st.len > 64 * 1024 * 1024 { return .Err("file is too large") }
     let text: str = try {
         std.sys.Fs.read_text(path)?
     } catch {
-        std.sys.IoError { kind, .. } => return .Failed(std.sys.IoKind.message(kind)),
-        std.Malformed { .. } => return .Binary,
+        std.sys.IoError { kind, .. } => return .Err(std.sys.IoKind.message(kind)),
+        std.Malformed { .. } => return .Err("it is a binary file"),
     }
-    if has_nul(text) { return .Binary }
-    .Text(text)
+    if text.contains("\u{0}") { return .Err("it is a binary file") }
+    .Ok(.Some(text))
 }
 
-priv fn ascii_lower(b: u8) -> u8 {
-    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
-}
-
-priv fn edit_distance(a: str, b: str) -> u64 {
-    let n: u64 = a.len()
-    let m: u64 = b.len()
-    if n == 0 { return m }
-    if m == 0 { return n }
-    let prev: Vec<u64> = Vec.with_capacity(m + 1)
-    for j in 0..=m { prev.push(j) }
-    for i in 1..=n {
-        let cur: Vec<u64> = Vec.with_capacity(m + 1)
-        cur.push(i)
-        for j in 1..=m {
-            let cost: u64 = if ascii_lower(a.byte(i - 1)) == ascii_lower(b.byte(j - 1)) { 0 } else { 1 }
-            let del: u64 = prev[j] + 1
-            let ins: u64 = cur[j - 1] + 1
-            let sub: u64 = prev[j - 1] + cost
-            let best: u64 = if del < ins { del } else { ins }
-            let best2: u64 = if best < sub { best } else { sub }
-            cur.push(best2)
-        }
-        prev = cur
-    }
-    prev[m]
-}
-
-priv fn similar_names(parent: str, leaf: str) -> Vec<str> needs { std.sys.Fs } {
-    let out: Vec<str> = []
-    let entries: Vec<std.sys.DirEntry> = try {
-        std.sys.Fs.list(parent)?
-    } catch {
-        std.sys.IoError { .. } => return out,
-    }
-    let cands: Vec<(u64, str)> = []
-    let need: u64 = leaf.len()
-    let max_dist: u64 = if need < 4 { 1 } else if need < 10 { 3 } else { need / 3 }
-    for e in entries {
-        let name: str = e.name.clone()
-        if name.len() == 0 { continue }
-        let d: u64 = edit_distance(leaf, name)
-        let near: bool = d <= max_dist
-            || (need >= 2 && name.contains(leaf))
-            || (name.len() >= 2 && leaf.contains(name))
-        if near { cands.push((d, name.clone())) }
-    }
-    cands.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } }
-    let cap: u64 = if cands.len() < 3 { cands.len() } else { 3 }
-    for i in 0..cap {
-        out.push(cands[i].1.clone())
-    }
-    out
+priv fn near_name(a: str, b: str) -> bool {
+    let na: u64 = a.len()
+    let nb: u64 = b.len()
+    if na < 2 || nb < 2 { return false }
+    if a.contains(b) || b.contains(a) { return true }
+    let diff: u64 = if na > nb { na - nb } else { nb - na }
+    if diff > 2 || na < 3 || nb < 3 { return false }
+    a.byte(0) == b.byte(0) && a.byte(1) == b.byte(1) && a.byte(2) == b.byte(2)
 }
 
 priv fn missing_message(rel: str, path: str) -> str needs { std.sys.Fs } {
+    let msg: str = cat2("File not found: ", rel)
     let parent: str = std.path.parent(path) ?? "."
     let leaf: str = std.path.file_name(path) ?? path
-    let names: Vec<str> = similar_names(parent, leaf)
-    let msg: str = "File not found: $rel"
-    if names.len() == 0 { return msg }
-    msg.push(" (did you mean: ")
-    for i in 0..names.len() {
-        if i > 0 { msg.push(", ") }
-        msg.push(names[i])
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(parent)?
+    } catch {
+        std.sys.IoError { .. } => return msg,
     }
-    msg.push("?)")
+    for e in entries {
+        if near_name(e.name, leaf) {
+            put(mut msg, " (did you mean: ")
+            put(mut msg, e.name)
+            put(mut msg, "?)")
+            break
+        }
+    }
     msg
 }
 
 priv fn count_lines(s: str) -> u64 {
     if s.len() == 0 { return 0 }
-    let n: u64 = 0
-    for i in 0..s.len() {
-        if s.byte(i) == '\n' { n += 1 }
-    }
-    if s.byte(s.len() - 1) != '\n' { n += 1 }
-    n
+    let n: u64 = std.text.count(s, "\n")
+    if s.byte(s.len() - 1) != '\n' { n + 1 } else { n }
 }
 
 priv fn line_end_from(s: str, from: u64) -> Option<u64> {
     if from >= s.len() { return .None }
-    let pos: u64 = from
-    while pos < s.len() {
-        if s.byte(pos) == '\n' { return .Some(pos) }
-        pos += 1
+    try {
+        .Some(std.text.find_from(s, "\n", from)?)
+    } catch {
+        std.NotFound { .. } => .None,
     }
-    .None
+}
+
+priv fn past_end(rel: str, offset: u64, total: u64) -> str {
+    let out: str = buf(48)
+    put(mut out, "offset ")
+    putn(mut out, offset)
+    put(mut out, " is past the end of ")
+    put(mut out, rel)
+    putc(mut out, '(')
+    putn(mut out, total)
+    put(mut out, " lines)")
+    out
+}
+
+priv fn read_range_label(rel: str, first: u64, last: u64) -> str {
+    let out: str = buf(48)
+    put(mut out, "Read ")
+    put(mut out, rel)
+    putc(mut out, ':')
+    putn(mut out, first)
+    putc(mut out, '-')
+    putn(mut out, last)
+    out
 }
 
 pub fn read(args: str, cwd: str) -> app.types.ToolResult needs { std.sys.Fs, std.sys.Env } {
@@ -245,41 +223,28 @@ pub fn read(args: str, cwd: str) -> app.types.ToolResult needs { std.sys.Fs, std
     }
     let path: str = resolve(raw_path, cwd)
     let rel: str = display_path(path, cwd)
-    let label: str = "Read $rel"
+    let label: str = cat2("Read ", rel)
     let offset_raw: u64 = app.json.num_at(args, "offset") ?? 1
     let offset: u64 = if offset_raw == 0 { 1 } else { offset_raw }
     let limit_raw: u64 = app.json.num_at(args, "limit") ?? READ_MAX_LINES
-    let limit: u64 = if limit_raw == 0 {
-        READ_MAX_LINES
-    } else if limit_raw > READ_MAX_LINES {
-        READ_MAX_LINES
-    } else {
-        limit_raw
-    }
+    let limit: u64 = if limit_raw == 0 || limit_raw > READ_MAX_LINES { READ_MAX_LINES } else { limit_raw }
 
     let target: str = follow_target(path)
     let text: str = match load_text(target) {
-        .Text(t) => t,
-        .Missing => return failure(.Read, label, missing_message(rel, path)),
-        .Dir => return failure(.Read, label, "Cannot read $rel: it is a folder"),
-        .Other => return failure(.Read, label, "Cannot read $rel: it is not a regular file"),
-        .Binary => return failure(.Read, label, "Cannot read $rel: it is a binary file"),
-        .Failed(why) => return failure(.Read, label, "Cannot read $rel: $why"),
+        .Ok(.Some(t)) => t,
+        .Ok(.None) => return failure(.Read, move label, missing_message(rel, target)),
+        .Err(why) => return cant(.Read, label, rel, why),
     }
 
-    let body: str = if has_bom(text) { text[3..].clone() } else { text.clone() }
+    let body: str = if has_bom(text) { text[3..].clone() } else { text }
     let total: u64 = count_lines(body)
     if total == 0 {
-        if offset > 1 {
-            return failure(.Read, label, "offset $offset is past the end of $rel (0 lines)")
-        }
+        if offset > 1 { return failure(.Read, move label, past_end(rel, offset, 0)) }
         return app.types.ToolResult { ok: true, output: "(empty file)", act: .Read, label: label }
     }
-    if offset > total {
-        return failure(.Read, label, "offset $offset is past the end of $rel ($total lines)")
-    }
+    if offset > total { return failure(.Read, move label, past_end(rel, offset, total)) }
 
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096)
+    let out: str = buf(4096)
     let pos: u64 = 0
     let line_no: u64 = 1
     let shown: u64 = 0
@@ -302,20 +267,19 @@ pub fn read(args: str, cwd: str) -> app.types.ToolResult needs { std.sys.Fs, std
                 if shown > 0 && out.len() + approx > READ_MAX_BYTES {
                     more = true
                 } else {
-                    out.push_u64(line_no)
-                    out.push_byte('\t')
+                    putn(mut out, line_no)
+                    putc(mut out, 9u8)
                     let room: u64 = if READ_MAX_BYTES > out.len() + 16 { READ_MAX_BYTES - out.len() - 16 } else { 0 }
                     if line_len > room {
-                        let cut_abs: u64 = pos + room
-                        let cut: u64 = body.floor_char_boundary(cut_abs)
+                        let cut: u64 = body.floor_char_boundary(pos + room)
                         let c: u64 = if cut < pos { pos } else { cut }
-                        out.push_str(body[pos..c])
-                        out.push_str(" [line truncated]")
+                        put(mut out, body[pos..c])
+                        put(mut out, " [line truncated]")
                         more = true
                     } else {
-                        out.push_str(body[pos..content_end])
+                        put(mut out, body[pos..content_end])
                     }
-                    out.push_byte('\n')
+                    putc(mut out, 10u8)
                     shown += 1
                     if first_shown == 0 { first_shown = line_no }
                     last_shown = line_no
@@ -331,53 +295,45 @@ pub fn read(args: str, cwd: str) -> app.types.ToolResult needs { std.sys.Fs, std
     }
 
     if last_shown < total {
-        out.push_byte('[')
-        out.push_u64(total)
-        out.push_str(" lines total; showing ")
-        out.push_u64(first_shown)
-        out.push_byte('-')
-        out.push_u64(last_shown)
-        out.push_str(". Read on with offset=")
-        out.push_u64(last_shown + 1)
-        out.push_str(".]\n")
+        putc(mut out, '[')
+        putn(mut out, total)
+        put(mut out, " lines total; showing ")
+        putn(mut out, first_shown)
+        putc(mut out, '-')
+        putn(mut out, last_shown)
+        put(mut out, ". Read on with offset=")
+        putn(mut out, last_shown + 1)
+        put(mut out, ".]\n")
     }
-    let output: str = out.to_str() ?? ""
-    let final_label: str = if first_shown == 1 && last_shown == total {
-        label
-    } else {
-        let l: str = "Read "
-        l.push(rel)
-        l.push(":")
-        l.push_u64(first_shown)
-        l.push("-")
-        l.push_u64(last_shown)
-        l
-    }
-    app.types.ToolResult { ok: true, output: output, act: .Read, label: final_label }
+    let final_label: str = if first_shown == 1 && last_shown == total { label } else { read_range_label(rel, first_shown, last_shown) }
+    app.types.ToolResult { ok: true, output: out, act: .Read, label: final_label }
+}
+
+priv fn is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t'
 }
 
 priv fn trim_range(s: str, a: u64, b: u64) -> (u64, u64) {
     let lo: u64 = a
     let hi: u64 = b
-    while lo < hi && (s.byte(lo) == ' ' || s.byte(lo) == '\t') { lo += 1 }
-    while hi > lo && (s.byte(hi - 1) == ' ' || s.byte(hi - 1) == '\t') { hi -= 1 }
+    while lo < hi && is_ws(s.byte(lo)) { lo += 1 }
+    while hi > lo && is_ws(s.byte(hi - 1)) { hi -= 1 }
     (lo, hi)
 }
 
 priv fn norm_eq(a: str, a0: u64, a1: u64, b: str, b0: u64, b1: u64) -> bool {
-    let (x0, x1): (u64, u64) = trim_range(a, a0, a1)
-    let (y0, y1): (u64, u64) = trim_range(b, b0, b1)
-    if x1 - x0 != y1 - y0 { return false }
-    for k in 0..(x1 - x0) {
-        if a.byte(x0 + k) != b.byte(y0 + k) { return false }
+    let (x, y): (u64, u64) = trim_range(a, a0, a1)
+    let (u, v): (u64, u64) = trim_range(b, b0, b1)
+    let i: u64 = x
+    let j: u64 = u
+    loop {
+        while i < y && is_ws(a.byte(i)) { i += 1 }
+        while j < v && is_ws(b.byte(j)) { j += 1 }
+        if i >= y || j >= v { return i >= y && j >= v }
+        if a.byte(i) != b.byte(j) { return false }
+        i += 1
+        j += 1
     }
-    true
-}
-
-priv fn indent_bounds(s: str, a: u64, b: u64) -> (u64, u64) {
-    let i: u64 = a
-    while i < b && (s.byte(i) == ' ' || s.byte(i) == '\t') { i += 1 }
-    (a, i)
 }
 
 priv fn split_line_spans(s: str) -> Vec<(u64, u64)> {
@@ -392,38 +348,16 @@ priv fn split_line_spans(s: str) -> Vec<(u64, u64)> {
     out
 }
 
-priv fn old_line_spans(s: str) -> Vec<(u64, u64)> {
-    let out: Vec<(u64, u64)> = []
-    let ends_nl: bool = s.len() > 0 && s.byte(s.len() - 1) == '\n'
-    let end: u64 = if ends_nl { s.len() - 1 } else { s.len() }
-    if end == 0u64 {
-        if ends_nl { out.push((0, 0)) }
-        return out
-    }
-    let pos: u64 = 0
-    while pos < end {
-        let nl: Option<u64> = line_end_from(s, pos)
-        let raw_e: u64 = nl ?? s.len()
-        let e: u64 = if raw_e > end { end } else { raw_e }
-        out.push((pos, e))
-        if nl is .Some(x) && x < end { pos = x + 1 } else { break }
-    }
-    out
-}
-
 priv fn line_number_at(s: str, off: u64) -> u64 {
-    let n: u64 = 1
     let lim: u64 = if off < s.len() { off } else { s.len() }
-    for i in 0..lim {
-        if s.byte(i) == '\n' { n += 1 }
-    }
-    n
+    std.text.count(s[0..lim], "\n") + 1
 }
 
 priv fn indent_string(s: str, a: u64, b: u64) -> str {
-    let (x, y): (u64, u64) = indent_bounds(s, a, b)
-    if y <= x { return "" }
-    s[x..y].clone()
+    let i: u64 = a
+    while i < b && is_ws(s.byte(i)) { i += 1 }
+    if i <= a { return "" }
+    s[a..i].clone()
 }
 
 priv fn file_line_indent(s: str, start: u64) -> str {
@@ -432,9 +366,12 @@ priv fn file_line_indent(s: str, start: u64) -> str {
     indent_string(s, start, e)
 }
 
+
 priv fn reindent(text: str, old_base: str, file_base: str) -> str {
     if old_base == file_base { return text.clone() }
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len() + file_base.len() + 8)
+    let swap_style: bool = old_base.len() > 0 && file_base.len() > 0
+        && ((old_base.byte(0) == ' ' && file_base.byte(0) == '\t') || (old_base.byte(0) == '\t' && file_base.byte(0) == ' '))
+    let out: str = buf(text.len() + file_base.len() + 8)
     let pos: u64 = 0
     loop {
         let nl: Option<u64> = line_end_from(text, pos)
@@ -446,36 +383,57 @@ priv fn reindent(text: str, old_base: str, file_base: str) -> str {
             } else {
                 pos
             }
-            out.push_str(file_base)
-            out.push_str(text[rest..e])
+            if swap_style && rest > pos {
+                put(mut out, file_base)
+                let r: u64 = rest
+                while r + old_base.len() <= e && text[r..r + old_base.len()] == old_base {
+                    put(mut out, file_base)
+                    r += old_base.len()
+                }
+                put(mut out, text[r..e])
+            } else {
+                put(mut out, file_base)
+                put(mut out, text[rest..e])
+            }
         }
         if nl is .Some(x2) {
-            out.push_byte('\n')
+            putc(mut out, 10u8)
             pos = x2 + 1
             if pos >= text.len() { break }
         } else {
             break
         }
     }
-    out.to_str() ?? ""
+    out
 }
 
 priv fn apply_reps(content: str, reps: Vec<(u64, u64, str)>) -> str {
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(content.len() + 32)
+    let out: str = buf(content.len() + 32)
     let last: u64 = 0
     for i in 0..reps.len() {
         let start: u64 = reps[i].0
         let end: u64 = reps[i].1
         if start < last || start > content.len() || end > content.len() || end < start { continue }
-        out.push_str(content[last..start])
-        out.push_str(reps[i].2)
+        put(mut out, content[last..start])
+        put(mut out, reps[i].2)
         last = end
     }
-    out.push_str(content[last..])
-    out.to_str() ?? ""
+    put(mut out, content[last..])
+    out
+}
+priv fn overlap_msg(a: u64, b: u64) -> str {
+    let lo: u64 = if a < b { a } else { b }
+    let hi: u64 = if a < b { b } else { a }
+    let out: str = buf(100)
+    put(mut out, "edit ")
+    putn(mut out, lo)
+    put(mut out, " overlaps edit ")
+    putn(mut out, hi)
+    put(mut out, "; make old_text ranges non-overlapping")
+    out
 }
 
-priv fn exact_spans(content: str, old: str) -> Vec<(u64, u64)> {
+priv fn exact_spans(content: str, old: str, all: bool) -> Vec<(u64, u64)> {
     let out: Vec<(u64, u64)> = []
     if old.len() == 0 || content.len() < old.len() { return out }
     let pos: u64 = 0
@@ -487,78 +445,82 @@ priv fn exact_spans(content: str, old: str) -> Vec<(u64, u64)> {
         }
         let .Some(at) = found else { break }
         out.push((at, at + old.len()))
+        if !all && out.len() > 1 { break }
         pos = at + old.len()
     }
     out
 }
 
 priv fn duplicate_msg(rel: str, content: str, spans: Vec<(u64, u64)>) -> str {
-    let msg: str = "old_text appears "
-    msg.push_u64(spans.len())
-    msg.push(" times in $rel at lines ")
-    let cap: u64 = if spans.len() < 8 { spans.len() } else { 8 }
-    for i in 0..cap {
-        if i > 0 { msg.push(", ") }
-        msg.push_u64(line_number_at(content, spans[i].0))
-    }
-    if spans.len() > cap { msg.push(", ...") }
-    msg.push(". Add surrounding lines or pass all=true.")
+    let msg: str = cat2("old_text appears multiple times in ", rel)
+    put(mut msg, " first at line ")
+    putn(mut msg, line_number_at(content, spans[0].0))
+    put(mut msg, ". Add surrounding lines or pass all=true.")
     msg
 }
 
-priv fn closest_msg(content: str, rel: str, old: str, old_spans: Vec<(u64, u64)>, file_lines: Vec<(u64, u64)>) -> str {
-    let msg: str = "old_text not found in $rel (tried exact and whitespace-insensitive matching).\n"
-    if file_lines.len() == 0 || old_spans.len() == 0 {
-        msg.push("The file has no lines to compare.")
+priv fn line_dist(a: str, b: str) -> u64 {
+    let na: u64 = a.len()
+    let nb: u64 = b.len()
+    let d: u64 = if na > nb { na - nb } else { nb - na }
+    let lim: u64 = if na < nb { na } else { nb }
+    let k: u64 = 0
+    while k < lim && a.byte(k) == b.byte(k) { k += 1 }
+    d + (lim - k)
+}
+
+priv fn closest_msg(content: str, rel: str, old: str, old_lines: Vec<(u64, u64)>, file_lines: Vec<(u64, u64)>) -> str {
+    let msg: str = cat3("old_text not found in ", rel, " (tried exact and whitespace-insensitive matching).\n")
+    if file_lines.len() == 0 || old_lines.len() == 0 {
+        put(mut msg, "The file has no lines to compare.")
         return msg
     }
-    let (o0, o1): (u64, u64) = trim_range(old, old_spans[0].0, old_spans[0].1)
+    let (o0, o1): (u64, u64) = trim_range(old, old_lines[0].0, old_lines[0].1)
     let needle: view str = old[o0..o1]
     let best_idx: u64 = 0
     let best_d: u64 = 1_000_000_000
-    for i in 0..file_lines.len() {
+    let lim: u64 = if file_lines.len() < 2000 { file_lines.len() } else { 2000 }
+    for i in 0..lim {
         let (f0, f1): (u64, u64) = trim_range(content, file_lines[i].0, file_lines[i].1)
         let cand: view str = content[f0..f1]
-        let d: u64 = edit_distance(needle, cand)
+        let d: u64 = line_dist(needle, cand)
         if d < best_d {
             best_d = d
             best_idx = i
         }
     }
     let from: u64 = if best_idx > 1 { best_idx - 1 } else { 0 }
-    let want: u64 = old_spans.len() + 3
-    let mut_to: u64 = best_idx + want
-    if mut_to > file_lines.len() { mut_to = file_lines.len() }
-    if mut_to > from + 8 { mut_to = from + 8 }
-    if mut_to <= from { mut_to = if from < file_lines.len() { from + 1 } else { from } }
-    msg.push("Closest lines:\n")
-    for i in from..mut_to {
+    let to: u64 = from + old_lines.len() + 3
+    if to > file_lines.len() { to = file_lines.len() }
+    if to > from + 8 { to = from + 8 }
+    put(mut msg, "Closest lines:\n")
+    for i in from..to {
         let a: u64 = file_lines[i].0
         let b: u64 = file_lines[i].1
-        msg.push_u64(i + 1)
-        msg.push("\t")
+        putn(mut msg, i + 1)
+        putc(mut msg, 9u8)
         let end: u64 = b
         if end > a && content.byte(end - 1) == '\r' { end -= 1 }
-        msg.push(content[a..end].clone())
-        msg.push("\n")
+        put(mut msg, content[a..end])
+        putc(mut msg, 10u8)
     }
     msg
 }
 
-priv fn apply_fuzzy(content: str, old: str, repl: str, all: bool, rel: str) -> Changed {
-    let old_spans: Vec<(u64, u64)> = old_line_spans(old)
+priv fn plan_fuzzy(content: str, old: str, repl: str, all: bool, rel: str, owner: u64) -> Result<Vec<Rep>, str> {
+    let old_lines: Vec<(u64, u64)> = split_line_spans(old)
     let file_lines: Vec<(u64, u64)> = split_line_spans(content)
-    if old_spans.len() == 0 || old_spans.len() > file_lines.len() {
-        return .Fail(closest_msg(content, rel, old, old_spans, file_lines))
+    if old_lines.len() == 0 || old_lines.len() > file_lines.len() {
+        return .Err(closest_msg(content, rel, old, old_lines, file_lines))
     }
     let ends_nl: bool = old.len() > 0 && old.byte(old.len() - 1) == '\n'
-    let n: u64 = old_spans.len()
+    let n: u64 = old_lines.len()
     let matches: Vec<(u64, u64)> = []
     let limit_start: u64 = file_lines.len() - n + 1
     for start in 0..limit_start {
         let matched: bool = for j in 0..n {
             let fl: (u64, u64) = file_lines[start + j]
-            let ol: (u64, u64) = old_spans[j]
+            let ol: (u64, u64) = old_lines[j]
             if !norm_eq(content, fl.0, fl.1, old, ol.0, ol.1) { break false }
         } else {
             true
@@ -572,120 +534,253 @@ priv fn apply_fuzzy(content: str, old: str, repl: str, all: bool, rel: str) -> C
                 last_line.1
             }
             matches.push((s, e))
+            if !all && matches.len() > 1 { break }
         }
     }
     if matches.len() == 0 {
-        return .Fail(closest_msg(content, rel, old, old_spans, file_lines))
+        return .Err(closest_msg(content, rel, old, old_lines, file_lines))
     }
     if matches.len() > 1 && !all {
-        return .Fail(duplicate_msg(rel, content, matches))
+        return .Err(duplicate_msg(rel, content, matches))
     }
-    let old_base: str = indent_string(old, old_spans[0].0, old_spans[0].1)
-    let reps: Vec<(u64, u64, str)> = []
+    let old_base: str = indent_string(old, old_lines[0].0, old_lines[0].1)
+    let reps: Vec<Rep> = []
+    let prev_end: u64 = 0
     for i in 0..matches.len() {
         let start: u64 = matches[i].0
         let end: u64 = matches[i].1
+        if reps.len() > 0 && start < prev_end { continue }
         let file_base: str = file_line_indent(content, start)
         let rep: str = reindent(repl, old_base, file_base)
-        if ends_nl && !rep.ends_with("\n") { rep.push("\n") }
-        reps.push((start, end, rep))
+        if ends_nl && !rep.ends_with("\n") { put(mut rep, "\n") }
+        reps.push(Rep { start: start, end: end, repl: rep, owner: owner })
+        prev_end = end
     }
-    .Done(apply_reps(content, reps))
+    .Ok(reps)
 }
 
-priv fn apply_one(content: str, e: Edit, rel: str) -> Changed {
-    if e.old.len() == 0 { return .Fail("old_text must not be empty") }
+priv fn plan_one(content: str, e: Edit, rel: str, owner: u64) -> Result<Vec<Rep>, str> {
+    if e.old.len() == 0 { return .Err("old_text must not be empty") }
     let old: str = fold_crlf(e.old)
     let repl: str = fold_crlf(e.fresh)
-    if old.len() == 0 { return .Fail("old_text must not be empty") }
-    let spans: Vec<(u64, u64)> = exact_spans(content, old)
+    if old == repl { return .Err("No change: old_text and new_text are identical") }
+    let spans: Vec<(u64, u64)> = exact_spans(content, old, e.all)
     if spans.len() > 0 {
         if spans.len() > 1 && !e.all {
-            return .Fail(duplicate_msg(rel, content, spans))
+            return .Err(duplicate_msg(rel, content, spans))
         }
-        let reps: Vec<(u64, u64, str)> = []
+        let reps: Vec<Rep> = []
         for i in 0..spans.len() {
-            reps.push((spans[i].0, spans[i].1, repl.clone()))
+            reps.push(Rep { start: spans[i].0, end: spans[i].1, repl: repl.clone(), owner: owner })
         }
-        return .Done(apply_reps(content, reps))
+        return .Ok(reps)
     }
-    apply_fuzzy(content, old, repl, e.all, rel)
+    plan_fuzzy(content, old, repl, e.all, rel, owner)
 }
 
-priv fn apply_edits(body: str, edits: Vec<Edit>, rel: str) -> Changed {
-    let cur: str = body.clone()
-    for i in 0..edits.len() {
-        match apply_one(cur, edits[i], rel) {
-            .Done(next) => { cur = next },
-            .Fail(msg) => return .Fail(msg),
+priv fn apply_edits(raw: str, folded: str, edits: Vec<Edit>, rel: str) -> Result<str, str> {
+    let total: u64 = edits.len()
+    let all_reps: Vec<Rep> = []
+    for i in 0..total {
+        match plan_one(folded, edits[i], rel, i + 1) {
+            .Ok(rs) => {
+                for r in move rs { all_reps.push(r) }
+            },
+            .Err(msg) => {
+                if total > 1 { return .Err(indexed_msg(i + 1, msg.clone())) }
+                return .Err(msg)
+            },
         }
     }
-    .Done(cur)
-}
-
-priv fn single_edit(args: str) -> Option<Edit> {
-    let .Some(old) = app.json.text_at(args, "old_text") else { return .None }
-    let .Some(fresh) = app.json.text_at(args, "new_text") else { return .None }
-    let all: bool = app.json.bool_at(args, "all") ?? false
-    .Some(Edit { old: old, fresh: fresh, all: all })
-}
-
-priv fn array_edits(args: str) -> Option<Vec<Edit>> {
-    let root: std.json.Cursor = std.json.Cursor.new(args)
-    let arr_opt: Option<std.json.Cursor> = try {
-        root.get_field("edits")?
-    } catch {
-        std.json.Bad { .. } => return .None,
+    if total > 1 {
+        let i: u64 = 1
+        while i < all_reps.len() {
+            let j: u64 = i
+            while j > 0 && all_reps[j].start < all_reps[j - 1].start {
+                all_reps.swap(j, j - 1)
+                j -= 1
+            }
+            i += 1
+        }
     }
-    let .Some(arr) = arr_opt else { return .None }
+    let reps: Vec<(u64, u64, str)> = []
+    let last_end: u64 = 0
+    let last_owner: u64 = 0
+    for i in 0..all_reps.len() {
+        let start: u64 = all_reps[i].start
+        let end: u64 = all_reps[i].end
+        if start < last_end {
+            if all_reps[i].owner != last_owner {
+                return .Err(overlap_msg(all_reps[i].owner, last_owner))
+            }
+            continue
+        }
+        reps.push((start, end, all_reps[i].repl.clone()))
+        last_end = end
+        last_owner = all_reps[i].owner
+    }
+    .Ok(apply_reps(folded, reps))
+}
+
+priv fn indexed_msg(n: u64, msg: str) -> str {
+    let out: str = buf(32 + msg.len())
+    put(mut out, "edit ")
+    putn(mut out, n)
+    put(mut out, ": ")
+    put(mut out, msg)
+    out
+}
+
+priv fn skip_ws(s: str, i: u64) -> u64 {
+    let j: u64 = i
+    let n: u64 = s.len()
+    while j < n {
+        let c: u8 = s.byte(j)
+        if c != ' ' && c != '\t' && c != '\n' && c != '\r' { break }
+        j += 1
+    }
+    j
+}
+
+priv fn skip_str(s: str, i: u64) -> u64 {
+    let j: u64 = i
+    let n: u64 = s.len()
+    while j < n {
+        let c: u8 = s.byte(j)
+        if c == '"' { return j + 1 }
+        if c == '\\' { j += 2 } else { j += 1 }
+    }
+    n
+}
+
+priv fn skip_item(s: str, i: u64) -> i64 {
+    let n: u64 = s.len()
+    if i >= n { return -1 }
+    let c: u8 = s.byte(i)
+    if c == '"' {
+        let e: u64 = skip_str(s, i + 1)
+        if e < i + 1 || e > n || s.byte(e - 1) != '"' { return -1 }
+        return e.to_i64()
+    }
+    if c != '{' && c != '[' {
+        let k: u64 = i
+        while k < n {
+            let d: u8 = s.byte(k)
+            if d == ',' || d == '}' || d == ']' || d == ' ' || d == '\t' || d == '\n' || d == '\r' { break }
+            k += 1
+        }
+        if k == i { return -1 }
+        return k.to_i64()
+    }
+    let level: u64 = 0
+    let j: u64 = i
+    while j < n {
+        let d: u8 = s.byte(j)
+        if d == '"' {
+            j = skip_str(s, j + 1)
+            if j < 1 || j > n || s.byte(j - 1) != '"' { return -1 }
+            continue
+        }
+        if d == '{' || d == '[' {
+            level += 1
+        } else if d == '}' || d == ']' {
+            level -= 1
+            if level == 0 { return (j + 1).to_i64() }
+        }
+        j += 1
+    }
+    -1
+}
+
+priv fn find_edits(args: str) -> Result<Option<(u64, u64)>, str> {
+    let n: u64 = args.len()
+    let i: u64 = skip_ws(args, 0)
+    if i >= n || args.byte(i) != '{' { return .Err("arguments must be a JSON object") }
+    i += 1
+    loop {
+        let j: u64 = skip_ws(args, i)
+        if j >= n { return .Ok(.None) }
+        let c: u8 = args.byte(j)
+        if c == '}' { return .Ok(.None) }
+        if c == ',' { i = j + 1; continue }
+        if c != '"' { return .Err("arguments must be a JSON object") }
+        let ke: u64 = skip_str(args, j + 1)
+        if ke < j + 1 || ke > n || args.byte(ke - 1) != '"' { return .Err("arguments must be a JSON object") }
+        let key: view str = args[j + 1..ke - 1]
+        let k: u64 = skip_ws(args, ke)
+        if k >= n || args.byte(k) != ':' { return .Err("arguments must be a JSON object") }
+        let v: u64 = skip_ws(args, k + 1)
+        if key == "edits" {
+            if v >= n || args.byte(v) != '[' { return .Err("edits must be an array of {old_text, new_text}") }
+            let end: i64 = skip_item(args, v)
+            if end < 0 { return .Err("edits must be an array of {old_text, new_text}") }
+            return .Ok(.Some((v, end.to_u64())))
+        }
+        let end: i64 = skip_item(args, v)
+        if end < 0 { return .Err("arguments must be a JSON object") }
+        i = end.to_u64()
+    }
+}
+
+priv fn edit_field_msg(idx: u64, field: str) -> str {
+    let out: str = buf(48 + field.len())
+    put(mut out, "edits[")
+    putn(mut out, idx)
+    put(mut out, "].")
+    put(mut out, field)
+    put(mut out, " must be a string")
+    out
+}
+
+priv fn array_edits(args: str) -> Result<Vec<Edit>, str> {
+    let span: (u64, u64) = match find_edits(args) {
+        .Ok(.Some(v)) => v,
+        .Ok(.None) => return .Err("edit requires old_text and new_text, or an edits array of {old_text, new_text}"),
+        .Err(msg) => return .Err(msg.clone()),
+    }
+    let stop: u64 = span.1 - 1
+    let j: u64 = span.0 + 1
     let out: Vec<Edit> = []
     loop {
-        let next_opt: Option<std.json.Cursor> = try {
-            arr.next_elem()?
-        } catch {
-            std.json.Bad { .. } => return .None,
-        }
-        let .Some(el) = next_opt else { break }
-        let old_opt: Option<str> = try {
-            el.opt_str("old_text")?
-        } catch {
-            std.json.Bad { .. } => return .None,
-        }
-        let new_opt: Option<str> = try {
-            el.opt_str("new_text")?
-        } catch {
-            std.json.Bad { .. } => return .None,
-        }
-        let all_opt: Option<bool> = try {
-            el.opt_bool("all")?
-        } catch {
-            std.json.Bad { .. } => return .None,
-        }
-        let .Some(old) = old_opt else { return .None }
-        let .Some(fresh) = new_opt else { return .None }
+        j = skip_ws(args, j)
+        if j >= stop { break }
+        let c: u8 = args.byte(j)
+        if c == ',' { j += 1; continue }
+        if c != '{' { return .Err("edits must contain {old_text, new_text} objects") }
+        let end_i: i64 = skip_item(args, j)
+        if end_i < 0 || end_i.to_u64() > stop { return .Err("edits contains an invalid object") }
+        let el: view str = args[j..end_i.to_u64()]
+        let old_opt: Option<str> = app.json.text_at(el, "old_text")
+        let new_opt: Option<str> = app.json.text_at(el, "new_text")
+        let all_opt: Option<bool> = app.json.bool_at(el, "all")
+        let .Some(old) = old_opt else { return .Err(edit_field_msg(out.len(), "old_text")) }
+        let .Some(fresh) = new_opt else { return .Err(edit_field_msg(out.len(), "new_text")) }
         out.push(Edit { old: old, fresh: fresh, all: all_opt ?? false })
+        j = end_i.to_u64()
     }
-    if out.len() == 0 { return .None }
-    .Some(out)
+    if out.len() == 0 { return .Err("edits must not be empty") }
+    .Ok(out)
 }
 
-priv fn edits_from_args(args: str) -> Option<Vec<Edit>> {
-    if app.json.text_at(args, "old_text") is .Some(_) || app.json.text_at(args, "new_text") is .Some(_) {
-        let .Some(e) = single_edit(args) else { return .None }
+priv fn edits_from_args(args: str) -> Result<Vec<Edit>, str> {
+    let old_opt: Option<str> = app.json.text_at(args, "old_text")
+    let new_opt: Option<str> = app.json.text_at(args, "new_text")
+    if old_opt is .Some(_) || new_opt is .Some(_) {
+        let .Some(old) = old_opt else { return .Err("edit requires old_text and new_text") }
+        let .Some(fresh) = new_opt else { return .Err("edit requires old_text and new_text") }
+        let all: bool = app.json.bool_at(args, "all") ?? false
         let out: Vec<Edit> = []
-        out.push(e)
-        return .Some(out)
+        out.push(Edit { old: old, fresh: fresh, all: all })
+        return .Ok(out)
     }
     array_edits(args)
 }
 
 priv fn with_bom(s: str) -> str {
-    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len() + 3)
-    b.push_byte(0xEFu8)
-    b.push_byte(0xBBu8)
-    b.push_byte(0xBFu8)
-    b.push_str(s)
-    b.to_str() ?? ""
+    let out: str = buf(s.len() + 3)
+    put(mut out, "\u{feff}")
+    put(mut out, s)
+    out
 }
 
 priv struct EditOutcome {
@@ -694,57 +789,46 @@ priv struct EditOutcome {
     updated: str
 }
 
-priv fn make_edit(path: str, rel: str, edits: Vec<Edit>) -> Result<EditOutcome, str> needs { std.sys.Fs } {
+priv fn make_edit(move path: str, rel: str, edits: Vec<Edit>) -> Result<EditOutcome, str> needs { std.sys.Fs } {
     let target: str = follow_target(path)
     let original: str = match load_text(target) {
-        .Text(t) => t,
-        .Missing => return .Err(missing_message(rel, path)),
-        .Dir => return .Err("Cannot edit $rel: it is a folder"),
-        .Other => return .Err("Cannot edit $rel: it is not a regular file"),
-        .Binary => return .Err("Cannot edit $rel: it is a binary file"),
-        .Failed(why) => return .Err("Cannot edit $rel: $why"),
+        .Ok(.Some(t)) => t,
+        .Ok(.None) => return .Err(missing_message(rel, target)),
+        .Err(why) => return .Err(cant_str("edit", rel, why)),
     }
     let bom: bool = has_bom(original)
     let body: str = if bom { original[3..].clone() } else { original.clone() }
-    let crlf: bool = has_crlf(body)
     let folded: str = fold_crlf(body)
-    let next: str = match apply_edits(folded, edits, rel) {
-        .Done(s) => s,
-        .Fail(msg) => return .Err(msg),
+    let next: str = match apply_edits(body, folded, edits, rel) {
+        .Ok(s) => s,
+        .Err(msg) => return .Err(msg.clone()),
     }
-    let new_body: str = if crlf { to_crlf(next) } else { next }
-    let updated: str = if bom { with_bom(new_body) } else { new_body }
+    let fixed: str = if body.contains("\r\n") { to_crlf(next) } else { next }
+    let updated: str = if bom { with_bom(fixed) } else { fixed }
     if updated == original {
-        return .Err("No change: the edit leaves $rel the same")
+        return .Err(cat3("No change: the edit leaves ", rel, " the same"))
     }
     .Ok(EditOutcome { target: target, original: original, updated: updated })
 }
 
-priv fn store_text(path: str, content: str, existed: bool) -> Option<str> needs { std.sys.Fs } {
+priv fn store_text(path: str, content: str) -> Option<str> needs { std.sys.Fs } {
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Some(std.sys.IoKind.message(kind)),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
     try {
-        if existed {
-            std.sys.Fs.write(path, std.bytes.of_str(content))?
-        } else {
-            std.sys.Fs.write_atomic(path, content)?
-        }
+        std.sys.Fs.write_all(fd, content)?
         .None
     } catch {
         std.sys.IoError { kind, .. } => .Some(std.sys.IoKind.message(kind)),
     }
 }
 
-priv fn file_exists(path: str) -> bool needs { std.sys.Fs } {
-    try {
-        std.sys.Fs.exists(path)?
-    } catch {
-        std.sys.IoError { .. } => false,
-    }
-}
-
-priv fn push_undo(mut u: Undo, path: str, old: Option<str>) {
+priv fn push_undo(mut u: Undo, path: str, move old: Option<str>) {
     u.paths.push(path.clone())
-    let stored_old: Option<str> = match old { .Some(s) => .Some(s.clone()), .None => .None }
-    u.olds.push(stored_old)
+    u.olds.push(old)
     if u.paths.len() > MAX_UNDO {
         u.paths.drop_front(1)
         u.olds.drop_front(1)
@@ -752,25 +836,27 @@ priv fn push_undo(mut u: Undo, path: str, old: Option<str>) {
 }
 
 priv fn write_label(rel: str, added: u64, removed: u64, existed: bool) -> str {
-    let l: str = "Wrote "
-    l.push(rel)
-    l.push(" +")
-    l.push_u64(added)
+    let out: str = buf(64)
+    put(mut out, "Wrote ")
+    put(mut out, rel)
+    put(mut out, " +")
+    putn(mut out, added)
     if existed {
-        l.push("/-")
-        l.push_u64(removed)
+        put(mut out, "/-")
+        putn(mut out, removed)
     }
-    l
+    out
 }
 
 priv fn edit_label(rel: str, added: u64, removed: u64) -> str {
-    let l: str = "Edited "
-    l.push(rel)
-    l.push(" +")
-    l.push_u64(added)
-    l.push("/-")
-    l.push_u64(removed)
-    l
+    let out: str = buf(64)
+    put(mut out, "Edited ")
+    put(mut out, rel)
+    put(mut out, " +")
+    putn(mut out, added)
+    put(mut out, "/-")
+    putn(mut out, removed)
+    out
 }
 
 pub fn write(args: str, cwd: str, mut u: Undo) -> app.types.ToolResult needs { std.sys.Fs, std.sys.Env } {
@@ -785,16 +871,12 @@ pub fn write(args: str, cwd: str, mut u: Undo) -> app.types.ToolResult needs { s
     }
     let path: str = resolve(raw_path, cwd)
     let rel: str = display_path(path, cwd)
-    let label: str = "Write $rel"
+    let label: str = cat2("Write ", rel)
     let target: str = follow_target(path)
 
     let old_opt: Option<str> = match load_text(target) {
-        .Missing => .None,
-        .Text(t) => .Some(t),
-        .Dir => return failure(.Write, label, "Cannot write $rel: it is a folder"),
-        .Other => return failure(.Write, label, "Cannot write $rel: it is not a regular file"),
-        .Binary => return failure(.Write, label, "Cannot write $rel: it is a binary file"),
-        .Failed(why) => return failure(.Write, label, "Cannot write $rel: $why"),
+        .Ok(v) => v,
+        .Err(why) => return cant(.Write, label, rel, why),
     }
     let existed: bool = old_opt is .Some(_)
     if !existed {
@@ -804,8 +886,8 @@ pub fn write(args: str, cwd: str, mut u: Undo) -> app.types.ToolResult needs { s
                 std.sys.Fs.make_dir_all(parent)?
             } catch {
                 std.sys.IoError { kind, .. } => {
-                    let msg: str = "Cannot create folder for $rel: ${std.sys.IoKind.message(kind)}"
-                    return failure(.Write, label, msg)
+                    let msg: str = cat4("Cannot create folder for ", rel, ": ", std.sys.IoKind.message(kind))
+                    return failure(.Write, move label, msg)
                 },
             }
         }
@@ -816,14 +898,15 @@ pub fn write(args: str, cwd: str, mut u: Undo) -> app.types.ToolResult needs { s
     }
     let stat: app.diff.Stat = app.diff.stat(old_for_diff, content)
     let diff: str = app.diff.unified(old_for_diff, content, rel)
-    match store_text(target, content, existed) {
-        .Some(why) => return failure(.Write, label, "Cannot write $rel: $why"),
+    match store_text(target, content) {
+        .Some(why) => return cant(.Write, label, rel, why),
         .None => {},
     }
-    push_undo(mut u, target, old_opt)
+    push_undo(mut u, target, move old_opt)
     let final_label: str = write_label(rel, stat.added, stat.removed, existed)
-    let out: str = "Wrote $rel\n"
-    out.push(diff)
+    let out: str = cat2("Wrote ", rel)
+    put(mut out, "\n")
+    put(mut out, diff)
     app.types.ToolResult {
         ok: true,
         output: out,
@@ -844,25 +927,26 @@ pub fn edit(args: str, cwd: str, mut u: Undo) -> app.types.ToolResult needs { st
     }
     let path: str = resolve(raw_path, cwd)
     let rel: str = display_path(path, cwd)
-    let label: str = "Edit $rel"
+    let label: str = cat2("Edit ", rel)
     let edits: Vec<Edit> = match edits_from_args(args) {
-        .Some(v) => v,
-        .None => return failure(.Edit, label, "edit requires old_text and new_text, or an edits array of {old_text, new_text}"),
+        .Ok(v) => v,
+        .Err(msg) => return failure(.Edit, move label, msg),
     }
     let outcome: EditOutcome = match make_edit(path, rel, edits) {
         .Ok(o) => o,
-        .Err(msg) => return failure(.Edit, label, msg),
+        .Err(msg) => return failure(.Edit, move label, msg),
     }
     let stat: app.diff.Stat = app.diff.stat(outcome.original, outcome.updated)
     let diff: str = app.diff.unified(outcome.original, outcome.updated, rel)
-    match store_text(outcome.target, outcome.updated, true) {
-        .Some(why) => return failure(.Edit, label, "Cannot write $rel: $why"),
+    match store_text(outcome.target, outcome.updated) {
+        .Some(why) => return cant(.Edit, label, rel, why),
         .None => {},
     }
     push_undo(mut u, outcome.target, .Some(outcome.original))
     let final_label: str = edit_label(rel, stat.added, stat.removed)
-    let out: str = "Edited $rel\n"
-    out.push(diff)
+    let out: str = cat2("Edited ", rel)
+    put(mut out, "\n")
+    put(mut out, diff)
     app.types.ToolResult {
         ok: true,
         output: out,
@@ -887,15 +971,15 @@ pub fn preview(name: str, args: str, cwd: str, cols: u64) -> Vec<str> needs { st
         let .Some(content) = app.json.text_at(args, "content") else { return [] }
         let target: str = follow_target(path)
         let old: str = match load_text(target) {
-            .Text(t) => t,
-            .Missing => "",
-            _ => return [],
+            .Ok(.Some(t)) => t,
+            .Ok(.None) => "",
+            .Err(_) => return [],
         }
         return app.diff.rows(old, content, cols, PREVIEW_MAX_ROWS)
     }
     let edits: Vec<Edit> = match edits_from_args(args) {
-        .Some(v) => v,
-        .None => return [],
+        .Ok(v) => v,
+        .Err(_) => return [],
     }
     match make_edit(path, rel, edits) {
         .Ok(o) => app.diff.rows(o.original, o.updated, cols, PREVIEW_MAX_ROWS),
@@ -912,20 +996,13 @@ pub fn Undo.pop(mut u: Undo) -> Option<str> needs { std.sys.Fs } {
     let idx: u64 = u.paths.len() - 1
     let path: str = u.paths[idx].clone()
     let old_opt: Option<str> = u.olds[idx].clone()
-    let _p: Option<str> = try { Option.Some(u.paths.pop()?) } catch { std.NotFound { .. } => Option.None }
-    let _o: Option<Option<str>> = try { Option.Some(u.olds.pop()?) } catch { std.NotFound { .. } => Option.None }
+    let _ = u.paths.try_pop()
+    let _ = u.olds.try_pop()
     match old_opt {
         .Some(old) => {
-            let existed: bool = file_exists(path)
-            match store_text(path, old, existed) {
-                .Some(why) => {
-                    let msg: str = "Could not undo $path: $why"
-                    .Some(msg)
-                },
-                .None => {
-                    let msg: str = "Undid $path"
-                    .Some(msg)
-                },
+            match store_text(path, old) {
+                .Some(why) => .Some(cat4("Could not undo ", path, ": ", why)),
+                .None => .Some(cat2("Undid ", path)),
             }
         },
         .None => {
@@ -934,13 +1011,11 @@ pub fn Undo.pop(mut u: Undo) -> Option<str> needs { std.sys.Fs } {
             } catch {
                 std.sys.IoError { kind, .. } => {
                     if !(kind is .NotFound) {
-                        let msg: str = "Could not undo $path: ${std.sys.IoKind.message(kind)}"
-                        return .Some(msg)
+                        return .Some(cat4("Could not undo ", path, ": ", std.sys.IoKind.message(kind)))
                     }
                 },
             }
-            let msg: str = "Undid $path"
-            .Some(msg)
+            .Some(cat2("Undid ", path))
         },
     }
 }

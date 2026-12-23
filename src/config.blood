@@ -1,6 +1,39 @@
 /// Settings in ~/.typ0/config.json and the gateway key.
 namespace app.config
 
+@overflow(wrap)
+priv fn join_path(base: str, child: str) -> str {
+    if child.is_empty() { return base.clone() }
+    if base.is_empty() || child.byte(0) == '/' { return child.clone() }
+    let out = std.text.with_capacity(base.len() + child.len() + 1)
+    out.push(base)
+    if base.byte(base.len() - 1) != '/' { out.push("/") }
+    out.push(child)
+    out
+}
+
+@overflow(wrap)
+priv fn parent_path(p: str) -> Option<str> {
+    if p.is_empty() { return .None }
+    let e = p.len()
+    while e > 0 && p.byte(e - 1) == '/' { e -= 1 }
+    if e == 0 { return .None }
+    let s = e
+    let found = false
+    while s > 0 {
+        s -= 1
+        if p.byte(s) == '/' { found = true; break }
+    }
+    if !found { return .Some("") }
+    let limit = s
+    while limit > 0 && p.byte(limit - 1) == '/' { limit -= 1 }
+    if limit == 0 {
+        if p.byte(0) == '/' { return .Some("/") }
+        return .Some("")
+    }
+    .Some(p[0..limit].clone())
+}
+
 pub struct Config {
     pub model: str = "anthropic/claude-sonnet-5.6"
     pub effort: str = ""
@@ -10,6 +43,7 @@ pub struct Config {
 }
 
 /// The file, then the environment: AI_GATEWAY_API_KEY, VERCEL_OIDC_TOKEN, TYP0_MODEL, TYP0_BASE_URL.
+@overflow(wrap)
 pub fn load() -> Config needs { std.sys.Fs, std.sys.Env } {
     let cfg: Config = match config_path() {
         .Some(path) => match read_file(path) {
@@ -23,6 +57,7 @@ pub fn load() -> Config needs { std.sys.Fs, std.sys.Env } {
 }
 
 /// Writes model, effort and mode, keeping unknown fields. False when it could not write.
+@overflow(wrap)
 pub fn save(c: Config) -> bool needs { std.sys.Fs, std.sys.Env } {
     let path: str = match config_path() {
         .Some(p) => p,
@@ -43,6 +78,7 @@ pub fn save(c: Config) -> bool needs { std.sys.Fs, std.sys.Env } {
 }
 
 /// Stores the key with mode 0600.
+@overflow(wrap)
 pub fn save_key(key: str) -> bool needs { std.sys.Fs, std.sys.Env } {
     let path: str = match config_path() {
         .Some(p) => p,
@@ -62,6 +98,7 @@ pub fn save_key(key: str) -> bool needs { std.sys.Fs, std.sys.Env } {
     write_private(path, out.view_of())
 }
 
+@overflow(wrap)
 pub fn mode_name(m: app.types.Mode) -> str {
     match m {
         .Auto => "auto",
@@ -70,6 +107,7 @@ pub fn mode_name(m: app.types.Mode) -> str {
     }
 }
 
+@overflow(wrap)
 priv fn mode_file(m: app.types.Mode) -> str {
     match m {
         .Auto => "auto",
@@ -78,13 +116,15 @@ priv fn mode_file(m: app.types.Mode) -> str {
     }
 }
 
+@overflow(wrap)
 priv fn config_path() -> Option<str> needs { std.sys.Env } {
     match std.sys.home_dir() {
-        .Some(home) => .Some(std.path.join(std.path.join(home, ".typ0"), "config.json")),
+        .Some(home) => .Some(join_path(join_path(home, ".typ0"), "config.json")),
         .None => .None,
     }
 }
 
+@overflow(wrap)
 priv fn read_file(path: str) -> Option<str> needs { std.sys.Fs } {
     let text: str = try { std.sys.Fs.read_text(path)? } catch {
         std.sys.IoError { .. } => return .None,
@@ -93,8 +133,9 @@ priv fn read_file(path: str) -> Option<str> needs { std.sys.Fs } {
     .Some(text)
 }
 
+@overflow(wrap)
 priv fn make_parent(path: str) -> bool needs { std.sys.Fs } {
-    let dir: str = try { std.path.parent(path)? } catch { NotFound {} => return false }
+    let .Some(dir) = parent_path(path) else { return false }
     try {
         std.sys.Fs.make_dir_all(dir)?
         true
@@ -103,6 +144,7 @@ priv fn make_parent(path: str) -> bool needs { std.sys.Fs } {
     }
 }
 
+@overflow(wrap)
 priv fn write_private(path: str, bytes: [u8]) -> bool needs { std.sys.Fs } {
     let staged: std.sys.AtomicFile = try {
         std.sys.AtomicFile.create(path, 384u32)?
@@ -127,6 +169,7 @@ priv fn write_private(path: str, bytes: [u8]) -> bool needs { std.sys.Fs } {
     }
 }
 
+@overflow(wrap)
 priv fn append_str_field(mut out: std.bytes.Bytes, mut first: bool, key: str, value: str) {
     if !first { out.push_byte(',') }
     out.push_byte('"')
@@ -136,6 +179,7 @@ priv fn append_str_field(mut out: std.bytes.Bytes, mut first: bool, key: str, va
     first = false
 }
 
+@overflow(wrap)
 priv fn append_old_fields(
     mut out: std.bytes.Bytes,
     mut first: bool,
@@ -165,6 +209,7 @@ priv fn append_old_fields(
     }
 }
 
+@overflow(wrap)
 priv fn parse_text(text: str) -> Option<Config> {
     let bytes: [u8] = text
     let cfg: Config = Config {}
@@ -192,6 +237,7 @@ priv fn parse_text(text: str) -> Option<Config> {
     }
 }
 
+@overflow(wrap)
 priv fn parse_mode(s: str) -> Option<app.types.Mode> {
     if s == "auto" { .Some(.Auto) }
     else if s == "ask" { .Some(.Ask) }
@@ -199,6 +245,7 @@ priv fn parse_mode(s: str) -> Option<app.types.Mode> {
     else { .None }
 }
 
+@overflow(wrap)
 priv fn apply_env(mut c: Config) needs { std.sys.Env } {
     if std.sys.Env.var_non_empty("AI_GATEWAY_API_KEY") is .Some(v) {
         c.key = v
@@ -213,6 +260,7 @@ priv fn apply_env(mut c: Config) needs { std.sys.Env } {
     }
 }
 
+@overflow(wrap)
 priv fn normalize_base(s: str) -> Option<str> {
     if !valid_base(s) { return .None }
     let n: u64 = trim_slashes(s)
@@ -221,6 +269,7 @@ priv fn normalize_base(s: str) -> Option<str> {
     .Some(part.to_owned())
 }
 
+@overflow(wrap)
 priv fn trim_slashes(s: str) -> u64 {
     loop (n: u64 = s.len()) {
         if n == 0 || s.byte(n - 1u64) != '/' { break n }
@@ -228,6 +277,7 @@ priv fn trim_slashes(s: str) -> u64 {
     }
 }
 
+@overflow(wrap)
 priv fn valid_base(s: str) -> bool {
     if s.starts_with("https://") {
         if s.len() <= 8 || base_bad(s) { return false }
@@ -251,6 +301,7 @@ priv fn valid_base(s: str) -> bool {
     false
 }
 
+@overflow(wrap)
 priv fn base_bad(s: str) -> bool {
     for i in 0..s.len() {
         let b: u8 = s.byte(i)
@@ -259,6 +310,7 @@ priv fn base_bad(s: str) -> bool {
     false
 }
 
+@overflow(wrap)
 priv fn host_is_localhost(host: view str) -> bool {
     let want: str = "localhost"
     if host.len() != want.len() { return false }

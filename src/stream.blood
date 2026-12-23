@@ -2,12 +2,10 @@
 namespace app.stream
 
 /// One provider tool call tracked across chunks so CallStart is emitted once.
-@derive(Copy)
 priv struct CallTrack {
     index: u64
-    key: u64
-    has_key: bool
-    started: bool
+    id: str = ""
+    name: str = ""
 }
 
 pub struct Decoder {
@@ -81,18 +79,18 @@ priv fn process_line(mut d: Decoder, line: [u8], mut out: Vec<app.types.StreamEv
     }
     if line[0] == ':' { return }
     let colon: u64 = std.bytes.find_byte(line, 0, line.len(), ':')
-    if !is_data_name(line[0..colon]) { return }
-    let value: [u8] = if colon < line.len() {
+    if !(colon == 4 && line[0] == 'd' && line[1] == 'a' && line[2] == 't' && line[3] == 'a') {
+        return
+    }
+    let start: u64 = if colon < line.len() {
         let at: u64 = colon + 1
-        if at < line.len() && line[at] == ' ' { line[at + 1..line.len()] } else { line[at..line.len()] }
-    } else { line[line.len()..line.len()] }
+        if at < line.len() && line[at] == ' ' { at + 1 } else { at }
+    } else {
+        colon
+    }
     if d.has_data { d.data.push_byte('\n') }
-    d.data.push_bytes(value)
+    if start < line.len() { d.data.push_bytes(line[start..line.len()]) }
     d.has_data = true
-}
-
-priv fn is_data_name(name: [u8]) -> bool {
-    name.len() == 4 && name[0] == 'd' && name[1] == 'a' && name[2] == 't' && name[3] == 'a'
 }
 
 priv fn Decoder.dispatch(mut d: Decoder, mut out: Vec<app.types.StreamEvent>) {
@@ -105,6 +103,10 @@ priv fn Decoder.dispatch(mut d: Decoder, mut out: Vec<app.types.StreamEvent>) {
     d.has_data = false
 }
 
+priv fn is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
 priv fn is_done(payload: [u8]) -> bool {
     let n: u64 = payload.len()
     let lo: u64 = 0
@@ -113,10 +115,6 @@ priv fn is_done(payload: [u8]) -> bool {
     while hi > lo && is_ws(payload[hi - 1]) { hi -= 1 }
     if hi - lo != 6 { return false }
     payload[lo] == '[' && payload[lo + 1] == 'D' && payload[lo + 2] == 'O' && payload[lo + 3] == 'N' && payload[lo + 4] == 'E' && payload[lo + 5] == ']'
-}
-
-priv fn is_ws(b: u8) -> bool {
-    b == ' ' || b == '\t' || b == '\r' || b == '\n'
 }
 
 priv fn ws_at(src: [u8], from: u64) -> u64 {
@@ -195,6 +193,15 @@ priv fn Scan.next_key(mut s: Scan) -> Option<(u64, u64)> {
     .Some((ks, ke))
 }
 
+priv fn Scan.enter(mut s: Scan, open: u8) -> bool {
+    if s.at < s.src.len() && s.src[s.at] == open {
+        s.at += 1
+        return true
+    }
+    s.skip()
+    false
+}
+
 priv fn Scan.skip(mut s: Scan) {
     let src: [u8] = s.src
     let n: u64 = src.len()
@@ -254,97 +261,22 @@ priv fn Scan.str(mut s: Scan) -> str {
         s.at = n
         return ""
     }
-    let start: u64 = s.at + 1
-    let scan: u64 = start
-    let first: u64 = n
-    while scan < n {
-        let j: u64 = std.bytes.find_byte2(src, scan, n, '"', '\\')
-        if j >= n {
-            s.bad = true
-            s.at = n
-            return ""
-        }
-        if src[j] == '"' {
-            s.at = j + 1
-            if first >= n { return std.text.from_utf8_slice(src[start..j]) ?? "" }
-            return unescape_json(src[start..j], first - start)
-        }
-        if first >= n { first = j }
-        if n - j < 2 {
-            s.bad = true
-            s.at = n
-            return ""
-        }
-        scan = j + 2
+    let start: u64 = s.at
+    let p: u64 = s.at
+    let out: str = std.json.get_str(src, mut p) catch { std.json.Bad { .. } => "" }
+    if p <= start || p > n {
+        s.bad = true
+        s.at = n
+        return ""
     }
-    s.bad = true
-    s.at = n
+    s.at = p
+    out
+}
+
+priv fn Scan.value_str(mut s: Scan) -> str {
+    if s.at < s.src.len() && s.src[s.at] == '"' { return s.str() }
+    s.skip()
     ""
-}
-
-priv fn unescape_json(body: [u8], first: u64) -> str {
-    let bn: u64 = body.len()
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bn)
-    if first > 0 && first < bn { out.push_bytes(body[0..first]) }
-    let i: u64 = first
-    let run: u64 = first
-    while i < bn {
-        if body[i] == '\\' {
-            if i > run { out.push_bytes(body[run..i]) }
-            i += 1
-            if i >= bn {
-                run = bn
-                break
-            }
-            let e: u8 = body[i]
-            i += 1
-            if e == '"' || e == '\\' || e == '/' { out.push_byte(e) }
-            else if e == 'b' { out.push_byte(8) }
-            else if e == 'f' { out.push_byte(12) }
-            else if e == 'n' { out.push_byte(10) }
-            else if e == 'r' { out.push_byte(13) }
-            else if e == 't' { out.push_byte(9) }
-            else if e == 'u' {
-                let hi: u32 = hex4(body, i, bn)
-                i = if bn - i >= 4 { i + 4 } else { bn }
-                let cp: u32 = 0
-                if hi >= 0xd800 && hi < 0xdc00 {
-                    if bn - i >= 6 && body[i] == '\\' && body[i + 1] == 'u' {
-                        let lo: u32 = hex4(body, i + 2, bn)
-                        if lo >= 0xdc00 && lo < 0xe000 {
-                            i += 6
-                            cp = 0x10000 + ((hi - 0xd800) << 10) + (lo - 0xdc00)
-                        } else { cp = 0xfffd }
-                    } else { cp = 0xfffd }
-                } else if hi >= 0xdc00 && hi < 0xe000 || hi > 0x10ffff { cp = 0xfffd }
-                else { cp = hi }
-                let _ = out.push_scalar(cp)
-            } else { out.push_byte(e) }
-            run = i
-        }
-        if i >= bn { break }
-        let next: u64 = std.bytes.find_byte(body, i, bn, '\\')
-        if next >= bn { break }
-        i = next
-    }
-    if run < bn { out.push_bytes(body[run..bn]) }
-    out.to_str() ?? ""
-}
-
-priv fn hex4(src: [u8], at: u64, n: u64) -> u32 {
-    if at > n || n - at < 4 { return 0xfffd }
-    let v: u32 = 0
-    let k: u64 = 0
-    while k < 4 {
-        let c: u8 = src[at + k]
-        let d: u32 = if c >= '0' && c <= '9' { (c - '0').to_u32() }
-        else if c >= 'a' && c <= 'f' { (c - 'a' + 10).to_u32() }
-        else if c >= 'A' && c <= 'F' { (c - 'A' + 10).to_u32() }
-        else { return 0xfffd }
-        v = (v << 4) | d
-        k += 1
-    }
-    v
 }
 
 priv fn Scan.uint(mut s: Scan) -> u64 {
@@ -363,23 +295,31 @@ priv fn Scan.uint(mut s: Scan) -> u64 {
     v
 }
 
+priv fn Scan.value_uint(mut s: Scan) -> u64 {
+    if s.at < s.src.len() && s.src[s.at] >= '0' && s.src[s.at] <= '9' { return s.uint() }
+    s.skip()
+    0
+}
+
 priv fn Scan.cost_micros(mut s: Scan) -> u64 {
     let src: [u8] = s.src
     let n: u64 = src.len()
     let i: u64 = s.at
-    let neg: bool = i < n && src[i] == '-'
+    if i >= n || (src[i] != '-' && (src[i] < '0' || src[i] > '9')) {
+        s.skip()
+        return 0
+    }
+    let neg: bool = src[i] == '-'
     if neg { i += 1 }
     let mant: u64 = 0
-    let nd: u64 = 0
-    let e: i64 = 0
+    let scale: i64 = 0
     while i < n && src[i] >= '0' && src[i] <= '9' {
         let d: u64 = (src[i] - '0').to_u64()
         if !(mant == 0 && d == 0) {
-            if nd < 19 {
+            if mant < 1000000000000000000 {
                 mant = mant * 10 + d
-                nd += 1
-            } else if e < 1000 {
-                e += 1
+            } else if scale < 1000 {
+                scale += 1
             }
         }
         i += 1
@@ -388,16 +328,11 @@ priv fn Scan.cost_micros(mut s: Scan) -> u64 {
         i += 1
         while i < n && src[i] >= '0' && src[i] <= '9' {
             let d: u64 = (src[i] - '0').to_u64()
-            if nd == 0 {
-                if e > -1000 { e -= 1 }
-                if d != 0 {
-                    mant = d
-                    nd = 1
-                }
-            } else if nd < 19 {
+            if mant == 0 && d == 0 {
+                if scale > -1000 { scale -= 1 }
+            } else if mant < 1000000000000000000 {
                 mant = mant * 10 + d
-                nd += 1
-                if e > -1000 { e -= 1 }
+                if scale > -1000 { scale -= 1 }
             }
             i += 1
         }
@@ -415,14 +350,14 @@ priv fn Scan.cost_micros(mut s: Scan) -> u64 {
             i += 1
         }
         if eneg {
-            if e > -2000 { e -= ex.to_i64() }
+            if scale > -2000 { scale -= ex.to_i64() }
         } else {
-            if e < 2000 { e += ex.to_i64() }
+            if scale < 2000 { scale += ex.to_i64() }
         }
     }
     s.at = i
     if neg || mant == 0 { return 0 }
-    let p: i64 = e + 6
+    let p: i64 = scale + 6
     if p >= 0 {
         let lim: u64 = 10000000000000000000
         let v: u64 = mant
@@ -475,10 +410,10 @@ priv fn parse_event(mut d: Decoder, src: [u8], mut out: Vec<app.types.StreamEven
 priv fn parse_choices(
     mut s: Scan, src: [u8], mut d: Decoder, mut out: Vec<app.types.StreamEvent>,
 ) {
+    if !s.enter('[') { return }
     let n: u64 = src.len()
-    if s.at >= n || src[s.at] != '[' { s.skip(); return }
-    s.at += 1
-    loop (index: u64 = 0) {
+    let first: bool = true
+    loop {
         s.ws()
         if s.at >= n { break }
         let c: u8 = src[s.at]
@@ -488,37 +423,30 @@ priv fn parse_choices(
         }
         if c == ',' {
             s.at += 1
-            continue(index)
+            continue
         }
         let before: u64 = s.at
-        if index == 0 && c == '{' {
+        if first && c == '{' {
+            first = false
             parse_choice(mut s, src, mut d, mut out)
         } else {
             s.skip()
         }
         if s.at <= before { s.at = before + 1 }
-        continue(index + 1)
     }
 }
 
 priv fn parse_choice(
     mut s: Scan, src: [u8], mut d: Decoder, mut out: Vec<app.types.StreamEvent>,
 ) {
-    let n: u64 = src.len()
-    if s.at >= n || src[s.at] != '{' {
-        s.skip()
-        return
-    }
-    s.at += 1
+    if !s.enter('{') { return }
     loop {
         let .Some(k) = s.next_key() else { break }
         if key_is(src, k.0, k.1, "delta") {
             parse_delta(mut s, src, mut d, mut out)
         } else if key_is(src, k.0, k.1, "finish_reason") {
-            if s.at < n && src[s.at] == '"' {
-                let reason: str = s.str()
-                if reason.len() > 0 { out.push(.Finish(reason)) }
-            } else { s.skip() }
+            let reason: str = s.value_str()
+            if reason.len() > 0 { out.push(.Finish(reason)) }
         } else {
             s.skip()
         }
@@ -528,24 +456,15 @@ priv fn parse_choice(
 priv fn parse_delta(
     mut s: Scan, src: [u8], mut d: Decoder, mut out: Vec<app.types.StreamEvent>,
 ) {
-    let n: u64 = src.len()
-    if s.at >= n || src[s.at] != '{' {
-        s.skip()
-        return
-    }
-    s.at += 1
+    if !s.enter('{') { return }
     loop {
         let .Some(k) = s.next_key() else { break }
         if key_is(src, k.0, k.1, "content") {
-            if s.at < n && src[s.at] == '"' {
-                let text: str = s.str()
-                if text.len() > 0 { out.push(.Text(text)) }
-            } else { s.skip() }
+            let text: str = s.value_str()
+            if text.len() > 0 { out.push(.Text(text)) }
         } else if key_is(src, k.0, k.1, "reasoning") || key_is(src, k.0, k.1, "reasoning_content") {
-            if s.at < n && src[s.at] == '"' {
-                let text: str = s.str()
-                if text.len() > 0 { out.push(.Reasoning(text)) }
-            } else { s.skip() }
+            let text: str = s.value_str()
+            if text.len() > 0 { out.push(.Reasoning(text)) }
         } else if key_is(src, k.0, k.1, "tool_calls") {
             parse_tool_calls(mut s, src, mut d, mut out)
         } else {
@@ -557,10 +476,10 @@ priv fn parse_delta(
 priv fn parse_tool_calls(
     mut s: Scan, src: [u8], mut d: Decoder, mut out: Vec<app.types.StreamEvent>,
 ) {
+    if !s.enter('[') { return }
     let n: u64 = src.len()
-    if s.at >= n || src[s.at] != '[' { s.skip(); return }
-    s.at += 1
-    loop (ordinal: u64 = 0) {
+    let ordinal: u64 = 0
+    loop {
         s.ws()
         if s.at >= n { break }
         let c: u8 = src[s.at]
@@ -570,34 +489,27 @@ priv fn parse_tool_calls(
         }
         if c == ',' {
             s.at += 1
-            continue(ordinal)
+            continue
         }
         let before: u64 = s.at
         if c == '{' {
             parse_tool_call(mut s, src, mut d, ordinal, mut out)
+            ordinal += 1
         } else {
             s.skip()
         }
         if s.at <= before { s.at = before + 1 }
-        continue(ordinal + 1)
     }
 }
 
 priv fn parse_tool_call(
     mut s: Scan, src: [u8], mut d: Decoder, ordinal: u64, mut out: Vec<app.types.StreamEvent>,
 ) {
+    if !s.enter('{') { return }
     let n: u64 = src.len()
-    if s.at >= n || src[s.at] != '{' {
-        s.skip()
-        return
-    }
-    s.at += 1
     let index: Option<u64> = .None
     let id: str = ""
     let name: str = ""
-    let key_hint: u64 = 0
-    let has_key_hint: bool = false
-    let seen: bool = false
     let args: str = ""
     loop {
         let .Some(k) = s.next_key() else { break }
@@ -606,46 +518,19 @@ priv fn parse_tool_call(
                 index = .Some(s.uint())
             } else { s.skip() }
         } else if key_is(src, k.0, k.1, "id") {
-            if s.at < n && src[s.at] == '"' {
-                let raw: str = s.str()
-                let rb: [u8] = raw
-                if rb.len() > 0 {
-                    key_hint = call_hash_bytes(rb)
-                    has_key_hint = true
-                    if !seen {
-                        let already: bool = if index is .Some(idx) {
-                            index_started(d, idx)
-                        } else { key_started(d, key_hint) }
-                        if already { seen = true } else { id = raw }
-                    }
-                }
-            } else { s.skip() }
+            let raw: str = s.value_str()
+            if raw.len() > 0 { id = raw }
         } else if key_is(src, k.0, k.1, "function") {
             if s.at < n && src[s.at] == '{' {
                 s.at += 1
                 loop {
                     let .Some(fk) = s.next_key() else { break }
                     if key_is(src, fk.0, fk.1, "name") {
-                        if s.at < n && src[s.at] == '"' {
-                            let raw: str = s.str()
-                            let rb: [u8] = raw
-                            if rb.len() > 0 {
-                                if !has_key_hint {
-                                    key_hint = call_hash_bytes(rb)
-                                    has_key_hint = true
-                                }
-                                if !seen {
-                                    let already: bool = if index is .Some(idx) {
-                                        index_started(d, idx)
-                                    } else { key_started(d, key_hint) }
-                                    if already { seen = true } else { name = raw }
-                                }
-                            }
-                        } else { s.skip() }
+                        let raw: str = s.value_str()
+                        if raw.len() > 0 { name = raw }
                     } else if key_is(src, fk.0, fk.1, "arguments") {
-                        if s.at < n && src[s.at] == '"' {
-                            args = s.str()
-                        } else { s.skip() }
+                        let raw: str = s.value_str()
+                        if raw.len() > 0 { args = raw }
                     } else {
                         s.skip()
                     }
@@ -655,58 +540,50 @@ priv fn parse_tool_call(
             s.skip()
         }
     }
-    let call_index: u64 = note_call(mut d, index, key_hint, has_key_hint, move id, move name, ordinal, mut out)
+    let call_index: u64 = note_call(mut d, index, move id, move name, ordinal, mut out)
     if args.len() > 0 {
         out.push(.CallArgs { index: call_index, part: args })
     }
 }
 
-@overflow(wrap)
-priv fn call_hash_bytes(xs: [u8]) -> u64 {
-    let h: u64 = 14695981039346656037
-    let i: u64 = 0
-    while i < xs.len() {
-        h = (h ^ xs[i].to_u64()) * 1099511628211
-        i += 1
-    }
-    h
-}
-
 priv fn note_call(
-    mut d: Decoder, explicit: Option<u64>, key: u64, has_key: bool, move id: str, move name: str,
+    mut d: Decoder, explicit: Option<u64>, move id: str, move name: str,
     ordinal: u64, mut out: Vec<app.types.StreamEvent>,
 ) -> u64 {
     let chosen: u64 = 0
     let pos: u64 = 0
-    let has_track: bool = false
-    let started: bool = false
+    let found: bool = false
     if explicit is .Some(want) {
         chosen = want
         loop (i: u64 = 0) {
             if i >= d.calls.len() { break }
             if d.calls[i].index == want {
                 pos = i
-                has_track = true
-                started = d.calls[i].started
+                found = true
                 break
             }
             continue(i + 1)
         }
-    } else if has_key {
+    } else if id.len() > 0 || name.len() > 0 {
+        let by_id: bool = id.len() > 0
         loop (i: u64 = 0) {
             if i >= d.calls.len() { break }
-            if d.calls[i].has_key && d.calls[i].key == key {
+            let same: bool = if by_id { d.calls[i].id == id } else { d.calls[i].name == name }
+            if same {
                 chosen = d.calls[i].index
                 pos = i
-                has_track = true
-                started = d.calls[i].started
+                found = true
                 break
             }
             continue(i + 1)
         }
-        if !has_track {
+        if !found {
             chosen = d.next_auto
-            while index_used(d, chosen) { chosen += 1 }
+            let guard: u64 = 0
+            while index_used(d, chosen) && guard <= d.calls.len() {
+                chosen = if chosen == std.u64.MAX { chosen } else { chosen + 1 }
+                guard += 1
+            }
         }
     } else {
         chosen = if ordinal > 0 { ordinal } else if d.has_last { d.last_index } else { 0 }
@@ -714,25 +591,23 @@ priv fn note_call(
             if i >= d.calls.len() { break }
             if d.calls[i].index == chosen {
                 pos = i
-                has_track = true
-                started = d.calls[i].started
+                found = true
                 break
             }
             continue(i + 1)
         }
     }
-    if !has_track {
-        d.calls.push(CallTrack { index: chosen, key: key, has_key: has_key, started: false })
-        pos = d.calls.len() - 1
+    if !found {
+        d.calls.push(CallTrack { index: chosen, id: id.clone(), name: name.clone() })
+        out.push(.CallStart { index: chosen, id: id, name: name })
+    } else {
+        if d.calls[pos].id.len() == 0 && id.len() > 0 { d.calls[pos].id = id }
+        if d.calls[pos].name.len() == 0 && name.len() > 0 { d.calls[pos].name = name }
     }
     d.last_index = chosen
     d.has_last = true
     if chosen >= d.next_auto {
         d.next_auto = if chosen == std.u64.MAX { chosen } else { chosen + 1 }
-    }
-    if !started {
-        out.push(.CallStart { index: chosen, id: id, name: name })
-        d.calls[pos].started = true
     }
     chosen
 }
@@ -746,28 +621,8 @@ priv fn index_used(d: Decoder, idx: u64) -> bool {
     false
 }
 
-priv fn index_started(d: Decoder, idx: u64) -> bool {
-    let i: u64 = 0
-    while i < d.calls.len() {
-        if d.calls[i].index == idx { return d.calls[i].started }
-        i += 1
-    }
-    false
-}
-
-priv fn key_started(d: Decoder, key: u64) -> bool {
-    let i: u64 = 0
-    while i < d.calls.len() {
-        if d.calls[i].has_key && d.calls[i].key == key { return d.calls[i].started }
-        i += 1
-    }
-    false
-}
-
 priv fn parse_usage(mut s: Scan, src: [u8], mut out: Vec<app.types.StreamEvent>) {
-    let n: u64 = src.len()
-    if s.at >= n || src[s.at] != '{' { s.skip(); return }
-    s.at += 1
+    if !s.enter('{') { return }
     let input: u64 = 0
     let output: u64 = 0
     let cached: u64 = 0
@@ -775,23 +630,20 @@ priv fn parse_usage(mut s: Scan, src: [u8], mut out: Vec<app.types.StreamEvent>)
     loop {
         let .Some(k) = s.next_key() else { break }
         if key_is(src, k.0, k.1, "prompt_tokens") {
-            if s.at < n && src[s.at] >= '0' && src[s.at] <= '9' { input = s.uint() } else { s.skip() }
+            input = s.value_uint()
         } else if key_is(src, k.0, k.1, "completion_tokens") {
-            if s.at < n && src[s.at] >= '0' && src[s.at] <= '9' { output = s.uint() } else { s.skip() }
+            output = s.value_uint()
         } else if key_is(src, k.0, k.1, "cost") {
-            if s.at < n && (src[s.at] == '-' || (src[s.at] >= '0' && src[s.at] <= '9')) {
-                cost = s.cost_micros()
-            } else { s.skip() }
+            cost = s.cost_micros()
         } else if key_is(src, k.0, k.1, "prompt_tokens_details") {
-            if s.at < n && src[s.at] == '{' {
-                s.at += 1
+            if s.enter('{') {
                 loop {
                     let .Some(dk) = s.next_key() else { break }
                     if key_is(src, dk.0, dk.1, "cached_tokens") {
-                        if s.at < n && src[s.at] >= '0' && src[s.at] <= '9' { cached = s.uint() } else { s.skip() }
+                        cached = s.value_uint()
                     } else { s.skip() }
                 }
-            } else { s.skip() }
+            }
         } else { s.skip() }
     }
     out.push(.Used(app.types.Usage { input: input, output: output, cached: cached, cost: cost }))
@@ -802,20 +654,19 @@ priv fn parse_stream_error(mut s: Scan, src: [u8], mut out: Vec<app.types.Stream
     if s.at >= n { return }
     if src[s.at] == '"' {
         let msg: str = s.str()
-        out.push(.Failed(msg))
+        if msg.len() > 0 { out.push(.Failed(msg)) }
         return
     }
-    if src[s.at] != '{' { s.skip(); return }
-    s.at += 1
+    if !s.enter('{') { return }
+    let msg: str = ""
     loop {
         let .Some(k) = s.next_key() else { break }
         if key_is(src, k.0, k.1, "message") {
-            if s.at < n && src[s.at] == '"' {
-                let msg: str = s.str()
-                out.push(.Failed(msg))
-            } else { s.skip() }
+            let m: str = s.value_str()
+            if m.len() > 0 { msg = m }
         } else { s.skip() }
     }
+    if msg.len() > 0 { out.push(.Failed(msg)) }
 }
 
 /// Readable text for a non-200 answer: status and the provider's message.
@@ -865,17 +716,18 @@ priv fn extract_message(src: [u8]) -> Option<str> {
         if key_is(src, k.0, k.1, "error") {
             if s.at < n && src[s.at] == '"' {
                 err_str = .Some(s.str())
-            } else if s.at < n && src[s.at] == '{' {
-                s.at += 1
+            } else if s.enter('{') {
                 loop {
                     let .Some(ek) = s.next_key() else { break }
                     if key_is(src, ek.0, ek.1, "message") {
-                        if s.at < n && src[s.at] == '"' { err_msg = .Some(s.str()) } else { s.skip() }
+                        let m: str = s.value_str()
+                        if m.len() > 0 { err_msg = .Some(m) }
                     } else { s.skip() }
                 }
-            } else { s.skip() }
+            }
         } else if key_is(src, k.0, k.1, "message") {
-            if s.at < n && src[s.at] == '"' { top_msg = .Some(s.str()) } else { s.skip() }
+            let m: str = s.value_str()
+            if m.len() > 0 { top_msg = .Some(m) }
         } else { s.skip() }
     }
     if s.bad { return .None }

@@ -13,47 +13,49 @@ pub fn check(mode: app.types.Mode, call: app.types.ToolCall, workspace: str) -> 
 }
 
 priv fn check_ask(call: app.types.ToolCall, workspace: str) -> Verdict {
-    if is_read_tool(call.name) {
+    let nb: [u8] = call.name
+    if is_read_tool(nb) {
         if path_tool_secret(call) { return .Ask }
         return .Run
     }
-    if call.name == "bash" {
+    if b_eq(nb, b"bash") {
         let cmd = text_arg(call.args, "command")
         if cmd == "" { return .Ask }
         if command_risky(cmd, workspace, 0) { return .Ask }
         if app.shell.read_only(cmd) { return .Run }
         return .Ask
     }
-    if call.name == "write" || call.name == "edit" || call.name == "fetch" {
+    if b_eq(nb, b"write") || b_eq(nb, b"edit") || b_eq(nb, b"fetch") {
         return .Ask
     }
     .Ask
 }
 
 priv fn check_auto(call: app.types.ToolCall, workspace: str) -> Verdict {
-    if is_read_tool(call.name) {
+    let nb: [u8] = call.name
+    if is_read_tool(nb) {
         if path_tool_secret(call) { return .Ask }
         return .Run
     }
-    if call.name == "write" || call.name == "edit" {
+    if b_eq(nb, b"write") || b_eq(nb, b"edit") {
         let raw = text_arg(call.args, "path")
         if raw == "" { return .Ask }
         if path_secret(raw) { return .Ask }
         if under_workspace(raw, workspace) { return .Run }
         return .Ask
     }
-    if call.name == "bash" {
+    if b_eq(nb, b"bash") {
         let cmd = text_arg(call.args, "command")
         if cmd == "" { return .Ask }
         if command_risky(cmd, workspace, 0) { return .Ask }
         return .Run
     }
-    if call.name == "fetch" { return .Run }
+    if b_eq(nb, b"fetch") { return .Run }
     .Ask
 }
 
-priv fn is_read_tool(name: str) -> bool {
-    name == "read" || name == "grep" || name == "glob" || name == "list"
+priv fn is_read_tool(name: [u8]) -> bool {
+    b_eq(name, b"read") || b_eq(name, b"grep") || b_eq(name, b"glob") || b_eq(name, b"list")
 }
 
 priv fn text_arg(args: str, key: str) -> str {
@@ -69,7 +71,8 @@ priv fn text_arg(args: str, key: str) -> str {
 }
 
 priv fn path_tool_secret(call: app.types.ToolCall) -> bool {
-    if call.name == "glob" {
+    let nb: [u8] = call.name
+    if b_eq(nb, b"glob") {
         let pat = text_arg(call.args, "pattern")
         if pat != "" && path_secret(pat) { return true }
     }
@@ -78,85 +81,157 @@ priv fn path_tool_secret(call: app.types.ToolCall) -> bool {
     false
 }
 
-priv const SECRET_NAMES: str = ".ssh .aws .gnupg .typ0 .bashrc .zshrc .bash_profile .bash_login .bash_logout .zprofile .zshenv .zlogin .profile .gitconfig .git-credentials .netrc"
-priv const SECRET_SUFFIXES: str = ".env .pem .key .p12 .pfx .ppk .gitconfig"
-priv const SECRET_PREFIXES: str = ".env. id_rsa id_ed25519 id_ecdsa id_dsa"
+priv const SECRET_NAMES: [u8; 146] = b".ssh .aws .gnupg .typ0 .bashrc .zshrc .bash_profile .bash_login .bash_logout .zprofile .zshenv .zlogin .profile .gitconfig .git-credentials .netrc"
+priv const SECRET_SUFFIXES: [u8; 40] = b".env .pem .key .p12 .pfx .ppk .gitconfig"
+priv const SECRET_PREFIXES: [u8; 39] = b".env. id_rsa id_ed25519 id_ecdsa id_dsa"
 
-priv fn ci_byte(c: u8, lower: u8) -> bool {
-    c == lower || (c >= 'A' && c <= 'Z' && c + 32 == lower)
+priv fn lo(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' { c + 32 } else { c }
 }
 
-priv fn contains_ci(s: str, want: str) -> bool {
-    let m = want.len()
+priv fn b_eq(a: [u8], b: [u8]) -> bool {
+    let n = a.len()
+    if n != b.len() { return false }
+    let i: u64 = 0
+    while i < n {
+        if a[i] != b[i] { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn b_starts(a: [u8], b: [u8]) -> bool {
+    let m = b.len()
+    if a.len() < m { return false }
+    let i: u64 = 0
+    while i < m {
+        if a[i] != b[i] { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn b_has(a: [u8], c: u8) -> bool {
+    let i: u64 = 0
+    while i < a.len() {
+        if a[i] == c { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn b_contains(a: [u8], b: [u8]) -> bool {
+    let m = b.len()
     if m == 0 { return true }
-    let n = s.len()
+    let n = a.len()
     if m > n { return false }
     let lim = n - m
     let i: u64 = 0
     while i <= lim {
         let j: u64 = 0
-        while j < m && ci_byte(s.byte(i + j), want.byte(j)) { j += 1 }
+        while j < m && a[i + j] == b[j] { j += 1 }
         if j == m { return true }
         i += 1
     }
     false
 }
 
-priv fn ci_starts(s: str, pre: str) -> bool {
-    if pre.len() > s.len() { return false }
+priv fn b_ci_eq(a: [u8], b: [u8]) -> bool {
+    let n = a.len()
+    if n != b.len() { return false }
     let i: u64 = 0
-    while i < pre.len() {
-        if !ci_byte(s.byte(i), pre.byte(i)) { return false }
+    while i < n {
+        if lo(a[i]) != lo(b[i]) { return false }
         i += 1
     }
     true
 }
 
-priv fn ci_ends(s: str, suf: str) -> bool {
-    let m = suf.len()
-    if m > s.len() { return false }
-    let off = s.len() - m
+priv fn b_ci_starts(a: [u8], b: [u8]) -> bool {
+    let m = b.len()
+    if a.len() < m { return false }
     let i: u64 = 0
     while i < m {
-        if !ci_byte(s.byte(off + i), suf.byte(i)) { return false }
+        if lo(a[i]) != lo(b[i]) { return false }
         i += 1
     }
     true
 }
 
-priv fn list_ci(w: str, list: str, prefix: bool, suffix: bool) -> bool {
+priv fn b_ci_ends(a: [u8], b: [u8]) -> bool {
+    let m = b.len()
+    let n = a.len()
+    if n < m { return false }
+    let o = n - m
     let i: u64 = 0
-    let m = list.len()
     while i < m {
-        let start = i
-        while i < m && list.byte(i) != ' ' { i += 1 }
-        let t = list[start..i]
-        if (prefix && ci_starts(w, t)) || (suffix && ci_ends(w, t)) || (!prefix && !suffix && w.len() == t.len() && ci_starts(w, t)) { return true }
+        if lo(a[o + i]) != lo(b[i]) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn b_ci_has(a: [u8], b: [u8]) -> bool {
+    let m = b.len()
+    if m == 0 { return true }
+    let n = a.len()
+    if m > n { return false }
+    let lim = n - m
+    let i: u64 = 0
+    while i <= lim {
+        let j: u64 = 0
+        while j < m && lo(a[i + j]) == lo(b[j]) { j += 1 }
+        if j == m { return true }
         i += 1
     }
     false
 }
 
-priv fn component_secret(c: str) -> bool {
-    if list_ci(c, SECRET_NAMES, false, false) { return true }
-    if list_ci(c, SECRET_SUFFIXES, false, true) { return true }
-    if list_ci(c, SECRET_PREFIXES, true, false) { return true }
-    contains_ci(c, "private_key")
+// mode: 0 exact, 1 prefix, 2 ci exact, 3 ci prefix, 4 ci suffix
+priv fn in_list(w: [u8], list: [u8], mode: u64) -> bool {
+    let i: u64 = 0
+    let m = list.len()
+    while i < m {
+        let start = i
+        while i < m && list[i] != ' ' { i += 1 }
+        let t = list[start..i]
+        let hit = if mode == 1 { b_starts(w, t) } else if mode == 2 { b_ci_eq(w, t) } else if mode == 3 { b_ci_starts(w, t) } else if mode == 4 { b_ci_ends(w, t) } else { b_eq(w, t) }
+        if hit { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn http_read(v: [u8]) -> bool {
+    b_eq(v, b"GET") || b_eq(v, b"HEAD")
+}
+
+priv fn b_path_ok(b: [u8], ws: str) -> bool {
+    under_workspace(std.text.from_utf8_lossy(b), ws)
+}
+
+priv fn component_secret(c: [u8]) -> bool {
+    if in_list(c, SECRET_NAMES, 0) { return true }
+    if in_list(c, SECRET_SUFFIXES, 4) { return true }
+    if in_list(c, SECRET_PREFIXES, 3) { return true }
+    b_ci_has(c, b"private_key")
 }
 
 priv fn path_components_secret(p: str) -> bool {
+    let pb: [u8] = p
+    let n = pb.len()
     loop (i: u64 = 0, start: u64 = 0, git: bool = false) {
-        if i > p.len() { break false }
-        if i == p.len() || p.byte(i) == '/' {
+        if i > n { break false }
+        if i == n || pb[i] == '/' {
             if i > start {
-                let c = p[start..i]
+                let c = pb[start..i]
                 if component_secret(c) { break true }
-                if git && (c.len() == 5 && ci_starts(c, "hooks") || c.len() == 6 && ci_starts(c, "config")) { break true }
-                git = c.len() == 4 && ci_starts(c, ".git")
+                if git && (c.len() == 5 && b_ci_starts(c, b"hooks") || c.len() == 6 && b_ci_starts(c, b"config")) { break true }
+                git = c.len() == 4 && b_ci_starts(c, b".git")
             } else {
                 git = false
             }
-            if i == p.len() { break false }
+            if i == n { break false }
             continue(i + 1, i + 1, git)
         }
         continue(i + 1, start, git)
@@ -179,7 +254,8 @@ priv fn resolve_path(raw: str, workspace: str) -> str {
 }
 
 priv fn under_workspace(raw: str, workspace: str) -> bool {
-    if raw.contains("$") || raw.contains("`") { return false }
+    let rb: [u8] = raw
+    if b_has(rb, '$') || b_has(rb, '`') { return false }
     let p = resolve_path(raw, workspace)
     let w = std.path.normalize(workspace)
     if w == "/" { return p.starts_with("/") }
@@ -298,110 +374,88 @@ priv fn hint_row() -> str {
     b.to_str() ?? ""
 }
 
-priv const SHELLS: str = "sh bash zsh dash ksh fish"
-priv const RESERVED: str = "if then elif else do while until ! { }"
-priv const WRAPPERS: str = "command nohup time exec builtin"
-priv const TAINTERS: str = "curl wget base64 xxd gzip gunzip zcat uudecode openssl"
-priv const NETWORK: str = "curl wget"
-priv const FILE_WRITERS: str = "tee cp mv install ln touch mkdir truncate rmdir unlink"
-priv const ALWAYS: str = "sudo doas chown dd shutdown reboot halt poweroff"
-priv const XARGS_MUT: str = "rm mv cp chmod chown ln install tee sed git sh bash zsh dash ksh fish"
-priv const PUBLISHERS: str = "npm yarn pnpm bun cargo poetry uv flit hatch deno gem docker podman gradle mvn twine"
-priv const PUBLISH_WORDS: str = "publish upload push deploy"
-priv const SAFE_TARGETS: str = "/dev/null /dev/stdout /dev/stderr /dev/tty"
-priv const ENV_VALUE: str = "-u --unset"
-priv const NET_RISK: str = "--data --form --json --config --upload-file --post-data --post-file --body-data --body-file --execute"
-priv const NET_OUT: str = "--output --dump-header --directory-prefix --cookie-jar --stderr"
-priv const GIT_RISK: str = "--config-env --exec-path"
-priv const GIT_PATH: str = "--git-dir --work-tree --namespace --super-prefix"
-priv const GIT_PATH_EQ: str = "--git-dir= --work-tree="
-priv const GIT_CFG_READ: str = "--get --list --show-origin --show-scope"
-priv const GIT_CFG_WRITE: str = "--unset --add --replace-all --rename-section --remove-section --edit"
-priv const GIT_CFG_VALUE: str = "--file -f --type --default --blob"
-priv const GH_READ_TOP: str = "search browse status version help"
-priv const GH_READ_SUB: str = "view list diff checks"
-priv const GH_GROUP: str = "gist cache extension ext org team user"
-priv const INTERPS: str = "perl ruby node nodejs bun deno php lua"
+priv const SHELLS: [u8; 25] = b"sh bash zsh dash ksh fish"
+priv const RESERVED: [u8; 38] = b"if then elif else do while until ! { }"
+priv const WRAPPERS: [u8; 31] = b"command nohup time exec builtin"
+priv const TAINTERS: [u8; 54] = b"curl wget base64 xxd gzip gunzip zcat uudecode openssl"
+priv const NETWORK: [u8; 9] = b"curl wget"
+priv const FILE_WRITERS: [u8; 54] = b"tee cp mv install ln touch mkdir truncate rmdir unlink"
+priv const ALWAYS: [u8; 48] = b"sudo doas chown dd shutdown reboot halt poweroff"
+priv const XARGS_MUT: [u8; 69] = b"rm mv cp chmod chown ln install tee sed git sh bash zsh dash ksh fish"
+priv const PUBLISHERS: [u8; 84] = b"npm yarn pnpm bun cargo poetry uv flit hatch deno gem docker podman gradle mvn twine"
+priv const PUBLISH_WORDS: [u8; 26] = b"publish upload push deploy"
+priv const SAFE_TARGETS: [u8; 42] = b"/dev/null /dev/stdout /dev/stderr /dev/tty"
+priv const ENV_VALUE: [u8; 10] = b"-u --unset"
+priv const NET_RISK: [u8; 101] = b"--data --form --json --config --upload-file --post-data --post-file --body-data --body-file --execute"
+priv const NET_OUT: [u8; 63] = b"--output --dump-header --directory-prefix --cookie-jar --stderr"
+priv const GIT_RISK: [u8; 24] = b"--config-env --exec-path"
+priv const GIT_PATH: [u8; 48] = b"--git-dir --work-tree --namespace --super-prefix"
+priv const GIT_PATH_EQ: [u8; 23] = b"--git-dir= --work-tree="
+priv const GIT_CFG_READ: [u8; 39] = b"--get --list --show-origin --show-scope"
+priv const GIT_CFG_WRITE: [u8; 68] = b"--unset --add --replace-all --rename-section --remove-section --edit"
+priv const GIT_CFG_VALUE: [u8; 33] = b"--file -f --type --default --blob"
+priv const GH_READ_TOP: [u8; 33] = b"search browse status version help"
+priv const GH_READ_SUB: [u8; 21] = b"view list diff checks"
+priv const GH_GROUP: [u8; 38] = b"gist cache extension ext org team user"
+priv const INTERPS: [u8; 38] = b"perl ruby node nodejs bun deno php lua"
 
-priv fn list_at(w: str, list: str, prefix: bool) -> bool {
-    let i: u64 = 0
-    let m = list.len()
-    while i < m {
-        let start = i
-        while i < m && list.byte(i) != ' ' { i += 1 }
-        let len = i - start
-        if prefix {
-            if w.len() >= len {
-                let j: u64 = 0
-                while j < len && w.byte(j) == list.byte(start + j) { j += 1 }
-                if j == len { return true }
-            }
-        } else if w.len() == len {
-            let j: u64 = 0
-            while j < len && w.byte(j) == list.byte(start + j) { j += 1 }
-            if j == len { return true }
-        }
-        i += 1
-    }
-    false
-}
-
-priv fn letter_in(c: u8, letters: str) -> bool {
+priv fn letter_in(c: u8, letters: [u8]) -> bool {
     let i: u64 = 0
     while i < letters.len() {
-        if c == letters.byte(i) { return true }
+        if c == letters[i] { return true }
         i += 1
     }
     false
 }
 
-priv fn short_any(w: str, letters: str) -> bool {
-    if w.len() < 2 || w.byte(0) != '-' || w.byte(1) == '-' { return false }
+priv fn short_any(w: [u8], letters: [u8]) -> bool {
+    if w.len() < 2 || w[0] != '-' || w[1] == '-' { return false }
     let k: u64 = 1
     while k < w.len() {
-        let c = w.byte(k)
-        let m: u64 = 0
-        while m < letters.len() {
-            if c == letters.byte(m) { return true }
-            m += 1
-        }
+        if letter_in(w[k], letters) { return true }
         k += 1
     }
     false
 }
 
+priv fn has_short(w: [u8], want: u8) -> bool {
+    if w.len() < 2 || w[0] != '-' || w[1] == '-' { return false }
+    let i: u64 = 1
+    while i < w.len() {
+        if w[i] == want { return true }
+        i += 1
+    }
+    false
+}
+
 priv fn word_risky(w: str) -> bool {
-    if contains_ci(w, r"$ifs") || contains_ci(w, r"${ifs}") { return true }
+    let wb: [u8] = w
+    if b_ci_has(wb, b"$ifs") || b_ci_has(wb, b"${ifs}") { return true }
     path_components_secret(w)
 }
 
-priv fn base_name(word: str) -> str {
-    let n = word.len()
+priv fn last_slash(w: [u8]) -> u64 {
     let i: u64 = 0
     let last: u64 = 0
-    while i < n {
-        if word.byte(i) == '/' { last = i + 1 }
+    while i < w.len() {
+        if w[i] == '/' { last = i + 1 }
         i += 1
     }
-    if last >= n {
-        let empty: str = ""
-        return empty
-    }
-    word[last..n].clone()
+    last
 }
 
-priv fn is_interp(name: str) -> bool {
-    name.starts_with("python") || list_at(name, INTERPS, false)
+priv fn is_interp(name: [u8]) -> bool {
+    b_starts(name, b"python") || in_list(name, INTERPS, 0)
 }
 
-priv fn is_assignment(w: str) -> bool {
+priv fn is_assignment(w: [u8]) -> bool {
     let n = w.len()
     if n < 2 { return false }
-    let c0 = w.byte(0)
+    let c0 = w[0]
     if !((c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z') || c0 == '_') { return false }
     let i: u64 = 1
     while i < n {
-        let ch = w.byte(i)
+        let ch = w[i]
         if ch == '=' { return true }
         if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_') { return false }
         i += 1
@@ -409,14 +463,13 @@ priv fn is_assignment(w: str) -> bool {
     false
 }
 
-priv fn has_short(w: str, want: u8) -> bool {
-    if w.len() < 2 || w.byte(0) != '-' || w.byte(1) == '-' { return false }
-    let i: u64 = 1
+priv fn eq_off(w: [u8]) -> u64 {
+    let i: u64 = 0
     while i < w.len() {
-        if w.byte(i) == want { return true }
+        if w[i] == '=' { return i + 1 }
         i += 1
     }
-    false
+    w.len()
 }
 
 priv fn eq_value(w: str) -> str {
@@ -430,14 +483,14 @@ priv fn eq_value(w: str) -> str {
     empty
 }
 
-priv fn xargs_start(argv: [str], from: u64) -> u64 {
+@inline(never) priv fn xargs_start(argv: [str], from: u64) -> u64 {
     let n = argv.len()
     let j = from
     while j < n {
-        let w = argv[j]
-        if w == "--" { j += 1; break }
-        if w.starts_with("-") {
-            let takes = w == "-I" || w == "-n" || w == "-P" || w == "-L" || w == "-s" || w == "-d" || w == "-E" || w == "-a"
+        let wb: [u8] = argv[j]
+        if b_eq(wb, b"--") { j += 1; break }
+        if wb.len() > 0 && wb[0] == '-' {
+            let takes = in_list(wb, b"-I -n -P -L -s -d -E -a", 0)
             j += 1
             if takes && j < n { j += 1 }
             continue
@@ -460,58 +513,56 @@ priv fn jump_cmd(argv: [str], from: u64, ws: str) -> Jump {
     let bad = false
     let had_xargs = false
     while j < n {
-        let w = argv[j]
-        if is_assignment(w) || list_at(w, RESERVED, false) { j += 1; continue }
-        let p = base_name(w)
-        if p == "xargs" || p == "env" || list_at(p, WRAPPERS, false) {
+        let wb: [u8] = argv[j]
+        if is_assignment(wb) || in_list(wb, RESERVED, 0) { j += 1; continue }
+        let p = wb[last_slash(wb)..wb.len()]
+        if b_eq(p, b"xargs") || b_eq(p, b"env") || in_list(p, WRAPPERS, 0) {
             hops += 1
             if hops > 8 { bad = true; break }
         }
-        if p == "env" {
+        if b_eq(p, b"env") {
             j += 1
             while j < n {
-                let a = argv[j]
-                if a == "--" { j += 1; break }
-                if a.starts_with("-") {
-                    if a.starts_with("-S") || a.starts_with("--split-string") { bad = true }
-                    if a == "-C" || a == "--chdir" {
+                let ab: [u8] = argv[j]
+                if b_eq(ab, b"--") { j += 1; break }
+                if ab.len() > 0 && ab[0] == '-' {
+                    if b_starts(ab, b"-S") || b_starts(ab, b"--split-string") { bad = true }
+                    if b_eq(ab, b"-C") || b_eq(ab, b"--chdir") {
                         if j + 1 < n && !under_workspace(argv[j + 1], ws) { bad = true }
                         j += 2
                         continue
                     }
-                    if a.starts_with("-C") && a.len() > 2 {
-                        if !under_workspace(a[2..a.len()], ws) { bad = true }
+                    if b_starts(ab, b"-C") && ab.len() > 2 {
+                        if !b_path_ok(ab[2..ab.len()], ws) { bad = true }
                         j += 1
                         continue
                     }
-                    if a.starts_with("--chdir=") {
-                        if !under_workspace(eq_value(a), ws) { bad = true }
+                    if b_starts(ab, b"--chdir=") {
+                        if !b_path_ok(ab[eq_off(ab)..ab.len()], ws) { bad = true }
                         j += 1
                         continue
                     }
-                    if list_at(a, ENV_VALUE, false) { j += 2; continue }
+                    if in_list(ab, ENV_VALUE, 0) { j += 2; continue }
                     j += 1
                     continue
                 }
-                if is_assignment(a) { j += 1; continue }
+                if is_assignment(ab) { j += 1; continue }
                 break
             }
             continue
         }
-        if p == "xargs" {
+        if b_eq(p, b"xargs") {
             had_xargs = true
             j = xargs_start(argv, j + 1)
             continue
         }
-        if list_at(p, WRAPPERS, false) {
+        if in_list(p, WRAPPERS, 0) {
             j += 1
-            while j < n && argv[j].starts_with("-") {
-                let a = argv[j]
-                if (p == "time" && (a == "-f" || a == "-o" || a == "--format" || a == "--output")) || (p == "exec" && a == "-a") {
-                    j += 2
-                } else {
-                    j += 1
-                }
+            while j < n {
+                let ab: [u8] = argv[j]
+                if ab.len() == 0 || ab[0] != '-' { break }
+                let takes = (b_eq(p, b"time") && in_list(ab, b"-f -o --format --output", 0)) || (b_eq(p, b"exec") && b_eq(ab, b"-a"))
+                j += if takes { 2 } else { 1 }
             }
             continue
         }
@@ -520,17 +571,9 @@ priv fn jump_cmd(argv: [str], from: u64, ws: str) -> Jump {
     Jump { idx: j, risky: bad, xargs: had_xargs }
 }
 
-priv fn effective_prog(argv: [str], ws: str) -> str {
-    let j = jump_cmd(argv, 0, ws)
-    if j.idx >= argv.len() {
-        let empty: str = ""
-        return empty
-    }
-    base_name(argv[j.idx])
-}
-
-priv fn taints(prog: str) -> bool {
-    list_at(prog, TAINTERS, false)
+priv fn str_ci_has(s: str, lit: [u8]) -> bool {
+    let b: [u8] = s
+    b_ci_has(b, lit)
 }
 
 priv fn nested_risky(cmd: str, ws: str, depth: u64) -> bool {
@@ -587,7 +630,7 @@ priv fn nested_risky(cmd: str, ws: str, depth: u64) -> bool {
             if j > start {
                 let inner = cmd[start..j]
                 if command_risky(inner, ws, depth + 1) { return true }
-                if (c == '<' || c == '>') && (contains_ci(inner, "curl") || contains_ci(inner, "wget")) { return true }
+                if (c == '<' || c == '>') && (str_ci_has(inner, b"curl") || str_ci_has(inner, b"wget")) { return true }
             }
             i = j + 1
             continue
@@ -609,32 +652,33 @@ priv struct Scan {
 
 priv fn scan_word(cmd: str, mut pos: u64, mut b: std.bytes.Bytes) -> str {
     b.clear()
-    let n = cmd.len()
+    let cb: [u8] = cmd
+    let n = cb.len()
     let i = pos
     while i < n {
-        let ch = cmd.byte(i)
+        let ch = cb[i]
         if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == ';' || ch == '|' || ch == '&' || ch == '(' || ch == ')' || ch == '<' || ch == '>' { break }
         if ch == '\'' {
             i += 1
-            while i < n && cmd.byte(i) != '\'' { b.push_byte(cmd.byte(i)); i += 1 }
+            while i < n && cb[i] != '\'' { b.push_byte(cb[i]); i += 1 }
             if i < n { i += 1 }
             continue
         }
         if ch == '"' {
             i += 1
-            while i < n && cmd.byte(i) != '"' {
-                if cmd.byte(i) == '\\' && i + 1 < n {
-                    let nx = cmd.byte(i + 1)
+            while i < n && cb[i] != '"' {
+                if cb[i] == '\\' && i + 1 < n {
+                    let nx = cb[i + 1]
                     if nx == '"' || nx == '\\' || nx == '$' || nx == '`' || nx == '\n' { i += 1 }
                 }
-                b.push_byte(cmd.byte(i))
+                b.push_byte(cb[i])
                 i += 1
             }
             if i < n { i += 1 }
             continue
         }
         if ch == '\\' {
-            if i + 1 < n { b.push_byte(cmd.byte(i + 1)); i += 2 } else { i += 1 }
+            if i + 1 < n { b.push_byte(cb[i + 1]); i += 2 } else { i += 1 }
             continue
         }
         b.push_byte(ch)
@@ -644,18 +688,20 @@ priv fn scan_word(cmd: str, mut pos: u64, mut b: std.bytes.Bytes) -> str {
     b.to_str() ?? ""
 }
 
-priv fn write_target_safe(t: str, ws: str) -> bool {
-    if t == "" || t == "-" { return true }
-    if list_at(t, SAFE_TARGETS, false) { return true }
-    if path_secret(t) { return false }
-    under_workspace(t, ws)
+priv fn write_target_safe(t: [u8], ws: str) -> bool {
+    if t.len() == 0 || (t.len() == 1 && t[0] == '-') { return true }
+    if in_list(t, SAFE_TARGETS, 0) { return true }
+    let ts = std.text.from_utf8_lossy(t)
+    if path_secret(ts) { return false }
+    under_workspace(ts, ws)
 }
 
 priv fn fd_target(t: str) -> bool {
     if t == "" || t == "-" { return true }
+    let tb: [u8] = t
     let i: u64 = 0
-    while i < t.len() {
-        let c = t.byte(i)
+    while i < tb.len() {
+        let c = tb[i]
         if c < '0' || c > '9' { return false }
         i += 1
     }
@@ -663,29 +709,30 @@ priv fn fd_target(t: str) -> bool {
 }
 
 priv fn redir_space(cmd: str, mut i: u64) -> u64 {
-    let n = cmd.len()
-    while i < n && (cmd.byte(i) == ' ' || cmd.byte(i) == '\t') { i += 1 }
+    let cb: [u8] = cmd
+    while i < cb.len() && (cb[i] == ' ' || cb[i] == '\t') { i += 1 }
     i
 }
 
 priv fn scan_redir(cmd: str, mut pos: u64, ws: str, mut s: Scan, mut word: std.bytes.Bytes) -> bool {
-    let n = cmd.len()
+    let cb: [u8] = cmd
+    let n = cb.len()
     let i = pos
     let j = i
-    while j < n && cmd.byte(j) >= '0' && cmd.byte(j) <= '9' { j += 1 }
-    if j < n && cmd.byte(j) == '&' && j + 1 < n && cmd.byte(j + 1) == '>' {
+    while j < n && cb[j] >= '0' && cb[j] <= '9' { j += 1 }
+    if j < n && cb[j] == '&' && j + 1 < n && cb[j + 1] == '>' {
         i = j + 1
-    } else if j < n && (cmd.byte(j) == '>' || cmd.byte(j) == '<') {
+    } else if j < n && (cb[j] == '>' || cb[j] == '<') {
         i = j
     } else {
         pos = j
         return false
     }
-    if cmd.byte(i) == '>' {
+    if cb[i] == '>' {
         i += 1
         let dup = false
         if i < n {
-            let nx = cmd.byte(i)
+            let nx = cb[i]
             if nx == '>' || nx == '|' { i += 1 }
             else if nx == '&' { i += 1; dup = true }
         }
@@ -694,15 +741,16 @@ priv fn scan_redir(cmd: str, mut pos: u64, ws: str, mut s: Scan, mut word: std.b
         pos = i
         if word_risky(t) { return true }
         if dup && fd_target(t) { return false }
-        return !write_target_safe(t, ws)
+        let tb: [u8] = t
+        return !write_target_safe(tb, ws)
     }
     i += 1
-    if i < n && cmd.byte(i) == '<' {
+    if i < n && cb[i] == '<' {
         i += 1
-        if i < n && cmd.byte(i) == '<' {
+        if i < n && cb[i] == '<' {
             i += 1
             i = redir_space(cmd, mut i)
-            if i < n && cmd.byte(i) == '-' { i += 1 }
+            if i < n && cb[i] == '-' { i += 1 }
             i = redir_space(cmd, mut i)
             let t = scan_word(cmd, mut i, mut word)
             pos = i
@@ -716,7 +764,7 @@ priv fn scan_redir(cmd: str, mut pos: u64, ws: str, mut s: Scan, mut word: std.b
             }
             return false
         }
-        if i < n && cmd.byte(i) == '-' { i += 1 }
+        if i < n && cb[i] == '-' { i += 1 }
         i = redir_space(cmd, mut i)
         let delim = scan_word(cmd, mut i, mut word)
         pos = i
@@ -726,26 +774,28 @@ priv fn scan_redir(cmd: str, mut pos: u64, ws: str, mut s: Scan, mut word: std.b
         }
         return false
     }
-    if i < n && cmd.byte(i) == '&' {
+    if i < n && cb[i] == '&' {
         i += 1
         i = redir_space(cmd, mut i)
         let _ = scan_word(cmd, mut i, mut word)
         pos = i
         return false
     }
-    if i < n && cmd.byte(i) == '>' {
+    if i < n && cb[i] == '>' {
         i += 1
         i = redir_space(cmd, mut i)
         let t = scan_word(cmd, mut i, mut word)
         pos = i
         if word_risky(t) { return true }
-        return !write_target_safe(t, ws)
+        let tb: [u8] = t
+        return !write_target_safe(tb, ws)
     }
     i = redir_space(cmd, mut i)
     let t = scan_word(cmd, mut i, mut word)
     pos = i
     if word_risky(t) { return true }
-    if t != "" && t != "-" && !list_at(t, SAFE_TARGETS, false) && !under_workspace(t, ws) {
+    let tb: [u8] = t
+    if tb.len() > 0 && !(tb.len() == 1 && tb[0] == '-') && !in_list(tb, SAFE_TARGETS, 0) && !under_workspace(t, ws) {
         s.input_outside = true
     }
     false
@@ -754,15 +804,20 @@ priv fn scan_redir(cmd: str, mut pos: u64, ws: str, mut s: Scan, mut word: std.b
 priv fn scan_finish(mut s: Scan, ws: str, depth: u64, pipe: bool) -> bool {
     if s.argv.len() > 0 {
         if analyze_at(s.argv, 0, ws, depth) { return true }
-        let prog = effective_prog(s.argv, ws)
-        if list_at(prog, SHELLS, false) {
-            if s.tainted || s.input_outside { return true }
-            s.line_shell = true
-        } else {
-            if s.body_on && is_interp(prog) { return true }
-            s.line_shell = false
-            if taints(prog) { s.tainted = true }
+        let jmp = jump_cmd(s.argv, 0, ws)
+        let shell = false
+        if jmp.idx < s.argv.len() {
+            let wb: [u8] = s.argv[jmp.idx]
+            let p = wb[last_slash(wb)..wb.len()]
+            if in_list(p, SHELLS, 0) {
+                if s.tainted || s.input_outside { return true }
+                shell = true
+            } else {
+                if s.body_on && is_interp(p) { return true }
+                if in_list(p, TAINTERS, 0) { s.tainted = true }
+            }
         }
+        s.line_shell = shell
         s.argv.clear()
     }
     s.input_outside = false
@@ -879,17 +934,18 @@ priv fn command_risky(cmd: str, workspace: str, depth: u64) -> bool {
 
 priv fn dangerous_rm_target(t: str, ws: str) -> bool {
     if t == "" { return false }
-    if has_dotdot(t) || t.contains("*") || t.contains("?") { return true }
+    let tb: [u8] = t
+    if has_dotdot(tb) || b_has(tb, '*') || b_has(tb, '?') { return true }
     resolve_path(t, ws) == std.path.normalize(ws)
 }
 
-priv fn has_dotdot(p: str) -> bool {
-    let n = p.len()
+priv fn has_dotdot(pb: [u8]) -> bool {
+    let n = pb.len()
     let i: u64 = 0
     let start: u64 = 0
     while i <= n {
-        if i == n || p.byte(i) == '/' {
-            if i > start && p[start..i] == ".." { return true }
+        if i == n || pb[i] == '/' {
+            if i > start && i - start == 2 && pb[start] == '.' && pb[start + 1] == '.' { return true }
             start = i + 1
         }
         i += 1
@@ -904,15 +960,15 @@ priv fn rm_risky(argv: [str], from: u64, ws: str) -> bool {
     let flags = true
     let j = from
     while j < n {
-        let w = argv[j]
-        if flags && w == "--" { flags = false; j += 1; continue }
-        if flags && w.len() > 1 && w.byte(0) == '-' {
-            if w == "--recursive" { rec = true }
-            if w == "--force" { force = true }
-            if w.byte(1) != '-' {
+        let wb: [u8] = argv[j]
+        if flags && b_eq(wb, b"--") { flags = false; j += 1; continue }
+        if flags && wb.len() > 1 && wb[0] == '-' {
+            if b_eq(wb, b"--recursive") { rec = true }
+            if b_eq(wb, b"--force") { force = true }
+            if wb[1] != '-' {
                 let k: u64 = 1
-                while k < w.len() {
-                    let c = w.byte(k)
+                while k < wb.len() {
+                    let c = wb[k]
                     if c == 'r' || c == 'R' { rec = true }
                     if c == 'f' { force = true }
                     k += 1
@@ -924,12 +980,12 @@ priv fn rm_risky(argv: [str], from: u64, ws: str) -> bool {
     flags = true
     j = from
     while j < n {
-        let w = argv[j]
-        if flags && w == "--" { flags = false; j += 1; continue }
-        if flags && w.len() > 1 && w.byte(0) == '-' { j += 1; continue }
-        if w.contains("$") || w.contains("`") { return true }
-        if !under_workspace(w, ws) { return true }
-        if (rec || force) && dangerous_rm_target(w, ws) { return true }
+        let wb: [u8] = argv[j]
+        if flags && b_eq(wb, b"--") { flags = false; j += 1; continue }
+        if flags && wb.len() > 1 && wb[0] == '-' { j += 1; continue }
+        if b_has(wb, '$') || b_has(wb, '`') { return true }
+        if !under_workspace(argv[j], ws) { return true }
+        if (rec || force) && dangerous_rm_target(argv[j], ws) { return true }
         j += 1
     }
     false
@@ -940,15 +996,15 @@ priv fn operands_ok(argv: [str], from: u64, ws: str, reject_rec: bool) -> bool {
     let j = from
     let flags = true
     while j < n {
-        let w = argv[j]
-        if flags && w == "--" { flags = false; j += 1; continue }
-        if flags && w.len() > 1 && w.byte(0) == '-' {
-            if reject_rec && (w == "--recursive" || has_short(w, 'R')) { return false }
-            if w.starts_with("--target-directory=") && !write_target_safe(eq_value(w), ws) { return false }
+        let wb: [u8] = argv[j]
+        if flags && b_eq(wb, b"--") { flags = false; j += 1; continue }
+        if flags && wb.len() > 1 && wb[0] == '-' {
+            if reject_rec && (b_eq(wb, b"--recursive") || has_short(wb, 'R')) { return false }
+            if b_starts(wb, b"--target-directory=") && !write_target_safe(wb[19..wb.len()], ws) { return false }
             j += 1
             continue
         }
-        if !write_target_safe(w, ws) { return false }
+        if !write_target_safe(wb, ws) { return false }
         j += 1
     }
     true
@@ -957,8 +1013,8 @@ priv fn operands_ok(argv: [str], from: u64, ws: str, reject_rec: bool) -> bool {
 priv fn find_risky(argv: [str], from: u64) -> bool {
     let j = from
     while j < argv.len() {
-        let w = argv[j]
-        if w == "-delete" || w.starts_with("-exec") || w.starts_with("-ok") || w.starts_with("-fprint") || w.starts_with("-fls") { return true }
+        let wb: [u8] = argv[j]
+        if b_eq(wb, b"-delete") || in_list(wb, b"-exec -ok -fprint -fls", 1) { return true }
         j += 1
     }
     false
@@ -969,16 +1025,15 @@ priv fn shell_risky(argv: [str], from: u64, ws: str, depth: u64) -> bool {
     let j = from
     let cflag = false
     while j < n {
-        let w = argv[j]
-        if w == "--" { j += 1; break }
-        if w.len() > 1 && (w.byte(0) == '-' || w.byte(0) == '+') {
-            if w.starts_with("--") {
-                if w == "--rcfile" || w == "--init-file" { j += 2 } else { j += 1 }
+        let wb: [u8] = argv[j]
+        if b_eq(wb, b"--") { j += 1; break }
+        if wb.len() > 1 && (wb[0] == '-' || wb[0] == '+') {
+            if b_starts(wb, b"--") {
+                j += if in_list(wb, b"--rcfile --init-file", 0) { 2 } else { 1 }
                 continue
             }
-            if has_short(w, 'c') { cflag = true }
-            if has_short(w, 'o') || has_short(w, 'O') { j += 2; continue }
-            j += 1
+            if has_short(wb, 'c') { cflag = true }
+            j += if has_short(wb, 'o') || has_short(wb, 'O') { 2 } else { 1 }
             continue
         }
         break
@@ -988,23 +1043,23 @@ priv fn shell_risky(argv: [str], from: u64, ws: str, depth: u64) -> bool {
         return command_risky(argv[j], ws, depth + 1)
     }
     if j < n {
-        let script = argv[j]
-        if script.contains("$") || script.contains("`") || !under_workspace(script, ws) { return true }
+        let sb: [u8] = argv[j]
+        if b_has(sb, '$') || b_has(sb, '`') || !under_workspace(argv[j], ws) { return true }
     }
     false
 }
+
 priv fn git_config_risky(argv: [str], from: u64) -> bool {
     let n = argv.len()
     let k = from
     let pos: u64 = 0
     let read = false
     while k < n {
-        let w = argv[k]
-        if list_at(w, GIT_CFG_READ, true) || has_short(w, 'l') { read = true }
-        if list_at(w, GIT_CFG_WRITE, true) || has_short(w, 'e') { return true }
-        if w.starts_with("-") {
-            if list_at(w, GIT_CFG_VALUE, false) { k += 2; continue }
-            k += 1
+        let wb: [u8] = argv[k]
+        if in_list(wb, GIT_CFG_READ, 1) || has_short(wb, 'l') { read = true }
+        if in_list(wb, GIT_CFG_WRITE, 1) || has_short(wb, 'e') { return true }
+        if b_starts(wb, b"-") {
+            k += if in_list(wb, GIT_CFG_VALUE, 0) { 2 } else { 1 }
             continue
         }
         pos += 1
@@ -1017,46 +1072,44 @@ priv fn git_risky(argv: [str], from: u64, ws: str) -> bool {
     let n = argv.len()
     let j = from
     while j < n {
-        let w = argv[j]
-        if w == "--" { j += 1; break }
-        if w.starts_with("-") {
-            if w == "-C" {
-                if j + 1 < n && !under_workspace(argv[j + 1], ws) { return true }
-                j += 2
-                continue
-            }
-            if w.len() > 2 && w.starts_with("-C") {
-                if !under_workspace(w[2..w.len()], ws) { return true }
+        let wb: [u8] = argv[j]
+        if b_eq(wb, b"--") { j += 1; break }
+        if !b_starts(wb, b"-") { break }
+        if b_starts(wb, b"-C") {
+            if wb.len() > 2 {
+                if !b_path_ok(wb[2..wb.len()], ws) { return true }
                 j += 1
                 continue
             }
-            if has_short(w, 'c') || list_at(w, GIT_RISK, true) { return true }
-            if list_at(w, GIT_PATH, false) {
-                if j + 1 < n && !under_workspace(argv[j + 1], ws) { return true }
-                j += 2
-                continue
-            }
-            if list_at(w, GIT_PATH_EQ, true) {
-                if !under_workspace(eq_value(w), ws) { return true }
-                j += 1
-                continue
-            }
+            if j + 1 < n && !under_workspace(argv[j + 1], ws) { return true }
+            j += 2
+            continue
+        }
+        if has_short(wb, 'c') || in_list(wb, GIT_RISK, 1) { return true }
+        if in_list(wb, GIT_PATH, 0) {
+            if j + 1 < n && !under_workspace(argv[j + 1], ws) { return true }
+            j += 2
+            continue
+        }
+        if in_list(wb, GIT_PATH_EQ, 1) {
+            if !b_path_ok(wb[eq_off(wb)..wb.len()], ws) { return true }
             j += 1
             continue
         }
-        break
+        j += 1
     }
     if j >= n { return false }
-    let sub = argv[j]
-    if sub == "push" || sub == "clean" { return true }
-    if sub == "reset" {
+    let sb: [u8] = argv[j]
+    if in_list(sb, b"push clean", 0) { return true }
+    if b_eq(sb, b"reset") {
         let k = j + 1
         while k < n {
-            if argv[k] == "--hard" { return true }
+            let kb: [u8] = argv[k]
+            if b_eq(kb, b"--hard") { return true }
             k += 1
         }
     }
-    if sub == "config" { return git_config_risky(argv, j + 1) }
+    if b_eq(sb, b"config") { return git_config_risky(argv, j + 1) }
     false
 }
 
@@ -1066,13 +1119,13 @@ priv fn kill_risky(argv: [str], from: u64) -> bool {
     let sig = false
     let target = false
     while j < n {
-        let w = argv[j]
-        if w == "-9" || w == "-KILL" || w == "-SIGKILL" { sig = true }
-        if w == "-s" && j + 1 < n {
-            let s = argv[j + 1]
-            if s == "9" || s == "KILL" || s == "SIGKILL" { sig = true }
+        let wb: [u8] = argv[j]
+        if in_list(wb, b"-9 -KILL -SIGKILL", 0) { sig = true }
+        if b_eq(wb, b"-s") && j + 1 < n {
+            let sb: [u8] = argv[j + 1]
+            if in_list(sb, b"9 KILL SIGKILL", 0) { sig = true }
         }
-        if w == "1" { target = true }
+        if b_eq(wb, b"1") { target = true }
         j += 1
     }
     sig && target
@@ -1085,36 +1138,35 @@ priv fn sed_risky(argv: [str], from: u64, ws: str) -> bool {
     let have_script = false
     let ops: Vec<u64> = []
     while j < n {
-        let w = argv[j]
-        if w == "--" {
+        let wb: [u8] = argv[j]
+        if b_eq(wb, b"--") {
             j += 1
             while j < n { ops.push(j); j += 1 }
             break
         }
-        if w.len() > 1 && w.byte(0) == '-' {
-            if w == "-i" {
+        if wb.len() > 1 && wb[0] == '-' {
+            if b_eq(wb, b"-i") {
                 inplace = true
-                if j + 1 < n && (argv[j + 1] == "" || argv[j + 1].starts_with(".")) { j += 1 }
+                if j + 1 < n {
+                    let nb: [u8] = argv[j + 1]
+                    if nb.len() == 0 || nb[0] == '.' { j += 1 }
+                }
                 j += 1
                 continue
             }
-            if w.starts_with("--in-place") { inplace = true; j += 1; continue }
-            if w.starts_with("--expression") || w.starts_with("--file") {
-                have_script = true
-                j += if w.contains("=") { 1 } else { 2 }
+            if b_starts(wb, b"--in-place") { inplace = true; j += 1; continue }
+            if in_list(wb, b"--expression --file --line-length", 1) {
+                if !b_starts(wb, b"--line-length") { have_script = true }
+                j += if b_has(wb, '=') { 1 } else { 2 }
                 continue
             }
-            if w.starts_with("--line-length") {
-                j += if w.contains("=") { 1 } else { 2 }
-                continue
-            }
-            if w.starts_with("--") { j += 1; continue }
-            if has_short(w, 'i') { inplace = true }
-            if has_short(w, 'e') || has_short(w, 'f') {
+            if b_starts(wb, b"--") { j += 1; continue }
+            if has_short(wb, 'i') { inplace = true }
+            if has_short(wb, 'e') || has_short(wb, 'f') {
                 have_script = true
-                let last = w.byte(w.len() - 1)
+                let last = wb[wb.len() - 1]
                 if last == 'e' || last == 'f' { j += 1 }
-            } else if has_short(w, 'l') && w.byte(w.len() - 1) == 'l' {
+            } else if has_short(wb, 'l') && wb[wb.len() - 1] == 'l' {
                 j += 1
             }
             j += 1
@@ -1124,65 +1176,75 @@ priv fn sed_risky(argv: [str], from: u64, ws: str) -> bool {
         j += 1
     }
     if !inplace { return false }
-    let startop: u64 = if have_script { 0 } else { 1 }
-    let k = startop
+    let k: u64 = if have_script { 0 } else { 1 }
     while k < ops.len() {
-        if !write_target_safe(argv[ops[k]], ws) { return true }
+        let idx = ops.get_cloned(k) ?? 0
+        let tb: [u8] = argv[idx]
+        if !write_target_safe(tb, ws) { return true }
         k += 1
     }
     false
 }
 
-priv fn net_risky(prog: str, argv: [str], from: u64, ws: str) -> bool {
+priv fn net_risky(prog: [u8], argv: [str], from: u64, ws: str) -> bool {
     let n = argv.len()
-    let curl = prog == "curl"
+    let curl = b_eq(prog, b"curl")
     let j = from
     while j < n {
-        let w = argv[j]
-        if list_at(w, NET_RISK, true) { return true }
-        if w == "--method" || w == "--request" || w == "-X" {
-            if j + 1 < n && argv[j + 1] != "GET" && argv[j + 1] != "HEAD" { return true }
+        let wb: [u8] = argv[j]
+        if in_list(wb, NET_RISK, 1) { return true }
+        if b_eq(wb, b"-X") || in_list(wb, b"--method --request", 0) {
+            if j + 1 < n {
+                let nb: [u8] = argv[j + 1]
+                if !http_read(nb) { return true }
+            }
             j += 2
             continue
         }
-        if list_at(w, "--method= --request=", true) {
-            let m = eq_value(w)
-            if m != "GET" && m != "HEAD" { return true }
+        if in_list(wb, b"--method= --request=", 1) {
+            if !http_read(wb[eq_off(wb)..wb.len()]) { return true }
             j += 1
             continue
         }
-        if list_at(w, NET_OUT, true) {
-            let t = if w.contains("=") { eq_value(w) } else if j + 1 < n { j += 1; argv[j].clone() } else { "" }
-            if !write_target_safe(t, ws) { return true }
+        if in_list(wb, NET_OUT, 1) {
+            let safe = if b_has(wb, '=') {
+                write_target_safe(wb[eq_off(wb)..wb.len()], ws)
+            } else if j + 1 < n {
+                j += 1
+                let nb: [u8] = argv[j]
+                write_target_safe(nb, ws)
+            } else {
+                write_target_safe(b"", ws)
+            }
+            if !safe { return true }
             j += 1
             continue
         }
-        if w.len() > 1 && w.byte(0) == '-' && w.byte(1) != '-' {
+        if wb.len() > 1 && wb[0] == '-' && wb[1] != '-' {
             let k: u64 = 1
             let consumed = false
-            while k < w.len() {
-                let ch = w.byte(k)
-                let handled = if curl {
-                    ch == 'd' || ch == 'F' || ch == 'T' || ch == 'K'
-                } else {
-                    ch == 'e'
-                }
-                if handled { return true }
+            while k < wb.len() {
+                let ch = wb[k]
+                if (curl && letter_in(ch, b"dFTK")) || (!curl && ch == 'e') { return true }
                 let find = curl && ch == 'X'
-                let out = if curl { ch == 'o' || ch == 'D' || ch == 'c' } else { ch == 'O' || ch == 'o' || ch == 'P' || ch == 'a' }
+                let out = if curl { letter_in(ch, b"oDc") } else { letter_in(ch, b"OoPa") }
                 if find || out {
-                    let v = if k + 1 < w.len() { w[k + 1..w.len()].clone() } else if j + 1 < n { consumed = true; argv[j + 1].clone() } else { "".clone() }
-                    if find && v != "GET" && v != "HEAD" { return true }
-                    if out && !write_target_safe(v, ws) { return true }
+                    if k + 1 < wb.len() {
+                        let v = wb[k + 1..wb.len()]
+                        if find && !http_read(v) { return true }
+                        if out && !write_target_safe(v, ws) { return true }
+                    } else if j + 1 < n {
+                        consumed = true
+                        let nb: [u8] = argv[j + 1]
+                        if find && !http_read(nb) { return true }
+                        if out && !write_target_safe(nb, ws) { return true }
+                    } else if find {
+                        return true
+                    }
                     break
                 }
-                let takes = if curl {
-                    letter_in(ch, "AbCeEHmPrQtuUwxyYz")
-                } else {
-                    letter_in(ch, "UTtwQlARDIiXB")
-                }
-                if takes {
-                    if k + 1 >= w.len() && j + 1 < n { consumed = true }
+                if (curl && letter_in(ch, b"AbCeEHmPrQtuUwxyYz")) || (!curl && letter_in(ch, b"UTtwQlARDIiXB")) {
+                    if k + 1 >= wb.len() && j + 1 < n { consumed = true }
                     break
                 }
                 k += 1
@@ -1195,27 +1257,31 @@ priv fn net_risky(prog: str, argv: [str], from: u64, ws: str) -> bool {
     }
     false
 }
+
 priv fn gh_api_risky(argv: [str], from: u64) -> bool {
     let n = argv.len()
     let k = from
     while k < n {
-        let w = argv[k]
-        if w == "-X" || w == "--method" || w == "--request" {
-            if k + 1 < n && argv[k + 1] != "GET" { return true }
+        let wb: [u8] = argv[k]
+        if b_eq(wb, b"-X") || in_list(wb, b"--method --request", 0) {
+            if k + 1 < n {
+                let nb: [u8] = argv[k + 1]
+                if !b_eq(nb, b"GET") { return true }
+            }
             k += 2
             continue
         }
-        if w.starts_with("-X") && w.len() > 2 {
-            if w[2..w.len()] != "GET" { return true }
+        if b_starts(wb, b"-X") && wb.len() > 2 {
+            if !b_eq(wb[2..wb.len()], b"GET") { return true }
             k += 1
             continue
         }
-        if list_at(w, "--method= --request=", true) {
-            if eq_value(w) != "GET" { return true }
+        if in_list(wb, b"--method= --request=", 1) {
+            if !b_eq(wb[eq_off(wb)..wb.len()], b"GET") { return true }
             k += 1
             continue
         }
-        if short_any(w, "fF") || list_at(w, "--field --raw-field --input", true) { return true }
+        if short_any(wb, b"fF") || in_list(wb, b"--field --raw-field --input", 1) { return true }
         k += 1
     }
     false
@@ -1225,88 +1291,97 @@ priv fn gh_risky(argv: [str], from: u64) -> bool {
     let n = argv.len()
     let j = from
     while j < n {
-        let w = argv[j]
-        if w.starts_with("-") {
-            let takes = w == "-R" || w == "--repo" || w == "-H" || w == "--hostname"
-            j += 1
-            if takes && j < n { j += 1 }
-            continue
-        }
-        break
+        let wb: [u8] = argv[j]
+        if !b_starts(wb, b"-") { break }
+        let takes = in_list(wb, b"-R --repo -H --hostname", 0)
+        j += 1
+        if takes && j < n { j += 1 }
     }
     if j >= n { return false }
-    let top = argv[j]
-    if top == "api" { return gh_api_risky(argv, j + 1) }
-    if list_at(top, GH_READ_TOP, false) { return false }
-    if top == "auth" {
-        return j + 1 < n && argv[j + 1] != "status"
+    let tb: [u8] = argv[j]
+    if b_eq(tb, b"api") { return gh_api_risky(argv, j + 1) }
+    if in_list(tb, GH_READ_TOP, 0) { return false }
+    if b_eq(tb, b"auth") {
+        if j + 1 >= n { return false }
+        let nb: [u8] = argv[j + 1]
+        return !b_eq(nb, b"status")
     }
-    if j + 1 >= n { return top != "status" }
-    let sub = argv[j + 1]
-    if list_at(sub, GH_READ_SUB, false) { return false }
-    if sub == "search" || sub == "checkout" { return !list_at(top, GH_GROUP, false) }
-    if sub == "status" { return !(top == "pr" || top == "issue") }
-    if sub == "get" { return !(top == "config" || top == "alias") }
-    if sub == "field-list" || sub == "item-list" { return top != "project" }
+    if j + 1 >= n { return !b_eq(tb, b"status") }
+    let sb: [u8] = argv[j + 1]
+    if in_list(sb, GH_READ_SUB, 0) { return false }
+    if in_list(sb, b"search checkout", 0) { return !in_list(tb, GH_GROUP, 0) }
+    if b_eq(sb, b"status") { return !in_list(tb, b"pr issue", 0) }
+    if b_eq(sb, b"get") { return !in_list(tb, b"config alias", 0) }
+    if in_list(sb, b"field-list item-list", 0) { return !b_eq(tb, b"project") }
     true
 }
 
-priv fn publish_risky(prog: str, argv: [str], from: u64) -> bool {
-    if !list_at(prog, PUBLISHERS, false) { return false }
+priv fn publish_risky(prog: [u8], argv: [str], from: u64) -> bool {
+    if !in_list(prog, PUBLISHERS, 0) { return false }
     let k = from
     while k < argv.len() {
-        if list_at(argv[k], PUBLISH_WORDS, false) { return true }
+        let wb: [u8] = argv[k]
+        if in_list(wb, PUBLISH_WORDS, 0) { return true }
         k += 1
     }
     false
 }
 
-priv fn inline_risky(prog: str, argv: [str], from: u64) -> bool {
+priv fn inline_risky(prog: [u8], argv: [str], from: u64) -> bool {
     let n = argv.len()
     let j = from
-    if prog == "deno" { return j < n && argv[j] == "eval" }
-    if prog == "awk" || prog == "gawk" || prog == "mawk" || prog == "nawk" {
+    if b_eq(prog, b"deno") {
+        if j >= n { return false }
+        let wb: [u8] = argv[j]
+        return b_eq(wb, b"eval")
+    }
+    if in_list(prog, b"awk gawk mawk nawk", 0) {
         while j < n {
-            let w = argv[j]
-            if w.contains("system") || w.contains(">") || w.contains("|") { return true }
+            let wb: [u8] = argv[j]
+            if b_contains(wb, b"system") || b_has(wb, '>') || b_has(wb, '|') { return true }
             j += 1
         }
         return false
     }
-    let code = if prog.starts_with("python") { "c" } else if prog == "perl" || prog == "ruby" { "eE" } else if prog == "node" || prog == "nodejs" || prog == "bun" { "ep" } else if prog == "php" { "r" } else if prog == "lua" { "e" } else { "" }
-    if code == "" { return false }
+    let code: [u8] = if b_starts(prog, b"python") { b"c" } else if in_list(prog, b"perl ruby", 0) { b"eE" } else if in_list(prog, b"node nodejs bun", 0) { b"ep" } else if b_eq(prog, b"php") { b"r" } else if b_eq(prog, b"lua") { b"e" } else { b"" }
+    if code.len() == 0 { return false }
     while j < n {
-        let w = argv[j]
-        if short_any(w, code) || list_at(w, "--eval --print", true) { return true }
+        let wb: [u8] = argv[j]
+        if short_any(wb, code) || in_list(wb, b"--eval --print", 1) { return true }
         j += 1
     }
     false
 }
 
-priv fn analyze_at(argv: [str], start: u64, ws: str, depth: u64) -> bool {
+@inline(never) priv fn analyze_at(argv: [str], start: u64, ws: str, depth: u64) -> bool {
     if depth > 8 { return true }
     let n = argv.len()
     let jmp = jump_cmd(argv, start, ws)
     if jmp.risky { return true }
     let i = jmp.idx
     if i >= n { return false }
-    let prog = base_name(argv[i])
-    if prog.contains("$") || prog.contains("`") { return true }
-    if prog == "eval" { return i + 1 < n }
-    if prog == "alias" { return i + 1 < n && !argv[i + 1].starts_with("-") }
-    if prog == "find" && find_risky(argv, i + 1) { return true }
-    if list_at(prog, SHELLS, false) && shell_risky(argv, i + 1, ws, depth) { return true }
-    if prog == "rm" && rm_risky(argv, i + 1, ws) { return true }
-    if prog == "git" && git_risky(argv, i + 1, ws) { return true }
-    if prog == "chmod" && !operands_ok(argv, i + 1, ws, true) { return true }
-    if list_at(prog, FILE_WRITERS, false) && !operands_ok(argv, i + 1, ws, false) { return true }
-    if prog == "kill" && kill_risky(argv, i + 1) { return true }
-    if prog == "gh" && gh_risky(argv, i + 1) { return true }
-    if prog == "sed" && sed_risky(argv, i + 1, ws) { return true }
-    if list_at(prog, NETWORK, false) && net_risky(prog, argv, i + 1, ws) { return true }
-    if list_at(prog, ALWAYS, false) || prog == "mkfs" || prog.starts_with("mkfs.") { return true }
+    let wb: [u8] = argv[i]
+    let prog = wb[last_slash(wb)..wb.len()]
+    if b_has(prog, '$') || b_has(prog, '`') { return true }
+    if b_eq(prog, b"eval") { return i + 1 < n }
+    if b_eq(prog, b"alias") {
+        if i + 1 >= n { return false }
+        let ab: [u8] = argv[i + 1]
+        return !b_starts(ab, b"-")
+    }
+    if b_eq(prog, b"find") && find_risky(argv, i + 1) { return true }
+    if in_list(prog, SHELLS, 0) && shell_risky(argv, i + 1, ws, depth) { return true }
+    if b_eq(prog, b"rm") && rm_risky(argv, i + 1, ws) { return true }
+    if b_eq(prog, b"git") && git_risky(argv, i + 1, ws) { return true }
+    if b_eq(prog, b"chmod") && !operands_ok(argv, i + 1, ws, true) { return true }
+    if in_list(prog, FILE_WRITERS, 0) && !operands_ok(argv, i + 1, ws, false) { return true }
+    if b_eq(prog, b"kill") && kill_risky(argv, i + 1) { return true }
+    if b_eq(prog, b"gh") && gh_risky(argv, i + 1) { return true }
+    if b_eq(prog, b"sed") && sed_risky(argv, i + 1, ws) { return true }
+    if in_list(prog, NETWORK, 0) && net_risky(prog, argv, i + 1, ws) { return true }
+    if in_list(prog, ALWAYS, 0) || b_eq(prog, b"mkfs") || b_starts(prog, b"mkfs.") { return true }
     if inline_risky(prog, argv, i + 1) { return true }
     if publish_risky(prog, argv, i + 1) { return true }
-    if jmp.xargs && list_at(prog, XARGS_MUT, false) { return true }
+    if jmp.xargs && in_list(prog, XARGS_MUT, 0) { return true }
     false
 }
