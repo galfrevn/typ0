@@ -49,7 +49,7 @@ priv fn h_numstr(x: u64, mut buf: [u8; 20]) -> u64 {
 }
 
 @inline(never)
-priv fn h_hdr(mut out: std.bytes.Bytes, rel: view str, n: u64) {
+priv fn h_hdr(mut out: std.bytes.Bytes, rel: view str, a: u64, dash: bool, b: u64) {
     let rb: [u8] = rel
     let left = if out.len() < HM { HM - out.len() } else { 0 }
     if left <= 1 { return }
@@ -62,10 +62,22 @@ priv fn h_hdr(mut out: std.bytes.Bytes, rel: view str, n: u64) {
         out.push_byte(':')
         let rem = cap - rb.len - 1
         let ba: [u8; 20] = [0; 20]
-        let st = h_numstr(n, mut ba)
+        let st = h_numstr(a, mut ba)
         let nb = 20 - st
         let take = if rem < nb { rem } else { nb }
         out.push_bytes(ba[st..st + take])
+        rem -= take
+        if dash && rem > 0 {
+            out.push_byte('-')
+            rem -= 1
+            if rem > 0 {
+                let bb: [u8; 20] = [0; 20]
+                let sb = h_numstr(b, mut bb)
+                let mb = 20 - sb
+                let tb = if rem < mb { rem } else { mb }
+                out.push_bytes(bb[sb..sb + tb])
+            }
+        }
     }
     out.push_byte('\n')
 }
@@ -160,15 +172,20 @@ needs { std.sys.Fs, std.sys.Env } {
     h_flen(abs)
 }
 
-priv fn h_text(p: str, cap: u64) -> str needs { std.sys.Fs } {
-    let sz = h_flen(p)
-    if sz > cap { return "" }
+@inline(never)
+priv fn h_load(p: str, cap: u64, mut buf: std.bytes.Bytes) -> bool needs { std.sys.Fs } {
+    if h_flen(p) > cap { return false }
+    buf.clear()
     try {
-        std.sys.Fs.read_text(p)?
+        std.sys.Fs.read_into(p, mut buf)?
     } catch {
-        std.sys.IoError { .. } => "",
-        std.Malformed { .. } => "",
+        std.sys.IoError { .. } => return false,
     }
+    if !std.bytes.is_valid_utf8(buf.view_of()) {
+        buf.clear()
+        return false
+    }
+    buf.len() > 0
 }
 
 @inline(never)
@@ -310,13 +327,12 @@ needs { std.sys.Fs, std.sys.Env } {
         }
     }
     let out = h_start()
+    let fb = std.bytes.Bytes.new()
     for fi in 0..nf {
-        let f: str = result.output[fst[fi]..fen[fi]].clone()
-        let abs = app.files.resolve(f, base)
+        let abs = app.files.resolve(result.output[fst[fi]..fen[fi]].clone(), base)
         if h_usable(abs, base, seen) == 0 { continue }
-        let text_s = h_text(abs, HREAD)
-        let text: [u8] = text_s
-        if text.len == 0 { continue }
+        if !h_load(abs, HREAD, mut fb) { continue }
+        let text: [u8] = fb.view_of()
         let sp = h_spans(text)
         let ds: [u64; 6] = [0; 6]
         let de: [u64; 6] = [0; 6]
@@ -339,7 +355,7 @@ needs { std.sys.Fs, std.sys.Env } {
         }
         let rel = h_inside(abs, base)
         for d in 0..nd {
-            h_row(mut out, "${rel}:${ds[d]}-${de[d]}")
+            h_hdr(mut out, rel, ds[d], true, de[d])
             h_putnums(mut out, text, sp, ds[d] - 1, de[d] - 1)
         }
     }
@@ -355,6 +371,7 @@ needs { std.sys.Fs, std.sys.Env } {
     let dabs: [str; 3] = ["", "", ""]
     let dln: [u64; 3] = [0; 3]
     let nd: u64 = 0
+    let fb = std.bytes.Bytes.new()
     let le = ob.len
     while le > 0 && nd < 3 {
         let e = if ob[le - 1] == '\n' { le - 1 } else { le }
@@ -409,14 +426,13 @@ needs { std.sys.Fs, std.sys.Env } {
                 if dln[k] == ln && dabs[k] == abs { dup = true; break }
             }
             if dup { continue }
-            let text_s = h_text(abs, HREAD)
-            let text: [u8] = text_s
-            if text.len == 0 { continue }
+            if !h_load(abs, HREAD, mut fb) { continue }
+            let text: [u8] = fb.view_of()
             let sp = h_spans(text)
             if ln > sp.len() { continue }
             let off = if ln > 6 { ln - 6 } else { 1 }
             let ee = if off + 11 < sp.len() { off + 11 } else { sp.len() }
-            h_hdr(mut out, rel, ln)
+            h_hdr(mut out, rel, ln, false, 0)
             h_putnums(mut out, text, sp, off - 1, ee - 1)
             dabs[nd] = abs
             dln[nd] = ln
@@ -471,10 +487,10 @@ needs { std.sys.Fs, std.sys.Env } {
     if raw.len() == 0 || !h_source(raw) { return "" }
     let sz = h_usable(raw, base, seen)
     if sz == 0 || sz >= HM { return "" }
-    let text = h_text(raw, HM)
-    if text.len() == 0 { return "" }
+    let fb = std.bytes.Bytes.new()
+    if !h_load(raw, HM, mut fb) { return "" }
     let out = h_start()
-    h_row(mut out, text)
+    h_row(mut out, fb.view_of())
     out.into_str_lossy()
 }
 
@@ -592,9 +608,9 @@ needs { std.sys.Fs, std.sys.Env } {
     if raw.len() == 0 { return "" }
     let abs = app.files.resolve(raw, base)
     if h_secret(abs, base) { return "" }
-    let text = h_text(abs, HREAD)
-    if text.len() == 0 { return "" }
-    let ty: [u8] = text
+    let fb = std.bytes.Bytes.new()
+    if !h_load(abs, HREAD, mut fb) { return "" }
+    let ty: [u8] = fb.view_of()
     let dir = std.path.parent(abs) ?? base
     let row = std.bytes.Bytes.with_capacity(HM)
     row.push_bytes(b"Local imports:")
