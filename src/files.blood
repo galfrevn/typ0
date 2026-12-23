@@ -128,7 +128,12 @@ priv fn real_target(path: str, cwd: str) -> Result<str, str> needs { std.sys.Fs 
     } catch {
         std.sys.IoError { kind, .. } => return .Err(std.sys.IoKind.message(kind)),
     }
-    if !inside(r, cwd) { return .Err("it is outside the workspace") }
+    let base: str = try {
+        std.sys.Fs.resolve(cwd)?
+    } catch {
+        std.sys.IoError { .. } => std.path.normalize(cwd),
+    }
+    if !inside(r, base) { return .Err("it is outside the workspace") }
     .Ok(r)
 }
 
@@ -855,21 +860,8 @@ priv fn make_edit(path: str, cwd: str, rel: str, edits: Vec<Edit>) -> Result<Edi
 }
 
 priv fn store_text(path: str, content: str) -> Option<str> needs { std.sys.Fs } {
-    let fd: std.os.Fd = try {
-        std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreateNoFollow)?
-    } catch {
-        std.sys.IoError { kind, .. } => return .Some(std.sys.IoKind.message(kind)),
-    }
-    defer std.sys.Fs.close_quiet(move fd)
-    let st: std.sys.Stat = try {
-        std.sys.Fs.stat_fd(fd)?
-    } catch {
-        std.sys.IoError { kind, .. } => return .Some(std.sys.IoKind.message(kind)),
-    }
-    if !(st.kind is .File) { return .Some("it is not a regular file") }
     try {
-        std.sys.Fs.truncate(fd, 0)?
-        std.sys.Fs.write_all(fd, content)?
+        std.sys.Fs.write_atomic(path, content)?
         .None
     } catch {
         std.sys.IoError { kind, .. } => .Some(std.sys.IoKind.message(kind)),

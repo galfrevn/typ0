@@ -504,7 +504,7 @@ priv const XARGS_MUT: [u8; 69] = b"rm mv cp chmod chown ln install tee sed git s
 priv const READERS: [u8; 130] = b"cat head tail less more grep egrep fgrep rg sed awk gawk mawk nawk base64 xxd strings od sort diff comm file ls find tar zip unzip"
 priv const PUBLISHERS: [u8; 84] = b"npm yarn pnpm bun cargo poetry uv flit hatch deno gem docker podman gradle mvn twine"
 priv const PUBLISH_WORDS: [u8; 26] = b"publish upload push deploy"
-priv const SAFE_TARGETS: [u8; 42] = b"/dev/null /dev/stdout /dev/stderr /dev/tty"
+priv const SAFE_TARGETS: [u8; 9] = b"/dev/null"
 priv const ENV_VALUE: [u8; 10] = b"-u --unset"
 priv const NET_RISK: [u8; 101] = b"--data --form --json --config --upload-file --post-data --post-file --body-data --body-file --execute"
 priv const NET_OUT: [u8; 63] = b"--output --dump-header --directory-prefix --cookie-jar --stderr"
@@ -1548,7 +1548,7 @@ priv fn net_risky(prog: [u8], argv: [str], from: u64, ws: str) -> bool {
             let consumed = false
             while k < wb.len() {
                 let ch = wb[k]
-                if (curl && letter_in(ch, b"dFTKO")) || (!curl && letter_in(ch, b"erm")) { return true }
+                if (curl && letter_in(ch, b"dDFTKO")) || (!curl && letter_in(ch, b"erm")) { return true }
                 let find = curl && ch == 'X'
                 let out = if curl { letter_in(ch, b"oDc") } else { letter_in(ch, b"OoPa") }
                 if find || out {
@@ -1650,18 +1650,38 @@ priv fn publish_risky(prog: [u8], argv: [str], from: u64) -> bool {
     false
 }
 
+priv fn any_ci_sub(wb: [u8], list: [u8]) -> bool {
+    let n = list.len()
+    let i: u64 = 0
+    while i < n {
+        let st = i
+        while i < n && list[i] != ' ' { i += 1 }
+        if i > st && b_ci_has(wb, list[st..i]) { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn inline_code_risky(code: [u8]) -> bool {
+    any_ci_sub(code, b"import open read write remove delete rename unlink exec eval compile system popen spawn fork socket http fetch require process child subprocess sys. shutil pathlib requests urllib env module __")
+}
+
 priv fn inline_risky(prog: [u8], argv: [str], from: u64) -> bool {
     let n = argv.len()
     let j = from
     if b_eq(prog, b"deno") {
         if j >= n { return false }
         let wb: [u8] = argv[j]
-        return b_eq(wb, b"eval")
+        if !b_eq(wb, b"eval") { return false }
+        if j + 1 >= n { return true }
+        let code: [u8] = argv[j + 1]
+        return inline_code_risky(code)
     }
     if in_list(prog, b"awk gawk mawk nawk", 0) {
         while j < n {
             let wb: [u8] = argv[j]
             if b_contains(wb, b"system") || b_has(wb, '>') || b_has(wb, '|') { return true }
+            if b_eq(wb, b"-f") || b_eq(wb, b"-i") { return true }
             j += 1
         }
         return false
@@ -1670,7 +1690,22 @@ priv fn inline_risky(prog: [u8], argv: [str], from: u64) -> bool {
     if code.len() == 0 { return false }
     while j < n {
         let wb: [u8] = argv[j]
-        if short_any(wb, code) || in_list(wb, b"--eval --print", 1) { return true }
+        if b_eq(wb, b"--eval") || b_eq(wb, b"--print") {
+            if j + 1 >= n { return true }
+            let arg: [u8] = argv[j + 1]
+            return inline_code_risky(arg)
+        }
+        if b_starts(wb, b"--eval=") || b_starts(wb, b"--print=") {
+            return inline_code_risky(wb[eq_off(wb)..wb.len()])
+        }
+        if short_any(wb, code) {
+            if wb.len() == 2 {
+                if j + 1 >= n { return true }
+                let arg: [u8] = argv[j + 1]
+                return inline_code_risky(arg)
+            }
+            return true
+        }
         j += 1
     }
     false
