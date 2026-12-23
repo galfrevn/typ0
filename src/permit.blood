@@ -267,16 +267,33 @@ priv fn b_ci_has(a: [u8], b: [u8]) -> bool {
     false
 }
 
-// mode: 0 exact, 1 prefix, 2 ci exact, 3 ci prefix, 4 ci suffix
+// mode: 0 exact, 1 prefix, 3 ci prefix, 4 ci suffix
 priv fn in_list(w: [u8], list: [u8], mode: u64) -> bool {
-    let i: u64 = 0
+    let nw = w.len()
     let m = list.len()
+    let ci = mode == 3 || mode == 4
+    let i: u64 = 0
     while i < m {
         let start = i
         while i < m && list[i] != ' ' { i += 1 }
-        let t = list[start..i]
-        let hit = if mode == 1 { b_starts(w, t) } else if mode == 2 { b_ci_eq(w, t) } else if mode == 3 { b_ci_starts(w, t) } else if mode == 4 { b_ci_ends(w, t) } else { b_eq(w, t) }
-        if hit { return true }
+        let nt = i - start
+        if nw >= nt && (mode != 0 || nw == nt) {
+            let off = if mode == 4 { nw - nt } else { 0 }
+            let k: u64 = 0
+            let same = true
+            while k < nt {
+                let a = w[off + k]
+                let b = list[start + k]
+                if ci {
+                    if lo(a) != lo(b) { same = false; break }
+                } else if a != b {
+                    same = false
+                    break
+                }
+                k += 1
+            }
+            if same { return true }
+        }
         i += 1
     }
     false
@@ -380,34 +397,48 @@ priv fn rule_row(cols: u64) -> str {
     b.to_str() ?? (app.style.RULE.clone())
 }
 
+priv fn titled(prefix: str, value: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(prefix.len() + value.len() + 1)
+    b.push_str(prefix)
+    b.push_str(value)
+    b.push_byte('?')
+    b.to_str() ?? ""
+}
+
 priv fn title_row(call: app.types.ToolCall) -> str {
     let title = panel_title(call)
-    "$(app.style.BOLD)  $title$(app.style.RESET)".clone()
+    let b = std.bytes.Bytes.with_capacity(title.len() + app.style.BOLD.len() + app.style.RESET.len() + 2)
+    b.push_str(app.style.BOLD)
+    b.push_str("  ")
+    b.push_str(title)
+    b.push_str(app.style.RESET)
+    b.to_str() ?? ""
 }
 
 priv fn panel_title(call: app.types.ToolCall) -> str {
-    if call.name == "bash" { return "Run this command?" }
+    let name = call.name
+    if name == "bash" { return "Run this command?" }
+    if name == "grep" { return "Run this search?" }
+    if name == "glob" { return "List matching files?" }
     let raw = text_arg(call.args, "path")
     let path = if raw == "" { panel_target(call) } else { raw }
-    if call.name == "edit" { return "Edit $path?" }
-    if call.name == "write" {
+    if name == "edit" { return titled("Edit ", path) }
+    if name == "write" {
         if raw == "" { return "Write a file?" }
-        return "Write $path?"
+        return titled("Write ", path)
     }
-    if call.name == "fetch" {
+    if name == "fetch" {
         let url = text_arg(call.args, "url")
         if url == "" { return "Fetch this URL?" }
-        return "Fetch $url?"
+        return titled("Fetch ", url)
     }
-    if call.name == "read" {
+    if name == "read" {
         if path == "" { return "Read this file?" }
-        return "Read $path?"
+        return titled("Read ", path)
     }
-    if call.name == "grep" { return "Run this search?" }
-    if call.name == "glob" { return "List matching files?" }
-    if call.name == "list" {
+    if name == "list" {
         if path == "" { return "List files?" }
-        return "List $path?"
+        return titled("List ", path)
     }
     "Allow this tool?"
 }
@@ -423,7 +454,11 @@ priv fn panel_target(call: app.types.ToolCall) -> str {
 }
 
 priv fn body_row(prefix: str, text: str) -> str {
-    "  $prefix$text".clone()
+    let b = std.bytes.Bytes.with_capacity(prefix.len() + text.len() + 2)
+    b.push_str("  ")
+    b.push_str(prefix)
+    b.push_str(text)
+    b.to_str() ?? ""
 }
 
 priv fn fit_row(row: str, cols: u64) -> str {
