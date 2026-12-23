@@ -67,10 +67,28 @@ priv fn skip_ws(bytes: [u8], from: u64) -> u64 {
     i
 }
 
-priv struct JErr { at: u64, msg: str }
+priv struct JErr { at: u64, code: u16 }
 
 @overflow(wrap)
-priv fn report(b: [u8], at: u64, msg: str) -> JErr { JErr { at: at, msg: msg.clone() } }
+priv fn report(at: u64, code: u16) -> JErr { JErr { at: at, code: code } }
+
+/// Message text for a validator error code.
+@inline(never)
+pub fn emsg(code: u16) -> str {
+    if code == 100 { "expected a value" }
+    else if code == 101 { "too deeply nested" }
+    else if code == 102 { "expected }" }
+    else if code == 103 { "expected a key" }
+    else if code == 104 { "expected a colon" }
+    else if code == 105 { "expected a comma" }
+    else if code == 106 { "expected ]" }
+    else if code == 107 { "unterminated string" }
+    else if code == 108 { "bad escape" }
+    else if code == 109 { "control character in string" }
+    else if code == 110 { "bad number" }
+    else if code == 111 { "trailing text" }
+    else { "invalid json" }
+}
 
 @overflow(wrap)
 priv fn line_at(b: [u8], off: u64) -> u64 {
@@ -88,28 +106,28 @@ priv fn check_str(b: [u8], i: u64) -> u64 fails { JErr } {
         let c: u8 = b[j]
         if c == '"' { return j + 1 }
         if c == '\\' {
-            if n - j < 2 { fail report(b, j, "unterminated string") }
+            if n - j < 2 { fail report(j, 107) }
             let e: u8 = b[j + 1]
             if e == '"' || e == '\\' || e == '/' || e == 'b' || e == 'f' || e == 'n' || e == 'r' || e == 't' {
                 j += 2
             } else if e == 'u' {
-                if n - j < 6 { fail report(b, j, "bad escape") }
+                if n - j < 6 { fail report(j, 108) }
                 for k in 0..4 {
                     let h: u8 = b[j + 2 + k]
                     if !((h >= '0' && h <= '9') || (h >= 'a' && h <= 'f') || (h >= 'A' && h <= 'F')) {
-                        fail report(b, j, "bad escape")
+                        fail report(j, 108)
                     }
                 }
                 j += 6
             } else {
-                fail report(b, j, "bad escape")
+                fail report(j, 108)
             }
             continue
         }
-        if c < 0x20 { fail report(b, j, "control character in string") }
+        if c < 0x20 { fail report(j, 109) }
         j += 1
     }
-    fail report(b, i, "unterminated string")
+    fail report(i, 107)
 }
 
 @overflow(wrap)
@@ -118,7 +136,7 @@ priv fn check_num(b: [u8], i: u64) -> u64 fails { JErr } {
     let j: u64 = i
     if b[j] == '-' {
         j += 1
-        if j >= n { fail report(b, i, "bad number") }
+        if j >= n { fail report(i, 110) }
     }
     if b[j] == '0' {
         j += 1
@@ -126,17 +144,17 @@ priv fn check_num(b: [u8], i: u64) -> u64 fails { JErr } {
         j += 1
         while j < n && b[j] >= '0' && b[j] <= '9' { j += 1 }
     } else {
-        fail report(b, i, "bad number")
+        fail report(i, 110)
     }
     if j < n && b[j] == '.' {
         j += 1
-        if j >= n || b[j] < '0' || b[j] > '9' { fail report(b, j, "bad number") }
+        if j >= n || b[j] < '0' || b[j] > '9' { fail report(j, 110) }
         while j < n && b[j] >= '0' && b[j] <= '9' { j += 1 }
     }
     if j < n && (b[j] == 'e' || b[j] == 'E') {
         j += 1
         if j < n && (b[j] == '+' || b[j] == '-') { j += 1 }
-        if j >= n || b[j] < '0' || b[j] > '9' { fail report(b, j, "bad number") }
+        if j >= n || b[j] < '0' || b[j] > '9' { fail report(j, 110) }
         while j < n && b[j] >= '0' && b[j] <= '9' { j += 1 }
     }
     j
@@ -146,69 +164,69 @@ priv fn check_num(b: [u8], i: u64) -> u64 fails { JErr } {
 priv fn check_val(b: [u8], from: u64, d: u64, md: u64) -> u64 fails { JErr } {
     let i: u64 = skip_ws(b, from)
     let n: u64 = b.len
-    if i >= n { fail report(b, i, "expected a value") }
+    if i >= n { fail report(i, 100) }
     let c: u8 = b[i]
     if c == '"' { return check_str(b, i)? }
     if c == '{' {
-        if d >= md { fail report(b, i, "too deeply nested") }
+        if d >= md { fail report(i, 101) }
         let k: u64 = skip_ws(b, i + 1)
-        if k >= n { fail report(b, k, "expected }") }
+        if k >= n { fail report(k, 102) }
         if b[k] == '}' { return k + 1 }
         let going: bool = true
         while going {
-            if k >= n || b[k] != '"' { fail report(b, k, "expected a key") }
+            if k >= n || b[k] != '"' { fail report(k, 103) }
             k = skip_ws(b, check_str(b, k)?)
-            if k >= n || b[k] != ':' { fail report(b, k, "expected a colon") }
+            if k >= n || b[k] != ':' { fail report(k, 104) }
             k = skip_ws(b, check_val(b, k + 1, d + 1, md)?)
-            if k >= n { fail report(b, k, "expected }") }
+            if k >= n { fail report(k, 102) }
             if b[k] == '}' { return k + 1 }
-            if b[k] != ',' { fail report(b, k, "expected a comma") }
+            if b[k] != ',' { fail report(k, 105) }
             k = skip_ws(b, k + 1)
         }
     }
     if c == '[' {
-        if d >= md { fail report(b, i, "too deeply nested") }
+        if d >= md { fail report(i, 101) }
         let k: u64 = skip_ws(b, i + 1)
-        if k >= n { fail report(b, k, "expected ]") }
+        if k >= n { fail report(k, 106) }
         if b[k] == ']' { return k + 1 }
         let going: bool = true
         while going {
             k = skip_ws(b, check_val(b, k, d + 1, md)?)
-            if k >= n { fail report(b, k, "expected ]") }
+            if k >= n { fail report(k, 106) }
             if b[k] == ']' { return k + 1 }
-            if b[k] != ',' { fail report(b, k, "expected a comma") }
+            if b[k] != ',' { fail report(k, 105) }
             k = skip_ws(b, k + 1)
         }
     }
     if c == 't' {
         if n - i >= 4 && b[i + 1] == 'r' && b[i + 2] == 'u' && b[i + 3] == 'e' { return i + 4 }
-        fail report(b, i, "expected a value")
+        fail report(i, 100)
     }
     if c == 'f' {
         if n - i >= 5 && b[i + 1] == 'a' && b[i + 2] == 'l' && b[i + 3] == 's' && b[i + 4] == 'e' { return i + 5 }
-        fail report(b, i, "expected a value")
+        fail report(i, 100)
     }
     if c == 'n' {
         if n - i >= 4 && b[i + 1] == 'u' && b[i + 2] == 'l' && b[i + 3] == 'l' { return i + 4 }
-        fail report(b, i, "expected a value")
+        fail report(i, 100)
     }
     if c == '-' || (c >= '0' && c <= '9') { return check_num(b, i)? }
-    fail report(b, i, "expected a value")
+    fail report(i, 100)
 }
 
-/// The line and message of the first JSON syntax error in `text`, or None when valid.
+/// The line and error code of the first JSON syntax error in `text`, or None when valid.
 @overflow(wrap)
-pub fn validate(text: str) -> Option<(u64, str)> {
+pub fn validate(text: str) -> Option<(u64, u16)> {
     let b: [u8] = text
     let n: u64 = b.len
     let start: u64 = if n >= 3 && b[0] == 0xEF && b[1] == 0xBB && b[2] == 0xBF { 3 } else { 0 }
     let end: u64 = try {
         check_val(b, start, 0, 200)?
     } catch {
-        JErr { at, msg } => return .Some((line_at(b, at), msg)),
+        JErr { at, code } => return .Some((line_at(b, at), code)),
     }
     let t: u64 = skip_ws(b, end)
-    if t != n { return .Some((line_at(b, t), "trailing text")) }
+    if t != n { return .Some((line_at(b, t), 111)) }
     .None
 }
 
