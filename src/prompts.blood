@@ -186,19 +186,11 @@ priv fn find_ci(s: str, q: str, from: u64) -> Option<u64> {
 @overflow(wrap)
 priv fn Search.refill(mut s: Search) {
     s.matches.clear()
-    if s.query.len() == 0 {
-        let n = s.items.len()
-        let i: u64 = 0
-        while i < n {
-            s.matches.push(n - 1 - i)
-            i += 1
-        }
-    } else {
-        let i = s.items.len()
-        while i > 0 {
-            i -= 1
-            if find_ci(s.items[i], s.query, 0) is .Some(_) { s.matches.push(i) }
-        }
+    let empty = s.query.len() == 0
+    let i = s.items.len()
+    while i > 0 {
+        i -= 1
+        if empty || find_ci(s.items[i], s.query, 0) is .Some(_) { s.matches.push(i) }
     }
     if s.at >= s.matches.len() { s.at = if s.matches.len() > 0 { s.matches.len() - 1 } else { 0 } }
 }
@@ -221,13 +213,6 @@ pub fn Search.key(mut s: Search, k: app.keys.Key) -> Option<str> {
                 s.refill()
             }
         },
-        .Paste(t) => {
-            if t.len() > 0 {
-                s.query.push(t.replace("\n", " ").replace("\r", " "))
-                s.at = 0
-                s.refill()
-            }
-        },
         .Backspace => {
             if s.query.len() > 0 {
                 let at = std.text.floor_char_boundary(s.query, s.query.len() - 1)
@@ -237,24 +222,10 @@ pub fn Search.key(mut s: Search, k: app.keys.Key) -> Option<str> {
                 s.refill()
             }
         },
-        .DeleteWord | .Ctrl('w') => {
-            let q = s.query.trim_end().clone()
-            let at = q.len()
-            while at > 0 && q.byte(at - 1) != ' ' { at -= 1 }
-            let nq = q[0..at].clone()
-            s.query = nq
-            s.at = 0
-            s.refill()
-        },
-        .Ctrl('u') => {
-            s.query = ""
-            s.at = 0
-            s.refill()
-        },
-        .Up | .CtrlUp | .ShiftUp => {
+        .Up => {
             if s.at > 0 { s.at -= 1 }
         },
-        .Down | .CtrlDown | .ShiftDown => {
+        .Down => {
             if s.at + 1 < s.matches.len() { s.at += 1 }
         },
         .Enter => {
@@ -270,35 +241,21 @@ pub fn Search.key(mut s: Search, k: app.keys.Key) -> Option<str> {
 
 @overflow(wrap)
 priv fn Search.flat_line(s: Search, idx: u64) -> str {
-    let out: str = ""
-    if idx >= s.items.len() { return out }
+    if idx >= s.items.len() { return "" }
     let item = s.items[idx]
-    let i: u64 = 0
-    while i < item.len() {
-        let d = std.text.decode_char(item, i)
-        let n = if d.len == 0 { 1 } else { d.len }
-        let b = item.byte(i)
-        if b == '\n' || b == '\r' || b == '\t' { out.push(" ") } else { out.push(item[i..i + n]) }
-        i += n
-    }
-    out
+    item.replace("\n", " ").replace("\t", " ")
 }
 
 @overflow(wrap)
 priv fn Search.highlight(s: Search, text: str) -> str {
-    let out: str = ""
     if s.query.len() == 0 { return text.clone() }
-    let pos: u64 = 0
-    loop {
-        let hit = find_ci(text, s.query, pos)
-        let .Some(h) = hit else { break }
-        if h > pos { out.push(text[pos..h]) }
-        out.push(app.style.BOLD)
-        out.push(text[h..h + s.query.len()])
-        out.push(app.style.RESET)
-        pos = h + s.query.len()
-    }
-    if pos < text.len() { out.push(text[pos..text.len()]) }
+    let .Some(h) = find_ci(text, s.query, 0) else { return text.clone() }
+    let out: str = ""
+    if h > 0 { out.push(text[0..h]) }
+    out.push(app.style.BOLD)
+    out.push(text[h..h + s.query.len()])
+    out.push(app.style.RESET)
+    if h + s.query.len() < text.len() { out.push(text[h + s.query.len()..text.len()]) }
     out
 }
 
@@ -351,24 +308,19 @@ pub fn add(cwd: str, text: str) needs { std.sys.Fs, std.sys.Env } {
         std.sys.IoError { .. } => "",
         std.Malformed { .. } => "",
     }
-    let lines: Vec<str> = []
-    let i: u64 = 0
-    let start: u64 = 0
-    while i <= old.len() {
-        if i == old.len() || old.byte(i) == '\n' {
-            if i > start { lines.push(old[start..i].clone()) }
-            start = i + 1
-        }
-        i += 1
+    let lines: u64 = 0
+    for i in 0..old.len() {
+        if old.byte(i) == '\n' { lines += 1 }
     }
-    let keep: u64 = if lines.len() >= MAX_LINES { MAX_LINES - 1 } else { lines.len() }
-    let skip = lines.len() - keep
+    let over = if lines >= MAX_LINES { lines - (MAX_LINES - 1) } else { 0 }
+    let cut: u64 = 0
+    while cut < old.len() && over > 0 {
+        if old.byte(cut) == '\n' { over -= 1 }
+        cut += 1
+    }
     let cap = old.len() + clipped.len() + 64
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cap)
-    for idx in skip..lines.len() {
-        out.push_str(lines[idx])
-        out.push_byte('\n')
-    }
+    if cut < old.len() { out.push_str(old[cut..old.len()]) }
     push_line(mut out, cwd, clipped)
     let _ = write_private(path, out.view_of())
 }
