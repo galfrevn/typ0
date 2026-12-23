@@ -209,6 +209,10 @@ pub fn tool_group(results: Vec<app.types.ToolResult>, running: bool, cols: u64) 
         line.push_str(results[i].label)
         line.push_str(app.style.RESET)
         rows.push(app.width.fit(line.into_str_lossy(), cols))
+        if results.get_view(i) is .Some(r) {
+            let extra = activity_extra(r, cols, 12)
+            std.Vec.append_move(mut rows, move extra)
+        }
     }
     if more_n > 0 {
         let line = std.bytes.Bytes.with_capacity(64u64)
@@ -220,6 +224,60 @@ pub fn tool_group(results: Vec<app.types.ToolResult>, running: bool, cols: u64) 
         rows.push(app.width.fit(line.into_str_lossy(), cols))
     }
     rows
+}
+
+/// Running, pending and finished calls of the current step, one row per call.
+pub fn live_group(calls: Vec<app.types.ToolCall>, begun: Vec<app.types.ToolCall>, results: Vec<app.types.ToolResult>, skip_id: str, cols: u64) -> Vec<str> {
+    let rows: Vec<str> = []
+    if cols == 0 || calls.len() == 0 { return rows }
+    let shown = if calls.len() > 6 { 5u64 } else { calls.len() }
+    let idx: u64 = 0
+    for c in calls.clone() {
+        if !skip_id.is_empty() && c.id == skip_id { continue }
+        if idx >= shown { break }
+        let glyph = if idx + 1 == shown && calls.len() <= 6 { "└ " } else { "├ " }
+        if idx < results.len() {
+            let r = results[idx]
+            let b = std.bytes.Bytes.with_capacity(r.label.len() + 32)
+            b.push_str(app.style.DIM); b.push_str(glyph); b.push_str(r.label); b.push_str(app.style.RESET)
+            rows.push(app.width.fit(b.into_str_lossy(), cols))
+            let extra = activity_extra(r, cols, 12)
+            std.Vec.append_move(mut rows, move extra)
+        } else {
+            let live = false
+            for b in begun { if b.id == c.id { live = true } }
+            let what = app.tools.doing(c)
+            let b = std.bytes.Bytes.with_capacity(what.len() + 32)
+            b.push_str(app.style.DIM); b.push_str(glyph)
+            b.push_str(if live { "Running " } else { "Preparing " })
+            b.push_str(what); b.push_str(app.style.RESET)
+            rows.push(app.width.fit(b.into_str_lossy(), cols))
+        }
+        idx += 1
+    }
+    let n = std.u64.saturating_sub(calls.len(), if skip_id.is_empty() { 0 } else { 1 })
+    if n > shown {
+        let b = std.bytes.Bytes.with_capacity(40)
+        b.push_str(app.style.DIM); b.push_str("└ ")
+        b.push_u64(n - shown); b.push_str(" more"); b.push_str(app.style.RESET)
+        rows.push(app.width.fit(b.into_str_lossy(), cols))
+    }
+    let res: Vec<str> = []
+    if results.len() > 0 {
+        let head = tool_group(results, true, cols)
+        if head.len() > 0 { res.push(head[0].clone()) }
+    } else {
+        let b = std.bytes.Bytes.with_capacity(40)
+        b.push_str(app.style.BRIGHT); b.push_str("●"); b.push_str(app.style.RESET); b.push_str(" ")
+        b.push_str(app.style.DIM)
+        if begun.len() > 0 { b.push_str("Working") } else {
+            b.push_str("Preparing "); b.push_u64(n); b.push_str(if n == 1 { " tool call" } else { " tool calls" })
+        }
+        b.push_str(app.style.RESET)
+        res.push(app.width.fit(b.into_str_lossy(), cols))
+    }
+    std.Vec.append_move(mut res, move rows)
+    res
 }
 
 /// "• Generating (3s) (↑5 ↓176)"; the bullet blinks with `now_ms`.
@@ -322,6 +380,73 @@ pub fn status(mode: app.types.Mode, model: str, effort: str, note: str, cols: u6
     out.push(shown)
     out
 }
+
+priv fn activity_extra(r: app.types.ToolResult, cols: u64, limit: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if cols < 5 { return out }
+    if r.act == .Run {
+        if r.ok { return out }
+        let lines = r.output.split("\n")
+        let first = if limit > 0 && lines.len() > 6 { lines.len() - 6 } else { 0 }
+        for i in first..lines.len() {
+            let clean = lines[i].trim_end().replace("\t", "  ")
+            if clean.is_empty() { continue }
+            let b = std.bytes.Bytes.with_capacity(clean.len() + 24)
+            b.push_str(app.style.DIM); b.push_str("    "); b.push_str(app.width.fit(clean, cols - 4)); b.push_str(app.style.RESET)
+            out.push(app.width.fit(b.into_str_lossy(), cols))
+        }
+    } else if r.ok && (r.act == .Write || r.act == .Edit) {
+        let nl = r.output.find("\n") ?? r.output.len()
+        if nl >= r.output.len() { return out }
+        let max = if limit > 0 { limit - 1 } else { 1_000_000u64 }
+        let kept: u64 = 0
+        let more: u64 = 0
+        let diff = r.output[nl + 1..].clone()
+        for line in diff.split("\n") {
+            if line.starts_with("--- ") || line.starts_with("+++ ") || line.is_empty() { continue }
+            if kept < max {
+                let style = if line.starts_with("+") { app.style.GREEN } else if line.starts_with("-") { app.style.RED } else { app.style.DIM }
+                let b = std.bytes.Bytes.with_capacity(line.len() + 24)
+                b.push_str(style); b.push_str("    "); b.push_str(app.width.fit(line, cols - 4)); b.push_str(app.style.RESET)
+                out.push(app.width.fit(b.into_str_lossy(), cols))
+                kept += 1
+            } else { more += 1 }
+        }
+        if more > 0 {
+            let b = std.bytes.Bytes.with_capacity(40)
+            b.push_str(app.style.DIM); b.push_str("    … "); b.push_u64(more); b.push_str(" more lines"); b.push_str(app.style.RESET)
+            out.push(app.width.fit(b.into_str_lossy(), cols))
+        }
+    }
+    out
+}
+
+priv fn activity_head(label: str, prefix: str, cols: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(label.len() + 32)
+    b.push_str(app.style.BRIGHT); b.push_str(prefix); b.push_str(label); b.push_str(app.style.RESET)
+    app.width.fit(b.into_str_lossy(), cols)
+}
+
+/// All commands with output and all diffs of a turn, for the details panel.
+pub fn turn_details(results: Vec<app.types.ToolResult>, cols: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if cols == 0 || results.len() == 0 { return out }
+    out.push(activity_head("Last turn", "  ", cols))
+    for r in results {
+        if r.act == .Run {
+            out.push("")
+            out.push(activity_head(r.label, "  $ ", cols))
+        } else if r.ok && (r.act == .Write || r.act == .Edit) {
+            out.push("")
+            out.push(activity_head(r.label, "  ", cols))
+        } else { continue }
+        let rows = activity_extra(r, cols, 0)
+        std.Vec.append_move(mut out, move rows)
+    }
+    out
+}
+
+pub fn cost_text(cost: u64) -> str { activity_cost_text(cost) }
 
 pub fn cancelled() -> str {
     "${app.style.SOFT}▪${app.style.RESET} ${app.style.BRIGHT}Cancelled${app.style.RESET} · What can I do differently?"
