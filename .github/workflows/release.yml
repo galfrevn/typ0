@@ -1,0 +1,136 @@
+name: release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions: {}
+
+jobs:
+  build:
+    name: ${{ matrix.os }} ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos
+            runner: macos-15
+            arch: arm64
+            blood_host: macos-arm64
+          - os: linux
+            runner: ubuntu-24.04
+            arch: x86_64
+            blood_host: linux-x86_64
+          - os: linux
+            runner: ubuntu-24.04-arm
+            arch: arm64
+            blood_host: linux-arm64
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install clang
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang libcurl4-openssl-dev
+      - name: Verify clang 16+
+        run: |
+          version=$(clang --version | sed -n '1s/.*[Vv]ersion \([0-9][0-9]*\).*/\1/p')
+          if [ -z "$version" ] || [ "$version" -lt 16 ]; then
+            echo "clang 16+ required" >&2
+            clang --version >&2
+            exit 1
+          fi
+      - name: Install Blood 0.0.20
+        shell: bash
+        env:
+          BLOOD_HOST: ${{ matrix.blood_host }}
+        run: |
+          set -euo pipefail
+          ver=0.0.20
+          platform=$(uname -sm)
+          case "$platform" in
+            "Darwin arm64") host=macos-arm64 ;;
+            "Linux x86_64") host=linux-x86_64 ;;
+            "Linux aarch64") host=linux-arm64 ;;
+            *) echo "unsupported platform: $platform" >&2; exit 1 ;;
+          esac
+          if [ "$host" != "$BLOOD_HOST" ]; then
+            echo "host mismatch: got $host, expected $BLOOD_HOST" >&2
+            exit 1
+          fi
+          archive="blood-$ver-$host.tar.gz"
+          base="https://github.com/anomalyco/blood/releases/download/v$ver"
+          tmp="$RUNNER_TEMP/blood-$ver-$host"
+          rm -rf "$tmp"
+          mkdir -p "$tmp"
+          curl -fsSL "$base/SHA256SUMS.txt" -o "$tmp/SHA256SUMS.txt"
+          curl -fsSL "$base/$archive" -o "$tmp/$archive"
+          awk -v name="$archive" '$2 == name { print tolower($1) "  " $2 }' "$tmp/SHA256SUMS.txt" > "$tmp/$archive.sha256"
+          [ -s "$tmp/$archive.sha256" ] || { echo "missing checksum for $archive" >&2; exit 1; }
+          (cd "$tmp" && if command -v sha256sum >/dev/null 2>&1; then sha256sum -c "$archive.sha256"; else shasum -a 256 -c "$archive.sha256"; fi)
+          mkdir "$tmp/toolchain"
+          tar -xzf "$tmp/$archive" -C "$tmp/toolchain"
+          [ -x "$tmp/toolchain/blood" ] && [ -s "$tmp/toolchain/std-store/sysroot.k2" ] || { echo "incomplete blood archive" >&2; exit 1; }
+          echo "$tmp/toolchain" >> "$GITHUB_PATH"
+      - name: Build
+        run: tools/build.sh
+      - name: Package
+        env:
+          PACKAGE_OS: ${{ matrix.os }}
+          PACKAGE_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          stage=$(mktemp -d)
+          trap 'rm -rf "$stage"' EXIT
+          cp build/typ0 "$stage/typ0"
+          chmod 0755 "$stage/typ0"
+          cp LICENSE "$stage/LICENSE"
+          mkdir -p dist
+          archive="typ0-$PACKAGE_OS-$PACKAGE_ARCH.tar.gz"
+          tar -czf "dist/$archive" -C "$stage" typ0 LICENSE
+          tar -tzf "dist/$archive"
+      - name: Upload archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: typ0-${{ matrix.os }}-${{ matrix.arch }}
+          path: dist/typ0-${{ matrix.os }}-${{ matrix.arch }}.tar.gz
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download archives
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Write SHA256SUMS
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum typ0-macos-arm64.tar.gz typ0-linux-x86_64.tar.gz typ0-linux-arm64.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          gh release create "$TAG" \
+            dist/typ0-macos-arm64.tar.gz \
+            dist/typ0-linux-x86_64.tar.gz \
+            dist/typ0-linux-arm64.tar.gz \
+            dist/SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "$TAG" \
+            --verify-tag \
+            --generate-notes
