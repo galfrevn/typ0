@@ -1,13 +1,6 @@
 /// Minimal MCP client: stdio and Streamable HTTP, one call at a time.
 namespace app.mcp
 
-pub extern service P {
-    fn spawn(argv: [u8], env: [u8], cwd: [u8]) -> i32 = "sys_mcp_spawn";
-    fn write(h: i32, data: [u8]) -> i64 = "sys_mcp_write";
-    fn read(h: i32, mut out: [u8]) -> i64 = "sys_mcp_read";
-    fn close(h: i32) = "sys_mcp_close";
-}
-
 priv const LEGACY: str = "2025-06-18"
 priv const MODERN: str = "2026-07-28"
 priv const MAX_SERVERS: u64 = 32
@@ -375,7 +368,7 @@ pub fn Hub.new(cwd: str) -> Hub needs { std.sys.Fs, std.sys.Env } {
     h
 }
 
-pub fn Hub.any(h: Hub) -> bool needs { app.sys.C, app.mcp.P, std.sys.Fs, std.sys.Env } {
+pub fn Hub.any(h: Hub) -> bool needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     h.servers.len() > 0
 }
 
@@ -412,7 +405,7 @@ priv fn mcp_finish(mut h: Hub, ok: bool, text: str, label: str) {
     mcp_end(mut h, ok, label)
 }
 
-pub fn Hub.start(mut h: Hub, args: str, now_ms: u64) needs { app.sys.C, app.mcp.P, std.sys.Fs, std.sys.Env } {
+pub fn Hub.start(mut h: Hub, args: str, now_ms: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     if h.phase != PH_IDLE { return }
     mcp_clear(mut h)
     h.op = OP_LIST
@@ -475,7 +468,7 @@ pub fn Hub.start(mut h: Hub, args: str, now_ms: u64) needs { app.sys.C, app.mcp.
     if h.phase != PH_DONE { mcp_next(mut h, now_ms) }
 }
 
-pub fn Hub.poll(mut h: Hub, now_ms: u64) -> Option<app.types.ToolResult> needs { app.sys.C, app.mcp.P, std.sys.Fs, std.sys.Env } {
+pub fn Hub.poll(mut h: Hub, now_ms: u64) -> Option<app.types.ToolResult> needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     mcp_poll_side(mut h)
     if h.phase == PH_IDLE { return .None }
     if h.phase == PH_DONE { return mcp_take_result(mut h) }
@@ -498,7 +491,7 @@ pub fn Hub.poll(mut h: Hub, now_ms: u64) -> Option<app.types.ToolResult> needs {
     .None
 }
 
-pub fn Hub.timeout_ms(h: Hub, now_ms: u64) -> i32 needs { app.sys.C, app.mcp.P, std.sys.Fs, std.sys.Env } {
+pub fn Hub.timeout_ms(h: Hub, now_ms: u64) -> i32 needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     if h.phase == PH_IDLE { return -1 }
     if h.phase == PH_DONE { return 0 }
     let rem = if h.deadline > now_ms { h.deadline - now_ms } else { 0 }
@@ -509,7 +502,7 @@ pub fn Hub.timeout_ms(h: Hub, now_ms: u64) -> i32 needs { app.sys.C, app.mcp.P, 
     wait.to_i32()
 }
 
-pub fn Hub.cancel(mut h: Hub) needs { app.sys.C, app.mcp.P, std.sys.Fs, std.sys.Env } {
+pub fn Hub.cancel(mut h: Hub) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     if h.phase == PH_IDLE || h.phase == PH_DONE { return }
     let idx = h.idx
     if idx < h.servers.len() {
@@ -525,7 +518,7 @@ pub fn Hub.cancel(mut h: Hub) needs { app.sys.C, app.mcp.P, std.sys.Fs, std.sys.
     mcp_finish(mut h, false, "Cancelled by the user", "Cancelled")
 }
 
-pub fn Hub.stop(mut h: Hub) needs { app.sys.C, app.mcp.P, std.sys.Fs, std.sys.Env } {
+pub fn Hub.stop(mut h: Hub) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     mcp_close_http(mut h)
     if h.side.len() > 0 {
         let hs = std.mem.take(mut h.side)
@@ -536,7 +529,7 @@ pub fn Hub.stop(mut h: Hub) needs { app.sys.C, app.mcp.P, std.sys.Fs, std.sys.En
     for i in 0..h.servers.len() {
         let hd = h.servers[i].handle
         if hd >= 0 {
-            P.close(hd)
+            app.sys.C.mcp_close(hd)
             h.servers[i].handle = -1
         }
         h.servers[i].era = 0
@@ -545,7 +538,7 @@ pub fn Hub.stop(mut h: Hub) needs { app.sys.C, app.mcp.P, std.sys.Fs, std.sys.En
     mcp_clear(mut h)
 }
 
-pub fn Hub.untrusted(h: Hub) -> Vec<str> needs { app.sys.C, app.mcp.P, std.sys.Fs, std.sys.Env } {
+pub fn Hub.untrusted(h: Hub) -> Vec<str> needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     let out: Vec<str> = []
     for i in 0..h.servers.len() {
         if !h.servers[i].project { continue }
@@ -569,7 +562,7 @@ pub fn Hub.untrusted(h: Hub) -> Vec<str> needs { app.sys.C, app.mcp.P, std.sys.F
     out
 }
 
-pub fn schema(h: Hub) -> str needs { app.sys.C, app.mcp.P, std.sys.Fs, std.sys.Env } {
+pub fn schema(h: Hub) -> str needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     let desc: std.bytes.Bytes = std.bytes.Bytes.with_capacity(96)
     bput(mut desc, "MCP tools")
     if h.servers.len() > 0 {
@@ -773,13 +766,13 @@ priv fn mcp_http_headers(h: Hub, idx: u64, method: str, name: str) -> str {
     std.bytes.Bytes.into_str_lossy(move out)
 }
 
-priv fn mcp_flush(mut h: Hub) -> bool needs { app.mcp.P } {
+priv fn mcp_flush(mut h: Hub) -> bool needs { app.sys.C } {
     let idx = h.idx
     if idx >= h.servers.len() { return false }
     let hd = h.servers[idx].handle
     if hd < 0 { return false }
     while h.out.len() > 0 {
-        let n = P.write(hd, h.out.view_of())
+        let n = app.sys.C.mcp_write(hd, h.out.view_of())
         if n > 0 {
             let take = n.to_u64()
             if take >= h.out.len() {
@@ -796,12 +789,12 @@ priv fn mcp_flush(mut h: Hub) -> bool needs { app.mcp.P } {
     true
 }
 
-priv fn mcp_spawn_server(mut h: Hub, idx: u64) -> bool needs { app.mcp.P } {
+priv fn mcp_spawn_server(mut h: Hub, idx: u64) -> bool needs { app.sys.C } {
     let d: [u8] = h.servers[idx].data.view_of()
     let sp = h.servers[idx].split
     let av: [u8] = d[0..sp]
     let ev: [u8] = d[sp..d.len]
-    let hd = P.spawn(av, ev, h.cwd)
+    let hd = app.sys.C.mcp_spawn(av, ev, h.cwd)
     if hd < 0 { return false }
     h.servers[idx].handle = hd
     true
@@ -814,12 +807,12 @@ priv fn mcp_close_http(mut h: Hub) needs { app.sys.C } {
     }
 }
 
-priv fn mcp_reset_server(mut h: Hub, idx: u64) needs { app.sys.C, app.mcp.P } {
+priv fn mcp_reset_server(mut h: Hub, idx: u64) needs { app.sys.C } {
     mcp_close_http(mut h)
     if idx < h.servers.len() {
         let hd = h.servers[idx].handle
         if hd >= 0 {
-            P.close(hd)
+            app.sys.C.mcp_close(hd)
             h.servers[idx].handle = -1
         }
         h.servers[idx].era = 0
@@ -862,7 +855,7 @@ priv fn mcp_poll_side(mut h: Hub) needs { app.sys.C } {
     h.side = keep
 }
 
-priv fn mcp_cancel_note(mut h: Hub) needs { app.sys.C, app.mcp.P } {
+priv fn mcp_cancel_note(mut h: Hub) needs { app.sys.C } {
     let idx = h.idx
     if idx >= h.servers.len() { return }
     let msg = mcp_note_cancel(h.req_id)
@@ -876,7 +869,7 @@ priv fn mcp_cancel_note(mut h: Hub) needs { app.sys.C, app.mcp.P } {
     }
 }
 
-priv fn mcp_send_raw(mut h: Hub, idx: u64, msg: str, now_ms: u64, phase: u64, method: str, tname: str) -> bool needs { app.sys.C, app.mcp.P } {
+priv fn mcp_send_raw(mut h: Hub, idx: u64, msg: str, now_ms: u64, phase: u64, method: str, tname: str) -> bool needs { app.sys.C } {
     h.idx = idx
     h.phase = phase
     h.inbuf.clear()
@@ -906,7 +899,7 @@ priv fn mcp_send_raw(mut h: Hub, idx: u64, msg: str, now_ms: u64, phase: u64, me
     true
 }
 
-priv fn mcp_begin_probe(mut h: Hub, idx: u64, now_ms: u64) -> bool needs { app.sys.C, app.mcp.P } {
+priv fn mcp_begin_probe(mut h: Hub, idx: u64, now_ms: u64) -> bool needs { app.sys.C } {
     h.servers[idx].era = 0
     if !h.servers[idx].http && h.servers[idx].handle < 0 {
         if !mcp_spawn_server(mut h, idx) {
@@ -919,7 +912,7 @@ priv fn mcp_begin_probe(mut h: Hub, idx: u64, now_ms: u64) -> bool needs { app.s
     mcp_send_raw(mut h, idx, msg, now_ms, PH_PROBE, "server/discover", "")
 }
 
-priv fn mcp_begin_legacy(mut h: Hub, idx: u64, now_ms: u64) -> bool needs { app.sys.C, app.mcp.P } {
+priv fn mcp_begin_legacy(mut h: Hub, idx: u64, now_ms: u64) -> bool needs { app.sys.C } {
     h.servers[idx].era = 2
     h.cursor = ""
     let id = mcp_new_id(mut h)
@@ -927,7 +920,7 @@ priv fn mcp_begin_legacy(mut h: Hub, idx: u64, now_ms: u64) -> bool needs { app.
     mcp_send_raw(mut h, idx, msg, now_ms, PH_INIT, "initialize", "")
 }
 
-priv fn mcp_begin_list(mut h: Hub, idx: u64, now_ms: u64) -> bool needs { app.sys.C, app.mcp.P } {
+priv fn mcp_begin_list(mut h: Hub, idx: u64, now_ms: u64) -> bool needs { app.sys.C } {
     h.cursor = ""
     h.pages = 0
     h.seen = 0
@@ -936,7 +929,7 @@ priv fn mcp_begin_list(mut h: Hub, idx: u64, now_ms: u64) -> bool needs { app.sy
     mcp_send_raw(mut h, idx, msg, now_ms, PH_LIST, "tools/list", "")
 }
 
-priv fn mcp_start_call(mut h: Hub, idx: u64, now_ms: u64) -> bool needs { app.sys.C, app.mcp.P } {
+priv fn mcp_start_call(mut h: Hub, idx: u64, now_ms: u64) -> bool needs { app.sys.C } {
     h.label = cat(h.servers[idx].name, "/", h.tool)
     let id = mcp_new_id(mut h)
     let args = if h.call_args.len() > 0 { h.call_args.clone() } else { "{}" }
@@ -944,7 +937,7 @@ priv fn mcp_start_call(mut h: Hub, idx: u64, now_ms: u64) -> bool needs { app.sy
     mcp_send_raw(mut h, idx, msg, now_ms, PH_CALL, "tools/call", h.tool)
 }
 
-priv fn mcp_after_init(mut h: Hub, idx: u64, now_ms: u64) needs { app.sys.C, app.mcp.P } {
+priv fn mcp_after_init(mut h: Hub, idx: u64, now_ms: u64) needs { app.sys.C } {
     let go = false
     if h.op == OP_CALL && h.only {
         go = mcp_start_call(mut h, idx, now_ms)
@@ -954,7 +947,7 @@ priv fn mcp_after_init(mut h: Hub, idx: u64, now_ms: u64) needs { app.sys.C, app
     if !go && h.phase != PH_DONE { mcp_next(mut h, now_ms) }
 }
 
-priv fn mcp_next(mut h: Hub, now_ms: u64) needs { app.sys.C, app.mcp.P } {
+priv fn mcp_next(mut h: Hub, now_ms: u64) needs { app.sys.C } {
     let go = true
     while go && h.phase != PH_DONE && h.idx < h.servers.len() {
         let idx = h.idx
@@ -985,17 +978,17 @@ priv fn mcp_route_fail(mut h: Hub, idx: u64, err: str) -> bool {
     false
 }
 
-priv fn mcp_fail(mut h: Hub, idx: u64, err: str, reset: bool) needs { app.sys.C, app.mcp.P } {
+priv fn mcp_fail(mut h: Hub, idx: u64, err: str, reset: bool) needs { app.sys.C } {
     if reset { mcp_reset_server(mut h, idx) }
     let _ = mcp_route_fail(mut h, idx, err)
 }
 
-priv fn mcp_sync_fail(mut h: Hub, idx: u64, err: str, now_ms: u64) needs { app.sys.C, app.mcp.P } {
+priv fn mcp_sync_fail(mut h: Hub, idx: u64, err: str, now_ms: u64) needs { app.sys.C } {
     mcp_fail(mut h, idx, err, true)
     if h.phase != PH_DONE { mcp_next(mut h, now_ms) }
 }
 
-priv fn mcp_async_fail(mut h: Hub, idx: u64, err: str, now_ms: u64) needs { app.sys.C, app.mcp.P } {
+priv fn mcp_async_fail(mut h: Hub, idx: u64, err: str, now_ms: u64) needs { app.sys.C } {
     let reset = h.phase == PH_INIT || h.phase == PH_PROBE
     mcp_fail(mut h, idx, err, reset)
     if h.phase != PH_DONE { mcp_next(mut h, now_ms) }
@@ -1072,7 +1065,7 @@ priv fn mcp_add(mut out: std.bytes.Bytes, s: str) {
     bput(mut out, s)
 }
 
-priv fn mcp_tools(mut h: Hub, idx: u64, rc: str, now_ms: u64) needs { app.sys.C, app.mcp.P } {
+priv fn mcp_tools(mut h: Hub, idx: u64, rc: str, now_ms: u64) needs { app.sys.C } {
     let raw = mcp_raw_at(rc, "tools") ?? ""
     let v: [u8] = raw
     let n: u64 = v.len
@@ -1202,7 +1195,7 @@ priv fn mcp_take_call(mut h: Hub, rc: str) {
     h.deadline = 0
 }
 
-priv fn mcp_on_message(mut h: Hub, msg: str, now_ms: u64) needs { app.sys.C, app.mcp.P } {
+priv fn mcp_on_message(mut h: Hub, msg: str, now_ms: u64) needs { app.sys.C } {
     if !app.json.is_object(msg) { return }
     if app.json.text_at(msg, "method") is .Some(m) {
         if mcp_raw_at(msg, "id") is .Some(raw_id) && raw_id != "null" {
@@ -1293,7 +1286,7 @@ priv fn mcp_on_message(mut h: Hub, msg: str, now_ms: u64) needs { app.sys.C, app
     }
 }
 
-priv fn mcp_modern_ok(mut h: Hub, idx: u64, now_ms: u64) needs { app.sys.C, app.mcp.P } {
+priv fn mcp_modern_ok(mut h: Hub, idx: u64, now_ms: u64) needs { app.sys.C } {
     h.servers[idx].era = 1
     let go = false
     if h.op == OP_CALL && h.only {
@@ -1304,7 +1297,7 @@ priv fn mcp_modern_ok(mut h: Hub, idx: u64, now_ms: u64) needs { app.sys.C, app.
     if !go && h.phase != PH_DONE { mcp_next(mut h, now_ms) }
 }
 
-priv fn mcp_timeout(mut h: Hub, now_ms: u64) needs { app.sys.C, app.mcp.P } {
+priv fn mcp_timeout(mut h: Hub, now_ms: u64) needs { app.sys.C } {
     let idx = h.idx
     if h.phase == PH_PROBE && idx < h.servers.len() {
         mcp_close_http(mut h)
@@ -1332,7 +1325,7 @@ priv fn mcp_len(n: i64, cap: u64) -> u64 {
     if u > cap { cap } else { u }
 }
 
-priv fn mcp_poll_stdio(mut h: Hub, now_ms: u64) needs { app.sys.C, app.mcp.P } {
+priv fn mcp_poll_stdio(mut h: Hub, now_ms: u64) needs { app.sys.C } {
     let srv_idx = h.idx
     if srv_idx >= h.servers.len() { return }
     let hd = h.servers[srv_idx].handle
@@ -1348,7 +1341,7 @@ priv fn mcp_poll_stdio(mut h: Hub, now_ms: u64) needs { app.sys.C, app.mcp.P } {
     let eof = false
     let going = true
     while going {
-        let n = P.read(hd, mut buf)
+        let n = app.sys.C.mcp_read(hd, mut buf)
         if n > 0 {
             let len = mcp_len(n, 16384)
             if len > MAX_BODY - h.inbuf.len() {
@@ -1386,7 +1379,7 @@ priv fn mcp_poll_stdio(mut h: Hub, now_ms: u64) needs { app.sys.C, app.mcp.P } {
     }
 }
 
-priv fn mcp_poll_http(mut h: Hub, now_ms: u64) needs { app.sys.C, app.mcp.P } {
+priv fn mcp_poll_http(mut h: Hub, now_ms: u64) needs { app.sys.C } {
     let hh = h.http_h
     if hh < 0 {
         mcp_sync_fail(mut h, h.idx, "connection lost", now_ms)
