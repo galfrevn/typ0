@@ -20,7 +20,7 @@ priv fn check_ask(call: app.types.ToolCall, workspace: str) -> Verdict {
     if call.name == "bash" {
         let cmd = text_arg(call.args, "command")
         if cmd == "" { return .Ask }
-        if command_names_secret(cmd) { return .Ask }
+        if command_risky(cmd, workspace, 0) { return .Ask }
         if app.shell.read_only(cmd) { return .Run }
         return .Ask
     }
@@ -78,33 +78,96 @@ priv fn path_tool_secret(call: app.types.ToolCall) -> bool {
     false
 }
 
-priv fn path_secret(raw: str) -> bool {
-    let p = std.path.normalize(raw)
-    if path_components_secret(ascii_lower(p)) { return true }
-    if path_components_secret(ascii_lower(raw)) { return true }
+priv const SECRET_NAMES: str = ".ssh .aws .gnupg .typ0 .bashrc .zshrc .bash_profile .bash_login .bash_logout .zprofile .zshenv .zlogin .profile .gitconfig .git-credentials .netrc"
+priv const SECRET_SUFFIXES: str = ".env .pem .key .p12 .pfx .ppk .gitconfig"
+priv const SECRET_PREFIXES: str = ".env. id_rsa id_ed25519 id_ecdsa id_dsa"
+
+priv fn ci_byte(c: u8, lower: u8) -> bool {
+    c == lower || (c >= 'A' && c <= 'Z' && c + 32 == lower)
+}
+
+priv fn contains_ci(s: str, want: str) -> bool {
+    let m = want.len()
+    if m == 0 { return true }
+    let n = s.len()
+    if m > n { return false }
+    let lim = n - m
+    let i: u64 = 0
+    while i <= lim {
+        let j: u64 = 0
+        while j < m && ci_byte(s.byte(i + j), want.byte(j)) { j += 1 }
+        if j == m { return true }
+        i += 1
+    }
     false
 }
 
-priv fn path_components_secret(p: str) -> bool {
-    loop (i: u64 = 0, start: u64 = 0) {
-        if i > p.len() { break false }
-        if i == p.len() || p.byte(i) == '/' {
-            if i > start && component_secret(p[start..i]) { break true }
-            if i == p.len() { break false }
-            continue(i + 1, i + 1)
-        }
-        continue(i + 1, start)
+priv fn ci_starts(s: str, pre: str) -> bool {
+    if pre.len() > s.len() { return false }
+    let i: u64 = 0
+    while i < pre.len() {
+        if !ci_byte(s.byte(i), pre.byte(i)) { return false }
+        i += 1
     }
+    true
+}
+
+priv fn ci_ends(s: str, suf: str) -> bool {
+    let m = suf.len()
+    if m > s.len() { return false }
+    let off = s.len() - m
+    let i: u64 = 0
+    while i < m {
+        if !ci_byte(s.byte(off + i), suf.byte(i)) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn list_ci(w: str, list: str, prefix: bool, suffix: bool) -> bool {
+    let i: u64 = 0
+    let m = list.len()
+    while i < m {
+        let start = i
+        while i < m && list.byte(i) != ' ' { i += 1 }
+        let t = list[start..i]
+        if (prefix && ci_starts(w, t)) || (suffix && ci_ends(w, t)) || (!prefix && !suffix && w.len() == t.len() && ci_starts(w, t)) { return true }
+        i += 1
+    }
+    false
 }
 
 priv fn component_secret(c: str) -> bool {
-    if c == ".ssh" || c == ".aws" || c == ".gnupg" || c == ".typ0" { return true }
-    if c == ".env" || c.starts_with(".env.") || c.ends_with(".env") { return true }
-    if c.ends_with(".pem") || c.ends_with(".key") || c.ends_with(".p12") { return true }
-    if c.ends_with(".pfx") || c.ends_with(".ppk") { return true }
-    if c.starts_with("id_rsa") || c.starts_with("id_ed25519") || c.starts_with("id_ecdsa") { return true }
-    if c.starts_with("id_dsa") { return true }
-    c.contains("private_key")
+    if list_ci(c, SECRET_NAMES, false, false) { return true }
+    if list_ci(c, SECRET_SUFFIXES, false, true) { return true }
+    if list_ci(c, SECRET_PREFIXES, true, false) { return true }
+    contains_ci(c, "private_key")
+}
+
+priv fn path_components_secret(p: str) -> bool {
+    loop (i: u64 = 0, start: u64 = 0, git: bool = false) {
+        if i > p.len() { break false }
+        if i == p.len() || p.byte(i) == '/' {
+            if i > start {
+                let c = p[start..i]
+                if component_secret(c) { break true }
+                if git && (c.len() == 5 && ci_starts(c, "hooks") || c.len() == 6 && ci_starts(c, "config")) { break true }
+                git = c.len() == 4 && ci_starts(c, ".git")
+            } else {
+                git = false
+            }
+            if i == p.len() { break false }
+            continue(i + 1, i + 1, git)
+        }
+        continue(i + 1, start, git)
+    }
+}
+
+priv fn path_secret(raw: str) -> bool {
+    let p = std.path.normalize(raw)
+    if path_components_secret(p) { return true }
+    if path_components_secret(raw) { return true }
+    false
 }
 
 priv fn resolve_path(raw: str, workspace: str) -> str {
@@ -235,99 +298,81 @@ priv fn hint_row() -> str {
     b.to_str() ?? ""
 }
 
-// Risky-command analysis lives below.
-@derive(Copy, Eq) priv enum TokKind { Word, Sep, Pipe, Redir }
-priv struct Tok { kind: TokKind, text: str }
+priv const SHELLS: str = "sh bash zsh dash ksh fish"
+priv const RESERVED: str = "if then elif else do while until ! { }"
+priv const WRAPPERS: str = "command nohup time exec builtin"
+priv const TAINTERS: str = "curl wget base64 xxd gzip gunzip zcat uudecode openssl"
+priv const NETWORK: str = "curl wget"
+priv const FILE_WRITERS: str = "tee cp mv install ln touch mkdir truncate rmdir unlink"
+priv const ALWAYS: str = "sudo doas chown dd shutdown reboot halt poweroff"
+priv const XARGS_MUT: str = "rm mv cp chmod chown ln install tee sed git sh bash zsh dash ksh fish"
+priv const PUBLISHERS: str = "npm yarn pnpm bun cargo poetry uv flit hatch deno gem docker podman gradle mvn twine"
+priv const PUBLISH_WORDS: str = "publish upload push deploy"
+priv const SAFE_TARGETS: str = "/dev/null /dev/stdout /dev/stderr /dev/tty"
+priv const ENV_VALUE: str = "-u --unset"
+priv const NET_RISK: str = "--data --form --json --config --upload-file --post-data --post-file --body-data --body-file --execute"
+priv const NET_OUT: str = "--output --dump-header --directory-prefix --cookie-jar --stderr"
+priv const GIT_RISK: str = "--config-env --exec-path"
+priv const GIT_PATH: str = "--git-dir --work-tree --namespace --super-prefix"
+priv const GIT_PATH_EQ: str = "--git-dir= --work-tree="
+priv const GIT_CFG_READ: str = "--get --list --show-origin --show-scope"
+priv const GIT_CFG_WRITE: str = "--unset --add --replace-all --rename-section --remove-section --edit"
+priv const GIT_CFG_VALUE: str = "--file -f --type --default --blob"
+priv const GH_READ_TOP: str = "search browse status version help"
+priv const GH_READ_SUB: str = "view list diff checks"
+priv const GH_GROUP: str = "gist cache extension ext org team user"
+priv const INTERPS: str = "perl ruby node nodejs bun deno php lua"
 
-priv fn command_names_secret(cmd: str) -> bool {
-    let lower = ascii_lower(cmd)
-    if lower.contains(".ssh") || lower.contains(".aws") { return true }
-    if lower.contains(".typ0/config.json") { return true }
-    if lower.contains(".env") { return true }
-    if lower.contains(".pem") || lower.contains(".key") || lower.contains(".p12") { return true }
-    if lower.contains("id_rsa") || lower.contains("id_ed25519") { return true }
-    if lower.contains("id_ecdsa") || lower.contains("id_dsa") { return true }
-    lower.contains("private_key")
-}
-
-priv fn ascii_lower(s: str) -> str {
-    let b = std.bytes.Bytes.new()
-    for i in 0..s.len() {
-        let c = s.byte(i)
-        if c >= 'A' && c <= 'Z' { b.push_byte(c + 32) } else { b.push_byte(c) }
-    }
-    let empty: str = ""
-    b.to_str() ?? empty
-}
-
-priv fn command_risky(cmd: str, workspace: str, depth: u64) -> bool {
-    if depth > 8 { return true }
-    if command_names_secret(cmd) { return true }
-    if nested_risky(cmd, workspace, depth) { return true }
-    let toks = tokenize(cmd)
-    let words: Vec<str> = []
-    let have_redir = false
-    let redir_text: str = ""
-    let downloading = false
-    for t in move toks {
-        match t.kind {
-            .Word => {
-                if have_redir {
-                    if is_write_redir(redir_text) && !write_target_safe(t.text, workspace) { return true }
-                    have_redir = false
-                } else {
-                    words.push(move t.text)
-                }
+priv fn list_at(w: str, list: str, prefix: bool) -> bool {
+    let i: u64 = 0
+    let m = list.len()
+    while i < m {
+        let start = i
+        while i < m && list.byte(i) != ' ' { i += 1 }
+        let len = i - start
+        if prefix {
+            if w.len() >= len {
+                let j: u64 = 0
+                while j < len && w.byte(j) == list.byte(start + j) { j += 1 }
+                if j == len { return true }
             }
-            .Redir => {
-                have_redir = true
-                redir_text = t.text
-            }
-            .Pipe => {
-                if words.len() > 0 {
-                    if analyze_argv(words, workspace, depth) { return true }
-                    let prog = effective_prog(words)
-                    if prog == "curl" || prog == "wget" { downloading = true }
-                    if downloading && is_shell(prog) { return true }
-                    words.clear()
-                }
-            }
-            .Sep => {
-                if words.len() > 0 {
-                    if analyze_argv(words, workspace, depth) { return true }
-                    let prog = effective_prog(words)
-                    if downloading && is_shell(prog) { return true }
-                    words.clear()
-                }
-                downloading = false
-            }
+        } else if w.len() == len {
+            let j: u64 = 0
+            while j < len && w.byte(j) == list.byte(start + j) { j += 1 }
+            if j == len { return true }
         }
-    }
-    if words.len() > 0 {
-        if analyze_argv(words, workspace, depth) { return true }
-        let prog = effective_prog(words)
-        if downloading && is_shell(prog) { return true }
+        i += 1
     }
     false
 }
 
-priv fn is_write_redir(text: str) -> bool {
-    if !text.contains(">") { return false }
-    if text == ">&" || text == "<>" { return false }
-    true
+priv fn letter_in(c: u8, letters: str) -> bool {
+    let i: u64 = 0
+    while i < letters.len() {
+        if c == letters.byte(i) { return true }
+        i += 1
+    }
+    false
 }
 
-priv fn write_target_safe(target: str, workspace: str) -> bool {
-    if target == "/dev/null" || target == "/dev/stdout" || target == "/dev/stderr" { return true }
-    if target == "/dev/tty" || target == "&1" || target == "&2" { return true }
-    if target == "" || target == "-" { return true }
-    under_workspace(target, workspace)
+priv fn short_any(w: str, letters: str) -> bool {
+    if w.len() < 2 || w.byte(0) != '-' || w.byte(1) == '-' { return false }
+    let k: u64 = 1
+    while k < w.len() {
+        let c = w.byte(k)
+        let m: u64 = 0
+        while m < letters.len() {
+            if c == letters.byte(m) { return true }
+            m += 1
+        }
+        k += 1
+    }
+    false
 }
 
-priv fn effective_prog(argv: [str]) -> str {
-    let idx = skip_wrappers(argv, 0, 0)
-    if idx >= argv.len() { return "" }
-    base_name(argv[idx])
+priv fn word_risky(w: str) -> bool {
+    if contains_ci(w, r"$ifs") || contains_ci(w, r"${ifs}") { return true }
+    path_components_secret(w)
 }
 
 priv fn base_name(word: str) -> str {
@@ -345,305 +390,44 @@ priv fn base_name(word: str) -> str {
     word[last..n].clone()
 }
 
-priv fn is_shell(name: str) -> bool {
-    name == "sh" || name == "bash" || name == "zsh" || name == "dash" || name == "ksh" || name == "fish"
-}
-
-priv fn nested_risky(cmd: str, workspace: str, depth: u64) -> bool {
-    let n = cmd.len()
-    let i: u64 = 0
-    while i < n {
-        let c = cmd.byte(i)
-        if c == '\'' {
-            i += 1
-            while i < n && cmd.byte(i) != '\'' { i += 1 }
-            if i < n { i += 1 }
-            continue
-        }
-        if c == '\\' {
-            i += 2
-            continue
-        }
-        if c == '`' {
-            let start = i + 1
-            let j = start
-            let found = false
-            while j < n {
-                let ch = cmd.byte(j)
-                if ch == '\\' { j += 2; continue }
-                if ch == '`' { found = true; break }
-                j += 1
-            }
-            if !found { return true }
-            if j > start && command_risky(cmd[start..j], workspace, depth + 1) { return true }
-            i = j + 1
-            continue
-        }
-        if c == '$' && i + 1 < n && cmd.byte(i + 1) == '(' {
-            let start = i + 2
-            let j = start
-            let level: u64 = 1
-            while j < n && level > 0 {
-                let ch = cmd.byte(j)
-                if ch == '\\' { j += 2; continue }
-                if ch == '\'' {
-                    j += 1
-                    while j < n && cmd.byte(j) != '\'' { j += 1 }
-                    if j < n { j += 1 }
-                    continue
-                }
-                if ch == '(' { level += 1 }
-                if ch == ')' { level -= 1 }
-                if level > 0 { j += 1 }
-            }
-            if level > 0 { return true }
-            if j > start && command_risky(cmd[start..j], workspace, depth + 1) { return true }
-            i = j + 1
-            continue
-        }
-        i += 1
-    }
-    false
-}
-
-priv fn tokenize(cmd: str) -> Vec<Tok> {
-    let out: Vec<Tok> = []
-    let n = cmd.len()
-    let i: u64 = 0
-    while i < n {
-        let c = cmd.byte(i)
-        if c == ' ' || c == '\t' || c == '\r' { i += 1; continue }
-        if c == '\n' || c == ';' || c == '(' || c == ')' {
-            out.push(Tok { kind: .Sep, text: "" })
-            i += 1
-            continue
-        }
-        if c == '#' {
-            while i < n && cmd.byte(i) != '\n' { i += 1 }
-            continue
-        }
-        if c == '&' {
-            if i + 1 < n && cmd.byte(i + 1) == '&' {
-                out.push(Tok { kind: .Sep, text: "" })
-                i += 2
-                continue
-            }
-            if i + 1 < n && cmd.byte(i + 1) == '>' {
-                i += 2
-                if i < n && cmd.byte(i) == '>' { i += 1 }
-                out.push(Tok { kind: .Redir, text: "&>".clone() })
-                continue
-            }
-            out.push(Tok { kind: .Sep, text: "" })
-            i += 1
-            continue
-        }
-        if c == '|' {
-            if i + 1 < n && cmd.byte(i + 1) == '|' {
-                out.push(Tok { kind: .Sep, text: "" })
-                i += 2
-            } else {
-                out.push(Tok { kind: .Pipe, text: "" })
-                i += 1
-            }
-            continue
-        }
-        if c == '>' || c == '<' {
-            let start = i
-            i += 1
-            if i < n {
-                let nx = cmd.byte(i)
-                if nx == '>' || nx == '|' || nx == '&' || (c == '<' && nx == '<') {
-                    i += 1
-                    if c == '<' && i < n && cmd.byte(i) == '<' { i += 1 }
-                }
-            }
-            let text: str = cmd[start..i].clone()
-            out.push(Tok { kind: .Redir, text: text })
-            continue
-        }
-        if c >= '0' && c <= '9' && i + 1 < n && (cmd.byte(i + 1) == '>' || cmd.byte(i + 1) == '<') {
-            let start = i
-            i += 2
-            if i < n {
-                let nx = cmd.byte(i)
-                if nx == '>' || nx == '|' || nx == '&' { i += 1 }
-            }
-            let text: str = cmd[start..i].clone()
-            out.push(Tok { kind: .Redir, text: text })
-            continue
-        }
-        let b = std.bytes.Bytes.new()
-        let had = false
-        while i < n {
-            let ch = cmd.byte(i)
-            if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == ';' || ch == '|' || ch == '&' || ch == '(' || ch == ')' || ch == '<' || ch == '>' { break }
-            if ch == '\'' {
-                had = true
-                i += 1
-                while i < n && cmd.byte(i) != '\'' {
-                    b.push_byte(cmd.byte(i))
-                    i += 1
-                }
-                if i < n { i += 1 }
-                continue
-            }
-            if ch == '"' {
-                had = true
-                i += 1
-                while i < n && cmd.byte(i) != '"' {
-                    if cmd.byte(i) == '\\' && i + 1 < n {
-                        let nx = cmd.byte(i + 1)
-                        if nx == '"' || nx == '\\' || nx == '$' || nx == '`' || nx == '\n' { i += 1 }
-                    }
-                    b.push_byte(cmd.byte(i))
-                    i += 1
-                }
-                if i < n { i += 1 }
-                continue
-            }
-            if ch == '\\' {
-                had = true
-                if i + 1 < n { b.push_byte(cmd.byte(i + 1)); i += 2 } else { i += 1 }
-                continue
-            }
-            had = true
-            b.push_byte(ch)
-            i += 1
-        }
-        if had || b.len() > 0 {
-            let empty: str = ""
-            let text = b.to_str() ?? empty
-            out.push(Tok { kind: .Word, text: text })
-        }
-    }
-    out
-}
-
-
-priv fn assignment_eq(w: str) -> u64 {
-    let i: u64 = 0
-    while i < w.len() {
-        let c = w.byte(i)
-        if c == '=' { return i }
-        if c == '/' { return w.len() }
-        i += 1
-    }
-    w.len()
+priv fn is_interp(name: str) -> bool {
+    name.starts_with("python") || list_at(name, INTERPS, false)
 }
 
 priv fn is_assignment(w: str) -> bool {
-    let eq = assignment_eq(w)
-    if eq == 0 || eq >= w.len() { return false }
-    let c = w.byte(0)
-    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
-}
-
-priv fn env_takes_value(w: str) -> bool {
-    w == "-u" || w == "--unset" || w == "-C" || w == "--chdir" || w == "-S" || w == "--split-string"
-}
-
-priv fn skip_wrappers(argv: [str], start: u64, depth: u64) -> u64 {
-    if depth > 8 { return argv.len() }
-    let n = argv.len()
-    let i = start
+    let n = w.len()
+    if n < 2 { return false }
+    let c0 = w.byte(0)
+    if !((c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z') || c0 == '_') { return false }
+    let i: u64 = 1
     while i < n {
-        if is_assignment(argv[i]) { i += 1; continue }
-        let prog = base_name(argv[i])
-        if prog == "if" || prog == "then" || prog == "elif" || prog == "else" || prog == "do" || prog == "while" || prog == "until" || prog == "!" {
-            i += 1
-            continue
-        }
-        if prog == "env" {
-            i += 1
-            while i < n {
-                let w = argv[i]
-                if w == "--" { i += 1; break }
-                if w.starts_with("-") {
-                    let takes = env_takes_value(w)
-                    i += 1
-                    if takes && i < n { i += 1 }
-                    continue
-                }
-                if is_assignment(w) { i += 1; continue }
-                break
-            }
-            continue
-        }
-        if prog == "command" || prog == "nohup" || prog == "time" || prog == "exec" || prog == "builtin" {
-            i += 1
-            while i < n && argv[i].starts_with("-") { i += 1 }
-            continue
-        }
-        return i
+        let ch = w.byte(i)
+        if ch == '=' { return true }
+        if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_') { return false }
+        i += 1
     }
-    i
-}
-
-priv fn analyze_argv(argv: [str], workspace: str, depth: u64) -> bool {
-    analyze_at(argv, 0, workspace, depth)
-}
-
-priv fn analyze_at(argv: [str], start: u64, workspace: str, depth: u64) -> bool {
-    if depth > 8 { return true }
-    let n = argv.len()
-    let i = start
-    while i < n && is_assignment(argv[i]) { i += 1 }
-    if i >= n { return false }
-    let prog = base_name(argv[i])
-    if prog == "if" || prog == "then" || prog == "elif" || prog == "else" || prog == "do" || prog == "while" || prog == "until" || prog == "!" {
-        if i + 1 < n { return analyze_at(argv, i + 1, workspace, depth + 1) }
-        return false
-    }
-    if prog == "sudo" { return true }
-    if prog == "env" {
-        let j = i + 1
-        while j < n {
-            let w = argv[j]
-            if w == "--" { j += 1; break }
-            if w.starts_with("-") {
-                if (w == "-S" || w == "--split-string") && j + 1 < n {
-                    if command_risky(argv[j + 1], workspace, depth + 1) { return true }
-                }
-                let takes = env_takes_value(w)
-                j += 1
-                if takes && j < n { j += 1 }
-                continue
-            }
-            if is_assignment(w) { j += 1; continue }
-            break
-        }
-        if j >= n { return false }
-        return analyze_at(argv, j, workspace, depth + 1)
-    }
-    if prog == "command" || prog == "nohup" || prog == "time" || prog == "exec" || prog == "builtin" {
-        let j = i + 1
-        while j < n && argv[j].starts_with("-") { j += 1 }
-        if j >= n { return false }
-        return analyze_at(argv, j, workspace, depth + 1)
-    }
-    if prog == "xargs" {
-        let j = xargs_start(argv, i + 1)
-        if j >= n { return false }
-        return analyze_at(argv, j, workspace, depth + 1)
-    }
-    if is_shell(prog) {
-        if shell_scripts_risky(argv, i + 1, workspace, depth) { return true }
-    }
-    if prog == "rm" {
-        if rm_risky(argv, i + 1) { return true }
-    }
-    if prog != "rm" && argv_has_force(argv, i + 1) { return true }
-    if prog == "git" && git_risky(argv, i + 1) { return true }
-    if prog == "chmod" && chmod_recursive(argv, i + 1) { return true }
-    if prog == "chown" { return true }
-    if prog == "dd" { return true }
-    if prog == "mkfs" || prog.starts_with("mkfs.") { return true }
-    if prog == "shutdown" || prog == "reboot" || prog == "halt" || prog == "poweroff" { return true }
-    if prog == "kill" && kill_one_risky(argv, i + 1) { return true }
-    if publish_risky(prog, argv, i + 1) { return true }
-    if prog == "gh" && gh_risky(argv, i + 1) { return true }
     false
+}
+
+priv fn has_short(w: str, want: u8) -> bool {
+    if w.len() < 2 || w.byte(0) != '-' || w.byte(1) == '-' { return false }
+    let i: u64 = 1
+    while i < w.len() {
+        if w.byte(i) == want { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn eq_value(w: str) -> str {
+    let n = w.len()
+    let i: u64 = 0
+    while i < n {
+        if w.byte(i) == '=' { return w[i + 1..n].clone() }
+        i += 1
+    }
+    let empty: str = ""
+    empty
 }
 
 priv fn xargs_start(argv: [str], from: u64) -> u64 {
@@ -663,42 +447,440 @@ priv fn xargs_start(argv: [str], from: u64) -> u64 {
     j
 }
 
-priv fn shell_scripts_risky(argv: [str], from: u64, workspace: str, depth: u64) -> bool {
+priv struct Jump {
+    idx: u64
+    risky: bool
+    xargs: bool
+}
+
+priv fn jump_cmd(argv: [str], from: u64, ws: str) -> Jump {
     let n = argv.len()
     let j = from
+    let hops: u64 = 0
+    let bad = false
+    let had_xargs = false
     while j < n {
         let w = argv[j]
-        if w == "-c" || (w.starts_with("-") && !w.starts_with("--") && w.contains("c")) {
-            if j + 1 < n {
-                let script = argv[j + 1]
-                let trimmed = script.trim()
-                if (trimmed.starts_with("$(") || trimmed.starts_with("`")) && (trimmed.contains("curl") || trimmed.contains("wget")) {
-                    return true
-                }
-                if command_risky(script, workspace, depth + 1) { return true }
-            }
+        if is_assignment(w) || list_at(w, RESERVED, false) { j += 1; continue }
+        let p = base_name(w)
+        if p == "xargs" || p == "env" || list_at(p, WRAPPERS, false) {
+            hops += 1
+            if hops > 8 { bad = true; break }
         }
-        j += 1
+        if p == "env" {
+            j += 1
+            while j < n {
+                let a = argv[j]
+                if a == "--" { j += 1; break }
+                if a.starts_with("-") {
+                    if a.starts_with("-S") || a.starts_with("--split-string") { bad = true }
+                    if a == "-C" || a == "--chdir" {
+                        if j + 1 < n && !under_workspace(argv[j + 1], ws) { bad = true }
+                        j += 2
+                        continue
+                    }
+                    if a.starts_with("-C") && a.len() > 2 {
+                        if !under_workspace(a[2..a.len()], ws) { bad = true }
+                        j += 1
+                        continue
+                    }
+                    if a.starts_with("--chdir=") {
+                        if !under_workspace(eq_value(a), ws) { bad = true }
+                        j += 1
+                        continue
+                    }
+                    if list_at(a, ENV_VALUE, false) { j += 2; continue }
+                    j += 1
+                    continue
+                }
+                if is_assignment(a) { j += 1; continue }
+                break
+            }
+            continue
+        }
+        if p == "xargs" {
+            had_xargs = true
+            j = xargs_start(argv, j + 1)
+            continue
+        }
+        if list_at(p, WRAPPERS, false) {
+            j += 1
+            while j < n && argv[j].starts_with("-") {
+                let a = argv[j]
+                if (p == "time" && (a == "-f" || a == "-o" || a == "--format" || a == "--output")) || (p == "exec" && a == "-a") {
+                    j += 2
+                } else {
+                    j += 1
+                }
+            }
+            continue
+        }
+        break
+    }
+    Jump { idx: j, risky: bad, xargs: had_xargs }
+}
+
+priv fn effective_prog(argv: [str], ws: str) -> str {
+    let j = jump_cmd(argv, 0, ws)
+    if j.idx >= argv.len() {
+        let empty: str = ""
+        return empty
+    }
+    base_name(argv[j.idx])
+}
+
+priv fn taints(prog: str) -> bool {
+    list_at(prog, TAINTERS, false)
+}
+
+priv fn nested_risky(cmd: str, ws: str, depth: u64) -> bool {
+    let n = cmd.len()
+    let i: u64 = 0
+    let dq = false
+    while i < n {
+        let c = cmd.byte(i)
+        if c == '\\' { i += 2; continue }
+        if c == '\'' && !dq {
+            i += 1
+            while i < n && cmd.byte(i) != '\'' { i += 1 }
+            if i < n { i += 1 }
+            continue
+        }
+        if c == '"' { dq = !dq; i += 1; continue }
+        if c == '`' {
+            let start = i + 1
+            let j = start
+            let found = false
+            while j < n {
+                let ch = cmd.byte(j)
+                if ch == '\\' { j += 2; continue }
+                if ch == '`' { found = true; break }
+                j += 1
+            }
+            if !found { return true }
+            if j > start && command_risky(cmd[start..j], ws, depth + 1) { return true }
+            i = j + 1
+            continue
+        }
+        if (c == '$' || c == '<' || c == '>') && i + 1 < n && cmd.byte(i + 1) == '(' {
+            let start = i + 2
+            let j = start
+            let level: u64 = 1
+            let q = false
+            while j < n && level > 0 {
+                let ch = cmd.byte(j)
+                if ch == '\\' { j += 2; continue }
+                if ch == '\'' && !q {
+                    j += 1
+                    while j < n && cmd.byte(j) != '\'' { j += 1 }
+                    if j < n { j += 1 }
+                    continue
+                }
+                if ch == '"' { q = !q; j += 1; continue }
+                if !q {
+                    if ch == '(' { level += 1 }
+                    else if ch == ')' { level -= 1 }
+                }
+                if level > 0 { j += 1 }
+            }
+            if level > 0 { return true }
+            if j > start {
+                let inner = cmd[start..j]
+                if command_risky(inner, ws, depth + 1) { return true }
+                if (c == '<' || c == '>') && (contains_ci(inner, "curl") || contains_ci(inner, "wget")) { return true }
+            }
+            i = j + 1
+            continue
+        }
+        i += 1
     }
     false
 }
 
-priv fn argv_has_force(argv: [str], from: u64) -> bool {
-    let n = argv.len()
-    let j = from
-    while j < n {
-        let w = argv[j]
-        if w == "--force" || w.starts_with("--force-") { return true }
-        if w.starts_with("-") && !w.starts_with("--") && w.len() > 1 {
-            let k: u64 = 1
-            while k < w.len() {
-                if w.byte(k) == 'f' { return true }
-                k += 1
-            }
+priv struct Scan {
+    argv: Vec<str>
+    delims: Vec<str>
+    body: std.bytes.Bytes
+    tainted: bool = false
+    body_on: bool = false
+    line_shell: bool = false
+    input_outside: bool = false
+}
+
+priv fn scan_word(cmd: str, mut pos: u64, mut b: std.bytes.Bytes) -> str {
+    b.clear()
+    let n = cmd.len()
+    let i = pos
+    while i < n {
+        let ch = cmd.byte(i)
+        if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == ';' || ch == '|' || ch == '&' || ch == '(' || ch == ')' || ch == '<' || ch == '>' { break }
+        if ch == '\'' {
+            i += 1
+            while i < n && cmd.byte(i) != '\'' { b.push_byte(cmd.byte(i)); i += 1 }
+            if i < n { i += 1 }
+            continue
         }
-        j += 1
+        if ch == '"' {
+            i += 1
+            while i < n && cmd.byte(i) != '"' {
+                if cmd.byte(i) == '\\' && i + 1 < n {
+                    let nx = cmd.byte(i + 1)
+                    if nx == '"' || nx == '\\' || nx == '$' || nx == '`' || nx == '\n' { i += 1 }
+                }
+                b.push_byte(cmd.byte(i))
+                i += 1
+            }
+            if i < n { i += 1 }
+            continue
+        }
+        if ch == '\\' {
+            if i + 1 < n { b.push_byte(cmd.byte(i + 1)); i += 2 } else { i += 1 }
+            continue
+        }
+        b.push_byte(ch)
+        i += 1
+    }
+    pos = i
+    b.to_str() ?? ""
+}
+
+priv fn write_target_safe(t: str, ws: str) -> bool {
+    if t == "" || t == "-" { return true }
+    if list_at(t, SAFE_TARGETS, false) { return true }
+    if path_secret(t) { return false }
+    under_workspace(t, ws)
+}
+
+priv fn fd_target(t: str) -> bool {
+    if t == "" || t == "-" { return true }
+    let i: u64 = 0
+    while i < t.len() {
+        let c = t.byte(i)
+        if c < '0' || c > '9' { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn redir_space(cmd: str, mut i: u64) -> u64 {
+    let n = cmd.len()
+    while i < n && (cmd.byte(i) == ' ' || cmd.byte(i) == '\t') { i += 1 }
+    i
+}
+
+priv fn scan_redir(cmd: str, mut pos: u64, ws: str, mut s: Scan, mut word: std.bytes.Bytes) -> bool {
+    let n = cmd.len()
+    let i = pos
+    let j = i
+    while j < n && cmd.byte(j) >= '0' && cmd.byte(j) <= '9' { j += 1 }
+    if j < n && cmd.byte(j) == '&' && j + 1 < n && cmd.byte(j + 1) == '>' {
+        i = j + 1
+    } else if j < n && (cmd.byte(j) == '>' || cmd.byte(j) == '<') {
+        i = j
+    } else {
+        pos = j
+        return false
+    }
+    if cmd.byte(i) == '>' {
+        i += 1
+        let dup = false
+        if i < n {
+            let nx = cmd.byte(i)
+            if nx == '>' || nx == '|' { i += 1 }
+            else if nx == '&' { i += 1; dup = true }
+        }
+        i = redir_space(cmd, mut i)
+        let t = scan_word(cmd, mut i, mut word)
+        pos = i
+        if word_risky(t) { return true }
+        if dup && fd_target(t) { return false }
+        return !write_target_safe(t, ws)
+    }
+    i += 1
+    if i < n && cmd.byte(i) == '<' {
+        i += 1
+        if i < n && cmd.byte(i) == '<' {
+            i += 1
+            i = redir_space(cmd, mut i)
+            if i < n && cmd.byte(i) == '-' { i += 1 }
+            i = redir_space(cmd, mut i)
+            let t = scan_word(cmd, mut i, mut word)
+            pos = i
+            if word_risky(t) { return true }
+            if t.len() > 0 {
+                if s.body.len() < 65536 {
+                    s.body.push_str(t)
+                    s.body.push_byte('\n')
+                }
+                s.body_on = true
+            }
+            return false
+        }
+        if i < n && cmd.byte(i) == '-' { i += 1 }
+        i = redir_space(cmd, mut i)
+        let delim = scan_word(cmd, mut i, mut word)
+        pos = i
+        if delim != "" {
+            s.delims.push(delim)
+            s.body_on = true
+        }
+        return false
+    }
+    if i < n && cmd.byte(i) == '&' {
+        i += 1
+        i = redir_space(cmd, mut i)
+        let _ = scan_word(cmd, mut i, mut word)
+        pos = i
+        return false
+    }
+    if i < n && cmd.byte(i) == '>' {
+        i += 1
+        i = redir_space(cmd, mut i)
+        let t = scan_word(cmd, mut i, mut word)
+        pos = i
+        if word_risky(t) { return true }
+        return !write_target_safe(t, ws)
+    }
+    i = redir_space(cmd, mut i)
+    let t = scan_word(cmd, mut i, mut word)
+    pos = i
+    if word_risky(t) { return true }
+    if t != "" && t != "-" && !list_at(t, SAFE_TARGETS, false) && !under_workspace(t, ws) {
+        s.input_outside = true
     }
     false
+}
+
+priv fn scan_finish(mut s: Scan, ws: str, depth: u64, pipe: bool) -> bool {
+    if s.argv.len() > 0 {
+        if analyze_at(s.argv, 0, ws, depth) { return true }
+        let prog = effective_prog(s.argv, ws)
+        if list_at(prog, SHELLS, false) {
+            if s.tainted || s.input_outside { return true }
+            s.line_shell = true
+        } else {
+            if s.body_on && is_interp(prog) { return true }
+            s.line_shell = false
+            if taints(prog) { s.tainted = true }
+        }
+        s.argv.clear()
+    }
+    s.input_outside = false
+    let _ = pipe
+    false
+}
+
+priv fn scan_line_end(mut s: Scan, ws: str, depth: u64) -> bool {
+    if s.body_on && s.line_shell {
+        let text = s.body.to_str() ?? ""
+        if command_risky(text, ws, depth + 1) { return true }
+    }
+    s.body.clear()
+    s.body_on = false
+    s.line_shell = false
+    false
+}
+
+priv fn command_risky(cmd: str, workspace: str, depth: u64) -> bool {
+    if depth > 8 { return true }
+    if nested_risky(cmd, workspace, depth) { return true }
+    let s = Scan { argv: [], delims: [], body: std.bytes.Bytes.new() }
+    let word = std.bytes.Bytes.new()
+    let n = cmd.len()
+    let i: u64 = 0
+    while i < n {
+        let c = cmd.byte(i)
+        if c == ' ' || c == '\t' || c == '\r' { i += 1; continue }
+        if c == '\n' {
+            i += 1
+            if scan_finish(mut s, workspace, depth, false) { return true }
+            if s.delims.len() > 0 {
+                let k: u64 = 0
+                while k < s.delims.len() {
+                    let delim = s.delims.get_cloned(k) ?? ""
+                    let done = false
+                    while i < n {
+                        let ls = i
+                        while i < n && cmd.byte(i) != '\n' { i += 1 }
+                        let le = i
+                        let line = cmd[ls..le]
+                        if line.trim() == delim {
+                            done = true
+                            if i < n { i += 1 }
+                            break
+                        }
+                        if s.body.len() < 65536 {
+                            s.body.push_str(line)
+                            s.body.push_byte('\n')
+                        }
+                        if i < n { i += 1 }
+                    }
+                    if !done { k = s.delims.len() } else { k += 1 }
+                }
+                s.delims.clear()
+            }
+            if scan_line_end(mut s, workspace, depth) { return true }
+            continue
+        }
+        if c == '#' {
+            while i < n && cmd.byte(i) != '\n' { i += 1 }
+            continue
+        }
+        if c == ';' || c == '(' || c == ')' {
+            i += 1
+            if scan_finish(mut s, workspace, depth, false) { return true }
+            continue
+        }
+        if c == '&' {
+            if i + 1 < n && cmd.byte(i + 1) == '&' {
+                i += 2
+                if scan_finish(mut s, workspace, depth, false) { return true }
+                continue
+            }
+            if i + 1 < n && cmd.byte(i + 1) == '>' {
+                if scan_redir(cmd, mut i, workspace, mut s, mut word) { return true }
+                continue
+            }
+            i += 1
+            if scan_finish(mut s, workspace, depth, false) { return true }
+            continue
+        }
+        if c == '|' {
+            if i + 1 < n && cmd.byte(i + 1) == '|' {
+                i += 2
+                if scan_finish(mut s, workspace, depth, false) { return true }
+            } else {
+                i += 1
+                if i < n && cmd.byte(i) == '&' { i += 1 }
+                if scan_finish(mut s, workspace, depth, true) { return true }
+            }
+            continue
+        }
+        if c == '>' || c == '<' {
+            if scan_redir(cmd, mut i, workspace, mut s, mut word) { return true }
+            continue
+        }
+        if c >= '0' && c <= '9' {
+            let j = i
+            while j < n && cmd.byte(j) >= '0' && cmd.byte(j) <= '9' { j += 1 }
+            if j < n && (cmd.byte(j) == '>' || cmd.byte(j) == '<') {
+                if scan_redir(cmd, mut i, workspace, mut s, mut word) { return true }
+                continue
+            }
+        }
+        let w = scan_word(cmd, mut i, mut word)
+        if word_risky(w) { return true }
+        s.argv.push(w)
+    }
+    if scan_finish(mut s, workspace, depth, false) { return true }
+    if scan_line_end(mut s, workspace, depth) { return true }
+    false
+}
+
+priv fn dangerous_rm_target(t: str, ws: str) -> bool {
+    if t == "" { return false }
+    if has_dotdot(t) || t.contains("*") || t.contains("?") { return true }
+    resolve_path(t, ws) == std.path.normalize(ws)
 }
 
 priv fn has_dotdot(p: str) -> bool {
@@ -715,63 +897,151 @@ priv fn has_dotdot(p: str) -> bool {
     false
 }
 
-priv fn rm_risky(argv: [str], from: u64) -> bool {
+priv fn rm_risky(argv: [str], from: u64, ws: str) -> bool {
     let n = argv.len()
-    let j = from
-    let recursive = false
+    let rec = false
     let force = false
-    let flags_done = false
+    let flags = true
+    let j = from
     while j < n {
         let w = argv[j]
-        if !flags_done && w == "--" {
-            flags_done = true
-            j += 1
-            continue
-        }
-        if !flags_done && w.starts_with("-") && w.len() > 1 {
-            if w == "--recursive" { recursive = true }
+        if flags && w == "--" { flags = false; j += 1; continue }
+        if flags && w.len() > 1 && w.byte(0) == '-' {
+            if w == "--recursive" { rec = true }
             if w == "--force" { force = true }
-            if !w.starts_with("--") {
+            if w.byte(1) != '-' {
                 let k: u64 = 1
                 while k < w.len() {
                     let c = w.byte(k)
-                    if c == 'r' || c == 'R' { recursive = true }
+                    if c == 'r' || c == 'R' { rec = true }
                     if c == 'f' { force = true }
                     k += 1
                 }
             }
-            j += 1
-            continue
         }
-        if (recursive || force) && dangerous_rm_target(w) { return true }
+        j += 1
+    }
+    flags = true
+    j = from
+    while j < n {
+        let w = argv[j]
+        if flags && w == "--" { flags = false; j += 1; continue }
+        if flags && w.len() > 1 && w.byte(0) == '-' { j += 1; continue }
+        if w.contains("$") || w.contains("`") { return true }
+        if !under_workspace(w, ws) { return true }
+        if (rec || force) && dangerous_rm_target(w, ws) { return true }
         j += 1
     }
     false
 }
 
-priv fn dangerous_rm_target(t: str) -> bool {
-    if t == "" { return false }
-    if t == "." || t == "./" { return true }
-    if t.starts_with("/") || t.starts_with("~") { return true }
-    if has_dotdot(t) { return true }
-    if t.contains("*") || t.contains("?") { return true }
-    if t.starts_with("$") { return true }
+priv fn operands_ok(argv: [str], from: u64, ws: str, reject_rec: bool) -> bool {
+    let n = argv.len()
+    let j = from
+    let flags = true
+    while j < n {
+        let w = argv[j]
+        if flags && w == "--" { flags = false; j += 1; continue }
+        if flags && w.len() > 1 && w.byte(0) == '-' {
+            if reject_rec && (w == "--recursive" || has_short(w, 'R')) { return false }
+            if w.starts_with("--target-directory=") && !write_target_safe(eq_value(w), ws) { return false }
+            j += 1
+            continue
+        }
+        if !write_target_safe(w, ws) { return false }
+        j += 1
+    }
+    true
+}
+
+priv fn find_risky(argv: [str], from: u64) -> bool {
+    let j = from
+    while j < argv.len() {
+        let w = argv[j]
+        if w == "-delete" || w.starts_with("-exec") || w.starts_with("-ok") || w.starts_with("-fprint") || w.starts_with("-fls") { return true }
+        j += 1
+    }
     false
 }
 
-priv fn git_risky(argv: [str], from: u64) -> bool {
+priv fn shell_risky(argv: [str], from: u64, ws: str, depth: u64) -> bool {
+    let n = argv.len()
+    let j = from
+    let cflag = false
+    while j < n {
+        let w = argv[j]
+        if w == "--" { j += 1; break }
+        if w.len() > 1 && (w.byte(0) == '-' || w.byte(0) == '+') {
+            if w.starts_with("--") {
+                if w == "--rcfile" || w == "--init-file" { j += 2 } else { j += 1 }
+                continue
+            }
+            if has_short(w, 'c') { cflag = true }
+            if has_short(w, 'o') || has_short(w, 'O') { j += 2; continue }
+            j += 1
+            continue
+        }
+        break
+    }
+    if cflag {
+        if j >= n { return true }
+        return command_risky(argv[j], ws, depth + 1)
+    }
+    if j < n {
+        let script = argv[j]
+        if script.contains("$") || script.contains("`") || !under_workspace(script, ws) { return true }
+    }
+    false
+}
+priv fn git_config_risky(argv: [str], from: u64) -> bool {
+    let n = argv.len()
+    let k = from
+    let pos: u64 = 0
+    let read = false
+    while k < n {
+        let w = argv[k]
+        if list_at(w, GIT_CFG_READ, true) || has_short(w, 'l') { read = true }
+        if list_at(w, GIT_CFG_WRITE, true) || has_short(w, 'e') { return true }
+        if w.starts_with("-") {
+            if list_at(w, GIT_CFG_VALUE, false) { k += 2; continue }
+            k += 1
+            continue
+        }
+        pos += 1
+        k += 1
+    }
+    !read && pos >= 2
+}
+
+priv fn git_risky(argv: [str], from: u64, ws: str) -> bool {
     let n = argv.len()
     let j = from
     while j < n {
         let w = argv[j]
-        if w == "--" {
-            j += 1
-            break
-        }
+        if w == "--" { j += 1; break }
         if w.starts_with("-") {
-            let takes = w == "-C" || w == "-c" || w == "--git-dir" || w == "--work-tree" || w == "--namespace" || w == "--config-env"
+            if w == "-C" {
+                if j + 1 < n && !under_workspace(argv[j + 1], ws) { return true }
+                j += 2
+                continue
+            }
+            if w.len() > 2 && w.starts_with("-C") {
+                if !under_workspace(w[2..w.len()], ws) { return true }
+                j += 1
+                continue
+            }
+            if has_short(w, 'c') || list_at(w, GIT_RISK, true) { return true }
+            if list_at(w, GIT_PATH, false) {
+                if j + 1 < n && !under_workspace(argv[j + 1], ws) { return true }
+                j += 2
+                continue
+            }
+            if list_at(w, GIT_PATH_EQ, true) {
+                if !under_workspace(eq_value(w), ws) { return true }
+                j += 1
+                continue
+            }
             j += 1
-            if takes && j < n { j += 1 }
             continue
         }
         break
@@ -786,104 +1056,169 @@ priv fn git_risky(argv: [str], from: u64) -> bool {
             k += 1
         }
     }
+    if sub == "config" { return git_config_risky(argv, j + 1) }
     false
 }
 
-priv fn chmod_recursive(argv: [str], from: u64) -> bool {
+priv fn kill_risky(argv: [str], from: u64) -> bool {
     let n = argv.len()
     let j = from
+    let sig = false
+    let target = false
     while j < n {
         let w = argv[j]
-        if w == "--recursive" { return true }
-        if w.starts_with("-") && !w.starts_with("--") && w.contains("R") { return true }
-        j += 1
-    }
-    false
-}
-
-priv fn kill_one_risky(argv: [str], from: u64) -> bool {
-    let n = argv.len()
-    let j = from
-    let sig9 = false
-    let target1 = false
-    while j < n {
-        let w = argv[j]
-        if w == "-9" || w == "-KILL" || w == "-SIGKILL" { sig9 = true }
+        if w == "-9" || w == "-KILL" || w == "-SIGKILL" { sig = true }
         if w == "-s" && j + 1 < n {
             let s = argv[j + 1]
-            if s == "9" || s == "KILL" || s == "SIGKILL" { sig9 = true }
+            if s == "9" || s == "KILL" || s == "SIGKILL" { sig = true }
         }
-        if w == "1" { target1 = true }
+        if w == "1" { target = true }
         j += 1
     }
-    sig9 && target1
+    sig && target
 }
 
-
-priv fn has_word_from(argv: [str], from: u64, want: str) -> bool {
+priv fn sed_risky(argv: [str], from: u64, ws: str) -> bool {
     let n = argv.len()
     let j = from
+    let inplace = false
+    let have_script = false
+    let ops: Vec<u64> = []
     while j < n {
-        if argv[j] == want { return true }
+        let w = argv[j]
+        if w == "--" {
+            j += 1
+            while j < n { ops.push(j); j += 1 }
+            break
+        }
+        if w.len() > 1 && w.byte(0) == '-' {
+            if w == "-i" {
+                inplace = true
+                if j + 1 < n && (argv[j + 1] == "" || argv[j + 1].starts_with(".")) { j += 1 }
+                j += 1
+                continue
+            }
+            if w.starts_with("--in-place") { inplace = true; j += 1; continue }
+            if w.starts_with("--expression") || w.starts_with("--file") {
+                have_script = true
+                j += if w.contains("=") { 1 } else { 2 }
+                continue
+            }
+            if w.starts_with("--line-length") {
+                j += if w.contains("=") { 1 } else { 2 }
+                continue
+            }
+            if w.starts_with("--") { j += 1; continue }
+            if has_short(w, 'i') { inplace = true }
+            if has_short(w, 'e') || has_short(w, 'f') {
+                have_script = true
+                let last = w.byte(w.len() - 1)
+                if last == 'e' || last == 'f' { j += 1 }
+            } else if has_short(w, 'l') && w.byte(w.len() - 1) == 'l' {
+                j += 1
+            }
+            j += 1
+            continue
+        }
+        ops.push(j)
+        j += 1
+    }
+    if !inplace { return false }
+    let startop: u64 = if have_script { 0 } else { 1 }
+    let k = startop
+    while k < ops.len() {
+        if !write_target_safe(argv[ops[k]], ws) { return true }
+        k += 1
+    }
+    false
+}
+
+priv fn net_risky(prog: str, argv: [str], from: u64, ws: str) -> bool {
+    let n = argv.len()
+    let curl = prog == "curl"
+    let j = from
+    while j < n {
+        let w = argv[j]
+        if list_at(w, NET_RISK, true) { return true }
+        if w == "--method" || w == "--request" || w == "-X" {
+            if j + 1 < n && argv[j + 1] != "GET" && argv[j + 1] != "HEAD" { return true }
+            j += 2
+            continue
+        }
+        if list_at(w, "--method= --request=", true) {
+            let m = eq_value(w)
+            if m != "GET" && m != "HEAD" { return true }
+            j += 1
+            continue
+        }
+        if list_at(w, NET_OUT, true) {
+            let t = if w.contains("=") { eq_value(w) } else if j + 1 < n { j += 1; argv[j].clone() } else { "" }
+            if !write_target_safe(t, ws) { return true }
+            j += 1
+            continue
+        }
+        if w.len() > 1 && w.byte(0) == '-' && w.byte(1) != '-' {
+            let k: u64 = 1
+            let consumed = false
+            while k < w.len() {
+                let ch = w.byte(k)
+                let handled = if curl {
+                    ch == 'd' || ch == 'F' || ch == 'T' || ch == 'K'
+                } else {
+                    ch == 'e'
+                }
+                if handled { return true }
+                let find = curl && ch == 'X'
+                let out = if curl { ch == 'o' || ch == 'D' || ch == 'c' } else { ch == 'O' || ch == 'o' || ch == 'P' || ch == 'a' }
+                if find || out {
+                    let v = if k + 1 < w.len() { w[k + 1..w.len()].clone() } else if j + 1 < n { consumed = true; argv[j + 1].clone() } else { "".clone() }
+                    if find && v != "GET" && v != "HEAD" { return true }
+                    if out && !write_target_safe(v, ws) { return true }
+                    break
+                }
+                let takes = if curl {
+                    letter_in(ch, "AbCeEHmPrQtuUwxyYz")
+                } else {
+                    letter_in(ch, "UTtwQlARDIiXB")
+                }
+                if takes {
+                    if k + 1 >= w.len() && j + 1 < n { consumed = true }
+                    break
+                }
+                k += 1
+            }
+            j += 1
+            if consumed { j += 1 }
+            continue
+        }
         j += 1
     }
     false
 }
-
-priv fn publish_risky(prog: str, argv: [str], from: u64) -> bool {
-    if prog == "npm" || prog == "yarn" || prog == "pnpm" || prog == "bun" {
-        return has_word_from(argv, from, "publish")
-    }
-    if prog == "cargo" || prog == "poetry" || prog == "uv" || prog == "flit" || prog == "hatch" || prog == "deno" {
-        return has_word_from(argv, from, "publish")
-    }
-    if prog == "twine" {
-        return has_word_from(argv, from, "upload")
-    }
-    if prog == "gem" {
-        return has_word_from(argv, from, "push")
-    }
-    if prog == "docker" || prog == "podman" {
-        return has_word_from(argv, from, "push")
-    }
-    if prog == "gradle" || prog == "mvn" {
-        return has_word_from(argv, from, "publish") || has_word_from(argv, from, "deploy")
+priv fn gh_api_risky(argv: [str], from: u64) -> bool {
+    let n = argv.len()
+    let k = from
+    while k < n {
+        let w = argv[k]
+        if w == "-X" || w == "--method" || w == "--request" {
+            if k + 1 < n && argv[k + 1] != "GET" { return true }
+            k += 2
+            continue
+        }
+        if w.starts_with("-X") && w.len() > 2 {
+            if w[2..w.len()] != "GET" { return true }
+            k += 1
+            continue
+        }
+        if list_at(w, "--method= --request=", true) {
+            if eq_value(w) != "GET" { return true }
+            k += 1
+            continue
+        }
+        if short_any(w, "fF") || list_at(w, "--field --raw-field --input", true) { return true }
+        k += 1
     }
     false
-}
-
-priv fn gh_changes_sub(top: str, sub: str) -> bool {
-    if top == "auth" {
-        return sub != "status"
-    }
-    if top == "config" || top == "alias" {
-        return !(sub == "list" || sub == "get")
-    }
-    if top == "gist" || top == "cache" || top == "extension" || top == "ext" || top == "org" || top == "team" || top == "user" {
-        return !(sub == "view" || sub == "list" || sub == "search" || sub == "checkout")
-    }
-    if top == "project" {
-        return !(sub == "view" || sub == "list" || sub == "field-list" || sub == "item-list")
-    }
-    if top == "pr" {
-        return !(sub == "view" || sub == "list" || sub == "status" || sub == "diff" || sub == "checks")
-    }
-    if top == "issue" {
-        return !(sub == "view" || sub == "list" || sub == "status")
-    }
-    if top == "repo" {
-        return !(sub == "view" || sub == "list")
-    }
-    if top == "run" {
-        return !(sub == "view" || sub == "list")
-    }
-    if top == "release" || top == "workflow" || top == "label" || top == "variable" || top == "secret" {
-        return sub != "view" && sub != "list"
-    }
-    if top == "search" { return false }
-    if top == "browse" { return false }
-    if top == "status" || top == "version" || top == "help" { return false }
-    true
 }
 
 priv fn gh_risky(argv: [str], from: u64) -> bool {
@@ -901,28 +1236,77 @@ priv fn gh_risky(argv: [str], from: u64) -> bool {
     }
     if j >= n { return false }
     let top = argv[j]
-    if top == "api" {
-        let k = j + 1
-        while k < n {
-            let w = argv[k]
-            if w == "-X" || w == "--method" {
-                if k + 1 < n {
-                    let m = argv[k + 1]
-                    if m != "GET" { return true }
-                }
-            }
-            if w.starts_with("-X") && w.len() > 2 { return true }
-            if w.starts_with("--method=") {
-                if !w.ends_with("=GET") { return true }
-            }
-            if w == "-f" || w == "-F" || w == "--field" || w == "--raw-field" || w == "--input" || w.starts_with("--field=") || w.starts_with("--raw-field=") || w.starts_with("--input=") {
-                return true
-            }
-            k += 1
+    if top == "api" { return gh_api_risky(argv, j + 1) }
+    if list_at(top, GH_READ_TOP, false) { return false }
+    if top == "auth" {
+        return j + 1 < n && argv[j + 1] != "status"
+    }
+    if j + 1 >= n { return top != "status" }
+    let sub = argv[j + 1]
+    if list_at(sub, GH_READ_SUB, false) { return false }
+    if sub == "search" || sub == "checkout" { return !list_at(top, GH_GROUP, false) }
+    if sub == "status" { return !(top == "pr" || top == "issue") }
+    if sub == "get" { return !(top == "config" || top == "alias") }
+    if sub == "field-list" || sub == "item-list" { return top != "project" }
+    true
+}
+
+priv fn publish_risky(prog: str, argv: [str], from: u64) -> bool {
+    if !list_at(prog, PUBLISHERS, false) { return false }
+    let k = from
+    while k < argv.len() {
+        if list_at(argv[k], PUBLISH_WORDS, false) { return true }
+        k += 1
+    }
+    false
+}
+
+priv fn inline_risky(prog: str, argv: [str], from: u64) -> bool {
+    let n = argv.len()
+    let j = from
+    if prog == "deno" { return j < n && argv[j] == "eval" }
+    if prog == "awk" || prog == "gawk" || prog == "mawk" || prog == "nawk" {
+        while j < n {
+            let w = argv[j]
+            if w.contains("system") || w.contains(">") || w.contains("|") { return true }
+            j += 1
         }
         return false
     }
-    if j + 1 >= n { return true }
-    let sub = argv[j + 1]
-    gh_changes_sub(top, sub)
+    let code = if prog.starts_with("python") { "c" } else if prog == "perl" || prog == "ruby" { "eE" } else if prog == "node" || prog == "nodejs" || prog == "bun" { "ep" } else if prog == "php" { "r" } else if prog == "lua" { "e" } else { "" }
+    if code == "" { return false }
+    while j < n {
+        let w = argv[j]
+        if short_any(w, code) || list_at(w, "--eval --print", true) { return true }
+        j += 1
+    }
+    false
+}
+
+priv fn analyze_at(argv: [str], start: u64, ws: str, depth: u64) -> bool {
+    if depth > 8 { return true }
+    let n = argv.len()
+    let jmp = jump_cmd(argv, start, ws)
+    if jmp.risky { return true }
+    let i = jmp.idx
+    if i >= n { return false }
+    let prog = base_name(argv[i])
+    if prog.contains("$") || prog.contains("`") { return true }
+    if prog == "eval" { return i + 1 < n }
+    if prog == "alias" { return i + 1 < n && !argv[i + 1].starts_with("-") }
+    if prog == "find" && find_risky(argv, i + 1) { return true }
+    if list_at(prog, SHELLS, false) && shell_risky(argv, i + 1, ws, depth) { return true }
+    if prog == "rm" && rm_risky(argv, i + 1, ws) { return true }
+    if prog == "git" && git_risky(argv, i + 1, ws) { return true }
+    if prog == "chmod" && !operands_ok(argv, i + 1, ws, true) { return true }
+    if list_at(prog, FILE_WRITERS, false) && !operands_ok(argv, i + 1, ws, false) { return true }
+    if prog == "kill" && kill_risky(argv, i + 1) { return true }
+    if prog == "gh" && gh_risky(argv, i + 1) { return true }
+    if prog == "sed" && sed_risky(argv, i + 1, ws) { return true }
+    if list_at(prog, NETWORK, false) && net_risky(prog, argv, i + 1, ws) { return true }
+    if list_at(prog, ALWAYS, false) || prog == "mkfs" || prog.starts_with("mkfs.") { return true }
+    if inline_risky(prog, argv, i + 1) { return true }
+    if publish_risky(prog, argv, i + 1) { return true }
+    if jmp.xargs && list_at(prog, XARGS_MUT, false) { return true }
+    false
 }
