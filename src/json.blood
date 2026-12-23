@@ -141,16 +141,14 @@ priv fn skip_string(bytes: [u8], from: u64) -> Option<u64> {
     if i >= n || bytes[i] != '"' { return .None }
     i += 1
     while i < n {
-        let c: u8 = bytes[i]
-        if c == '"' { return .Some(i + 1) }
+        let esc: u64 = std.json.find_escape(bytes, i)
+        if esc >= n { return .None }
+        let c: u8 = bytes[esc]
+        if c == '"' { return .Some(esc + 1u64) }
         if c < 0x20 { return .None }
-        if c == '\\' {
-            let esc: Option<(u32, u64)> = decode_escape(bytes, i)
-            let .Some(pair) = esc else { return .None }
-            i = pair.1
-            continue
-        }
-        i += 1
+        let pair_opt: Option<(u32, u64)> = decode_escape(bytes, esc)
+        let .Some(pair) = pair_opt else { return .None }
+        i = pair.1
     }
     .None
 }
@@ -369,15 +367,13 @@ priv fn parse_digits(bytes: [u8], from: u64, to: u64) -> Option<u64> {
     .Some(v)
 }
 
-priv fn decode_string(text: str, start: u64, end: u64) -> Option<str> {
-    let bytes: [u8] = text
+priv fn decode_string(bytes: [u8], start: u64, end: u64) -> Option<str> {
     let n: u64 = bytes.len
-    if end < start + 2 || end > n { return .None }
-    let from: u64 = start + 1
-    let limit: u64 = end - 1
-    let first_esc: u64 = from
-    while first_esc < limit && bytes[first_esc] != '\\' { first_esc += 1 }
-    if first_esc == limit {
+    if end < start + 2u64 || end > n { return .None }
+    let from: u64 = start + 1u64
+    let limit: u64 = end - 1u64
+    let first_esc: u64 = std.json.find_escape(bytes, from)
+    if first_esc >= limit {
         let plain: Option<str> = try {
             .Some(std.text.from_utf8_slice(bytes[from..limit])?)
         } catch {
@@ -388,17 +384,17 @@ priv fn decode_string(text: str, start: u64, end: u64) -> Option<str> {
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(limit - from)
     let i: u64 = from
     while i < limit {
-        let c: u8 = bytes[i]
-        if c == '\\' {
-            let esc: Option<(u32, u64)> = decode_escape(bytes, i)
-            let .Some(pair) = esc else { return .None }
-            append_utf8(mut out, pair.0)
-            i = pair.1
-        } else {
-            let run: u64 = i
-            while i < limit && bytes[i] != '\\' { i += 1 }
-            out.push_bytes(bytes[run..i])
+        let esc: u64 = std.json.find_escape(bytes, i)
+        if esc >= limit {
+            out.push_bytes(bytes[i..limit])
+            break
         }
+        if esc > i { out.push_bytes(bytes[i..esc]) }
+        if bytes[esc] != '\\' { return .None }
+        let pair_opt: Option<(u32, u64)> = decode_escape(bytes, esc)
+        let .Some(pair) = pair_opt else { return .None }
+        append_utf8(mut out, pair.0)
+        i = pair.1
     }
     let s_opt: Option<str> = try {
         .Some(out.to_str()?)
@@ -416,7 +412,20 @@ pub fn text_at(text: str, key: str) -> Option<str> {
     let s: u64 = span.0
     let e: u64 = span.1
     if s >= bytes.len || e < s || e > bytes.len || bytes[s] != '"' { return .None }
-    decode_string(text, s, e)
+    decode_string(bytes, s, e)
+}
+
+/// The non-negative integer at `start..end`, also accepting a numeric string.
+pub fn number_span(bytes: [u8], start: u64, end: u64) -> Option<u64> {
+    if start >= bytes.len || end < start || end > bytes.len { return .None }
+    if bytes[start] == '"' {
+        let decoded_opt: Option<str> = decode_string(bytes, start, end)
+        let .Some(decoded) = decoded_opt else { return .None }
+        let db: [u8] = decoded
+        return parse_digits(db, 0, db.len)
+    }
+    if bytes[start] == '-' { return .None }
+    parse_digits(bytes, start, end)
 }
 
 /// The non-negative integer at `key`; also accepts a numeric string.
@@ -424,17 +433,7 @@ pub fn num_at(text: str, key: str) -> Option<u64> {
     let span_opt: Option<(u64, u64)> = find_field(text, key)
     let .Some(span) = span_opt else { return .None }
     let bytes: [u8] = text
-    let s: u64 = span.0
-    let e: u64 = span.1
-    if s >= bytes.len || e < s || e > bytes.len { return .None }
-    if bytes[s] == '"' {
-        let decoded_opt: Option<str> = decode_string(text, s, e)
-        let .Some(decoded) = decoded_opt else { return .None }
-        let db: [u8] = decoded
-        return parse_digits(db, 0, db.len)
-    }
-    if bytes[s] == '-' { return .None }
-    parse_digits(bytes, s, e)
+    number_span(bytes, span.0, span.1)
 }
 
 pub fn bool_at(text: str, key: str) -> Option<bool> {
@@ -459,4 +458,87 @@ pub fn is_object(text: str) -> bool {
     let end_opt: Option<u64> = skip_value(bytes, i, 0)
     let .Some(end) = end_opt else { return false }
     skip_ws(bytes, end) == n
+}
+
+pub struct Field {
+    pub key_start: u64 = 0u64,
+    pub key_end: u64 = 0u64,
+    pub val_start: u64 = 0u64,
+    pub val_end: u64 = 0u64,
+}
+
+/// Next field of a complete JSON object; from 0 starts it, later calls continue after a value.
+/// Returns (None, len) at the end of a valid object and None on malformed input.
+pub fn next_field(bytes: [u8], from: u64) -> Option<(Option<Field>, u64)> {
+    let n: u64 = bytes.len
+    let i: u64 = 0u64
+    if from == 0u64 {
+        let start: u64 = skip_ws(bytes, 0)
+        if start >= n || bytes[start] != '{' { return .None }
+        i = skip_ws(bytes, start + 1u64)
+        if i >= n { return .None }
+        if bytes[i] == '}' {
+            if skip_ws(bytes, i + 1u64) != n { return .None }
+            return .Some((.None, n))
+        }
+    } else {
+        i = skip_ws(bytes, from)
+        if i >= n { return .None }
+        let c: u8 = bytes[i]
+        if c == '}' {
+            if skip_ws(bytes, i + 1u64) != n { return .None }
+            return .Some((.None, n))
+        }
+        if c != ',' { return .None }
+        i = skip_ws(bytes, i + 1u64)
+        if i >= n || bytes[i] == '}' { return .None }
+    }
+    if bytes[i] != '"' { return .None }
+    let ks: u64 = i
+    let k_opt: Option<u64> = skip_string(bytes, i)
+    let .Some(ke) = k_opt else { return .None }
+    i = skip_ws(bytes, ke)
+    if i >= n || bytes[i] != ':' { return .None }
+    i = skip_ws(bytes, i + 1u64)
+    let vs: u64 = i
+    let v_opt: Option<u64> = skip_value(bytes, i, 1)
+    let .Some(ve) = v_opt else { return .None }
+    .Some((.Some(Field { key_start: ks, key_end: ke, val_start: vs, val_end: ve }), ve))
+}
+
+/// True when the quoted JSON string at `start..end` decodes to `want`.
+pub fn key_is(bytes: [u8], start: u64, end: u64, want: str) -> bool {
+    key_eq(bytes, start, end, want)
+}
+
+/// The decoded string value at `start..end`, or None when it is not a JSON string.
+pub fn string_span(bytes: [u8], start: u64, end: u64) -> Option<str> {
+    let n: u64 = bytes.len
+    if start >= n || end > n || end <= start || bytes[start] != '"' { return .None }
+    decode_string(bytes, start, end)
+}
+
+/// Raw spans of the elements of the JSON array value at `start..end`.
+pub fn array_items(bytes: [u8], start: u64, end: u64) -> Option<Vec<(u64, u64)>> {
+    let n: u64 = bytes.len
+    if end > n || start >= end || bytes[start] != '[' || bytes[end - 1u64] != ']' { return .None }
+    let out: Vec<(u64, u64)> = []
+    let close: u64 = end - 1u64
+    let i: u64 = skip_ws(bytes, start + 1u64)
+    if i >= close {
+        if i == close { return .Some(out) }
+        return .None
+    }
+    while i < close {
+        let v_opt: Option<u64> = skip_value(bytes, i, 2)
+        let .Some(ve) = v_opt else { return .None }
+        if ve > close { return .None }
+        out.push((i, ve))
+        i = skip_ws(bytes, ve)
+        if i >= close { break }
+        if bytes[i] != ',' { return .None }
+        i = skip_ws(bytes, i + 1u64)
+        if i >= close { return .None }
+    }
+    .Some(out)
 }

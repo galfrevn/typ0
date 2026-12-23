@@ -132,7 +132,7 @@ priv fn append_str_field(mut out: std.bytes.Bytes, mut first: bool, key: str, va
     out.push_byte('"')
     out.push_str(key)
     out.push_str("\":")
-    std.json.push_str(mut out, value)
+    app.json.quote(mut out, value)
     first = false
 }
 
@@ -143,81 +143,53 @@ priv fn append_old_fields(
     skip_settings: bool,
     skip_key: bool,
 ) {
-    let src: [u8] = old
-    if src.len == 0 { return }
-    let doc: std.json.Cursor = std.json.Cursor.new(src)
-    let root: std.json.Cursor = match (try { doc.next_doc()? } catch { std.json.Bad { .. } => return }) {
-        .Some(c) => c,
-        .None => return,
-    }
-    let tail: std.json.Cursor = std.json.Cursor.new(src)
-    try { tail.skip_value()? } catch { std.json.Bad { .. } => return }
-    if !tail.at_end() { return }
-    let kind: std.json.Kind = try { root.kind()? } catch { std.json.Bad { .. } => return }
-    if !(kind is .Object) { return }
-    let fields: std.json.Cursor = root
+    let bytes: [u8] = old
+    let pos: u64 = 0
     loop {
-        let f: std.json.Field = match (try { fields.next_field()? } catch { std.json.Bad { .. } => return }) {
-            .Some(f) => f,
-            .None => break,
-        }
-        let skip: bool = (skip_settings && (f.key_eq("model") || f.key_eq("effort") || f.key_eq("mode")))
-            || (skip_key && f.key_eq("api_key"))
+        let step_opt = app.json.next_field(bytes, pos)
+        let .Some(step) = step_opt else { return }
+        let .Some(f) = step.0 else { return }
+        pos = step.1
+        let skip: bool = (skip_settings
+            && (app.json.key_is(bytes, f.key_start, f.key_end, "model")
+                || app.json.key_is(bytes, f.key_start, f.key_end, "effort")
+                || app.json.key_is(bytes, f.key_start, f.key_end, "mode")))
+            || (skip_key && app.json.key_is(bytes, f.key_start, f.key_end, "api_key"))
         if !skip {
-            let raw: [u8] = try { f.value.raw()? } catch { std.json.Bad { .. } => return }
             if !first { out.push_byte(',') }
-            out.push_byte('"')
-            out.push_bytes(f.key_raw)
-            out.push_str("\":")
-            out.push_bytes(raw)
+            out.push_bytes(bytes[f.key_start..f.key_end])
+            out.push_byte(':')
+            out.push_bytes(bytes[f.val_start..f.val_end])
             first = false
         }
     }
 }
 
 priv fn parse_text(text: str) -> Option<Config> {
-    let src: [u8] = text
-    let doc: std.json.Cursor = std.json.Cursor.new(src)
-    let root: std.json.Cursor = match (try { doc.next_doc()? } catch { std.json.Bad { .. } => return .None }) {
-        .Some(c) => c,
-        .None => return .None,
-    }
-    let tail: std.json.Cursor = std.json.Cursor.new(src)
-    try { tail.skip_value()? } catch { std.json.Bad { .. } => return .None }
-    if !tail.at_end() { return .None }
-    let kind: std.json.Kind = try { root.kind()? } catch { std.json.Bad { .. } => return .None }
-    if !(kind is .Object) { return .None }
+    let bytes: [u8] = text
     let cfg: Config = Config {}
-    let fields: std.json.Cursor = root
+    let pos: u64 = 0
     loop {
-        let f: std.json.Field = match (try { fields.next_field()? } catch { std.json.Bad { .. } => return .None }) {
-            .Some(f) => f,
-            .None => break,
-        }
-        if f.key_eq("model") {
-            if json_str(f.value) is .Some(v) { cfg.model = v }
-        } else if f.key_eq("effort") {
-            if json_str(f.value) is .Some(v) { cfg.effort = v }
-        } else if f.key_eq("mode") {
-            if json_str(f.value) is .Some(v) {
+        let step_opt = app.json.next_field(bytes, pos)
+        let .Some(step) = step_opt else { return .None }
+        let .Some(f) = step.0 else { return .Some(cfg) }
+        pos = step.1
+        if app.json.key_is(bytes, f.key_start, f.key_end, "model") {
+            if app.json.string_span(bytes, f.val_start, f.val_end) is .Some(v) { cfg.model = v }
+        } else if app.json.key_is(bytes, f.key_start, f.key_end, "effort") {
+            if app.json.string_span(bytes, f.val_start, f.val_end) is .Some(v) { cfg.effort = v }
+        } else if app.json.key_is(bytes, f.key_start, f.key_end, "mode") {
+            if app.json.string_span(bytes, f.val_start, f.val_end) is .Some(v) {
                 if parse_mode(v) is .Some(m) { cfg.mode = m }
             }
-        } else if f.key_eq("base_url") {
-            if json_str(f.value) is .Some(v) {
+        } else if app.json.key_is(bytes, f.key_start, f.key_end, "base_url") {
+            if app.json.string_span(bytes, f.val_start, f.val_end) is .Some(v) {
                 if normalize_base(v) is .Some(b) { cfg.base = b }
             }
-        } else if f.key_eq("api_key") {
-            if json_str(f.value) is .Some(v) { cfg.key = v }
+        } else if app.json.key_is(bytes, f.key_start, f.key_end, "api_key") {
+            if app.json.string_span(bytes, f.val_start, f.val_end) is .Some(v) { cfg.key = v }
         }
     }
-    .Some(cfg)
-}
-
-priv fn json_str(c: std.json.Cursor) -> Option<str> {
-    let kind: std.json.Kind = try { c.kind()? } catch { std.json.Bad { .. } => return .None }
-    if !(kind is .Str) { return .None }
-    let s: str = try { c.as_str()? } catch { std.json.Bad { .. } => return .None }
-    .Some(s)
 }
 
 priv fn parse_mode(s: str) -> Option<app.types.Mode> {
