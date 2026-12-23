@@ -460,6 +460,26 @@ priv fn script_nth(b: [u8], index: u64) -> (u64, u64) {
 }
 
 @overflow(wrap)
+priv fn script_paths_add(mut table: Vec<u64>, ob: [u8], ps: u64, pe: u64, spans: Vec<(u64, u64)>, token: u64) -> bool {
+    let mask = table.len() - 1
+    let h = std.hash.wyhash(ob[ps..pe], 0)
+    let s = h & mask
+    let p: u64 = 0
+    while p < table.len() {
+        let slot = (s + p) & mask
+        let v = table[slot]
+        if v == 0 {
+            table[slot] = token
+            return false
+        }
+        let sp = spans[v - 1]
+        if script_same(ob, ps, pe, ob, sp.0, sp.1) { return true }
+        p += 1
+    }
+    false
+}
+
+@overflow(wrap)
 priv fn script_paths_text(tool: u8, ob: [u8], limit: u64) -> str {
     let out = std.bytes.Bytes.with_capacity(64)
     if tool != TOOL_GREP && tool != TOOL_GLOB && tool != TOOL_LIST {
@@ -467,6 +487,15 @@ priv fn script_paths_text(tool: u8, ob: [u8], limit: u64) -> str {
     }
     let spans: Vec<(u64, u64)> = []
     let n = ob.len
+    let want = script_count_lines(ob) * 2
+    let cap: u64 = 64
+    while cap < want { cap = cap << 1 }
+    let table: Vec<u64> = Vec.with_capacity(cap)
+    let ti: u64 = 0
+    while ti < cap {
+        table.push(0u64)
+        ti += 1
+    }
     let i: u64 = 0
     while i < n {
         if limit > 0 && spans.len() >= limit { break }
@@ -531,15 +560,8 @@ priv fn script_paths_text(tool: u8, ob: [u8], limit: u64) -> str {
             }
         }
         if pe > ps {
-            let dup = false
-            for k in 0..spans.len() {
-                let sp = spans[k]
-                if script_same(ob, ps, pe, ob, sp.0, sp.1) {
-                    dup = true
-                    break
-                }
-            }
-            if !dup {
+            let token = spans.len() + 1
+            if !script_paths_add(mut table, ob, ps, pe, spans, token) {
                 if spans.len() > 0 { out.push_byte('\n') }
                 out.push_bytes(ob[ps..pe])
                 spans.push((ps, pe))
