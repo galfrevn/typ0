@@ -22,7 +22,7 @@ typedef struct { u8 *at; u64 cap; } Block;
 
 #define STD(result, id, name, ...) result id(__VA_ARGS__) __asm__("blood$std." name); result id(__VA_ARGS__)
 // What the replaced functions looked like when this file was written; tools/shrink2.c stops the build when one of them has changed.
-const char digest[] __asm__("blood$digest") = "a3c18017df00eee7";
+const char digest[] __asm__("blood$digest") = "21dd76aa3f7bdd9a";
 
 #define LENT __attribute__((noescape))  // a pointer the function does not keep
 #define TRAP() __builtin_trap()
@@ -293,6 +293,17 @@ STD(u64, hash, "hash.wyhash", LENT const u8 *at, u64 len, u64 seed) {
     return h * 0x9E3779B97F4A7C15;
 }
 
+STD(void, rfind, "text.rfind", Found *out, LENT const Buf *s, LENT const Buf *what) {
+    Text t = text_of(s), last = text_of(what);
+    *out = (Found){1, 0};
+    if (last.len > t.len) return;
+    for (u64 at = t.len - last.len + 1; at--;) {
+        if (last.len && (t.at[at] != *last.at || memcmp(t.at + at, last.at, last.len))) continue;
+        *out = (Found){0, at};
+        return;
+    }
+}
+
 STD(bool, matches_at, "text.matches_at", LENT const Buf *s, u64 at, LENT const Buf *what) {
     Text x = text_of(s), y = text_of(what);
     return at <= x.len && y.len <= x.len - at && !memcmp(x.at + at, y.at, y.len);
@@ -389,6 +400,25 @@ static void into_str(Buf *out, Bytes *b) {
         join(out, b->at, b->used, 0, 0);
         if ((int64_t)b->cap > 0) give(b->at, b->cap);
     }
+}
+
+STD(void, str_list_join, "text.join", Buf *out, LENT const Buf *list, LENT const Buf *by) {
+    Text sep = text_of(by);
+    Bytes b = {0, 0, 0, 0};
+    for (u64 i = 0; i < list->len; i++) {
+        Text t = text_of((const Buf *)list->at + i);
+        if (i) add(&b, sep.at, sep.len);
+        add(&b, t.at, t.len);
+    }
+    into_str(out, &b);
+}
+
+STD(void, str_lower, "text.ascii_lower_str", Buf *out, LENT const Buf *s) {
+    Text t = text_of(s);
+    Bytes b = {0, 0, 0, 0};
+    add(&b, t.at, t.len);
+    for (u64 i = 0; i < t.len; i++) if (b.at[i] >= 'A' && b.at[i] <= 'Z') b.at[i] |= 32;
+    into_str(out, &b);
 }
 
 STD(void, str_repeat, "text.repeat", Buf *out, LENT const Buf *s, u64 times) {
@@ -513,6 +543,16 @@ STD(void, str_char_before, "text.decode_char_bounded", Char *out, LENT const Buf
     Text t = text_of(s);
     if (end > t.len) end = t.len;
     *out = i < end ? char_at(t.at + i, end - i) : (Char){0, 0xFFFD};
+}
+
+typedef struct { Text text; u64 at; } Chars;
+
+// The next character, or a number behind the last one.
+STD(unsigned, next_char, "Iter_text_Char_for_text_Chars_9e3268e8", LENT Chars *s) {
+    if (s->at >= s->text.len) return 0x110000;
+    Char next = char_at(s->text.at + s->at, s->text.len - s->at);
+    s->at += next.len;
+    return next.c;
 }
 
 // How much of the first `n` bytes does not end inside a character.
@@ -760,15 +800,18 @@ static u8 kind_of(int code) {
 
 static void copy(Buf *out, const Buf *s) { str_clone(out, s->at, s->len, s->cap); }
 
+STD(void, failure_of, "sys.io_of", Failure *out, int code, LENT const Buf *path) {
+    Text t = text_of(path);
+    join(&out->path, t.at, t.len, 0, 0);
+    out->kind = kind_of(code);
+    out->code = code;
+}
+
 // `code` is an errno; 0 is success, so its caller may pass on what it has.
 static bool fail(Result *out, int code, const Buf *path) {
     out->failed = code != 0;
-    if (!code) return false;
-    Text t = text_of(path);
-    join(&out->why.path, t.at, t.len, 0, 0);
-    out->why.kind = kind_of(code);
-    out->why.code = code;
-    return true;
+    if (code) failure_of(&out->why, code, path);
+    return code;
 }
 
 #define RETRY(call) ({ __typeof__(call) got; do got = (call); while (got < 0 && errno == EINTR); got; })
