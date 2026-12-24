@@ -68,17 +68,20 @@ else
         "$llvm/clang" "${target[@]}" -Oz -Wno-override-module "${codegen[@]}" -S "$1" -o "$work/code.s"
         if [ "$(uname -m)" = x86_64 ]; then
             # LLVM makes small constants with a push and a pop, which are shorter than a mov. As two instructions they pack worse.
+            # Two such pushes in a row are arguments of a call, and a lost one would shift the stack: so none may disappear.
             awk '
-                /^\tpushq\t\$-?[0-9]+$/ { push = $0; n = substr($2, 2); next }
+                /^\tpushq\t\$-?[0-9]+$/ { if (push) { print push; kept++ } push = $0; n = substr($2, 2); seen++; next }
                 push && $1 == "popq" && $2 ~ /^%r/ {
                     name = substr($2, 3)
                     half = name ~ /^[0-9]+$/ ? "r" name "d" : "e" name
                     print (n < 0 ? "\tmovq\t$" n ", " $2 : "\tmovl\t$" n ", %" half)
                     push = ""
+                    turned++
                     next
                 }
-                push { print push; push = "" }
-                { print }' "$work/code.s" > "$work/movs.s"
+                push { print push; push = ""; kept++ }
+                { print }
+                END { if (push || seen != kept + turned) exit 1 }' "$work/code.s" > "$work/movs.s"
             mv "$work/movs.s" "$work/code.s"
         fi
         # The constants that LLVM makes for a function go with the first ones, where every function may use them.
