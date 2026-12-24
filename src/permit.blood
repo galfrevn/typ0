@@ -7,7 +7,7 @@ priv const MAX_BODY_BYTES: u64 = 65536
 @derive(Copy, Eq) pub enum Verdict { Run, Ask }
 
 /// `workspace` is the absolute root folder.
-pub fn check(mode: app.types.Mode, call: app.types.ToolCall, workspace: str) -> Verdict {
+pub fn check(mode: app.types.Mode, call: app.types.ToolCall, workspace: str) -> Verdict needs { std.sys.Fs, std.sys.Env } {
     match mode {
         .Full => .Run,
         .Ask => decide(call, workspace, true),
@@ -15,7 +15,7 @@ pub fn check(mode: app.types.Mode, call: app.types.ToolCall, workspace: str) -> 
     }
 }
 
-priv fn decide(call: app.types.ToolCall, ws: str, ask: bool) -> Verdict {
+priv fn decide(call: app.types.ToolCall, ws: str, ask: bool) -> Verdict needs { std.sys.Fs, std.sys.Env } {
     let nb: [u8] = call.name
     if is_read_tool(nb) {
         return if path_tool_blocked(call, ws) {
@@ -59,7 +59,7 @@ priv fn targ(args: str, key: str) -> str {
     app.json.text_at(args, key) ?? ""
 }
 
-priv fn path_tool_blocked(call: app.types.ToolCall, ws: str) -> bool {
+priv fn path_tool_blocked(call: app.types.ToolCall, ws: str) -> bool needs { std.sys.Fs, std.sys.Env } {
     let nb: [u8] = call.name
     if b_eq(nb, b"glob") {
         let pat = targ(call.args, "pattern")
@@ -74,10 +74,7 @@ priv fn path_tool_blocked(call: app.types.ToolCall, ws: str) -> bool {
         }
     }
     let raw = targ(call.args, "path")
-    if raw != "" && (path_secret(raw) || !under_workspace(raw, ws)) {
-        return true
-    }
-    false
+    raw != "" && (path_secret(raw) || !under_workspace(raw, ws)) && !app.spill.owns(raw)
 }
 
 priv const SECRET_NAMES: [u8; 227] = b".ssh .aws .gnupg .typ0 .bashrc .zshrc .bash_profile .bash_login .bash_logout .zprofile .zshenv .zlogin .profile .gitconfig .git-credentials .netrc .npmrc .docker .kube .pypirc .vault-token .config .bash_history .zsh_history key"
