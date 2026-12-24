@@ -7,6 +7,7 @@
 // ---- term.c: terminal and the one blocking wait of the program
 int32_t sys_term_run(const uint8_t *cmd, size_t len);  // cmd ends in a zero byte
 int32_t sys_term_raw(void);      // raw mode, installs the signal handlers; 0 ok, -1 not a tty
+void sys_term_cooked(void);      // the terminal as it was, until the next sys_term_raw
 void sys_term_exit(const uint8_t *text, size_t len, int32_t code);  // cooked mode again, the last text, and the end
 void sys_watch_quit(void);       // from now on Ctrl+C and the like end a sys_wait with SYS_EV_QUIT and not the program
 uint32_t sys_term_size(void);    // cols << 16 | rows, 80x24 when unknown
@@ -52,6 +53,7 @@ int32_t sys_proc_spawn_in(const uint8_t *cmd, size_t cmd_len, const uint8_t *cwd
 int32_t sys_proc_detach(const uint8_t *cmd, size_t cmd_len, const uint8_t *cwd, size_t cwd_len, const uint8_t *fence, size_t fence_len,
                         const uint8_t *log, size_t log_len);
 uint64_t sys_proc_born(int32_t pid);  // when a process of this user started, 0 when it is gone: numbers are used again
+void sys_proc_log(const uint8_t *path, size_t len);  // from now on this file gets "pid born" for every command that starts
 int32_t sys_proc_stop(int32_t pid, uint64_t born);  // SIGTERM to its group, SIGKILL when asked again; 0 ok
 int64_t sys_proc_read(int32_t h, uint8_t *buf, size_t cap);  // >0 bytes, 0 nothing now, -1 end of output
 int32_t sys_proc_exit(int32_t h);   // -1 still running, else exit code (128 + signal when killed)
@@ -69,6 +71,10 @@ int32_t sys_fence_ready(const uint8_t *fence, size_t len);  // 0 the system cann
 // ---- fleet.c: for many agents at once
 void sys_fleet_room(int32_t agents);  // enough file descriptors for that many
 int32_t sys_clone(const uint8_t *from, size_t from_len, const uint8_t *to, size_t to_len);  // copy-on-write copy of a folder, -1 when this system has none
+int32_t sys_hold(const uint8_t *path, size_t len);  // locks a file until this program ends; -1 when another one has it
+// Deletes the folder `name` in `runs`, in a process of its own that may outlive this one.
+void sys_remove_run(const uint8_t *runs, size_t runs_len, const uint8_t *name, size_t name_len);
+void sys_forget_typed(void);  // what was typed before a question is no answer to it
 
 // ---- search.c: parallel literal prefilter for the grep tool
 // rels is NUL-separated paths relative to root; hits is filled with 1 per rel. 0 ok, -1 fallback.

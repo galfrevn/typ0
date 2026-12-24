@@ -13,341 +13,249 @@ priv const INTERRUPTED: u8 = 130
 /// How often the model may try again when its answer does not fit the schema.
 priv const REPAIRS: u64 = 2
 
-/// What the whole run did; the agent counts per turn.
-priv struct Report {
+/// One run: the agent counts per turn, and a schema may take several.
+priv struct Run {
+    args: app.cli.Args
+    agent: app.agent.Agent
+    schema: str = ""
+    styled: bool = false
+    end_ms: u64 = std.u64.MAX
     code: u8 = 0
     error: str = ""
-    session: str = ""
-    model: str = ""
-    answer: str = ""
+    /// Text of the running step; at the end, the answer.
+    text: std.bytes.Bytes = std.bytes.Bytes.new()
     /// The answer as JSON, with --schema.
     value: str = ""
+    repairs: u64 = 0
     steps: u64 = 0
+    tries: u64 = 0
+    warned: bool = false
+    /// Jobs that go on after the end.
+    staying: str = ""
     used: app.types.Usage = app.types.Usage {}
     meter: app.agent.Meter = app.agent.Meter {}
     results: Vec<app.types.ToolResult> = []
-    duration: u64 = 0
 }
 
 pub fn run(args: app.cli.Args, move cfg: app.config.Config, cwd: str) -> u8
 needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     if !args.model.is_empty() { cfg.model = args.model.clone() }
     if !args.effort.is_empty() { cfg.effort = args.effort.clone() }
-    match args.mode {
-        .Some(m) => { cfg.mode = m }
-        .None => {}
-    }
+    if args.mode is .Some(m) { cfg.mode = m }
     if cfg.broken { std.sys.Stdio.eprintln(app.config.BROKEN) }
     let problem = app.providers.route(cfg, cfg.model).problem
     if !problem.is_empty() {
         std.sys.Stdio.eprintln(problem.replace("/login", "${app.NAME} login").replace("/model", "--model"))
         return FAILED
     }
-    let schema = ""
-    if !args.schema.is_empty() {
-        schema = std.sys.Fs.read_text(args.schema) ?? {
-            std.sys.Stdio.eprintln("could not read ${args.schema}")
-            return USAGE
-        }
-        let why = app.schema.problem(schema)
-        if !why.is_empty() {
-            std.sys.Stdio.eprintln("${args.schema}: $why")
-            return USAGE
-        }
-    }
-    let resuming = args.last || !args.resume.is_empty()
-    let sid = resolve_session(args, cwd)
-    if resuming && sid.is_empty() {
-        std.sys.Stdio.eprintln("no saved conversations in this folder")
-        return FAILED
-    }
-    let model = cfg.model.clone()
-    let agent = app.agent.Agent.new(move cfg, cwd, sid.clone())
-    agent.single = true
-    agent.save = args.save
+    let sid = args.resume.clone()
+    if args.last { for info in app.session.recent(cwd, 1) { sid = info.id.clone() } }
+    let resuming = args.last || !sid.is_empty()
+    if !resuming { sid = app.session.new_id(app.sys.C.unix_ms()) }
+    let x = Run { args: args.clone(), agent: app.agent.Agent.new(move cfg, cwd, sid), styled: std.sys.Stdio.is_tty(2) && app.style.colors() }
     if resuming {
-        match app.session.load(sid) {
-            .Some(loaded) => {
-                agent.pics = app.images.labelled(loaded)
-                agent.msgs = loaded
-            }
-            .None => {
-                std.sys.Stdio.eprintln("no such conversation: $sid")
-                return FAILED
-            }
+        if app.session.load(sid) is .Some(loaded) {
+            x.agent.pics = app.images.labelled(loaded)
+            x.agent.msgs = loaded
+        } else {
+            std.sys.Stdio.eprintln(if sid.is_empty() { "no saved conversations in this folder" } else { "no such conversation: $sid" })
+            return FAILED
         }
     }
     // libcurl loads while the request is put together.
     app.sys.C.net_warm("")
-    // Before the piped text joins: that names no files.
-    let asked = app.images.mentions(args.prompt, cwd, mut agent.pics)
-    for path in args.images {
-        match app.images.attach(mut agent.pics, app.files.resolve(path, cwd)) {
-            .Ok(label) => { asked = if asked.is_empty() { label } else { "$asked\n$label" } }
-            .Err(why) => {
-                std.sys.Stdio.eprintln(why)
-                return USAGE
-            }
-        }
-    }
-    let prompt = match app.input.prompt(asked, args.wait_input, sid) {
-        .Ok(text) => text,
+    match prompt(mut x) {
+        .Ok(text) => x.agent.submit(text),
         .Err(why) => {
             std.sys.Stdio.eprintln(why)
             return USAGE
         },
     }
-    if !schema.is_empty() {
-        prompt = "$prompt\n\nYour final answer must be one JSON value that fits this JSON Schema and nothing else, no other words and no code fence:\n$schema"
-    }
     app.sys.C.watch_quit()
     let start_ms = app.sys.C.now_ms()
-    let deadline = if args.max_ms > 0 { std.u64.saturating_add(start_ms, args.max_ms) } else { std.u64.MAX }
-    if args.max_steps > 0 { agent.max_steps = args.max_steps }
-    agent.max_cost = args.max_cost
-    let r = Report { session: sid.clone(), model: model }
-    if args.stream { event("start", [("session_id", sid.clone()), ("model", r.model.clone()), ("cwd", cwd.clone())]) }
-    agent.submit(prompt)
-    let events: Vec<app.agent.Event> = []
-    let out = std.bytes.Bytes.new()
-    let pending: Vec<app.types.ToolResult> = []
-    let repairs: u64 = 0
-    let finished = false
-    let told = false
-    let styled = std.sys.Stdio.is_tty(2) && app.style.colors()
-    let tries: u64 = 0
-    while !finished {
-        let now = app.sys.C.now_ms()
-        let over_cost = args.max_cost > 0 && agent.phase == .Tools && std.u64.saturating_add(r.used.cost, agent.used.cost) >= args.max_cost
-        if now >= deadline || over_cost {
-            r.code = if over_cost { MAX_COST } else { MAX_TIME }
-            r.error = if over_cost { "Stopped at the cost limit, ${app.activity.cost_text(std.u64.saturating_add(r.used.cost, agent.used.cost))} spent" } else { "Stopped after ${args.max_ms / 1000} seconds" }
-            agent.cancel()
-            break
-        }
-        let left = if deadline == std.u64.MAX { -1 } else { std.num.min(deadline - now, 1_000_000_000).to_i32() }
-        let wait = agent.timeout_ms()
-        let ev = app.sys.C.wait(if wait < 0 || (left >= 0 && left < wait) { left } else { wait })
-        if (ev & app.sys.EV_QUIT) != 0 {
-            r.code = INTERRUPTED
-            r.error = "Interrupted"
-            agent.cancel()
-            break
-        }
-        if agent.jobs_count() > 0 {
-            for note in agent.poll_jobs() { progress(note, styled) }
-        }
-        agent.poll(mut events)
-        if agent.tries != tries {
-            tries = agent.tries
-            let left = std.u64.saturating_sub(agent.retry_deadline, app.sys.C.now_ms()) + 999
-            if agent.has_retry { progress("${agent.retry_why}; trying again in ${app.activity.time_text(left)}", styled) }
-        }
-        let evs = std.mem.take(mut events)
-        let spoken = ""
-        for e in move evs {
-            if !spoken.is_empty() && !(e is .Text(_)) {
-                event("text", [("text", spoken)])
-                spoken = ""
-            }
-            match e {
-                .Text(t) => {
-                    if args.stream { spoken.push(t) }
-                    out.push_str(t)
-                }
-                .TextEnd => { r.steps += 1 }
-                .CallBegan(call) => {
-                    if call.name == "bash" && !told {
-                        told = true
-                        let warning = app.sandbox.warning(agent.cfg, cwd)
-                        if !warning.is_empty() { std.sys.Stdio.eprintln(warning) }
-                    }
-                    if args.stream { event("tool_start", [("tool", call.name.clone()), ("label", app.tools.doing(call))]) }
-                }
-                .CallDone(done) => {
-                    if args.stream { result_event(done) }
-                    pending.push(done)
-                }
-                .StepEnd => { flush_pending(mut pending, agent.msgs, mut out, styled) }
-                .NeedApproval(_) => { agent.refuse(NOT_APPROVED, "") }
-                .Question(_) => {
-                    let none = app.types.ToolResult { ok: false, output: "No person can answer ask_user here. Decide what to do yourself and continue.", act: .Other, label: "No user to ask" }
-                    agent.question_done(move none)
-                }
-                .TurnEnd => { finished = true }
-                .Failed(why) => {
-                    r.code = match agent.limit {
-                        .None => FAILED,
-                        .Steps => MAX_STEPS,
-                        .Cost => MAX_COST,
-                    }
-                    r.error = if why.is_empty() { "Failed" } else { why }
-                }
-                .Reasoning(_) => {}
-                .Compacted => {}
-                .Rules(path) => progress("Read the rules in $path", styled),
-                .Joined(_) => {}
-            }
-        }
-        if !spoken.is_empty() { event("text", [("text", spoken)]) }
-        if !finished || r.code != 0 || schema.is_empty() { continue }
-        r.value = app.schema.extract(std.text.from_utf8_lossy(out.view_of()))
-        let why = if r.value.is_empty() { "it is not one JSON value" } else { app.schema.check(schema, r.value) }
-        if why.is_empty() { continue }
-        r.value = ""
-        let steps_left = std.u64.saturating_sub(agent.max_steps, r.steps)
-        if repairs == REPAIRS || (args.max_steps > 0 && steps_left == 0) {
-            r.code = NO_FIT
-            r.error = "The answer does not fit the schema: $why"
-            continue
-        }
-        repairs += 1
-        progress("the answer does not fit the schema ($why), asking again", styled)
-        count_turn(mut r, agent)
-        out.clear()
-        if args.max_steps > 0 { agent.max_steps = steps_left }
-        if args.max_cost > 0 { agent.max_cost = std.num.max(1u64, std.u64.saturating_sub(args.max_cost, r.used.cost)) }
-        agent.submit("Your answer does not fit the JSON Schema: $why. Answer again with the corrected JSON value only.")
-        finished = false
+    if args.max_ms > 0 { x.end_ms = start_ms + args.max_ms }
+    if args.stream { x.event("start", [("session_id", x.agent.session.clone()), ("model", x.agent.cfg.model.clone()), ("cwd", cwd.clone())]) }
+    while x.step() {}
+    x.agent.jobs_stop_all()
+    x.agent.undo.log.close()
+    x.count_turn()
+    x.staying = app.detached.farewell(sid)
+    if !x.staying.is_empty() { std.sys.Stdio.write_err_bytes(x.staying) ?? () }
+    if !args.save {
+        app.spill.drop(sid)
+        app.checkpoint.forget(sid)
     }
-    agent.jobs_stop_all()
-    agent.undo.log.close()
-    count_turn(mut r, agent)
-    if !args.save { app.spill.drop(sid) }
-    r.duration = std.u64.saturating_sub(app.sys.C.now_ms(), start_ms)
-    r.answer = std.text.from_utf8_lossy(out.view_of())
-    if r.code == 0 && r.answer.trim_view().is_empty() {
-        r.code = FAILED
-        r.error = "The model gave no answer"
-    }
-    if !r.error.is_empty() { std.sys.Stdio.eprintln("error: ${safe(r.error)}") }
-    if args.max_cost > 0 && r.used.output > 0 && r.used.cost == 0 {
-        std.sys.Stdio.eprintln("this server reports no cost, so --max-cost had no effect")
-    }
-    if args.json || args.stream {
-        write_out(json_result(r))
-        write_out("\n")
-    } else {
-        // With a schema, standard output gets an answer that fits, or nothing.
-        let text = if schema.is_empty() { r.answer } else { r.value }
-        write_out(if app.sys.C.is_tty(1) == 1 { safe(text) } else { text })
-        if !text.is_empty() && !text.ends_with("\n") { write_out("\n") }
-    }
-    r.code
+    x.report(app.sys.C.now_ms() - start_ms)
+    x.code
 }
 
-priv fn count_turn(mut r: Report, a: app.agent.Agent) {
-    r.used.input += a.used.input
-    r.used.output += a.used.output
-    r.used.cached += a.used.cached
-    r.used.cost += a.used.cost
-    r.meter.missed += a.meter.missed
-    r.meter.calls += a.meter.calls
-    r.meter.failed += a.meter.failed
-    r.meter.edits += a.meter.edits
-    r.meter.first_try += a.meter.first_try
-    for x in a.results { r.results.push(x.clone()) }
+/// Everything that the model gets to read, and the limits of the agent.
+priv fn prompt(mut x: Run) -> Result<str, str> needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    x.agent.single = true
+    x.agent.save = x.args.save
+    x.agent.max_cost = x.args.max_cost
+    if x.args.max_steps > 0 { x.agent.max_steps = x.args.max_steps }
+    let schema = ""
+    if !x.args.schema.is_empty() {
+        schema = std.sys.Fs.read_text(x.args.schema) ?? return .Err("could not read ${x.args.schema}")
+        let why = app.schema.problem(schema)
+        if !why.is_empty() { return .Err("${x.args.schema}: $why") }
+    }
+    // Before the piped text joins: that names no files.
+    let asked = app.images.mentions(x.args.prompt, x.agent.cwd, mut x.agent.pics)
+    for path in x.args.images {
+        let label = app.images.attach(mut x.agent.pics, app.files.resolve(path, x.agent.cwd))?
+        asked = if asked.is_empty() { label } else { "$asked\n$label" }
+    }
+    let text = app.input.prompt(asked, x.args.wait_input, x.agent.session)?
+    if !schema.is_empty() {
+        text.push("\n\nYour final answer must be one JSON value that fits this JSON Schema and nothing else, no other words and no code fence:\n")
+        text.push(schema)
+    }
+    x.schema = schema
+    .Ok(text)
+}
+
+/// Ends the run early.
+@inline(never)
+priv fn Run.stop(mut x: Run, code: u8, move why: str) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    x.code = code
+    x.error = why
+    x.agent.cancel()
+}
+
+/// Waits for something to happen and deals with it. False at the end.
+priv fn Run.step(mut x: Run) -> bool needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let now = app.sys.C.now_ms()
+    // Subagents spend while a step runs.
+    if x.args.max_cost > 0 && x.agent.phase == .Tools && x.agent.used.cost >= x.agent.max_cost {
+        x.stop(MAX_COST, "Stopped at the cost limit, ${app.activity.cost_text(x.used.cost + x.agent.used.cost)} spent")
+    } else if now >= x.end_ms { x.stop(MAX_TIME, "Stopped after ${x.args.max_ms / 1000} seconds") }
+    if x.code != 0 { return false }
+    let left = std.num.min(x.end_ms - now, 1_000_000_000).to_i32()
+    let wait = x.agent.timeout_ms()
+    if (app.sys.C.wait(if wait < 0 || wait > left { left } else { wait }) & app.sys.EV_QUIT) != 0 {
+        x.stop(INTERRUPTED, "Interrupted")
+        return false
+    }
+    for note in x.agent.poll_jobs() { x.say(note) }
+    let events: Vec<app.agent.Event> = []
+    x.agent.poll(mut events)
+    if x.agent.tries != x.tries {
+        x.tries = x.agent.tries
+        let left = std.u64.saturating_sub(x.agent.retry_deadline, app.sys.C.now_ms()) + 999
+        if x.agent.has_retry { x.say("${x.agent.retry_why}; trying again in ${app.activity.time_text(left)}") }
+    }
+    let ended = false
+    let spoken = ""
+    for e in move events {
+        if e is .Text(t) {
+            spoken.push(t)
+            x.text.push_str(t)
+            continue
+        }
+        x.speak(mut spoken)
+        match e {
+            .TextEnd => { x.steps += 1 }
+            .CallBegan(call) => {
+                if call.name == "bash" && !x.warned {
+                    x.warned = true
+                    let warning = app.sandbox.warning(x.agent.cfg, x.agent.cwd)
+                    if !warning.is_empty() { std.sys.Stdio.eprintln(warning) }
+                }
+                if x.args.stream { x.event("tool_start", [("tool", call.name.clone()), ("label", app.tools.doing(call))]) }
+            }
+            .CallDone(done) => x.tool_done(done),
+            .NeedApproval(_) => x.agent.refuse(NOT_APPROVED, ""),
+            .Question(_) => x.agent.question_done(app.types.ToolResult { ok: false, output: "No person can answer ask_user here. Decide what to do yourself and continue.", act: .Other, label: "No user to ask" }),
+            .TurnEnd => { ended = true }
+            .Failed(why) => {
+                x.code = match x.agent.limit { .None => FAILED, .Steps => MAX_STEPS, .Cost => MAX_COST }
+                x.error = if why.is_empty() { "Failed" } else { why }
+            }
+            .Rules(path) => x.say("Read the rules in $path"),
+            _ => {}
+        }
+    }
+    x.speak(mut spoken)
+    if !ended { return true }
+    x.code == 0 && !x.schema.is_empty() && x.repair()
+}
+
+/// Checks the answer against the schema. True when the model has to try again.
+priv fn Run.repair(mut x: Run) -> bool needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let value = app.schema.extract(std.text.from_utf8_lossy(x.text.view_of()))
+    let why = if value.is_empty() { "it is not one JSON value" } else { app.schema.check(x.schema, value) }
+    if why.is_empty() {
+        x.value = value
+        return false
+    }
+    if x.repairs == REPAIRS || x.agent.max_steps <= x.agent.step {
+        x.code = NO_FIT
+        x.error = "The answer does not fit the schema: $why"
+        return false
+    }
+    x.repairs += 1
+    x.say("the answer does not fit the schema ($why), asking again")
+    x.count_turn()
+    x.text.clear()
+    x.agent.max_steps -= x.agent.step
+    if x.args.max_cost > 0 { x.agent.max_cost = std.num.max(1u64, std.u64.saturating_sub(x.args.max_cost, x.used.cost)) }
+    x.agent.submit("Your answer does not fit the JSON Schema: $why. Answer again with the corrected JSON value only.")
+    true
+}
+
+priv fn Run.count_turn(mut x: Run) {
+    x.used.input += x.agent.used.input
+    x.used.output += x.agent.used.output
+    x.used.cached += x.agent.used.cached
+    x.used.cost += x.agent.used.cost
+    x.meter.missed += x.agent.meter.missed
+    x.meter.calls += x.agent.meter.calls
+    x.meter.failed += x.agent.meter.failed
+    x.meter.edits += x.agent.meter.edits
+    x.meter.first_try += x.agent.meter.first_try
+    std.Vec.append_move(mut x.results, std.mem.take(mut x.agent.results))
+}
+
+/// Text that came in one go is one event.
+priv fn Run.speak(mut x: Run, mut spoken: str) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    if x.args.stream && !spoken.is_empty() { x.event("text", [("text", spoken.clone())]) }
+    spoken = ""
+}
+
+priv fn Run.tool_done(mut x: Run, r: app.types.ToolResult) needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    if x.args.stream {
+        let out = app.record.open()
+        app.record.text(mut out, "type", "tool_end")
+        push_result(mut out, r)
+        x.send(mut out)
+    }
+    // What the model said before the calls was not the answer.
+    if !x.text.is_empty() { x.say(std.text.from_utf8_lossy(x.text.view_of()).trim_end()) }
+    x.text.clear()
+    let label = app.permit.visible(app.style.plain(r.label))
+    if label.starts_with("Declined ") && r.tool != "remember" { label.push("; --mode full allows tool calls") }
+    std.sys.Stdio.eprintln(if x.styled { app.style.paint(if r.ok { app.style.DIM } else { app.style.RED }, label) } else { label })
+}
+
+/// Progress, on standard error.
+priv fn Run.say(x: Run, text: str) needs { std.sys.Stdio } {
+    let line = safe(text)
+    std.sys.Stdio.eprintln(if x.styled { app.style.paint(app.style.DIM, line) } else { line })
 }
 
 /// One line of --json-stream.
-priv fn event(kind: str, values: [(str, str)]) needs { app.sys.C } {
-    let out = std.bytes.Bytes.with_capacity(256)
-    out.push_str("{\"type\":\"$kind\"")
-    for v in values {
-        out.push_str(",\"${v.0}\":")
-        app.json.quote(mut out, v.1)
-    }
+priv fn Run.event(mut x: Run, kind: str, values: [(str, str)]) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    let out = app.record.open()
+    app.record.text(mut out, "type", kind)
+    for v in values { app.record.text(mut out, v.0, v.1) }
+    x.send(mut out)
+}
+
+priv fn Run.send(mut x: Run, mut out: std.bytes.Bytes) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     out.push_str("}\n")
-    let _ = app.sys.C.stdout_write(out.view_of())
-}
-
-priv fn result_event(r: app.types.ToolResult) needs { app.sys.C } {
-    let out = std.bytes.Bytes.with_capacity(256)
-    out.push_str("{\"type\":\"tool_end\",")
-    push_result(mut out, r)
-    out.push_str("}\n")
-    let _ = app.sys.C.stdout_write(out.view_of())
-}
-
-priv fn push_result(mut out: std.bytes.Bytes, r: app.types.ToolResult) {
-    out.push_str("\"tool\":")
-    app.json.quote(mut out, r.tool)
-    out.push_str(",\"ok\":${r.ok},\"label\":")
-    app.json.quote(mut out, app.style.plain(r.label))
-    if !r.path.is_empty() {
-        out.push_str(",\"path\":")
-        app.json.quote(mut out, r.path)
-        out.push_str(",\"added\":${r.added},\"removed\":${r.removed}")
-    }
-}
-
-priv fn flush_pending(
-    mut pending: Vec<app.types.ToolResult>,
-    msgs: Vec<app.types.Msg>,
-    mut out: std.bytes.Bytes,
-    styled: bool,
-) needs { std.sys.Stdio } {
-    if pending.is_empty() { return }
-    let used: Vec<u8> = Vec.with_capacity<u8>(pending.len())
-    for i in 0..pending.len() { used.push(0) }
-    let matched: Vec<u64> = []
-    let ai: u64 = msgs.len()
-    let found = false
-    while ai > 0 {
-        ai -= 1
-        if msgs[ai].role == app.types.Role.Assistant {
-            found = true
-            break
-        }
-    }
-    if found {
-        let calls = msgs[ai].calls
-        let ti = ai + 1
-        for ci in 0..calls.len() {
-            if ti + ci >= msgs.len() { break }
-            let text = msgs[ti + ci].text
-            for pi in 0..pending.len() {
-                if used[pi] == 0 && pending[pi].output == text {
-                    used[pi] = 1
-                    matched.push(pi)
-                    break
-                }
-            }
-        }
-    }
-    for pi in 0..pending.len() {
-        if used[pi] == 0 { print_result(pending[pi], styled) }
-    }
-    flush_step(mut out, styled)
-    for pi in matched { print_result(pending[pi], styled) }
-    pending.clear()
-}
-
-priv fn print_result(r: app.types.ToolResult, styled: bool) needs { std.sys.Stdio } {
-    if r.label.starts_with("Declined ") && r.tool != "remember" {
-        let name: view str = r.label[9..]
-        decline_line(name)
-    }
-    call_line(r.label, r.ok, styled)
-}
-
-priv fn resolve_session(args: app.cli.Args, cwd: str) -> str
-needs { app.sys.C, std.sys.Fs, std.sys.Env } {
-    if !args.resume.is_empty() { return args.resume.clone() }
-    if args.last { return last_id(cwd) }
-    app.session.new_id(app.sys.C.unix_ms())
-}
-
-priv fn last_id(cwd: str) -> str needs { std.sys.Fs, std.sys.Env } {
-    let list = app.session.recent(cwd, 1)
-    if list.len() > 0 { return list[0].id.clone() }
-    ""
-}
-
-priv fn write_out(text: str) needs { app.sys.C } {
-    if !text.is_empty() {
-        let _ = app.sys.C.stdout_write(text)
-    }
+    if app.sys.C.stdout_write(out.view_of()) != 0 && x.code == 0 { x.stop(FAILED, "Stopped, because nobody reads the events") }
 }
 
 /// Text of a model or a server without anything that steers a terminal.
@@ -356,81 +264,89 @@ priv fn safe(text: str) -> str {
     std.text.join(lines, "\n")
 }
 
-priv fn flush_step(mut buf: std.bytes.Bytes, styled: bool) needs { std.sys.Stdio } {
-    if buf.is_empty() { return }
-    let text = safe(std.text.from_utf8_lossy(buf.view_of()))
-    let shown = if styled { app.style.paint(app.style.DIM, text) } else { text }
-    if shown.ends_with("\n") {
-        std.sys.Stdio.write_err_bytes(shown) ?? ()
-    } else {
-        std.sys.Stdio.eprintln(shown)
+priv fn push_result(mut out: std.bytes.Bytes, r: app.types.ToolResult) {
+    app.record.text(mut out, "tool", r.tool)
+    app.record.flag(mut out, "ok", r.ok)
+    app.record.text(mut out, "label", app.style.plain(r.label))
+    if r.path.is_empty() { return }
+    app.record.text(mut out, "path", r.path)
+    app.record.number(mut out, "added", r.added)
+    app.record.number(mut out, "removed", r.removed)
+}
+
+/// `n` thousandths or millionths as a decimal number.
+priv fn decimal(n: u64, unit: u64) -> str {
+    let digits = "${unit + n % unit}"
+    "${n / unit}.${digits[1..]}"
+}
+
+priv fn Run.report(mut x: Run, duration: u64) needs { app.sys.C, std.sys.Stdio } {
+    let answer = std.text.from_utf8_lossy(x.text.view_of())
+    if x.code == 0 && answer.trim_view().is_empty() {
+        x.code = FAILED
+        x.error = "The model gave no answer"
     }
-    buf.clear()
-}
-
-priv fn call_line(label: str, ok: bool, styled: bool) needs { std.sys.Stdio } {
-    let text = app.permit.visible(app.style.plain(label))
-    std.sys.Stdio.eprintln(if styled { app.style.paint(if ok { app.style.DIM } else { app.style.RED }, text) } else { text })
-}
-
-priv fn progress(text: str, styled: bool) needs { std.sys.Stdio } {
-    let line = safe(text)
-    std.sys.Stdio.eprintln(if styled { app.style.paint(app.style.DIM, line) } else { line })
-}
-
-priv fn decline_line(name: view str) needs { std.sys.Stdio } {
-    let line = "declined "
-    line.push(name)
-    line.push("; use --mode full to allow tool calls")
-    std.sys.Stdio.eprintln(line)
-}
-
-/// `part` of `whole` as a number with three decimals.
-priv fn push_rate(mut out: std.bytes.Bytes, part: u64, whole: u64) {
-    if whole == 0 || part >= whole {
-        out.push_byte(if part > 0 { '1' } else { '0' })
+    if !x.error.is_empty() { std.sys.Stdio.eprintln("error: ${safe(x.error)}") }
+    if x.args.max_cost > 0 && x.used.output > 0 && x.used.cost == 0 {
+        std.sys.Stdio.eprintln("this server reports no cost, so --max-cost had no effect")
+    }
+    if !x.args.json && !x.args.stream {
+        // With a schema, standard output gets an answer that fits, or nothing.
+        let text = if x.schema.is_empty() { answer } else { x.value.clone() }
+        if app.sys.C.is_tty(1) == 1 { text = safe(text) }
+        if !text.is_empty() && !text.ends_with("\n") { text.push("\n") }
+        let _ = app.sys.C.stdout_write(text)
         return
     }
-    let digits = part * 1000 / whole
-    out.push_str(if digits < 10 { "0.00" } else if digits < 100 { "0.0" } else { "0." })
-    out.push_u64(digits)
-}
-
-priv fn json_result(r: Report) -> str {
-    let out = std.bytes.Bytes.with_capacity(1024)
-    out.push_str("{\"type\":\"result\",\"session_id\":")
-    app.json.quote(mut out, r.session)
-    out.push_str(",\"model\":")
-    app.json.quote(mut out, r.model)
-    out.push_str(",\"final_output\":")
-    app.json.quote(mut out, r.answer)
-    if !r.value.is_empty() { out.push_str(",\"value\":${r.value.replace("\n", " ")}") }
-    out.push_str(",\"ok\":${r.code == 0},\"exit_code\":${r.code}")
-    if !r.error.is_empty() {
-        out.push_str(",\"error\":")
-        app.json.quote(mut out, r.error)
-    }
-    out.push_str(",\"steps\":${r.steps},\"usage\":{\"input\":${r.used.input},\"output\":${r.used.output},\"cached\":${r.used.cached},\"cost\":${r.used.cost}}")
-    // The same cost in dollars, for people.
-    let part = "${r.used.cost % 1_000_000}"
-    out.push_str(",\"cost_usd\":${r.used.cost / 1_000_000}.${std.text.repeat("0", 6 - part.len())}$part,\"cache\":{\"hit_rate\":")
-    push_rate(mut out, r.used.cached, r.used.input)
+    let out = app.record.open()
+    app.record.text(mut out, "type", "result")
+    app.record.text(mut out, "session_id", x.agent.session)
+    app.record.text(mut out, "model", x.agent.cfg.model)
+    app.record.text(mut out, "final_output", answer)
+    if !x.value.is_empty() { app.record.raw(mut out, "value", x.value.replace("\n", " ")) }
+    app.record.flag(mut out, "ok", x.code == 0)
+    app.record.number(mut out, "exit_code", x.code.to_u64())
+    if !x.error.is_empty() { app.record.text(mut out, "error", x.error) }
+    app.record.number(mut out, "steps", x.steps)
+    app.record.raw(mut out, "usage", "{")
+    app.record.number(mut out, "input", x.used.input)
+    app.record.number(mut out, "output", x.used.output)
+    app.record.number(mut out, "cached", x.used.cached)
+    app.record.number(mut out, "cost", x.used.cost)
+    out.push_byte('}')
+    app.record.raw(mut out, "cost_usd", decimal(x.used.cost, 1_000_000))
+    app.record.raw(mut out, "cache", "{")
+    app.record.raw(mut out, "hit_rate", decimal(std.num.min(x.used.cached, x.used.input) * 1000 / std.num.max(x.used.input, 1), 1000))
+    app.record.number(mut out, "missed", x.meter.missed)
+    out.push_byte('}')
+    app.record.raw(mut out, "calls", "{")
+    app.record.number(mut out, "total", x.meter.calls)
+    app.record.number(mut out, "failed", x.meter.failed)
     let declined: u64 = 0
-    for one in r.results { if one.label.starts_with("Declined ") { declined += 1 } }
-    out.push_str(",\"missed\":${r.meter.missed}},\"calls\":{\"total\":${r.meter.calls},\"failed\":${r.meter.failed},\"declined\":$declined},\"edits\":{\"total\":${r.meter.edits},\"first_try\":${r.meter.first_try}},\"tool_calls\":[")
+    for r in x.results { if r.label.starts_with("Declined ") { declined += 1 } }
+    app.record.number(mut out, "declined", declined)
+    out.push_byte('}')
+    app.record.raw(mut out, "edits", "{")
+    app.record.number(mut out, "total", x.meter.edits)
+    app.record.number(mut out, "first_try", x.meter.first_try)
+    out.push_byte('}')
+    app.record.raw(mut out, "tool_calls", "[")
     let paths: Vec<str> = []
-    for i in 0..r.results.len() {
-        out.push_str(if i > 0 { ",{" } else { "{" })
-        push_result(mut out, r.results[i])
+    for r in x.results {
+        out.push_str(if out.byte(out.len() - 1) == '}' { ",{" } else { "{" })
+        push_result(mut out, r)
         out.push_byte('}')
-        let path = r.results[i].path
-        if !path.is_empty() && !paths.contains(path) { paths.push(path.clone()) }
+        if !r.path.is_empty() && !paths.contains(r.path) { paths.push(r.path.clone()) }
     }
-    out.push_str("],\"files_changed\":[")
+    out.push_byte(']')
+    app.record.raw(mut out, "files_changed", "[")
     for i in 0..paths.len() {
         if i > 0 { out.push_byte(',') }
         app.json.quote(mut out, paths[i])
     }
-    out.push_str("],\"duration_ms\":${r.duration}}")
-    out.into_str_lossy()
+    out.push_byte(']')
+    app.record.number(mut out, "duration_ms", duration)
+    if !x.staying.is_empty() { app.record.text(mut out, "still_running", x.staying) }
+    out.push_str("}\n")
+    let _ = app.sys.C.stdout_write(out.view_of())
 }
