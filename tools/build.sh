@@ -36,7 +36,7 @@ else
     trap 'rm -rf "$work"' EXIT
 
     # The C files compile meanwhile; if one fails, so does the link.
-    for file in term net proc mcp search; do "$cc" "${target[@]}" -std=c11 -Oz -Icsrc -c "csrc/$file.c" -o "$work/$file.o" & done
+    for file in term net proc mcp search bind; do "$cc" "${target[@]}" -std=c11 -Oz -Icsrc -c "csrc/$file.c" -o "$work/$file.o" & done
     blood build --emit ir -o "$work/ir" >/dev/null
     "$llvm/llvm-link" "$work"/ir/*.ll -S -o "$work/all.ll" 2>/dev/null
     tool shrink early "$work/all.ll" "$work/early.ll"
@@ -53,7 +53,7 @@ else
         mv "$work/similar.txt" "$work/order.txt"
     fi
     wait
-    "$cc" "${target[@]}" -o "$out" "$work"/{small,term,net,proc,mcp,search}.o "${link[@]}" "$order$work/order.txt"
+    "$cc" "${target[@]}" -o "$out" "$work"/{bind,term,small,net,proc,mcp,search}.o "${link[@]}" "$order$work/order.txt"
     if [ "$(uname -s)" = Darwin ]; then
         pages="$(tools/pack/hot.sh pages "$out")"
         strip "$out" 2>/dev/null

@@ -10,6 +10,7 @@
 #endif
 
 #include "mcp.h"
+#include "sys.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -330,6 +331,7 @@ int32_t sys_mcp_spawn(const uint8_t *argv, size_t argv_len,
     if (!g_shutdown_done) {
         g_shutdown_done = 1;
         (void)atexit(mcp_shutdown);
+        sys_watch_children();
     }
     if (!g_sigpipe_done) {
         g_sigpipe_done = 1;

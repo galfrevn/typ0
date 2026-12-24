@@ -173,8 +173,9 @@ priv fn runtime_stub(name: str) -> Option<str> {
 }
 
 /// A line outside the functions: attributes ask for small code, and the flags of the runtime are what a host with one thread and no BLOOD_*
-/// variables ends up with.
-priv fn push_top_level(mut out: str, line: str) {
+/// variables ends up with. All Blood code runs on that thread, so its thread variables are plain globals.
+priv fn push_top_level(mut out: str, declaration: str) {
+    let line = declaration.replace(" thread_local(initialexec) ", " ")
     if line.starts_with("@__blood_rt_tls = ") {
         out.push(line.replace("{ i64 4294967296,", "{ i64 6442450944,"))
         return
@@ -195,7 +196,8 @@ priv fn push_top_level(mut out: str, line: str) {
     out.push(small.replace("= { ", "= { minsize optsize "))
 }
 
-/// Drops the source places that traps would print, and the aliasing hints that keep values alive and block the rewrites below.
+/// Drops the source places that traps would print, and the aliasing hints that keep values alive and block the rewrites below. The
+/// address of a thread variable is that of a plain global.
 priv fn without_messages(body: str) -> str {
     let out = std.text.with_capacity(body.len())
     let at: u64 = 0
@@ -209,7 +211,14 @@ priv fn without_messages(body: str) -> str {
                 at = std.text.skip_bytes(body, from + 1) { c => std.text.is_ascii_alnum(c) || c == '_' || c == '.' || c == '-' }
                 site = std.text.find_sub_in(body, at, end, "@.site_")
             }
-            out.push(body[at..end])
+            if std.text.find_sub_in(body, at, end, "call ptr @llvm.threadlocal.address.p0(") is .Some(from) {
+                out.push(body[at..from])
+                out.push("bitcast ")
+                out.push(body[from + 38..end - 2])
+                out.push(" to ptr\n")
+            } else {
+                out.push(body[at..end])
+            }
         }
         at = end
     }
