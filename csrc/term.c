@@ -316,12 +316,13 @@ uint32_t sys_wait(int32_t timeout_ms) {
 int32_t sys_term_run(const uint8_t *cmd, size_t len) {
     if (!len || cmd[len - 1]) return -1;
     char *argv[] = {"sh", "-c", (char *)cmd, NULL};
+    int raw = g_raw_on;
     term_restore();
     pid_t pid;
     int st = -1;
     if (posix_spawn(&pid, "/bin/sh", NULL, NULL, argv, environ) == 0) {
         while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
     }
-    (void)sys_term_raw();
+    if (raw) (void)sys_term_raw();
     return st;
 }

@@ -1873,7 +1873,8 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
                 app_notice_block(mut ui, "Nothing to rename yet", false)
             }
         }
-        .Race => { app_race(mut ui, rest, now) }
+        .Race => { app_aside(mut ui, "race $rest", now) }
+        .Doctor => { app_aside(mut ui, "doctor", now) }
         .Remember => {
             let r = app.rules.remember(rest)
             app_notice_block(mut ui, if r.ok { app.style.plain(r.label) } else { r.output }, !r.ok)
@@ -2317,13 +2318,11 @@ priv fn app_save_draft(mut ui: App) needs { app.sys.C, std.sys.Fs, std.sys.Env }
 }
 
 
-/// The race of the command line, while the interface steps aside.
+/// The race or the doctor of the command line, while the interface steps aside.
 @inline(never)
-priv fn app_race(mut ui: App, rest: str, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
-    let argv: Vec<str> = ["race"]
-    argv.append_move(app.fleet.words(rest))
-    let args = app.cli.parse(argv)
-    let problem = if rest.is_empty() { "Several tries at once, the first that passes wins: /race -n 3 --check \"npm test\" fix the login test" }
+priv fn app_aside(mut ui: App, line: str, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let args = app.cli.parse(app.fleet.words(line))
+    let problem = if line == "race " { "Several tries at once, the first that passes wins: /race -n 3 --check \"npm test\" fix the login test" }
         else if app_busy(ui) { "Stop the turn first (esc)" }
         else if args.action is .Bad(why) { why.clone() }
         else { "" }
@@ -2331,7 +2330,7 @@ priv fn app_race(mut ui: App, rest: str, now: u64) needs { app.sys.C, std.sys.Fs
         app_notice_block(mut ui, problem, true)
         return
     }
-    app_commit_block(mut ui, app.activity.prompt_card("/race $rest", ui.scr.cols))
+    app_commit_block(mut ui, app.activity.prompt_card("/$line", ui.scr.cols))
     app_draw(mut ui, now)
     // An empty live area: what the race prints comes after the transcript, and the interface after that.
     ui.out.clear()
@@ -2340,7 +2339,7 @@ priv fn app_race(mut ui: App, rest: str, now: u64) needs { app.sys.C, std.sys.Fs
     app_flush_out(mut ui, false)
     ui.out.clear()
     app.sys.C.term_cooked()
-    let _ = app.fleet.run(args, ui.a.cfg.clone(), ui.cwd)
+    let _ = if args.action is .Doctor { app.doctor.run(args, ui.a.cfg.clone(), ui.cwd, ui.a.mcp_trusted) } else { app.fleet.run(args, ui.a.cfg.clone(), ui.cwd) }
     let _ = app.sys.C.term_raw()
     app_take_terminal(mut ui)
 }
