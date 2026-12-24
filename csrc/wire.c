@@ -1,7 +1,5 @@
-#if defined(__linux__) && !defined(_GNU_SOURCE)
-#define _GNU_SOURCE
-#endif
-#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#ifdef __APPLE__  // all of it; on Linux libcurl does everything
+#ifndef _DARWIN_C_SOURCE
 #define _DARWIN_C_SOURCE
 #endif
 #include "sys.h"
@@ -20,15 +18,13 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
-#ifdef __APPLE__
 #include <dns_sd.h>
 #include <spawn.h>
 extern char **environ;
-#endif
 
 // Connections without libcurl, which brings 300 libraries and 8 MB along, most of it for getaddrinfo. Names come from the system's resolver
 // daemon, which getaddrinfo asks as well (VPN, split DNS, /etc/hosts), and TLS from the LibreSSL of macOS. Nothing here blocks: sys_wait
-// watches the sockets, and src/net.blood speaks HTTP over them. Whatever this cannot do ends in -2, and libcurl gets the request.
+// watches the sockets, and src/wire.blood speaks HTTP over them. Whatever this cannot do ends in -2, and libcurl gets the request.
 //
 // macOS has libssl.48 without a header. The number is its ABI, which Apple keeps for its own tools (curl, nc, openssl); a program that asks
 // for the library without a number is ended. The declarations are those of OpenSSL 1.1. Without the file or any of the functions: -2.
@@ -49,9 +45,7 @@ typedef struct Wire {
     struct sockaddr_in6 to[ADDRESSES];
     uint64_t due, pace;  // when the patience ends, when the next address may be tried
     uint64_t naps;       // how long the computer had slept when it was last used
-#ifdef __APPLE__
     DNSServiceRef names;
-#endif
     void *tls;
     struct Unzip *zip;
     struct Verdict *verdict;  // what the chain waits for
@@ -60,12 +54,14 @@ typedef struct Wire {
 } Wire;
 static Wire *g_wires[WIRES];  // made when first needed, then they stay: an event may still name one
 static int g_top;             // one more than the highest that was ever used
+static char g_detour[120];    // why the last request that went to libcurl did so; never the name of a host
+
+static void detour(const char *why) { snprintf(g_detour, sizeof(g_detour), "%s", why); }
 
 static void lose(Wire *w, int fault, const char *why);
 static void judged(Wire *w);
 
 // ---- TLS
-#ifdef __APPLE__
 typedef struct Any Any;  // the types of the library stay opaque
 static struct {
     const Any *(*method)(void);
@@ -122,7 +118,7 @@ enum { STRICT = 4 | 32 };  // no star for a part of a word, and no name from the
 enum { MODES = 1 | 2 | 16 };  // a write may take a part, go on from elsewhere, and an idle connection keeps no buffers
 static const char ROOTS[] = "/etc/ssl/cert.pem";
 static Any *g_tls;
-static char g_refused[4][256];  // hosts whose TLS failed here: libcurl asks the keychain, which knows the roots of a company
+static struct { char host[256], why[120]; } g_refused[4];  // whose TLS failed here: libcurl asks the keychain, which knows the roots of a company
 
 // ---- the verdict of macOS
 // LibreSSL and its file do not know everything: certificates that were revoked or are in no public log, roots that Apple, a company or the user
@@ -282,13 +278,15 @@ static int tls_ready(void) {
     return 1;
 }
 static int refused(const char *host) {
-    for (int i = 0; i < 4; i++) if (!strcmp(g_refused[i], host)) return 1;
+    for (int i = 0; i < 4; i++) if (!strcmp(g_refused[i].host, host)) { detour(g_refused[i].why); return 1; }
     return 0;
 }
 static void refuse(Wire *w, const char *why) {
     static unsigned next;
-    if (!refused(w->host)) memcpy(g_refused[next++ % 4], w->host, sizeof(w->host));
     lose(w, -2, why);
+    if (refused(w->host)) return;
+    memcpy(g_refused[next % 4].host, w->host, sizeof(w->host));
+    memcpy(g_refused[next++ % 4].why, w->why, sizeof(w->why));
 }
 // Tells it to all that wait for it. One that still shakes hands is in the middle of a call of the library, and learns it at the end of that.
 static void settle(Verdict *v, int yes) {
@@ -308,10 +306,6 @@ void sys_wire_judged(void *of, int status) {
     v->due = sys_now_ms() + YES_MS;
     settle(v, yes);
 }
-#else
-static int tls_ready(void) { return 0; }
-static int refused(const char *host) { (void)host; return 0; }
-#endif
 
 // ---- the end of a wire
 static void no_unzip(Wire *w);
@@ -320,17 +314,13 @@ static void hang_up(int *fd) {
     *fd = -1;
 }
 static void stop_dialing(Wire *w) {
-#ifdef __APPLE__
     if (w->names) DNSServiceRefDeallocate(w->names);
     w->names = NULL;
-#endif
     for (int i = 0; i < w->count; i++) hang_up(&w->tries[i]);
 }
 static void drop(Wire *w) {
     stop_dialing(w);
-#ifdef __APPLE__
     if (w->tls) ssl.free(w->tls);
-#endif
     no_unzip(w);
     w->tls = NULL;
     w->verdict = NULL;
@@ -338,25 +328,19 @@ static void drop(Wire *w) {
     w->stage = NOBODY;
 }
 static void lose(Wire *w, int fault, const char *why) {
+    snprintf(w->why, sizeof(w->why), "%s", why ? why : "The connection failed");
     drop(w);
+    if (fault == -2) detour(w->why);
     if (!w->held) return;
     w->stage = LOST;
     w->fault = (int8_t)fault;
-    snprintf(w->why, sizeof(w->why), "%s", why ? why : "The connection failed");
 }
 
 // ---- opening one
 // How long the computer has slept since it started: one clock goes on meanwhile, the other does not.
 static uint64_t naps(void) {
-#ifdef __APPLE__
     uint64_t awake = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     return (clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - awake) / 1000000;
-#else
-    struct timespec all, awake;
-    clock_gettime(CLOCK_MONOTONIC, &awake);
-    clock_gettime(CLOCK_BOOTTIME, &all);
-    return (uint64_t)((all.tv_sec - awake.tv_sec) * 1000000000LL + all.tv_nsec - awake.tv_nsec) / 1000000;
-#endif
 }
 static void ready(Wire *w) {
     w->naps = naps();
@@ -364,15 +348,12 @@ static void ready(Wire *w) {
     w->in = 1;
     w->due = sys_now_ms() + (w->held ? SILENT_MS : IDLE_MS);
 }
-#ifdef __APPLE__
 // The handshake is done. The connection opens when macOS trusts the chain too.
 static void judged(Wire *w) {
     w->stage = JUDGING;
     if (w->trusted > 0) ready(w); else if (w->trusted < 0 || !w->verdict) refuse(w, "macOS does not trust the certificate");
 }
-#endif
 static void shake(Wire *w) {
-#ifdef __APPLE__
     ssl.forget();
     g_shaking = w;
     int r = ssl.connect(w->tls);
@@ -394,15 +375,11 @@ static void shake(Wire *w) {
     int good = certificate && !ssl.verified(w->tls) && (!n || (n == 8 && !memcmp(spoken, "http/1.1", 8)));
     if (certificate) ssl.drop(certificate);
     if (!good) refuse(w, "The server cannot be verified"); else judged(w);
-#else
-    (void)w;
-#endif
 }
 static void connected(Wire *w, int fd) {
     stop_dialing(w);
     w->fd = fd;
     sys_net_watch(fd, w, 0);
-#ifdef __APPLE__
     if (w->how & SYS_WIRE_TLS) {
         struct in6_addr number;
         Any *param = NULL;
@@ -420,7 +397,6 @@ static void connected(Wire *w, int fd) {
         shake(w);
         return;
     }
-#endif
     ready(w);
 }
 static int start(Wire *w, int i, uint64_t now) {
@@ -441,14 +417,9 @@ static int start(Wire *w, int i, uint64_t now) {
     setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &on, sizeof(on));
     setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &between, sizeof(between));
     // Where the way there is gone, after sleep or with another network, what was sent is never confirmed. The system would try for minutes.
-#ifdef __APPLE__
     setsockopt(fd, IPPROTO_TCP, TCP_RXT_CONNDROPTIME, &idle, sizeof(idle));
     setsockopt(fd, IPPROTO_TCP, TCP_KEEPALIVE, &idle, sizeof(idle));
     setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof(on));
-#else
-    setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
-    setsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &(unsigned){20000}, sizeof(unsigned));
-#endif
     if (connect(fd, to, len) && errno != EINPROGRESS) { w->error = errno; close(fd); return 0; }
     w->tries[i] = fd;
     w->pace = now + NEXT_MS;
@@ -505,16 +476,13 @@ static void add_address(Wire *w, const struct sockaddr *a) {
 static int add_number(Wire *w, const char *text) {
     struct sockaddr_in four = {.sin_family = AF_INET};
     struct sockaddr_in6 six = {.sin6_family = AF_INET6};
-#ifdef __APPLE__
     four.sin_len = sizeof(four); six.sin6_len = sizeof(six);
-#endif
     if (inet_pton(AF_INET, text, &four.sin_addr) == 1) add_address(w, (struct sockaddr *)&four);
     else if (inet_pton(AF_INET6, text, &six.sin6_addr) == 1) add_address(w, (struct sockaddr *)&six);
     else return 0;
     w->known = 3;
     return 1;
 }
-#ifdef __APPLE__
 static void DNSSD_API on_address(DNSServiceRef ref, DNSServiceFlags flags, uint32_t on, DNSServiceErrorType error, const char *name,
                                  const struct sockaddr *a, uint32_t ttl, void *of) {
     Wire *w = of;
@@ -527,12 +495,10 @@ static void DNSSD_API on_address(DNSServiceRef ref, DNSServiceFlags flags, uint3
     // Where only IPv4 has answered, IPv6 gets a moment more.
     if (!w->started) w->pace = sys_now_ms() + (w->known & 2 ? 0 : SIX_MS);
 }
-#endif
 static int find_name(Wire *w) {
     // As RFC 6761 wants it: nobody is asked what this name means.
     if (!strcmp(w->host, "localhost")) { add_number(w, "::1"); return add_number(w, "127.0.0.1"); }
     if (add_number(w, w->host)) return 1;
-#ifdef __APPLE__
     // With this flag it also says when there is no address, which otherwise is silence.
     if (DNSServiceGetAddrInfo(&w->names, kDNSServiceFlagsReturnIntermediates, 0, kDNSServiceProtocol_IPv4 | kDNSServiceProtocol_IPv6, w->host, on_address, w)) {
         w->names = NULL;
@@ -542,12 +508,8 @@ static int find_name(Wire *w) {
     fcntl(fd, F_SETFD, FD_CLOEXEC);
     sys_net_watch(fd, w, 0);
     return 1;
-#else
-    return 0;
-#endif
 }
 static void step(Wire *w) {
-#ifdef __APPLE__
     while (w->stage == DIALING && w->names && poll(&(struct pollfd){DNSServiceRefSockFD(w->names), POLLIN, 0}, 1, 0) > 0) {
         if (!DNSServiceProcessResult(w->names)) continue;
         DNSServiceRefDeallocate(w->names);
@@ -555,29 +517,39 @@ static void step(Wire *w) {
         w->known = 3;
         w->deaf = 1;
     }
-#endif
     if (w->stage == DIALING) dial(w); else if (w->stage == SHAKING) shake(w);
 }
 
 // ---- between two requests
-static int g_proxy = -1;
+// The switch: 1 to use this without being asked, which TYP0_WIRE=0 undoes; with 0 it takes TYP0_WIRE=1.
+enum { BY_ITSELF = 0 };
+int32_t sys_wire_on(void) {
+    static int state = -1;
+    if (state < 0) {
+        const char *wish = getenv("TYP0_WIRE");
+        int on = wish && *wish ? *wish != '0' : BY_ITSELF;
+        const char *why = !on ? BY_ITSELF ? "TYP0_WIRE is 0" : "TYP0_WIRE is not 1" : sys_net_proxy() ? "a proxy is set" : NULL;
+        if (why) detour(why);
+        state = !why;
+    }
+    return state;
+}
 static int usable(const char *host, int how) {
-    // A trial: only with TYP0_WIRE=1 for now.
-    if (g_proxy < 0) { const char *on = getenv("TYP0_WIRE"); g_proxy = !on || *on != '1' || sys_net_proxy(); }
-    return !g_proxy && (!(how & SYS_WIRE_TLS) || (!refused(host) && tls_ready()));
+    if (!sys_wire_on()) return 0;
+    if (!(how & SYS_WIRE_TLS)) return 1;
+    if (!tls_ready()) { detour("this macOS has no libssl.48 that fits"); return 0; }
+    return !refused(host);
 }
 // Whether a connection that nobody uses can take a request. What it says without one is a goodbye or a mistake.
 static int alive(Wire *w) {
     uint8_t b;
     // After sleep the server or the way there has mostly forgotten it, and nothing tells.
     if (w->ended || naps() > w->naps + 1000) return 0;
-#ifdef __APPLE__
     if (w->tls) {
         ssl.forget();
         int r = ssl.read(w->tls, &b, 1);
         return r <= 0 && ssl.error(w->tls, r) == WANT_READ;
     }
-#endif
     return recv(w->fd, &b, 1, MSG_PEEK) < 0 && (errno == EAGAIN || errno == EWOULDBLOCK);
 }
 static int waiting(const char *host, int port, int how) {
@@ -609,7 +581,7 @@ int32_t sys_wire_open(const uint8_t *name, size_t n, int32_t port, int32_t how) 
         memcpy(w->host, host, sizeof(host));
         w->stage = DIALING; w->held = (uint8_t)hold; w->how = (uint8_t)how; w->port = (uint16_t)port; w->fd = -1;
         w->due = sys_now_ms() + DIAL_MS;
-        if (!find_name(w)) { drop(w); return -2; }
+        if (!find_name(w)) { drop(w); detour("the resolver of the system does not answer"); return -2; }
         dial(w);
         return i;
     }
@@ -635,20 +607,14 @@ int64_t sys_wire_send(int32_t h, const uint8_t *p, size_t n) {
     while (done < n) {
         ssize_t r;
         int later;
-#ifdef __APPLE__
         if (w->tls) {
             ssl.forget();
             r = ssl.write(w->tls, p + done, n - done > 16384 ? 16384 : (int)(n - done));
             int e = r > 0 ? 0 : ssl.error(w->tls, (int)r);
             later = e == WANT_READ || e == WANT_WRITE;
         } else
-#endif
         {
-#ifdef __APPLE__
             r = send(w->fd, p + done, n - done, 0);
-#else
-            r = send(w->fd, p + done, n - done, MSG_NOSIGNAL);
-#endif
             if (r < 0 && errno == EINTR) continue;
             later = r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK);
         }
@@ -667,7 +633,6 @@ int64_t sys_wire_recv(int32_t h, uint8_t *to, size_t cap) {
     ssize_t r;
     if (!w || w->stage != OPEN) return -2;
     if (!w->in || !cap) return 0;
-#ifdef __APPLE__
     if (w->tls) {
         ssl.forget();
         r = ssl.read(w->tls, to, cap > 1 << 20 ? 1 << 20 : (int)cap);
@@ -678,7 +643,6 @@ int64_t sys_wire_recv(int32_t h, uint8_t *to, size_t cap) {
         // that does not say itself how long it is.
         if (r <= 0) return e == GOODBYE ? -1 : -2;
     } else
-#endif
     {
         do r = recv(w->fd, to, cap, 0); while (r < 0 && errno == EINTR);
         if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) { w->in = w->ended; return 0; }
@@ -690,9 +654,9 @@ int64_t sys_wire_recv(int32_t h, uint8_t *to, size_t cap) {
 }
 int64_t sys_wire_why(int32_t h, uint8_t *to, size_t cap) {
     Wire *w = wire_of(h);
-    size_t n = w && w->stage == LOST ? strlen(w->why) : 0;
-    if (n > cap) n = cap;
-    if (n) memcpy(to, w->why, n);
+    const char *why = w && w->stage == LOST ? w->why : h == -1 ? g_detour : NULL;
+    size_t n = why ? strnlen(why, cap) : 0;
+    if (n) memcpy(to, why, n);
     return (int64_t)n;
 }
 void sys_wire_close(int32_t h, int32_t keep) {
@@ -726,11 +690,7 @@ static struct {
 } zip;
 int32_t sys_unzip_ready(void) {
     static int state;
-#ifdef __APPLE__
     const char *path = "/usr/lib/libz.1.dylib";
-#else
-    const char *path = "libz.so.1";
-#endif
     if (!state) {
         void *file = dlopen(path, RTLD_LAZY | RTLD_LOCAL);
         state = file && sys_names(file, "inflateInit2_\0inflate\0inflateEnd\0", &zip) ? 1 : -1;
@@ -762,14 +722,13 @@ int64_t sys_wire_unzip(int32_t h, const uint8_t *in, size_t n, uint8_t *out, siz
 void sys_wire_event(void *of, int fd, int ended) {
     Wire *w = of;
     w->in = 1;
-    // It may still speak of a socket that lost the race to this one. epoll does not say which.
-    if (ended && (fd < 0 || fd == w->fd)) w->ended = 1;
+    // It may still speak of a socket that lost the race to this one.
+    if (ended && fd == w->fd) w->ended = 1;
     if (w->stage == DIALING || w->stage == SHAKING) step(w);
     else if (w->stage == OPEN && !w->held && !alive(w)) drop(w);
 }
 int32_t sys_wire_tick(void) {
     uint64_t now = g_top ? sys_now_ms() : 0, next = UINT64_MAX;
-#ifdef __APPLE__
     for (Verdict *v = g_verdicts; g_top && v < g_verdicts + VERDICTS; v++) {
         if (v->state != ASKED) continue;
         if (now < v->due) { if (v->due < next) next = v->due; continue; }
@@ -778,7 +737,6 @@ int32_t sys_wire_tick(void) {
         settle(v, 0);
         next = now;
     }
-#endif
     for (int i = 0; i < g_top; i++) {
         Wire *w = g_wires[i];
         if (w->stage == NOBODY || w->stage == LOST) continue;
@@ -804,3 +762,4 @@ int32_t sys_wire_tick(void) {
     if (next == UINT64_MAX) return -1;
     return next <= now ? 0 : (int32_t)(next - now);
 }
+#endif

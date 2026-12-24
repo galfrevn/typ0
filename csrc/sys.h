@@ -54,7 +54,8 @@ struct sockaddr;
 int sys_net_local(const struct sockaddr *a, uint32_t len);  // whether it is an address of this machine or its network
 int sys_net_proxy(void);    // whether the environment names a proxy
 
-// ---- wire.c: connections of our own, without libcurl and without a thread; src/net.blood speaks HTTP over them
+// ---- wire.c: connections of our own on macOS, without libcurl and without a thread; src/wire.blood speaks HTTP over them
+int32_t sys_wire_on(void);  // whether TYP0_WIRE and the proxy settings leave requests to it
 #define SYS_WIRE_TLS 1    // with TLS, and the certificate must be good for the host
 #define SYS_WIRE_FAR 2    // not to an address of this machine or its network
 #define SYS_WIRE_AHEAD 4  // nobody needs it yet; the next one that opens the same gets it
@@ -62,7 +63,7 @@ int32_t sys_wire_open(const uint8_t *host, size_t len, int32_t port, int32_t how
 int32_t sys_wire_state(int32_t h);  // 0 not there yet, 1 open, 2 open and used before, -1 failed, -2 failed here, but libcurl may do better
 int64_t sys_wire_send(int32_t h, const uint8_t *data, size_t len);  // bytes taken, 0 none now, -1 broken
 int64_t sys_wire_recv(int32_t h, uint8_t *buf, size_t cap);  // >0 bytes, 0 nothing now, -1 the server has closed, -2 broken
-int64_t sys_wire_why(int32_t h, uint8_t *buf, size_t cap);   // why it failed
+int64_t sys_wire_why(int32_t h, uint8_t *buf, size_t cap);   // why it failed; for -1 why the last one for libcurl was that
 void sys_wire_close(int32_t h, int32_t keep);  // 1: another request may follow on it, 0 not, -1 nor on any other that waits for one to this host
 int32_t sys_unzip_ready(void);  // whether there is a library for gzip
 // The next part of a gzip body: bytes taken << 32 | bytes made << 1 | whether that was the end, or -1.
