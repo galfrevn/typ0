@@ -4,6 +4,7 @@ namespace app.screen
 priv const KEEP_ROWS: u64 = 200
 /// A change this small reaches the terminal in one piece, so it needs no marks around it.
 priv const SMALL: u64 = 100
+priv const UNSURE: u64 = 1_000_000
 
 pub struct Screen {
     pub cols: u64
@@ -108,7 +109,7 @@ priv fn go(mut out: std.bytes.Bytes, mut cur: u64, to: u64) {
     cur = to
 }
 
-/// Bytes and cells of the letter at `at`; no cells when terminals may not agree on them: marks that join the letter before,
+/// Bytes and cells of the letter at `at`; UNSURE cells when terminals may not agree on them: marks that join the letter before,
 /// scripts whose letters join, halves of a flag, skin tones and control bytes.
 @overflow(wrap)
 priv fn letter(s: str, at: u64) -> (u64, u64) {
@@ -116,26 +117,26 @@ priv fn letter(s: str, at: u64) -> (u64, u64) {
     if b >= 0x20 && b < 0x7f { return (1, 1) }
     let d = std.text.decode_char_bounded(s, at, s.len())
     let joins = (d.c >= 0x590 && d.c < 0x1e00) || (d.c >= 0x1f1e6 && d.c <= 0x1f1ff) || (d.c >= 0x1f3fb && d.c <= 0x1f3ff)
-    (std.num.max(1, d.len), if joins || d.c < 0xa0 || d.c == 0xad { 0 } else { app.width.char_cells(d.c) })
+    let cells = if joins || d.c < 0xa0 || d.c == 0xad { 0 } else { app.width.char_cells(d.c) }
+    (std.num.max(1, d.len), if cells == 0 { UNSURE } else { cells })
 }
 
-/// Cells of `s`, or none when a letter in it is not sure.
+/// Cells of `s`, UNSURE and more when a letter in it is.
 @overflow(wrap)
-priv fn sure_cells(s: str) -> Option<u64> {
+priv fn sure_cells(s: str) -> u64 {
+    let b: [u8] = s
     let cells: u64 = 0
     let at: u64 = 0
-    let b: [u8] = s
     while at < b.len {
         let end = if b[at] == 0x1b { style_end(b, at) } else { at }
         if end == at {
             let (len, w) = letter(s, at)
-            if w == 0 { return .None }
             cells += w
             end = at + len
         }
         at = end
     }
-    .Some(cells)
+    cells
 }
 
 /// Turns the row `old`, which is on the screen, into `new`, from the first cell that differs. Says whether the row is never seen empty.
@@ -164,7 +165,7 @@ priv fn put_change(mut out: std.bytes.Bytes, old: str, new: str, cols: u64) -> b
         } else {
             let (len, cells) = letter(new, i)
             end = i + len
-            if cells == 0 || end > a.len || a[i..end] != b[i..end] { break }
+            if cells == UNSURE || end > a.len || a[i..end] != b[i..end] { break }
             if !link { back = (i, w, styles) }
             w += cells
         }
@@ -185,14 +186,14 @@ priv fn put_change(mut out: std.bytes.Bytes, old: str, new: str, cols: u64) -> b
     }
     let was = sure_cells(old[i..a.len + end - b.len])
     let now = sure_cells(new[i..end])
-    if end < b.len && (was is .None || was != now || new[i..end].contains("\x1b]")) {
+    if end < b.len && (was >= UNSURE || was != now || new[i..end].contains("\x1b]")) {
         end = b.len
         was = sure_cells(old[i..])
         now = sure_cells(new[i..])
     }
-    if was == .Some(0) && now == .Some(0) { return true }
+    if was + now == 0 { return true }
     csi(mut out, w + 1, 'G')
-    let sure = was is .Some(_) && now is .Some(_)
+    let sure = was + now < UNSURE
     if !sure { out.push_str("\x1b[K") }
     while styles < i {
         let e = if b[styles] == 0x1b { style_end(b, styles) } else { styles }
@@ -200,7 +201,7 @@ priv fn put_change(mut out: std.bytes.Bytes, old: str, new: str, cols: u64) -> b
         styles = std.num.max(e, styles + 1)
     }
     put_row(mut out, new[i..end].clone())
-    if sure && (was ?? 0) > (now ?? 0) && w + (now ?? 0) < cols { out.push_str("\x1b[K") }
+    if sure && was > now && w + now < cols { out.push_str("\x1b[K") }
     sure
 }
 
