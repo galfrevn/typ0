@@ -1,7 +1,7 @@
 /// Command line arguments.
 namespace app.cli
 
-pub enum Action { Tui, Ask, Commit, Help, Version, Login, Models, Sessions, Acp, Bad(str) }
+pub enum Action { Tui, Ask, Fleet, Commit, Help, Version, Login, Models, Sessions, Acp, Bad(str) }
 
 pub struct Args {
     pub action: Action = .Tui
@@ -34,6 +34,7 @@ pub struct Args {
 priv const HELP: str = r#"usage:
   [options] [prompt]      start interactive; send the prompt if given
   ask [prompt...]         run one request; piped text joins the prompt as data
+  each <prompt>           run one agent for every line of piped text; each --help says more
   commit                  commit what is staged with a message in the style of the history
   login [key]             save the gateway API key
   models                  list available models
@@ -84,9 +85,10 @@ priv const NAMES: [str; 28] = [
 priv const RESUME: u64 = 13
 priv const VALUES: u64 = 15
 
-priv const COMMANDS: [str; 7] = ["ask", "commit", "login", "models", "sessions", "acp", "help"]
+priv const COMMANDS: [str; 8] = ["ask", "each", "commit", "login", "models", "sessions", "acp", "help"]
 
 pub fn parse(argv: Vec<str>) -> Args {
+    if argv.len() > 0 && argv[0] == "each" { return Args { action: .Fleet } }
     let a = Args {}
     let words: Vec<str> = []
     let command = ""
@@ -127,6 +129,7 @@ pub fn parse(argv: Vec<str>) -> Args {
         if !why.is_empty() { return bad("$name $why") }
     }
     if command == "help" { return Args { action: .Help } }
+    if command == "each" { return bad("$command comes first, its options after it") }
     a.action = if command == "ask" { .Ask } else if command == "commit" { .Commit } else if command == "login" { .Login }
         else if command == "models" { .Models } else if command == "sessions" { .Sessions } else if command == "acp" { .Acp } else { .Tui }
     if !(a.action is .Ask) && !ask_only.is_empty() { return bad("$ask_only only works with ask") }
@@ -200,7 +203,7 @@ priv fn is_session(s: str) -> bool {
 }
 
 /// "0.10" or "$0.10" in millionths of a dollar, 0 when it is not an amount.
-priv fn dollars(s: str) -> u64 {
+pub fn dollars(s: str) -> u64 {
     let digits: str = if s.starts_with("$") { s[1..].clone() } else { s.clone() }
     let dot = digits.find(".") ?? digits.len()
     let whole = if dot == 0 { 0 } else { std.text.parse_u64(digits[0..dot]) ?? return 0 }
@@ -211,7 +214,7 @@ priv fn dollars(s: str) -> u64 {
 }
 
 /// Milliseconds, 0 when it is not a time.
-priv fn duration(s: str) -> u64 {
+pub fn duration(s: str) -> u64 {
     let n = s.len()
     if n == 0 { return 0 }
     let unit = s.byte(n - 1)
