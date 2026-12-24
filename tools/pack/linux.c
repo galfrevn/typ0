@@ -1,5 +1,6 @@
 /* The start of the packed program on Linux: unpacks the program file into memory, on a few threads, and runs it from there. It has no C library
    and no data of its own that it could write to. pack.c has checked the layout, so little is checked here. */
+#define TIGHT 1
 #include "codec.h"
 #include "linux.h"
 

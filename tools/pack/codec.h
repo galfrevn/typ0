@@ -4,6 +4,11 @@
 #include <stddef.h>
 #include <stdint.h>
 
+/* 1 packs better and unpacks a little slower. Linux takes it, where the file is near its limit. On macOS a file grows in steps of 16 KB. */
+#ifndef TIGHT
+#define TIGHT 0
+#endif
+
 enum {
     BIG_BITS = 9,   /* precision of the big tables */
     SMALL_BITS = 8, /* and of the small ones: parts of an instruction, offsets, lengths, and the sizes in tables */
@@ -11,7 +16,7 @@ enum {
     BIG_TABLES = 64,
     SMALL_TABLES = 256,
     REPEATS = 3, /* the last offsets have symbols of their own */
-    LENGTHS = 8, /* so do the short lengths; the last one stands for all the longer ones */
+    LENGTHS = TIGHT ? 4 : 8, /* so do the short lengths; the last one stands for all the longer ones */
     ESCAPE = (REPEATS + 1) * LENGTHS, /* an instruction without a class */
     MAX_CLASSES = 256 - ESCAPE - 2,
     GROUPS = 32,
@@ -196,7 +201,10 @@ static __attribute__((noinline)) int unpack_bytes(const uint8_t *src, size_t n, 
 }
 
 /* The class of an instruction is its opcode bits, or all of it if it is a common one. Classes go by how common they are. The table for the next
-   class depends on the last two, those for the parts of an instruction on its class and on five bits of the instruction before. */
+   class depends on the last two, those for the parts of an instruction on its class and on five bits: of the instruction before or, if TIGHT, its
+   own part 0. That one depends on the upper half of the instruction before only, which is there first, so that nothing waits for two tables. */
+enum { OWN_PART = 48 }; /* the shift that stands for part 0 */
+
 struct unpack_model {
     uint8_t next[256][GROUPS];
     uint8_t part[PARTS][256][32];
@@ -281,19 +289,19 @@ static int unpack_instructions(const struct unpack_model *m, const uint8_t *src,
     __builtin_memcpy(x, src + 8, sizeof x);
     dst += 8;
     uint32_t last[REPEATS] = {4, 4, 4};
-    uint32_t before, c, g; /* the last instruction, its class, and the class before that */
-#define LOOK_BACK() (before = load32(dst - 4), c = m->class_of[before >> 21], g = m->class_of[load32(dst - 8) >> 21])
+    uint32_t before, early, c, g; /* the last instruction, its upper half, its class, and the class before that */
+#define LOOK_BACK() (before = early = load32(dst - 4), c = m->class_of[before >> 21], g = m->class_of[load32(dst - 8) >> 21])
     LOOK_BACK();
     while (dst < end) {
         uint64_t a = refill(y[0], &p);
         uint32_t s = big(&a, &m->classes[m->next[c][g < GROUPS - 1 ? g : GROUPS - 1]]);
         if (__builtin_expect(s < count, 1)) {
             const uint8_t *shift = m->shift[s];
-            uint32_t t0 = m->part[0][s][before >> shift[0] & 31], t1 = m->part[1][s][before >> shift[1] & 31];
-            uint32_t t2 = m->part[2][s][before >> shift[2] & 31], t3 = m->part[3][s][before >> shift[3] & 31];
             uint64_t x0 = refill(y[1], &p), x1 = refill(y[2], &p), x2 = refill(y[3], &p), x3 = refill(y[4], &p);
-            before = m->value[s] | small(&x0, &m->parts[t0]) << 16 | small(&x1, &m->parts[t1]) << 10 | small(&x2, &m->parts[t2]) << 5 |
-                small(&x3, &m->parts[t3]);
+            early = m->value[s] | small(&x0, &m->parts[m->part[0][s][early >> (16 + shift[0]) & 31]]) << 16;
+            uint64_t known = before | (TIGHT ? (uint64_t)early << 32 : 0);
+            uint32_t t1 = m->part[1][s][known >> shift[1] & 31], t2 = m->part[2][s][known >> shift[2] & 31], t3 = m->part[3][s][known >> shift[3] & 31];
+            before = early | small(&x1, &m->parts[t1]) << 10 | small(&x2, &m->parts[t2]) << 5 | small(&x3, &m->parts[t3]);
             __builtin_memcpy(dst, &before, 4);
             dst += 4;
             g = c;
