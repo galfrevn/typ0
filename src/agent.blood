@@ -711,6 +711,7 @@ priv fn agent_begin_job(mut a: Agent, job: Job, after: AfterCompact) needs { app
         if !agent_schedule_retry(mut a, err, false) { a.pending_fail = err }
     }
     if job == .Chat { a.box = app.sandbox.Box.new(a.cfg, a.cwd) }
+    a.undo.after()
 }
 
 priv fn agent_reopen_job(mut a: Agent, mut out: Vec<Event>, job: Job) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
@@ -800,6 +801,7 @@ priv fn agent_note(a: Agent) needs { std.sys.Fs, std.sys.Env } {
 
 priv fn agent_finish_turn(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     agent_close_net(mut a)
+    a.undo.after()
     agent_reset_attempt(mut a)
     a.job = .None
     a.has_retry = false
@@ -1282,6 +1284,7 @@ priv fn agent_process_events(mut a: Agent, mut out: Vec<Event>) needs { app.sys.
             }
             .Sealed { signed, fields } => agent_seal(mut a, signed, fields)
             .CallStart { index, id, name } => {
+                if app.tools.canonical(name) == "bash" || name == "job" { a.box.warm() }
                 if chat { agent_open_call(mut a, index, id, app.tools.canonical(name), mut out) }
             }
             .CallArgs { index, part } => {
@@ -1790,6 +1793,7 @@ priv fn agent_script_advance(mut a: Agent, mut out: Vec<Event>) needs { app.sys.
             a.script_has = true
         }
         let call = a.script_call.clone()
+        if !agent_call_parallel(call) { a.undo.after() }
         if a.script_declined {
             if !a.script_started {
                 a.script_started = true
@@ -1870,6 +1874,8 @@ priv fn agent_poll_tools(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, s
         if agent_has_serial_job(a) { break }
         if active_total > 0 && !parallel { break }
         if parallel && active_total >= MAX_PARALLEL && agent_needs_async(call) { break }
+        // Also before a question: while it waits, the user may change files.
+        if !parallel { a.undo.after() }
         if !a.calls[pos].approved {
             if !agent_may_run(mut a, pos, call.clone()) {
                 a.approval_pos = pos.to_i64()
@@ -2139,10 +2145,10 @@ priv fn agent_poll_procs(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, s
         if (eof || j.timed_out) && code != -1 {
             app.sys.C.proc_close(h)
             let why = if j.timed_out { "timed out" } else { "" }
-            a.undo.after()
             let kind = j.kind
             let offline = j.offline
-            a.undo.log.compare(j.named)
+            // Compared while the next request is on its way.
+            a.undo.named.append_move(j.named)
             let r = app.shell.finish(move j.output, j.command, code, why)
             let note = app.sandbox.note(kind, offline, r.output, code != 0, a.cwd)
             if slot != SCRIPT_SLOT { app.shell.shorten(mut r, j.command, a.session, "bash-${a.step}") }
