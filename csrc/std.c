@@ -22,7 +22,7 @@ typedef struct { u8 *at; u64 cap; } Block;
 
 #define STD(result, id, name, ...) result id(__VA_ARGS__) __asm__("blood$std." name); result id(__VA_ARGS__)
 // What the replaced functions looked like when this file was written; tools/shrink2.c stops the build when one of them has changed.
-const char digest[] __asm__("blood$digest") = "6b9932f9be0e6d22";
+const char digest[] __asm__("blood$digest") = "d063f141d92a8dfa";
 
 #define LENT __attribute__((noescape))  // a pointer the function does not keep
 #define TRAP() __builtin_trap()
@@ -578,6 +578,23 @@ STD(void, bytes_lossy, "bytes.Bytes.into_str_lossy", Buf *out, LENT Bytes *b) {
     }
     str_lossy(out, b->at, b->used);
     if ((int64_t)b->cap > 0) give(b->at, b->cap);
+}
+
+static u64 encode(u8 *out, unsigned c) {
+    u64 n = 0;
+    if (c < 0x80) out[n++] = c;
+    else if (c < 0x800) out[n++] = 0xC0 | c >> 6;
+    else if (c < 0x10000) out[n++] = 0xE0 | c >> 12, out[n++] = 0x80 | (c >> 6 & 63);
+    else out[n++] = 0xF0 | c >> 18, out[n++] = 0x80 | (c >> 12 & 63), out[n++] = 0x80 | (c >> 6 & 63);
+    if (c >= 0x80) out[n++] = 0x80 | (c & 63);
+    return n;
+}
+
+// Blood's own puts the character into the header of the text.
+STD(void, str_char, "rt.str_char", Buf *out, unsigned c) {
+    u8 utf8[4];
+    if (c > 0x10FFFF || c >> 11 == 0x1B) c = 0xFFFD;
+    join(out, utf8, encode(utf8, c), 0, 0);
 }
 
 // ---- paths: the text only, no links
