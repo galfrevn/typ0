@@ -312,6 +312,8 @@ static void interactive(void) {
     first_reply = CALLS;
     last_reply = ANSWER;
     pid_t pid = open_session("interactive", "", &fd);
+    type(fd, "/mode full\r");
+    usleep(500000);
     type(fd, "say hello\r");
     check(shows(fd, "finished.", 20), "the interactive reply shows", seen);
     close_session(pid, fd);
