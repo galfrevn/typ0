@@ -26,7 +26,7 @@ typedef struct { u8 *at; u64 cap; } Block;
 
 #define STD(result, id, name, ...) result id(__VA_ARGS__) __asm__("blood$std." name); result id(__VA_ARGS__)
 // What the replaced functions looked like when this file was written; tools/shrink2.c stops the build when one of them has changed.
-const char digest[] __asm__("blood$digest") = "d063f141d92a8dfa";
+const char digest[] __asm__("blood$digest") = "993e5419dd1b0ac2";
 
 #define LENT __attribute__((noescape))  // a pointer the function does not keep
 #define TRAP() __builtin_trap()
@@ -1095,19 +1095,6 @@ STD(void, staged_commit, "sys.AtomicFile.commit", Result *out, LENT Staged *f) {
     }
     fail(out, code, &f->target);
     staged_end(f, !code);
-}
-
-STD(void, fs_replace, "sys.Fs.write_atomic", Result *out, LENT const Buf *path, LENT const u8 *at, u64 len) {
-    StagedResult f;
-    staged_new(&f, path, 0644);
-    if (f.failed) {
-        out->failed = 1;
-        out->why = f.why;
-        return;
-    }
-    staged_write(out, &f.file, at, len);
-    if (out->failed) staged_drop(&f.file);
-    else staged_commit(out, &f.file);
 }
 
 // ---- a box for one value of any type, lent to one caller at a time

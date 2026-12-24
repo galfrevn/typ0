@@ -182,6 +182,8 @@ int32_t sys_file_date(const uint8_t *path, size_t len, uint64_t ns) {
     return why;
 }
 
+int32_t sys_file_cut(int32_t fd, uint64_t size) { return ftruncate(fd, (off_t)size); }
+
 int64_t sys_run(const uint8_t *argv, size_t argv_len, const uint8_t *env, size_t env_len, const uint8_t *input, size_t input_len,
                 uint8_t *out, size_t cap, uint32_t ms) {
     char words[16384], *args[64], *vars[512];
