@@ -21,7 +21,7 @@ tool() { # NAME ARGS...: runs tools/NAME.blood, which blood compiles only when i
 if [ -z "$llvm" ]; then
     blood build --release --opt z --lto full -o "$out"
 else
-    plain=(-regalloc=basic -enable-misched=false -disable-machine-licm -disable-machine-cse -phi-elim-split-all-critical-edges)
+    plain=(-regalloc=basic -enable-misched=false -disable-machine-licm -disable-machine-cse -disable-postra-machine-sink -phi-elim-split-all-critical-edges)
     passes='internalize,default<O2>,lto<O2>,mergefunc,globaldce'
     if [ "$(uname -s)" = Darwin ]; then
         cc=cc

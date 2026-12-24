@@ -66,15 +66,21 @@ static char *copy_of(const void *p, size_t n) {
 }
 
 // ---- libcurl: every thread runs one request at a time and keeps its handle, so its connection stays open for the next one
-typedef CURLcode (*FnGlobalInit)(long); typedef CURL *(*FnEasyInit)(void); typedef void (*FnEasyCleanup)(CURL *);
-typedef CURLcode (*FnEasySetopt)(CURL *, CURLoption, ...); typedef void (*FnEasyReset)(CURL *);
-typedef CURLcode (*FnEasyPerform)(CURL *); typedef CURLcode (*FnEasyGetinfo)(CURL *, CURLINFO, ...);
-typedef const char *(*FnEasyStrerror)(CURLcode);
-typedef struct curl_slist *(*FnSlistAppend)(struct curl_slist *, const char *); typedef void (*FnSlistFreeAll)(struct curl_slist *);
-static FnGlobalInit p_global_init; static FnEasyInit p_easy_init; static FnEasyCleanup p_easy_cleanup;
-static FnEasySetopt p_easy_setopt; static FnEasyReset p_easy_reset; static FnEasyPerform p_easy_perform;
-static FnEasyGetinfo p_easy_getinfo; static FnEasyStrerror p_easy_strerror;
-static FnSlistAppend p_slist_append; static FnSlistFreeAll p_slist_free_all;
+static struct {
+    CURLcode (*global_init)(long);
+    CURL *(*easy_init)(void);
+    void (*easy_cleanup)(CURL *);
+    CURLcode (*easy_setopt)(CURL *, CURLoption, ...);
+    void (*easy_reset)(CURL *);
+    CURLcode (*easy_perform)(CURL *);
+    CURLcode (*easy_getinfo)(CURL *, CURLINFO, ...);
+    const char *(*easy_strerror)(CURLcode);
+    struct curl_slist *(*slist_append)(struct curl_slist *, const char *);
+    void (*slist_free_all)(struct curl_slist *);
+} lib;
+// Their names, in the same order.
+static const char lib_names[] = "curl_global_init\0curl_easy_init\0curl_easy_cleanup\0curl_easy_setopt\0curl_easy_reset\0curl_easy_perform\0"
+                                "curl_easy_getinfo\0curl_easy_strerror\0curl_slist_append\0curl_slist_free_all\0";
 typedef struct Worker {
     struct Worker *next;
     struct Job *job;  // NULL while it is free
@@ -107,21 +113,23 @@ static const char *load_curl_locked(void) {
     static int state;
     if (state) return state > 0 ? NULL : error;
     state = -1;
-    void *lib = NULL;
-    for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]) && !lib; i++) lib = dlopen(paths[i], RTLD_LAZY | RTLD_LOCAL);
-    if (!lib) { const char *e = dlerror(); snprintf(error, sizeof(error), "libcurl could not be loaded: %s", e ? e : ""); return error; }
+    void *file = NULL;
+    for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]) && !file; i++) file = dlopen(paths[i], RTLD_LAZY | RTLD_LOCAL);
+    if (!file) { const char *e = dlerror(); snprintf(error, sizeof(error), "libcurl could not be loaded: %s", e ? e : ""); return error; }
     int ok = 1;
-#define LOAD(field) do { void *sym_ = dlsym(lib, "curl_" #field); memcpy(&p_##field, &sym_, sizeof(sym_)); if (!sym_) ok = 0; } while (0)
-    LOAD(global_init); LOAD(easy_init); LOAD(easy_cleanup); LOAD(easy_setopt); LOAD(easy_reset); LOAD(easy_perform);
-    LOAD(easy_getinfo); LOAD(easy_strerror); LOAD(slist_append); LOAD(slist_free_all);
-#undef LOAD
+    char *to = (char *)&lib;
+    for (const char *name = lib_names; *name; name += strlen(name) + 1, to += sizeof(void *)) {
+        void *found = dlsym(file, name);
+        memcpy(to, &found, sizeof(found));
+        ok &= found != NULL;
+    }
     snprintf(error, sizeof(error), "libcurl could not be initialized");
 #if defined(__APPLE__)
     // Secure Transport asks the system which certificates to trust.
-    CURLsslset (*sslset)(curl_sslbackend, const char *, const curl_ssl_backend ***) = dlsym(lib, "curl_global_sslset");
+    CURLsslset (*sslset)(curl_sslbackend, const char *, const curl_ssl_backend ***) = dlsym(file, "curl_global_sslset");
     if (sslset) sslset(CURLSSLBACKEND_SECURETRANSPORT, NULL, NULL);
 #endif
-    if (!ok || p_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) return error;
+    if (!ok || lib.global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) return error;
     state = 1;
     return NULL;
 }
@@ -227,9 +235,9 @@ static int send_piece(Job *j, const char *p, int32_t n) {
     size_t len = 0;
     if (!j->shown++) {
         long code = 0;
-        p_easy_getinfo(j->easy, CURLINFO_RESPONSE_CODE, &code);
+        lib.easy_getinfo(j->easy, CURLINFO_RESPONSE_CODE, &code);
         curl_off_t after = 0;
-        if (p_easy_getinfo(j->easy, CURLINFO_RETRY_AFTER, &after) || after < 0) after = 0;
+        if (lib.easy_getinfo(j->easy, CURLINFO_RETRY_AFTER, &after) || after < 0) after = 0;
         if (after > 1000000) after = 1000000;
         int32_t status = (code > 0 && code < 1024 ? (int32_t)code : 200) | (int32_t)after << 10;
         memcpy(out, &status, sizeof(status)); len = sizeof(status);
@@ -251,27 +259,30 @@ static int progress_cb(void *ud, curl_off_t a, curl_off_t b, curl_off_t c, curl_
     (void)a; (void)b; (void)c; (void)d;
     return atomic_load(&((Job *)ud)->cancel);
 }
-#define OPT(o, v) p_easy_setopt(e, CURLOPT_##o, (v))
+#define OPT(o, v) lib.easy_setopt(e, CURLOPT_##o, (v))
+static const struct { uint16_t option, value; } ALWAYS[] = {
+    {CURLOPT_NOSIGNAL, 1}, {CURLOPT_TCP_NODELAY, 1}, {CURLOPT_TCP_KEEPALIVE, 1}, {CURLOPT_TCP_KEEPIDLE, 20}, {CURLOPT_TCP_KEEPINTVL, 5},
+    {CURLOPT_CONNECTTIMEOUT, 15}, {CURLOPT_BUFFERSIZE, 8192}, {CURLOPT_UPLOAD_BUFFERSIZE, 16384}, {CURLOPT_LOW_SPEED_LIMIT, 1},
+    {CURLOPT_LOW_SPEED_TIME, 300}, {CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_2TLS}, {CURLOPT_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS},
+    {CURLOPT_REDIR_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS},
+};
 static void run_job(Job *j, CURL **kept) {
     const char *why = load_curl();
     int get = j->fd >= 0 && !j->body_len;
-    CURL *e = why ? NULL : !get && *kept ? *kept : p_easy_init();
+    CURL *e = why ? NULL : !get && *kept ? *kept : lib.easy_init();
     struct curl_slist *list = NULL;
     if (!why && !e) why = "libcurl could not be initialized";
     if (e) {
         CURLcode rc = CURLE_OK;
-        if (!get) { *kept = e; p_easy_reset(e); }
+        if (!get) { *kept = e; lib.easy_reset(e); }
         j->easy = e;
         for (char *p = j->hdr, *end; (end = strchr(p, '\n')); p = end + 1) {
             *end = '\0';
-            if (end > p) list = p_slist_append(list, p);
+            if (end > p) list = lib.slist_append(list, p);
         }
-        list = p_slist_append(list, "Expect:");
+        list = lib.slist_append(list, "Expect:");
         OPT(URL, j->url); OPT(HTTPHEADER, list); OPT(WRITEFUNCTION, write_cb); OPT(WRITEDATA, j);
-        OPT(NOSIGNAL, 1L); OPT(TCP_NODELAY, 1L); OPT(TCP_KEEPALIVE, 1L); OPT(TCP_KEEPIDLE, 20L); OPT(TCP_KEEPINTVL, 5L); OPT(CONNECTTIMEOUT, 15L);
-        OPT(BUFFERSIZE, 8192L); OPT(UPLOAD_BUFFERSIZE, 16384L); OPT(LOW_SPEED_LIMIT, 1L); OPT(LOW_SPEED_TIME, 300L);
-        OPT(HTTP_VERSION, (long)CURL_HTTP_VERSION_2TLS);
-        OPT(PROTOCOLS, (long)(CURLPROTO_HTTP | CURLPROTO_HTTPS)); OPT(REDIR_PROTOCOLS, (long)(CURLPROTO_HTTP | CURLPROTO_HTTPS));
+        for (size_t i = 0; i < sizeof(ALWAYS) / sizeof(*ALWAYS); i++) lib.easy_setopt(e, (CURLoption)ALWAYS[i].option, (long)ALWAYS[i].value);
         if (get) {
             // Only the fetch tool, whose first header is this one. libcurl would repeat a key in a header like x-api-key to any host.
             OPT(FOLLOWLOCATION, (long)fetches(j)); OPT(MAXREDIRS, 5L); OPT(ACCEPT_ENCODING, "gzip"); OPT(HEADERFUNCTION, header_cb); OPT(HEADERDATA, j);
@@ -284,8 +295,8 @@ static void run_job(Job *j, CURL **kept) {
         if (!rc) rc = OPT(OPENSOCKETFUNCTION, opensocket_cb);
         if (!rc) rc = OPT(CLOSESOCKETDATA, j->worker);
         if (!rc) rc = OPT(CLOSESOCKETFUNCTION, closesocket_cb);
-        if (!rc) rc = p_easy_perform(e);
-        if (rc) why = j->blocked ? "it leads to a local address" : p_easy_strerror(rc);
+        if (!rc) rc = lib.easy_perform(e);
+        if (rc) why = j->blocked ? "it leads to a local address" : lib.easy_strerror(rc);
     }
     pthread_mutex_lock(&g_mu);
     if (j->conn && j->conn->job == j) j->conn->job = NULL;
@@ -296,8 +307,8 @@ static void run_job(Job *j, CURL **kept) {
         else write_all(j->fd, fault, 4 + (size_t)snprintf(fault + 4, sizeof(fault) - 4, "%.255s", why));
         close(j->fd);
     }
-    if (list) p_slist_free_all(list);
-    if (get && e) p_easy_cleanup(e);
+    if (list) lib.slist_free_all(list);
+    if (get && e) lib.easy_cleanup(e);
     free(j->url); free(j->hdr); free(j);
 }
 static void *lib_thread(void *arg) {
