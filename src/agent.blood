@@ -293,8 +293,8 @@ pub fn Agent.go_on(mut a: Agent) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     if a.msgs[a.msgs.len() - 1].role == .Assistant {
         if a.msgs[a.msgs.len() - 1].text.starts_with(FAILED) {
             a.msgs.truncate(a.msgs.len() - 1)
-            if !a.session.is_empty() && a.save { app.session.replace(a.session, a.cwd, a.msgs) }
-            a.saved = a.msgs.len()
+            let same = a.session.is_empty() || !a.save || app.session.replace(a.session, a.cwd, a.msgs)
+            a.saved = if same { a.msgs.len() } else { std.num.min(a.saved, a.msgs.len()) }
         } else {
             // Few servers continue a reply that was cut off.
             a.msgs.push(app.types.Msg { role: .User, text: "Go on from where you stopped." })
@@ -574,7 +574,7 @@ priv fn agent_prepare_turn(mut a: Agent) needs { app.sys.C, std.sys.Fs, std.sys.
     a.stuck = ""
 }
 
-priv fn agent_save_new(mut a: Agent) needs { std.sys.Fs, std.sys.Env } {
+priv fn agent_save_new(mut a: Agent) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     if a.msgs.len() <= a.saved { return }
     if a.session.is_empty() || !a.save {
         a.saved = a.msgs.len()
@@ -582,8 +582,7 @@ priv fn agent_save_new(mut a: Agent) needs { std.sys.Fs, std.sys.Env } {
     }
     let n = a.msgs.len()
     let fresh: [app.types.Msg] = a.msgs.view_of()[a.saved..n]
-    app.session.append(a.session, a.cwd, fresh, "")
-    a.saved = n
+    if app.session.append(a.session, a.cwd, fresh, "") { a.saved = n }
 }
 
 priv fn agent_append_queued(mut a: Agent, mut out: Vec<Event>) {
@@ -617,6 +616,7 @@ priv fn agent_kill_jobs(mut a: Agent) needs { app.sys.C, std.sys.Fs, std.sys.Env
                 app.sys.C.proc_kill(j.handle)
                 app.sys.C.proc_close(j.handle)
             }
+            a.undo.named.append_move(j.named)
             if j.slot >= a.calls.len() { continue }
             let r = app.shell.finish(move j.output, j.command, 130, "interrupted")
             app.shell.shorten(mut r, j.command, a.session, "bash-${a.step}")
@@ -795,7 +795,7 @@ priv fn agent_open_net(mut a: Agent, job: Job) -> str needs { app.sys.C, std.sys
 }
 
 /// What a resumed session has to know besides its messages.
-priv fn agent_note(a: Agent) needs { std.sys.Fs, std.sys.Env } {
+priv fn agent_note(a: Agent) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     if a.save && !a.session.is_empty() { app.session.note(a.session, a.cwd, a.cfg.model, a.spent) }
 }
 
@@ -929,7 +929,7 @@ priv fn agent_commit_assistant(mut a: Agent) {
     agent_push_assistant(mut a, calls)
 }
 
-priv fn agent_commit_stream_partial(mut a: Agent) -> bool {
+priv fn agent_commit_stream_partial(mut a: Agent) -> bool needs { app.sys.C } {
     a.calls.retain { c => c.done }
     if a.stream_text.len() == 0 && a.calls.len() == 0 { return false }
     agent_commit_assistant(mut a)
@@ -977,13 +977,13 @@ priv fn agent_change_failed(a: Agent, pos: u64) -> bool {
     false
 }
 
-priv fn agent_append_tool_results(mut a: Agent) {
+priv fn agent_append_tool_results(mut a: Agent) needs { app.sys.C } {
     for i in 0..a.calls.len() {
         let res = std.mem.take(mut a.calls[i].result)
         let row = ""
         let media: Vec<app.types.Media> = []
         let output = if res is .Some(r) {
-            row = app.session.row_of(r)
+            row = app.session.row_of(r, app.sys.C.unix_ms())
             media = r.media.clone()
             agent_model_output(r)
         } else {
@@ -1023,13 +1023,13 @@ priv fn agent_model_output(r: app.types.ToolResult) -> str {
     out
 }
 
-priv fn agent_interrupt_open_stream(mut a: Agent) needs { std.sys.Fs, std.sys.Env } {
+priv fn agent_interrupt_open_stream(mut a: Agent) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     if a.stream_text.len() == 0 && a.calls.len() == 0 { return }
     agent_commit_assistant(mut a)
     agent_interrupt_calls(mut a)
 }
 
-priv fn agent_interrupt_calls(mut a: Agent) needs { std.sys.Fs, std.sys.Env } {
+priv fn agent_interrupt_calls(mut a: Agent) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     agent_mark_interrupted(mut a)
     agent_append_tool_results(mut a)
     agent_save_new(mut a)
@@ -1672,7 +1672,7 @@ priv fn agent_handle_compact_eof(mut a: Agent, mut out: Vec<Event>) needs { app.
     if !a.msgs.is_empty() && a.msgs[0].role == .System { a.msgs[0].text = app.prompt.system(a.cwd, a.cfg.model) }
     a.rules = app.rules.start(a.cwd)
     if !a.session.is_empty() && a.save {
-        app.session.append(a.session, a.cwd, a.msgs, app.session.RESTART)
+        let _ = app.session.append(a.session, a.cwd, a.msgs, app.session.RESTART)
     }
     a.last_input = 0
     a.saved = a.msgs.len()

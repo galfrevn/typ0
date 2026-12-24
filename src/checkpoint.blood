@@ -20,6 +20,8 @@ pub struct Log {
     missed: str = ""
     /// Contents that must not reach the disk (secrets) or could not, with their name as `path`: they last as long as the program.
     held: Vec<Named> = []
+    /// Lines of the log that the disk had no room for.
+    late: str = ""
 }
 
 
@@ -126,7 +128,7 @@ priv fn store(mut l: Log, path: str, data: [u8], place: str) -> str needs { app.
 
 /// Writes changes down, right after they happened.
 pub fn Log.add(mut l: Log, changes: Vec<Change>) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
-    if changes.is_empty() || !open_dir(mut l) { return }
+    if changes.is_empty() || l.session.is_empty() { return }
     let out = std.bytes.Bytes.with_capacity(256)
     if !l.titled {
         l.titled = true
@@ -137,12 +139,12 @@ pub fn Log.add(mut l: Log, changes: Vec<Change>) needs { app.sys.C, std.sys.Fs, 
         if !c.old.is_empty() { keep_held(mut l, c) }
         push_change(mut out, l.turn, c)
     }
-    append(l, out)
+    append(mut l, out)
 }
 
 /// Says that a command of this turn may have changed files that nobody can take back. Unless it `did`, this is written down only
 /// together with other changes.
-pub fn Log.miss(mut l: Log, why: str, did: bool) needs { std.sys.Fs } {
+pub fn Log.miss(mut l: Log, why: str, did: bool) needs { std.sys.Fs, std.sys.Env } {
     if l.missed == why { return }
     l.missed = why.clone()
     if !l.titled && !did { return }
@@ -150,7 +152,7 @@ pub fn Log.miss(mut l: Log, why: str, did: bool) needs { std.sys.Fs } {
     if !l.titled { push_head(mut out, l.turn, "title", l.title) }
     l.titled = true
     push_head(mut out, l.turn, "missed", why)
-    append(l, out)
+    append(mut l, out)
 }
 
 /// Forgets what was held for changes that did not come, and the folder when there was no change at all.
@@ -175,14 +177,30 @@ priv const NAMED_BYTES: u64 = 4_194_304
 
 /// What `rm`, `git checkout -- file` or `sed -i` may destroy, so that it can be taken back as well.
 pub fn named(command: str, cwd: str) -> Vec<Named> needs { app.sys.C, std.sys.Fs } {
+    keep(app.shell.paths(command, std.sys.Fs.resolve(cwd) ?? cwd), NAMED_BYTES)
+}
+
+/// These files as they are now, `room` bytes at most.
+pub fn keep(paths: Vec<str>, room: u64) -> Vec<Named> needs { app.sys.C, std.sys.Fs } {
     let out: Vec<Named> = []
-    let room = NAMED_BYTES
-    for path in app.shell.paths(command, std.sys.Fs.resolve(cwd) ?? cwd) {
+    let room = room
+    for path in paths {
         let .Ok(file) = load(path, room) else { continue }
         room -= file.data.len()
         let near = std.path.parent(path) ?? "/"
         while near.len() > 1 && !(std.sys.Fs.exists(near) ?? true) { near = std.path.parent(near) ?? "/" }
         out.push(Named { path: path.clone(), file: file, keep: near.len() })
+    }
+    out
+}
+
+/// Puts back what has changed or is gone since `keep`, and names what could not be.
+pub fn put_back(files: Vec<Named>) -> str needs { app.sys.C } {
+    let out = ""
+    for f in files {
+        if f.file.stamp == 0 { continue }
+        let stamp = if load(f.path, std.u64.MAX / 4) is .Ok(now) { now.stamp } else { 0 }
+        if stamp != f.file.stamp && app.sys.C.file_save(f.path, f.file.data, f.file.mode.to_u32(), stamp) != 0 { out.push(" ${f.path}") }
     }
     out
 }
@@ -220,7 +238,7 @@ pub fn Log.turns(mut l: Log) -> Vec<Turn> needs { app.sys.C, std.sys.Fs, std.sys
 pub fn Log.undo(mut l: Log, count: u64, cwd: str, now_ms: u64) -> Result<str, str> needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     let groups = read_log(mut l)
     let done = standing(groups).0
-    if done.is_empty() { return .Err("Nothing to undo in this session") }
+    if done.is_empty() { return .Err("Nothing to undo in this session${if l.missed.is_empty() { "" } else { ". What commands changed is not known: ${l.missed}" }}") }
     let from = done.len() - std.num.clamp(count, 1, done.len())
     let changes: Vec<Change> = []
     let missed = ""
@@ -293,7 +311,7 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env } {
         }
         rows.push("\n${std.path.relative(base, path)} $row")
     }
-    if any { append(l, out) }
+    if any { append(mut l, out) }
     any
 }
 
@@ -425,10 +443,10 @@ priv fn read_log(mut l: Log) -> Vec<Group> needs { app.sys.C, std.sys.Fs, std.sy
     let out: Vec<Group> = []
     if l.dir.is_empty() {
         let dir = dir_of(l.session)
-        if dir.is_empty() || !(std.sys.Fs.exists("$dir/log") ?? false) { return out }
-        l.dir = dir
+        if std.sys.Fs.exists("$dir/log") ?? false { l.dir = dir }
     }
-    let text = std.sys.Fs.read_text("${l.dir}/log") ?? ""
+    let text = std.text.from_utf8_lossy(std.sys.Fs.read("${l.dir}/log") ?? [])
+    text.push(l.late)
     for line in text.split("\n") {
         let id = app.json.num_at(line, "turn") ?? continue
         let at = out.len()
@@ -475,10 +493,13 @@ priv fn push_change(mut out: std.bytes.Bytes, turn: u64, c: Change) {
     out.push_str("}\n")
 }
 
-priv fn append(l: Log, text: std.bytes.Bytes) needs { std.sys.Fs } {
-    let path = std.path.OsPath.from_str("${l.dir}/log")
-    let fd = std.sys.Fs.open_mode_os(path, .Append, PRIVATE_FILE) ?? return
-    std.sys.Fs.write_all(fd, text.view_of()) ?? ()
+/// The empty line first keeps a line that was cut off, by a crash or a full disk, away from these.
+priv fn append(mut l: Log, text: std.bytes.Bytes) needs { std.sys.Fs, std.sys.Env } {
+    l.late.push("\n")
+    l.late.push(text.to_str() ?? "")
+    if !open_dir(mut l) { return }
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("${l.dir}/log"), .Append, PRIVATE_FILE) ?? return
+    if (try std.sys.Fs.write_all(fd, l.late)).is_ok() { l.late = "" }
     std.sys.Fs.close_quiet(move fd)
 }
 
