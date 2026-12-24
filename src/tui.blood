@@ -284,7 +284,7 @@ priv fn app_clear_note(mut ui: App) {
 
 priv fn app_base_note(a: App) -> str {
     if a.a.cfg.mode == .Full {
-        return "Full access enabled: permission checks disabled"
+        return "permission checks are off"
     }
     ""
 }
@@ -2352,15 +2352,6 @@ priv fn app_detail_key(mut ui: App, k: app.keys.Key) {
     ui.paint_dirty = true
 }
 
-priv fn app_running_jobs(ui: App) -> u64 {
-    let jobs = ui.a.jobs_count()
-    if ui.a.phase != .Tools && ui.a.phase != .Approval && ui.a.phase != .Question { return jobs }
-    let begun = ui.step_calls.len()
-    let done = ui.step_results.len()
-    let calls = if begun > done { begun - done } else { 0 }
-    std.u64.saturating_add(jobs, calls)
-}
-
 priv fn app_context_pct(ui: App) -> u64 {
     let ctx = if ui.a.context > 0 { ui.a.context } else { 128_000 }
     let pct = std.u64.saturating_mul(app.compact.estimate(ui.a.msgs), 100) / ctx
@@ -2375,7 +2366,7 @@ priv fn app_status_right(ui: App) -> str {
         if !out.is_empty() { out.push(" · ") }
         out.push(app.activity.cost_text(ui.a.spent))
     }
-    let jobs = app_running_jobs(ui)
+    let jobs = ui.a.jobs_count()
     if jobs > 0 {
         if !out.is_empty() { out.push(" · ") }
         if jobs == 1 { out.push("1 job") } else { out.push("${jobs} jobs") }
@@ -2720,7 +2711,7 @@ fn app_term_size() -> (u64, u64) needs { app.sys.C } {
 pub fn run(args: app.cli.Args, move cfg: app.config.Config, cwd: str) -> u8
 needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     if app.sys.C.is_tty(1) == 0 || app.sys.C.term_raw() < 0 {
-        std.sys.Stdio.eprintln(HINT_TEXT)
+        std.sys.Stdio.eprintln(if args.action is .Login { "without a terminal the key has to follow: ${app.NAME} login <key>" } else { HINT_TEXT })
         return 2
     }
     let mut_cfg = cfg
