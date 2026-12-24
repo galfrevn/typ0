@@ -76,9 +76,12 @@ static void term_restore(void) {
 
 void sys_term_cooked(void) { term_restore(); }
 
+// Not with exit: OpenSSL would clean up while a thread may still load it or use it, and crash.
 void sys_term_exit(const uint8_t *text, size_t len, int32_t code) {
     term_cook(text, len);
-    exit(code);
+    sys_proc_shutdown();
+    sys_mcp_shutdown();
+    _exit(code);
 }
 
 static void on_wake_signal(int sig) {
