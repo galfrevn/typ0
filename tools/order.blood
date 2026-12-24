@@ -1,0 +1,190 @@
+/// Orders the functions of an object file so that similar ones are neighbors, which packs about 1% smaller.
+///
+///     order OBJECT ORDER_FILE
+///
+/// Reads 64-bit Mach-O, and ELF with one section per function. The linker gets one symbol per line.
+namespace order
+
+/// Shared machine code says that two functions are alike only while it is rare.
+const COMMON: u64 = 60
+/// How many of the functions placed last attract the next one.
+const NEIGHBORS: u64 = 6
+
+struct Unsupported {}
+
+struct Function {
+    name: str
+    size: u64
+    /// Every piece of its code, as numbers: single instructions and pairs of them in Mach-O, four bytes in ELF.
+    pieces: Vec<u64>
+}
+
+/// One piece of code in one function.
+@derive(Copy, Eq, Ord) struct Use { piece: u64, function: u64 }
+
+/// The uses from..to are of one piece, in that many functions.
+@derive(Copy) struct Shared { from: u64, to: u64 }
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() != 2 { return give_up("usage: order OBJECT ORDER_FILE") }
+    try {
+        let object = std.sys.Fs.read(args[0])?
+        let functions = if object.len() < 64 {
+            fail Unsupported {}
+        } else if std.bytes.load_u32_le(object, 0) == 0xfeedfacf {
+            mach_functions(object)?
+        } else if std.bytes.load_u32_le(object, 0) == 0x464c457f {
+            elf_functions(object)
+        } else {
+            fail Unsupported {}
+        }
+        std.sys.write_text(args[1], ordered_names(functions))?
+        0
+    } catch {
+        Unsupported {} => give_up("${args[0]} is neither Mach-O nor ELF"),
+        std.sys.IoError { path, .. } => give_up("cannot read or write $path"),
+    }
+}
+
+priv fn give_up(why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("order: $why")
+    1
+}
+
+priv fn u16_at(object: [u8], at: u64) -> u64 { std.bytes.load_u16_le(object, at).to_u64() }
+
+priv fn u32_at(object: [u8], at: u64) -> u64 { std.bytes.load_u32_le(object, at).to_u64() }
+
+priv fn u64_at(object: [u8], at: u64) -> u64 { std.bytes.load_u64_le(object, at) }
+
+/// The text that ends with a zero.
+priv fn name_at(object: [u8], at: u64) -> str {
+    std.text.from_utf8_lossy(object[at..std.bytes.find_byte(object, at, object.len(), 0)])
+}
+
+// The offsets below are those of <mach-o/loader.h>, <mach-o/nlist.h> and <elf.h>.
+
+/// A function goes from its symbol to the next one.
+priv fn mach_functions(object: [u8]) -> Vec<Function> fails { Unsupported } {
+    // An object file has one segment, the first command, and LLVM puts the code in its first section.
+    let text: u64 = 32 + 72
+    if name_at(object, text) != "__text" { fail Unsupported {} }
+    let size = u64_at(object, text + 40)
+    let code: [u8] = object[u32_at(object, text + 48)..][..size]
+    let symtab: u64 = 32
+    while u32_at(object, symtab) != 2 { symtab += u32_at(object, symtab + 4) }
+    let symbols = u32_at(object, symtab + 8)
+    let names = u32_at(object, symtab + 16)
+
+    let starts: Vec<(u64, u64)> = []
+    for i in 0..u32_at(object, symtab + 12) {
+        let symbol = symbols + i * 16
+        let debug = object[symbol + 4] >= 0x20
+        let local = std.bytes.starts_with(object[names + u32_at(object, symbol)..], "ltmp")
+        if object[symbol + 5] == 1 && !debug && !local { starts.push((u64_at(object, symbol + 8), symbol)) }
+    }
+    starts.sort()
+    starts.push((size, 0))
+    let functions: Vec<Function> = []
+    for i in 1..starts.len() {
+        let (from, symbol) = starts[i - 1]
+        let body: [u8] = code[from..starts[i].0]
+        let pieces: Vec<u64> = []
+        for at in 0..body.len() / 4 {
+            // No instruction is all ones, so this is not a pair.
+            pieces.push(0xffffffff00000000 | u32_at(body, at * 4))
+            if at > 0 { pieces.push(u64_at(body, at * 4 - 4)) }
+        }
+        functions.push(function(name_at(object, names + u32_at(object, symbol)), body.len(), move pieces))
+    }
+    functions
+}
+
+/// Every function has its own section, whose name starts with .text.
+priv fn elf_functions(object: [u8]) -> Vec<Function> {
+    let sections = u64_at(object, 40)
+    let section_names = u64_at(object, sections + u16_at(object, 62) * 64 + 24)
+    let arm64 = u16_at(object, 18) == 183
+    let step: u64 = if arm64 { 4 } else { 1 }
+    let functions: Vec<Function> = []
+    for i in 0..u16_at(object, 60) {
+        let symtab = sections + i * 64
+        if u32_at(object, symtab + 4) != 2 { continue }
+        let names = u64_at(object, sections + u32_at(object, symtab + 40) * 64 + 24)
+        let symbols = u64_at(object, symtab + 24)
+        for j in 0..u64_at(object, symtab + 32) / 24 {
+            let symbol = symbols + j * 24
+            let section = sections + u16_at(object, symbol + 6) * 64
+            let is_function = object[symbol + 4] & 15 == 2
+            if !is_function || !std.bytes.starts_with(object[section_names + u32_at(object, section)..], ".text") { continue }
+            let from = u64_at(object, section + 24)
+            let size = u64_at(object, section + 32)
+            let pieces: Vec<u64> = []
+            let at: u64 = 0
+            while at + 4 <= size {
+                pieces.push(u32_at(object, from + at))
+                at += step
+            }
+            functions.push(function(name_at(object, names + u32_at(object, symbol)), size, move pieces))
+        }
+    }
+    functions
+}
+
+priv fn function(move name: str, size: u64, move pieces: Vec<u64>) -> Function {
+    pieces.sort_u64()
+    pieces.dedup()
+    Function { name, size, pieces }
+}
+
+/// Starts with the largest function. The next one is always the one most like those just placed for its size, or the largest one left when
+/// none is.
+priv fn ordered_names(functions: Vec<Function>) -> str {
+    let uses: Vec<Use> = []
+    for i in 0..functions.len() {
+        for piece in functions[i].pieces { uses.push(Use { piece, function: i }) }
+    }
+    uses.sort_unstable()
+    // What each function shares with others.
+    let shared: Vec<Vec<Shared>> = [[] for _ in functions]
+    let from: u64 = 0
+    while from < uses.len() {
+        let to = from + 1
+        while to < uses.len() && uses[to].piece == uses[from].piece { to += 1 }
+        if to - from > 1 && to - from <= COMMON {
+            for i in from..to { shared[uses[i].function].push(Shared { from, to }) }
+        }
+        from = to
+    }
+
+    let out = ""
+    let placed = Vec.filled<bool>(functions.len(), false)
+    let order: Vec<u64> = []
+    while order.len() < functions.len() {
+        let likeness = Vec.filled<f64>(functions.len(), 0.0)
+        for back in 1..=std.num.min(NEIGHBORS, order.len()) {
+            let weight = (NEIGHBORS + 1 - back).to_f64()
+            for piece in shared[order[order.len() - back]] {
+                for i in piece.from..piece.to { likeness[uses[i].function] += weight / (piece.to - piece.from).to_f64() }
+            }
+        }
+        let best: u64 = 0
+        let best_score: f64 = -1.0
+        for i in 0..functions.len() {
+            if placed[i] { continue }
+            // Without any likeness the score is below zero, and least so for the largest.
+            let size = functions[i].size.to_f64()
+            let score = if likeness[i] > 0.0 { likeness[i] / (size + 64.0).sqrt() } else { -1.0 / (size + 1.0) }
+            if score > best_score {
+                best = i
+                best_score = score
+            }
+        }
+        placed[best] = true
+        order.push(best)
+        out.push(functions[best].name)
+        out.push("\n")
+    }
+    out
+}

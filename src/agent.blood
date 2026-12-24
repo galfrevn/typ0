@@ -91,7 +91,8 @@ pub struct Agent {
     net_h: i32 = -1
     job: Job = .None
     sd: app.stream.Decoder = app.stream.Decoder.new()
-    buf: [u8; 8192] = [0; 8192]
+    /// READ_BUF bytes from the first read on; apart, so that an agent stays cheap to move.
+    buf: Vec<u8> = []
     decoded: Vec<app.types.StreamEvent> = []
     http_body: std.bytes.Bytes = std.bytes.Bytes.new()
     stream_text: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -1181,6 +1182,10 @@ priv fn agent_complete_open_calls(mut a: Agent, mut out: Vec<Event>) needs { app
     }
 }
 
+priv fn agent_need_buf(mut a: Agent) {
+    if a.buf.is_empty() { a.buf = std.Vec.zeroed_u8(READ_BUF) }
+}
+
 priv fn agent_error_msg(mut a: Agent, h: i32, fallback: str) -> str needs { app.sys.C } {
     let n = app.sys.C.net_error(h, mut a.buf)
     let len = agent_clamp_len(n, READ_BUF)
@@ -1205,6 +1210,7 @@ priv fn agent_poll_net(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, std
     let h = a.net_h
     let status = app.sys.C.net_status(h)
     if status == 0 { return }
+    agent_need_buf(mut a)
     if status < 0 {
         let msg = agent_error_msg(mut a, h, "Network error")
         agent_handle_transport_error(mut a, mut out, msg)
@@ -1863,6 +1869,7 @@ needs { std.sys.Fs, std.sys.Env } {
 
 priv fn agent_poll_procs(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     if a.proc_jobs.len() == 0 { return }
+    agent_need_buf(mut a)
     let jobs = std.mem.take(mut a.proc_jobs)
     let keep: Vec<ProcJob> = []
     let now = app.sys.C.now_ms()
@@ -1906,6 +1913,7 @@ priv fn agent_poll_procs(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, s
 
 priv fn agent_poll_fetches(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     if a.fetch_jobs.len() == 0 { return }
+    agent_need_buf(mut a)
     let jobs = std.mem.take(mut a.fetch_jobs)
     let keep: Vec<FetchJob> = []
     let now = app.sys.C.now_ms()
