@@ -91,6 +91,11 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     .None
 }
 
+/// The agents' file changes count as changes of the turn that started them.
+pub fn Pool.share(mut p: Pool, log: app.checkpoint.Log) {
+    for i in 0..p.agents.len() { p.agents[i].undo.log = log.share() }
+}
+
 pub fn Pool.poll(mut p: Pool) -> Option<app.types.ToolResult>
 needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     if p.tasks.len() == 0 { return .None }
@@ -362,7 +367,7 @@ priv fn read_tasks(args: str, mut out: Vec<Task>) -> Option<str> {
 }
 
 priv fn approval_choice(write: bool, base_mode: app.types.Mode, cwd: str, call: app.types.ToolCall) -> u64 needs { std.sys.Fs, std.sys.Env } {
-    if call.name == "task" { return 2 }
+    if call.name == "task" || call.name == "remember" { return 2 }
     // One that only reads may still fetch public pages.
     let mode: app.types.Mode = if write { base_mode } else if call.name == "fetch" || call.name == "search_web" { .Auto } else { .Ask }
     if app.permit.check(mode, call, cwd) == .Run { return 0 }
@@ -377,6 +382,7 @@ priv fn row_state(p: Pool, i: u64) -> str {
     }
     if !p.tasks[i].doing.is_empty() { return p.tasks[i].doing.clone() }
     let phase = p.agents[i].phase
+    if p.agents[i].has_retry { return "Waiting to try again" }
     if phase == .Compacting { return "Compacting" }
     if phase == .Approval { return "Waiting" }
     if phase == .Tools { return "Running tools" }

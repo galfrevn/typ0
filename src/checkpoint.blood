@@ -1,0 +1,434 @@
+/// File changes, turn by turn, so that they can be taken back: ~/.typ0/undo/<session>/ holds a log with one JSON line per change, and
+/// the contents before and after it under the name of their hash. Nothing is written before the first change.
+namespace app.checkpoint
+
+priv const PRIVATE_DIR: u32 = 448
+priv const PRIVATE_FILE: u32 = 384
+priv const KEEP_NS: i64 = 2_592_000_000_000_000
+priv const KEEP_SESSIONS: u64 = 60
+
+/// One session's log. `turn` is the time the running turn began, in milliseconds, and names it.
+pub struct Log {
+    pub session: str = ""
+    turn: u64 = 0
+    title: str = ""
+    titled: bool = false
+    dir: str = ""
+    /// Contents that must not reach the disk (secrets) or could not: they last as long as the program.
+    held: Vec<Held> = []
+}
+
+priv struct Held { name: str, data: Vec<u8> }
+
+/// `old` and `fresh` name contents; "" is no file. `keep` is the length of the path of the nearest folder that was there before.
+/// `why` says why this change cannot be taken back.
+pub struct Change {
+    pub path: str
+    pub old: str = ""
+    pub fresh: str = ""
+    pub old_mode: u64 = 0
+    pub mode: u64 = 0
+    pub keep: u64 = 0
+    pub why: str = ""
+}
+
+@derive(Copy, Eq) priv enum Kind { Turn, Undo, Redo }
+
+/// The changes of a turn, or of an /undo or a /redo of the turns in `over`.
+priv struct Group {
+    id: u64
+    kind: Kind = .Turn
+    title: str = ""
+    over: Vec<u64> = []
+    changes: Vec<Change> = []
+}
+
+/// A turn that can be taken back, for the menu.
+pub struct Turn { pub id: u64, pub title: str, pub files: u64 }
+
+/// A file as it is on the disk, or no file when `stamp` is 0.
+pub struct File {
+    pub stamp: u64 = 0
+    pub mode: u64 = 0
+    /// When it was changed, in nanoseconds.
+    pub at: u64 = 0
+    pub data: Vec<u8> = []
+}
+
+/// A new turn, named by the first line of its prompt.
+pub fn Log.begin(mut l: Log, prompt: str, now_ms: u64) {
+    // What a prompt carries along stands before the user's own words.
+    let words = prompt.split("</user-command>\n")
+    let line: view str = words[words.len() - 1].trim_view()
+    let end = std.num.min(line.find("\n") ?? line.len(), 60)
+    l.title = line[0..line.floor_char_boundary(end)].clone()
+    l.turn = now_ms
+    l.titled = false
+}
+
+/// The log of a subagent: its changes count for the same turn.
+pub fn Log.share(l: Log) -> Log {
+    Log { session: l.session.clone(), turn: l.turn, title: l.title.clone(), titled: l.titled, dir: l.dir.clone() }
+}
+
+/// Reads a regular file of at most `cap` bytes, by its real path. The error says why not.
+pub fn load(path: str, cap: u64) -> Result<File, str> needs { app.sys.C } {
+    let facts: [u64; 6] = [0; 6]
+    let code = app.sys.C.file_look(path, mut facts)
+    if code == std.os.ENOENT { return .Ok(File {}) }
+    if code != 0 { return .Err(reason(code)) }
+    if facts[3] == 2 { return .Err("it is a folder") }
+    if facts[3] == 3 { return .Err("a symbolic link took its place") }
+    if facts[3] != 1 { return .Err("it is not a regular file") }
+    if facts[1] > cap { return .Err("file is too large") }
+    let data: Vec<u8> = std.Vec.zeroed_u8(facts[1] + 1)
+    let n = app.sys.C.file_read(path, mut data)
+    if n < 0 { return .Err(reason((0 - n).to_i32())) }
+    if n.to_u64() != facts[1] { return .Err("it is being written right now") }
+    data.truncate(facts[1])
+    .Ok(File { stamp: facts[0], mode: facts[2], at: facts[4], data: data })
+}
+
+pub fn reason(code: i32) -> str {
+    if code == -1 { return "it was changed at this very moment" }
+    if code == std.os.ELOOP || code == std.os.ENOTDIR { return "a symbolic link or a file took the place of a folder in its path" }
+    std.sys.IoKind.message(std.sys.io_of(code, "").kind)
+}
+
+/// Keeps the contents and returns their name.
+pub fn Log.put(mut l: Log, path: str, data: [u8]) -> str needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    let name = name_of(data)
+    if l.session.is_empty() { return name }
+    for h in l.held { if h.name == name { return name } }
+    if !secret(path) && open_dir(mut l) {
+        let at = "${l.dir}/$name"
+        let facts: [u64; 6] = [0; 6]
+        let found = app.sys.C.file_look(at, mut facts) == 0 && facts[1] == data.len()
+        if found || app.sys.C.file_save(at, data, PRIVATE_FILE, facts[0]) == 0 { return name }
+    }
+    l.held.push(Held { name: name.clone(), data: data.to_vec() })
+    name
+}
+
+/// Writes the change down, before it happens or right after it.
+pub fn Log.add(mut l: Log, c: Change) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    if !open_dir(mut l) { return }
+    let out = std.bytes.Bytes.with_capacity(256)
+    if !l.titled {
+        l.titled = true
+        push_head(mut out, l.turn, "title", l.title)
+    }
+    push_change(mut out, l.turn, c)
+    append(l, out)
+}
+
+/// The turns that can be taken back, newest first.
+pub fn Log.turns(mut l: Log) -> Vec<Turn> needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    let groups = read_log(mut l)
+    let done = standing(groups).0
+    let out: Vec<Turn> = []
+    let i = done.len()
+    while i > 0 {
+        i -= 1
+        let g = groups[done[i]]
+        out.push(Turn { id: g.id, title: g.title.clone(), files: paths_of(g.changes).len() })
+    }
+    out
+}
+
+/// Takes back the last `count` turns that changed files. Returns what happened, a line for each file.
+pub fn Log.undo(mut l: Log, count: u64, cwd: str, now_ms: u64) -> Result<str, str> needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    let groups = read_log(mut l)
+    let done = standing(groups).0
+    if done.is_empty() { return .Err("Nothing to undo in this session") }
+    let from = done.len() - std.num.clamp(count, 1, done.len())
+    let changes: Vec<Change> = []
+    let ids = ""
+    for k in from..done.len() {
+        let g = groups[done[k]]
+        for c in g.changes { changes.push(c.clone()) }
+        ids.push("${g.id} ")
+    }
+    let n = done.len() - from
+    let what = if n == 1 { "\"${groups[done[from]].title}\"" } else { "$n turns, back to before \"${groups[done[from]].title}\"" }
+    let rows = ""
+    if !take_back(mut l, changes, "undo", ids.trim(), cwd, now_ms, mut rows) { return .Err("Could not take back $what$rows") }
+    .Ok("Took back $what$rows")
+}
+
+/// Brings back what the last /undo took.
+pub fn Log.redo(mut l: Log, cwd: str, now_ms: u64) -> Result<str, str> needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    let groups = read_log(mut l)
+    let undone = standing(groups).1
+    if undone.is_empty() { return .Err("Nothing to redo") }
+    let g = groups[undone[undone.len() - 1]]
+    let rows = ""
+    if !take_back(mut l, g.changes, "redo", "${g.id}", cwd, now_ms, mut rows) { return .Err("Could not redo$rows") }
+    .Ok("Brought back the changes$rows")
+}
+
+/// Undoes `changes` file by file, the newest first. What somebody else changed since stays: their part is merged, or the file is left
+/// alone. False when no file could be taken back.
+priv fn take_back(mut l: Log, changes: Vec<Change>, how: str, over: str, cwd: str, now_ms: u64, mut rows: str) -> bool
+needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    let out = std.bytes.Bytes.new()
+    push_head(mut out, now_ms, how, over)
+    let any = false
+    let base = std.sys.Fs.resolve(cwd) ?? cwd.clone()
+    for path in paths_of(changes) {
+        let chain: Vec<Change> = []
+        let keep = path.len()
+        for c in changes {
+            if c.path == path { chain.push(c.clone()) }
+            // A folder made for another file goes as well, when both files are gone.
+            if c.keep < keep && in_new_folder(path, c) { keep = c.keep }
+        }
+        let row = match undo_file(mut l, path, chain, keep, now_ms, mut out) {
+            .Ok(text) => {
+                any = true
+                text
+            },
+            .Err(why) => {
+                let first = chain[0]
+                let kept = if first.old.is_empty() { "" } else { save_copy(mut l, path, first.old, now_ms) }
+                if kept.is_empty() { "stays as it is: $why" } else { "stays as it is: $why. The version before is in $kept" }
+            },
+        }
+        rows.push("\n${std.path.relative(base, path)} $row")
+    }
+    if any { append(l, out) }
+    any
+}
+
+/// Whether `path` lies in the topmost folder that had to be made for `c`, or is its file.
+priv fn in_new_folder(path: str, c: Change) -> bool {
+    let end = c.path.find_from("/", std.num.min(c.keep + 1, c.path.len())) ?? return c.path == path
+    path.starts_with(c.path[0..end + 1])
+}
+
+priv fn undo_file(mut l: Log, path: str, chain: Vec<Change>, keep: u64, now_ms: u64, mut out: std.bytes.Bytes) -> Result<str, str>
+needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    let file = load(path, std.u64.MAX / 4)?
+    let disk = if file.stamp == 0 { "" } else { name_of(file.data) }
+    let at = disk.clone()
+    let merged = false
+    let i = chain.len()
+    while i > 0 {
+        i -= 1
+        let c = chain[i]
+        if !c.why.is_empty() { return .Err(c.why.clone()) }
+        if at == c.fresh {
+            at = c.old.clone()
+            continue
+        }
+        // Somewhere earlier in the chain already: another change covers this one.
+        let known = at == c.old
+        for k in 0..i { if chain[k].old == at || chain[k].fresh == at { known = true } }
+        if known { continue }
+        if at == disk { let _ = l.put(path, file.data) }
+        let .Some(text) = merge_out(l, c, at) else { return .Err("it was changed since, in the same place") }
+        at = l.put(path, text)
+        merged = true
+    }
+    let first = chain[0]
+    let mode = if first.old_mode != 0 && file.mode == chain[chain.len() - 1].mode { first.old_mode } else { file.mode }
+    if at == disk && (at.is_empty() || mode == file.mode) { return .Ok("was back already") }
+    let code: i32 = 0
+    if at.is_empty() {
+        let _ = l.put(path, file.data)
+        code = app.sys.C.file_remove(path, file.stamp, keep)
+    } else {
+        let .Some(data) = get(l, at) else { return .Err("its old contents were not kept") }
+        if file.stamp != 0 { let _ = l.put(path, file.data) }
+        code = app.sys.C.file_save(path, data, mode.to_u32(), file.stamp)
+    }
+    if code != 0 { return .Err(reason(code)) }
+    push_change(mut out, now_ms, Change { path: path.clone(), old: disk.clone(), fresh: at.clone(), old_mode: file.mode, mode: mode, keep: keep })
+    .Ok(if at.is_empty() { "is removed" } else if disk.is_empty() { "is there again" } else if merged { "is back, with the later changes kept" } else { "is back" })
+}
+
+/// The file `at` without the change `c`, when that is certain.
+priv fn merge_out(l: Log, c: Change, at: str) -> Option<str> needs { app.sys.C } {
+    if c.fresh.is_empty() || c.old.is_empty() || at.is_empty() { return .None }
+    let base = std.text.from_utf8(get(l, c.fresh)?) ?? return .None
+    let ours = std.text.from_utf8(get(l, at)?) ?? return .None
+    let theirs = std.text.from_utf8(get(l, c.old)?) ?? return .None
+    if base.contains("\0") || ours.contains("\0") { return .None }
+    app.diff.merge(base, ours, theirs)
+}
+
+/// Puts the contents beside the log under the file's own name, for the user to look at.
+priv fn save_copy(mut l: Log, path: str, name: str, now_ms: u64) -> str needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    let .Some(data) = get(l, name) else { return "" }
+    if secret(path) { return "" }
+    let at = "${l.dir}/$now_ms/${std.path.file_name(path) ?? "file"}"
+    let facts: [u64; 6] = [0; 6]
+    if app.sys.C.file_look(at, mut facts) == 0 { return "" }
+    if app.sys.C.file_save(at, data, PRIVATE_FILE, 0) == 0 { at } else { "" }
+}
+
+priv fn get(l: Log, name: str) -> Option<Vec<u8>> needs { app.sys.C } {
+    for h in l.held { if h.name == name { return .Some(h.data.clone()) } }
+    let .Ok(file) = load("${l.dir}/$name", std.u64.MAX / 4) else { return .None }
+    if file.stamp == 0 || name_of(file.data) != name { return .None }
+    .Some(file.data)
+}
+
+priv fn name_of(data: [u8]) -> str {
+    "${std.text.fmt_hex_u64(std.hash.wyhash(data, 0), 16)}-${data.len()}"
+}
+
+/// Files whose name says that they hold a secret: the permission check asks for these wherever they are.
+priv fn secret(path: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let args = std.bytes.Bytes.new()
+    args.push_str("{\"path\":")
+    app.json.quote(mut args, path)
+    args.push_byte('}')
+    app.permit.check(.Auto, app.types.ToolCall { id: "", name: "read", args: args.into_str_lossy() }, "/") == .Ask
+}
+
+/// Which turns stand, and which /undo can still be brought back: indexes into `groups`, oldest first.
+priv fn standing(groups: Vec<Group>) -> (Vec<u64>, Vec<u64>) {
+    let taken: Vec<u64> = []
+    let undone: Vec<u64> = []
+    for i in 0..groups.len() {
+        let g = groups[i]
+        match g.kind {
+            .Turn => undone.clear(),
+            .Undo => {
+                undone.push(i)
+                for id in g.over { taken.push(id) }
+            },
+            .Redo => {
+                let u = undone.pop() ?? continue
+                taken.retain { id => !groups[u].over.contains(id) }
+            },
+        }
+    }
+    let done: Vec<u64> = []
+    for i in 0..groups.len() { if groups[i].kind == .Turn && !taken.contains(groups[i].id) { done.push(i) } }
+    (done, undone)
+}
+
+/// The files, the last one changed first.
+priv fn paths_of(changes: Vec<Change>) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = changes.len()
+    while i > 0 {
+        i -= 1
+        if !out.contains(changes[i].path) { out.push(changes[i].path.clone()) }
+    }
+    out
+}
+
+priv fn read_log(mut l: Log) -> Vec<Group> needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    let out: Vec<Group> = []
+    if l.dir.is_empty() {
+        let dir = dir_of(l.session)
+        if dir.is_empty() || !(std.sys.Fs.exists("$dir/log") ?? false) { return out }
+        l.dir = dir
+    }
+    let text = std.sys.Fs.read_text("${l.dir}/log") ?? ""
+    for line in text.split("\n") {
+        let id = app.json.num_at(line, "turn") ?? continue
+        let at = out.len()
+        for i in 0..out.len() { if out[i].id == id { at = i } }
+        if at == out.len() { out.push(Group { id: id }) }
+        if app.json.text_at(line, "path") is .Some(path) {
+            out[at].changes.push(Change {
+                path: path
+                old: app.json.text_at(line, "old") ?? ""
+                fresh: app.json.text_at(line, "new") ?? ""
+                old_mode: app.json.num_at(line, "old_mode") ?? 0
+                mode: app.json.num_at(line, "mode") ?? 0
+                keep: app.json.num_at(line, "keep") ?? 0
+                why: app.json.text_at(line, "why") ?? ""
+            })
+            continue
+        }
+        if app.json.text_at(line, "title") is .Some(title) { out[at].title = title }
+        for how in ["undo", "redo"] {
+            if app.json.text_at(line, how) is .Some(over) {
+                out[at].kind = if how == "undo" { .Undo } else { .Redo }
+                for id in over.split(" ") { out[at].over.push(std.text.parse_u64(id) ?? continue) }
+            }
+        }
+    }
+    out
+}
+
+priv fn push_head(mut out: std.bytes.Bytes, turn: u64, key: str, value: str) {
+    out.push_str("{\"turn\":$turn,\"$key\":")
+    app.json.quote(mut out, value)
+    out.push_str("}\n")
+}
+
+priv fn push_change(mut out: std.bytes.Bytes, turn: u64, c: Change) {
+    out.push_str("{\"turn\":$turn,\"path\":")
+    app.json.quote(mut out, c.path)
+    out.push_str(",\"old\":\"${c.old}\",\"new\":\"${c.fresh}\",\"old_mode\":${c.old_mode},\"mode\":${c.mode},\"keep\":${c.keep}")
+    if !c.why.is_empty() {
+        out.push_str(",\"why\":")
+        app.json.quote(mut out, c.why)
+    }
+    out.push_str("}\n")
+}
+
+priv fn append(l: Log, text: std.bytes.Bytes) needs { std.sys.Fs } {
+    let path = std.path.OsPath.from_str("${l.dir}/log")
+    let fd = std.sys.Fs.open_mode_os(path, .Append, PRIVATE_FILE) ?? return
+    std.sys.Fs.write_all(fd, text.view_of()) ?? ()
+    std.sys.Fs.close_quiet(move fd)
+}
+
+priv fn dir_of(session: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    if session.is_empty() || session.contains("/") || session.contains("..") { return "" }
+    let home = std.sys.Fs.resolve(std.sys.home_dir() ?? return "") ?? return ""
+    "$home/.${app.NAME}/undo/$session"
+}
+
+/// Makes the folder of this session, and then forgets the oldest ones.
+priv fn open_dir(mut l: Log) -> bool needs { std.sys.Fs, std.sys.Env } {
+    if !l.dir.is_empty() { return true }
+    let dir = dir_of(l.session)
+    if dir.is_empty() { return false }
+    let base = std.path.parent(dir) ?? return false
+    std.sys.Fs.create_dir_mode(std.path.parent(base) ?? "", PRIVATE_DIR) ?? ()
+    std.sys.Fs.create_dir_mode(base, PRIVATE_DIR) ?? ()
+    let fresh = (try std.sys.Fs.create_dir_mode(dir, PRIVATE_DIR)).is_ok()
+    if fresh { sweep(base) }
+    if !fresh && !(std.sys.Fs.exists(dir) ?? false) { return false }
+    l.dir = dir
+    true
+}
+
+priv fn sweep(base: str) needs { std.sys.Fs } {
+    let ages: Vec<i64> = []
+    let entries = std.sys.Fs.list(base) ?? return
+    for e in entries { ages.push((std.sys.Fs.lstat("$base/${e.name}") ?? continue).modified.ns) }
+    if ages.len() != entries.len() { return }
+    for i in 0..ages.len() {
+        let newer: u64 = 0
+        let newest = ages[i]
+        for at in ages {
+            if at > ages[i] { newer += 1 }
+            newest = std.num.max(newest, at)
+        }
+        if newer >= KEEP_SESSIONS || newest - ages[i] > KEEP_NS { clear("$base/${entries[i].name}", 2) }
+    }
+}
+
+/// Removes the log of a session that is gone.
+pub fn forget(session: str) needs { std.sys.Fs, std.sys.Env } {
+    let dir = dir_of(session)
+    if !dir.is_empty() { clear(dir, 2) }
+}
+
+/// Removes a folder that is at most `depth` folders deep. Fs.remove_tree would bring Blood's own allocator into the program.
+priv fn clear(path: str, depth: u64) needs { std.sys.Fs } {
+    if depth > 0 {
+        let entries = std.sys.Fs.list(path) ?? return
+        for e in entries { if e.kind is .Dir { clear("$path/${e.name}", depth - 1) } else { std.sys.Fs.remove("$path/${e.name}") ?? () } }
+    }
+    std.sys.Fs.remove(path) ?? ()
+}

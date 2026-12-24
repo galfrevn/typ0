@@ -35,6 +35,7 @@ int32_t sys_net_open(const uint8_t *url, size_t url_len, const uint8_t *headers,
                       const uint8_t *body, size_t body_len);
 int64_t sys_net_read(int32_t h, uint8_t *buf, size_t cap);   // >0 bytes, 0 nothing yet, -1 finished
 int32_t sys_net_status(int32_t h);                           // HTTP status, 0 before headers, -1 transport error
+int32_t sys_net_retry_after(int32_t h);                      // seconds the server asked to wait, 0 when it did not
 int64_t sys_net_error(int32_t h, uint8_t *buf, size_t cap);  // transport error text
 void sys_net_close(int32_t h);                               // cancels if still running and frees the slot
 int32_t sys_net_wake_fd(void);   // used by sys_wait; -1 until started
@@ -64,4 +65,12 @@ int32_t sys_clone(const uint8_t *from, size_t from_len, const uint8_t *to, size_
 int32_t sys_grep_scan(const uint8_t *root, size_t root_len, const uint8_t *rels, size_t rels_len,
                       const uint8_t *needle, size_t needle_len, int32_t flags,
                       uint8_t *hits, size_t hits_len);
+
+// ---- files.c: files by their real path, without following any link
+int32_t sys_file_look(const uint8_t *path, size_t len, uint64_t *out, size_t cap);
+int64_t sys_file_read(const uint8_t *path, size_t len, uint8_t *buf, size_t cap);
+int32_t sys_file_save(const uint8_t *path, size_t len, const uint8_t *data, size_t size, uint32_t mode, uint64_t stamp);
+int32_t sys_file_remove(const uint8_t *path, size_t len, uint64_t stamp, size_t keep);
+int64_t sys_run(const uint8_t *argv, size_t argv_len, const uint8_t *env, size_t env_len, const uint8_t *input, size_t input_len,
+                uint8_t *out, size_t cap, uint32_t ms);  // argv and env: parts that end in a zero byte
 #endif

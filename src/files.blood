@@ -1,7 +1,5 @@
-/// The file tools: read, write, edit and undo.
+/// The file tools: read, write and edit.
 namespace app.files
-
-const MAX_UNDO: u64 = 50
 
 const READ_MAX_LINES: u64 = 2000
 
@@ -17,6 +15,8 @@ const BINARY: str = "it is a binary file"
 
 const LOAD_MAX: u64 = 64 * 1024 * 1024
 
+const NEWS_LINES: u64 = 60
+
 priv struct Edit {
     old: str, fresh: str, all: bool
 }
@@ -25,15 +25,13 @@ priv struct Rep {
     start: u64, end: u64, repl: str, owner: u64
 }
 
-priv struct EditOutcome {
-    target: str
-    original: str
-    updated: str
-}
-
-/// Contents before each change, newest last. `None` means the file did not exist.
+/// What the file tools remember: the call that the permission check judged last, the files as the model knows them, and the checkpoints.
 pub struct Undo {
-    pub paths: Vec<str> = [], pub olds: Vec<Option<str>> = []
+    pub log: app.checkpoint.Log = app.checkpoint.Log {}
+    asked: str = ""
+    given: str = ""
+    real: str = ""
+    seen: Vec<Seen> = []
     pub editor: Editor = Editor {}
 }
 
@@ -47,6 +45,89 @@ pub struct Editor {
     pub text: Option<str> = .None
     /// What the last call changed; the editor still has to save it.
     pub unsaved: Option<str> = .None
+    /// What the model knew of the file before that.
+    known: Vec<Seen> = []
+}
+
+/// The text that the model read or wrote last, as a digest. A sum of 0 means a session before this one: then only the time counts.
+priv struct Seen { path: str, sum: u64 = 0, lines: str = "", at: u64 = 0 }
+
+/// The call with its path followed through all links, for the permission check and for the user's eyes. The tool then works on exactly
+/// this path, whatever happens to the links in the meantime.
+pub fn Undo.gate(mut u: Undo, move call: app.types.ToolCall, cwd: str) -> app.types.ToolCall needs { std.sys.Fs, std.sys.Env } {
+    u.asked = ""
+    u.given = ""
+    let n = call.name
+    if n != "read" && n != "write" && n != "edit" && n != "grep" && n != "glob" && n != "list" { return call }
+    let raw = app.json.text_at(call.args, "path") ?? return call
+    if raw.is_empty() { return call }
+    let path = resolve(raw, cwd)
+    let real = std.sys.Fs.resolve(path) ?? return call
+    let base = std.sys.Fs.resolve(cwd) ?? return call
+    let shown = if inside(real, base) { std.path.normalize("$cwd/${real[base.len()..]}") } else { real.clone() }
+    u.asked = call.args.clone()
+    u.real = real
+    if shown != path {
+        // The first of two equal keys counts.
+        let out = std.bytes.Bytes.with_capacity(call.args.len() + shown.len() + 16)
+        out.push_str("{\"path\":")
+        app.json.quote(mut out, display_path(shown, cwd))
+        out.push_byte(',')
+        out.push_str(call.args[(call.args.find("{") ?? 0) + 1..])
+        call.args = out.into_str_lossy()
+    }
+    u.given = call.args.clone()
+    call
+}
+
+/// The arguments as they were judged, when these are the ones that were.
+pub fn Undo.allowed(u: Undo, args: str) -> str { if u.asked == args && !args.is_empty() { u.given.clone() } else { args.clone() } }
+
+/// Takes over what an earlier run of this session knew: the files its calls name, as they were at `at` (nanoseconds).
+pub fn Undo.recall(mut u: Undo, msgs: Vec<app.types.Msg>, at: u64, cwd: str) needs { std.sys.Fs, std.sys.Env } {
+    let raws: Vec<str> = []
+    for m in msgs {
+        for c in m.calls {
+            if c.name != "read" && c.name != "write" && c.name != "edit" { continue }
+            let raw = app.json.text_at(c.args, "path") ?? continue
+            if raws.contains(raw) { continue }
+            let real = std.sys.Fs.resolve(resolve(raw, cwd)) ?? continue
+            u.seen.push(Seen { path: real, at: at })
+            raws.push(raw)
+        }
+    }
+}
+
+/// The editor could not save the last change: the model knows the file as it was before.
+pub fn Undo.not_saved(mut u: Undo) { u.seen = std.mem.take(mut u.editor.known) }
+
+priv fn Undo.saw(mut u: Undo, path: str, text: str) {
+    u.seen.retain { s => s.path != path }
+    u.seen.push(Seen { path: path.clone(), sum: std.hash.wyhash(text, 0), lines: app.diff.digest(text) })
+}
+
+/// The lines that somebody else changed since the model last read or wrote the file; "" when that is all we know. None when it is the
+/// same, or when the model never saw it.
+priv fn Undo.news(u: Undo, path: str, file: app.checkpoint.File, text: str) -> Option<str> {
+    for s in u.seen {
+        if s.path != path { continue }
+        if s.sum == 0 { return if file.at > s.at { .Some("") } else { .None } }
+        if s.sum == std.hash.wyhash(text, 0) { return .None }
+        return .Some(app.diff.since(s.lines, text, NEWS_LINES))
+    }
+    .None
+}
+
+priv fn Undo.knows(u: Undo, path: str) -> bool {
+    for s in u.seen { if s.path == path { return true } }
+    false
+}
+
+/// The real path to work on. Without the permission check's word only a harmless one in the workspace will do.
+priv fn Undo.target(u: Undo, name: str, args: str, path: str, cwd: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Env } {
+    if !u.given.is_empty() && u.given == args { return .Ok(u.real.clone()) }
+    if denied(name, args, cwd) { return .Err("it is not safe to $name") }
+    real_target(path, cwd)
 }
 
 /// Resolves a tool path against `cwd`; "~" is the home folder.
@@ -66,8 +147,8 @@ pub fn resolve(path: str, cwd: str) -> str needs {
     std.path.normalize(p)
 }
 
-pub fn read(args: str, cwd: str, u: Undo) -> app.types.ToolResult needs {
-    std.sys.Fs, std.sys.Env
+pub fn read(args: str, cwd: str, mut u: Undo) -> app.types.ToolResult needs {
+    app.sys.C, std.sys.Fs, std.sys.Env
 } {
     let .Some(raw_path) = app.json.text_at(args, "path") else {
         return failure( .Read, "Read", "read requires a string path")
@@ -79,8 +160,11 @@ pub fn read(args: str, cwd: str, u: Undo) -> app.types.ToolResult needs {
     let rel: str = display_path(path, cwd)
     let label: str = std.text.concat("Read ", rel)
     let kept: str = app.images.behind(raw_path)
-    if kept.is_empty() && denied("read", args, cwd) {
-        return cant( .Read, label, rel, "it is not safe to read")
+    if !kept.is_empty() {
+        return match app.images.open(kept, rel) {
+            .Ok(m) => picture(rel, m),
+            .Err(why) => cant( .Read, label, rel, why),
+        }
     }
     let offset_raw: u64 = app.json.num_at(args, "offset") ?? 1
     let offset: u64 = if offset_raw == 0 {
@@ -102,25 +186,23 @@ pub fn read(args: str, cwd: str, u: Undo) -> app.types.ToolResult needs {
         }
         limit = READ_MAX_LINES
     }
-    let target: str = if !kept.is_empty() {
-        kept
-    } else {
-        match real_target(path, cwd) {
-            .Ok(t) => t,
-            .Err(why) => {
-                if !app.spill.owns(path) { return cant( .Read, label, rel, why) }
-                path.clone()
-            },
+    let target: str = match u.target("read", args, path, cwd) {
+        .Ok(t) => t,
+        .Err(why) => return cant( .Read, label, rel, why),
+    }
+    let file = match app.checkpoint.load(target, LOAD_MAX) {
+        .Ok(f) => f,
+        .Err(why) => return cant( .Read, label, rel, why),
+    }
+    if file.stamp == 0 && u.editor.text is .None { return failure( .Read, move label, missing_message(rel, target)) }
+    let text: str = u.current(file) ?? ""
+    if text.starts_with("%PDF-") || (text.is_empty() && !file.data.is_empty() && u.editor.text is .None) {
+        return match app.images.of_bytes(file.data, rel) {
+            .Ok(m) => picture(rel, m),
+            .Err(why) => cant( .Read, label, rel, "$BINARY, and $why"),
         }
     }
-    let text: str = match current_text(target, u) {
-        .Ok( .Some(t)) => t,
-        .Ok( .None) => return failure( .Read, move label, missing_message(rel, target)),
-        .Err(why) => return if why == BINARY { picture(target, rel) } else { cant( .Read, label, rel, why) },
-    }
-    if text.starts_with("%PDF-") {
-        return picture(target, rel)
-    }
+    u.saw(target, text)
     let body: str = if has_bom(text) {
         text[3..].clone()
     } else {
@@ -246,23 +328,18 @@ pub fn read(args: str, cwd: str, u: Undo) -> app.types.ToolResult needs {
 }
 
 /// Pictures and PDFs go to the model as they are.
-priv fn picture(target: str, rel: str) -> app.types.ToolResult needs {
-    std.sys.Fs, std.sys.Env
-} {
-    match app.images.open(target, rel) {
-        .Ok(m) => app.types.ToolResult {
-            ok: true,
-            output: "$rel: ${app.images.about(m)}",
-            act: .Read,
-            label: "Read $rel (${app.images.shape(m)})",
-            media: [m]
-        },
-        .Err(why) => cant( .Read, std.text.concat("Read ", rel), rel, "$BINARY, and $why"),
+priv fn picture(rel: str, move m: app.types.Media) -> app.types.ToolResult {
+    app.types.ToolResult {
+        ok: true,
+        output: "$rel: ${app.images.about(m)}",
+        act: .Read,
+        label: "Read $rel (${app.images.shape(m)})",
+        media: [m]
     }
 }
 
 pub fn write(args: str, cwd: str, mut u: Undo) -> app.types.ToolResult needs {
-    std.sys.Fs, std.sys.Env
+    app.sys.C, std.sys.Fs, std.sys.Env
 } {
     let .Some(raw_path) = app.json.text_at(args, "path") else {
         return failure( .Write, "Write", "write requires a string path")
@@ -278,57 +355,44 @@ pub fn write(args: str, cwd: str, mut u: Undo) -> app.types.ToolResult needs {
     }
     let path: str = resolve(raw_path, cwd)
     let rel: str = display_path(path, cwd)
-    let label: str = std.text.concat("Write ", rel)
-    if denied("write", args, cwd) {
-        return cant( .Write, label, rel, "it is not safe to write")
-    }
-    let target: str = match real_target(path, cwd) {
+    let label: str = "Write $rel"
+    let target: str = match u.target("write", args, path, cwd) {
         .Ok(t) => t,
         .Err(why) => return cant( .Write, label, rel, why),
     }
-    let old_opt: Option<str> = match current_text(target, u) {
-        .Ok(v) => v,
+    let file = match app.checkpoint.load(target, LOAD_MAX) {
+        .Ok(f) => f,
         .Err(why) => return cant( .Write, label, rel, why),
     }
-    let existed: bool = old_opt is .Some(_)
-    if !existed {
-        let parent: str = std.path.parent(target) ?? "."
-        if parent != "." {
-            try {
-                std.sys.Fs.make_dir_all(parent)?
-            }
-            catch {
-                std.sys.IoError {
-                    kind,..
-                } => {
-                    return failure( .Write, move label, cannot_create_folder(rel, std.sys.IoKind.message(kind)))
-                },
-            }
+    let old: str = match u.current(file) {
+        .Some(t) => t,
+        .None => return cant( .Write, label, rel, BINARY),
+    }
+    let existed = file.stamp != 0 || u.editor.text is .Some(_)
+    let note = ""
+    if existed {
+        if u.news(target, file, old) is .Some(news) {
+            u.saw(target, old)
+            return failure( .Write, move label, "${changed_text(rel, news)}\nNothing was written. Keep these changes: write again with them in your text.")
+        }
+        content = like_before(old, move content)
+        if content == old {
+            u.saw(target, old)
+            return app.types.ToolResult { ok: true, output: "$rel has exactly this text already", act: .Write, label: "$label: no change" }
+        }
+        if !u.knows(target) && old.trim().len() > 0 {
+            note = "Note: $rel existed already, with ${count_lines(old)} lines that you had not read. They are gone now; the user can bring them back with /undo.\n"
         }
     }
-    let old_for_diff: str = match old_opt {
-        .Some(t) => t.clone(),
-        .None => "",
-    }
-    let stat: app.diff.Stat = app.diff.stat(old_for_diff, content)
-    let diff: str = app.diff.unified(old_for_diff, content, rel)
-    match save_text(target, path, content, mut u) {
-        .Some(why) => return cant( .Write, label, rel, why),
-        .None => { }
-        ,
-    }
-    push_undo(mut u, target, move old_opt)
-    let final_label: str = write_label(rel, stat.added, stat.removed, existed)
-    let warn: str = app.syntax.quick(rel, old_for_diff, content)
-    let head: str = std.text.concat("Wrote ", rel)
-    put(mut head, "\n")
-    put(mut head, diff)
-    let out: str = with_warning(head, warn)
+    if u.store(target, path, file, old, content) is .Some(why) { return cant( .Write, label, rel, why) }
+    let stat: app.diff.Stat = app.diff.stat(old, content)
+    let diff: str = app.diff.unified(old, content, rel)
+    let warn: str = app.syntax.quick(rel, old, content)
     app.types.ToolResult {
         ok: true,
-        output: out,
+        output: with_warning("${note}Wrote $rel\n$diff", warn),
         act: .Write,
-        label: final_label,
+        label: write_label_text(rel, stat.added, stat.removed, existed),
         added: stat.added,
         removed: stat.removed,
         path: target,
@@ -336,7 +400,7 @@ pub fn write(args: str, cwd: str, mut u: Undo) -> app.types.ToolResult needs {
 }
 
 pub fn edit(args: str, cwd: str, mut u: Undo) -> app.types.ToolResult needs {
-    std.sys.Fs, std.sys.Env
+    app.sys.C, std.sys.Fs, std.sys.Env
 } {
     let .Some(raw_path) = app.json.text_at(args, "path") else {
         return failure( .Edit, "Edit", "edit requires a string path")
@@ -346,122 +410,106 @@ pub fn edit(args: str, cwd: str, mut u: Undo) -> app.types.ToolResult needs {
     }
     let path: str = resolve(raw_path, cwd)
     let rel: str = display_path(path, cwd)
-    let label: str = std.text.concat("Edit ", rel)
-    if denied("edit", args, cwd) {
-        return cant( .Edit, label, rel, "it is not safe to edit")
-    }
+    let label: str = "Edit $rel"
     let edits: Vec<Edit> = match edits_from_args(args) {
         .Ok(v) => v,
         .Err(msg) => return failure( .Edit, move label, msg),
     }
-    let outcome: EditOutcome = match make_edit(path, cwd, rel, edits, u) {
-        .Ok(o) => o,
-        .Err(msg) => return failure( .Edit, move label, msg),
+    let target: str = match u.target("edit", args, path, cwd) {
+        .Ok(t) => t,
+        .Err(why) => return cant( .Edit, label, rel, why),
     }
-    let stat: app.diff.Stat = app.diff.stat(outcome.original, outcome.updated)
-    let diff: str = app.diff.unified(outcome.original, outcome.updated, rel)
-    let warn: str = app.syntax.quick(rel, outcome.original, outcome.updated.clone())
-    match save_text(outcome.target, path, outcome.updated, mut u) {
-        .Some(why) => return cant( .Edit, label, rel, why),
-        .None => { }
-        ,
+    let file = match app.checkpoint.load(target, LOAD_MAX) {
+        .Ok(f) => f,
+        .Err(why) => return cant( .Edit, label, rel, why),
     }
-    push_undo(mut u, outcome.target, .Some(outcome.original))
-    let final_label: str = edit_label(rel, stat.added, stat.removed)
-    let head: str = std.text.concat("Edited ", rel)
-    put(mut head, "\n")
-    put(mut head, diff)
-    let out: str = with_warning(head, warn)
+    if file.stamp == 0 && u.editor.text is .None { return failure( .Edit, move label, missing_message(rel, target)) }
+    let old: str = match u.current(file) {
+        .Some(t) => t,
+        .None => return cant( .Edit, label, rel, BINARY),
+    }
+    // Text that is there word for word can be replaced without touching what somebody else changed; a likeness is not enough then.
+    let news = u.news(target, file, old)
+    let updated = match make_edit(old, edits, rel, news is .Some(_)) {
+        .Ok(t) => t,
+        .Err(why) => {
+            let .Some(lines) = news else { return failure( .Edit, move label, why) }
+            u.saw(target, old)
+            return failure( .Edit, move label, "${changed_text(rel, lines)}\nNothing was edited, because $why\nRepeat the edit on the new text.")
+        },
+    }
+    if u.store(target, path, file, old, updated) is .Some(why) { return cant( .Edit, label, rel, why) }
+    let stat: app.diff.Stat = app.diff.stat(old, updated)
+    let head = "Edited $rel\n${app.diff.unified(old, updated, rel)}"
+    if news is .Some(lines) { head = "$head${changed_text(rel, lines)}\nThe edit is done, these changes are kept.\n" }
+    let warn: str = app.syntax.quick(rel, old, updated)
     app.types.ToolResult {
         ok: true,
-        output: out,
+        output: with_warning(head, warn),
         act: .Edit,
-        label: final_label,
+        label: edit_label_text(rel, stat.added, stat.removed),
         added: stat.added,
         removed: stat.removed,
-        path: outcome.target,
+        path: target,
     }
+}
+
+priv fn changed_text(rel: str, news: str) -> str {
+    if news.is_empty() { return "$rel changed since you last read it, and not through you. Read it again." }
+    "$rel changed since you last read it, and not through you:\n${news.trim_end()}"
+}
+
+/// `text` with the byte order mark and the line ends of the file it replaces: `read` does not show them, so the model cannot know.
+priv fn like_before(old: str, move text: str) -> str {
+    if !text.contains("\r") && old.contains("\r\n") && std.text.count(old, "\n") == std.text.count(old, "\r\n") { text = to_crlf(text) }
+    if has_bom(old) && !has_bom(text) { with_bom(text) } else { text }
+}
+
+/// Saves `text` over `file`, when that is still what is there, and writes a checkpoint. Returns why it could not. An editor that saves
+/// by itself gets the text instead, for `path`.
+priv fn Undo.store(mut u: Undo, target: str, path: str, file: app.checkpoint.File, old: str, text: str) -> Option<str>
+needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    let near = std.path.parent(target) ?? "/"
+    while near.len() > 1 && !(std.sys.Fs.exists(near) ?? true) { near = std.path.parent(near) ?? "/" }
+    let before = if file.stamp != 0 { u.log.put(target, old) } else { "" }
+    if u.editor.writes {
+        u.editor.path = path.clone()
+        u.editor.unsaved = .Some(text.clone())
+        u.editor.known = u.seen.clone()
+    } else {
+        let code = app.sys.C.file_save(target, text, file.mode.to_u32(), file.stamp)
+        if code != 0 { return .Some(app.checkpoint.reason(code)) }
+    }
+    let fresh = u.log.put(target, text)
+    u.log.add(app.checkpoint.Change { path: target.clone(), old: before, fresh: fresh, old_mode: file.mode, mode: file.mode, keep: near.len() })
+    u.saw(target, text)
+    .None
+}
+
+/// The file as the editor has it, else as it is on disk; None when that is no text.
+priv fn Undo.current(u: Undo, file: app.checkpoint.File) -> Option<str> { if u.editor.text is .Some(t) { .Some(t.clone()) } else { text_of(file) } }
+
+/// The text of a file, "" for no file, None for a binary one.
+priv fn text_of(file: app.checkpoint.File) -> Option<str> {
+    let text = std.text.from_utf8_slice(file.data.view_of()) ?? return .None
+    if text.contains("\u{0}") { .None } else { .Some(text) }
 }
 
 /// What `write` or `edit` would do, as diff rows for the approval panel.
-pub fn preview(name: str, args: str, cwd: str, cols: u64) -> Vec<str> needs {
-    std.sys.Fs, std.sys.Env
-} {
-    let is_write: bool = name == "write" || name == "Write"
-    let is_edit: bool = name == "edit" || name == "Edit"
-    if !is_write && !is_edit {
-        return []
+pub fn preview(name: str, args: str, cwd: str, cols: u64) -> Vec<str> needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    if name != "write" && name != "edit" { return [] }
+    let raw = app.json.text_at(args, "path") ?? return []
+    let path = resolve(raw, cwd)
+    let .Ok(file) = app.checkpoint.load(std.sys.Fs.resolve(path) ?? return [], LOAD_MAX) else { return [] }
+    let old = text_of(file) ?? return []
+    let next = if name == "write" {
+        like_before(old, app.json.text_at(args, "content") ?? return [])
+    } else {
+        let .Ok(edits) = edits_from_args(args) else { return [] }
+        let .Ok(text) = make_edit(old, edits, display_path(path, cwd), false) else { return [] }
+        text
     }
-    let .Some(raw_path) = app.json.text_at(args, "path") else {
-        return []
-    }
-    if raw_path.len() == 0 {
-        return []
-    }
-    let path: str = resolve(raw_path, cwd)
-    let rel: str = display_path(path, cwd)
-    if denied(name, args, cwd) {
-        return []
-    }
-    if is_write {
-        let .Some(content) = app.json.text_at(args, "content") else {
-            return []
-        }
-        let .Ok(target) = real_target(path, cwd) else {
-            return []
-        }
-        let old: str = match load_text(target) {
-            .Ok( .Some(t)) => t,
-            .Ok( .None) => "",
-            .Err(_) => return [],
-        }
-        return app.diff.rows(old, content, cols, PREVIEW_MAX_ROWS)
-    }
-    let edits: Vec<Edit> = match edits_from_args(args) {
-        .Ok(v) => v,
-        .Err(_) => return [],
-    }
-    match make_edit(path, cwd, rel, edits, Undo {}) {
-        .Ok(o) => app.diff.rows(o.original, o.updated, cols, PREVIEW_MAX_ROWS),
-        .Err(_) => [],
-    }
-}
-
-/// Restores the latest change and returns a line about it, or None when there is nothing to undo.
-pub fn Undo.pop(mut u: Undo) -> Option<str> needs {
-    std.sys.Fs
-} {
-    if u.paths.len() == 0 || u.olds.len() != u.paths.len() {
-        return .None
-    }
-    let idx: u64 = u.paths.len() - 1
-    let path: str = u.paths[idx].clone()
-    let old_opt: Option<str> = u.olds[idx].clone()
-    let _ = u.paths.try_pop()
-    let _ = u.olds.try_pop()
-    match old_opt {
-        .Some(old) => {
-            match store_text(path, old) {
-                .Some(why) => .Some(cannot_undo(path, why)),
-                .None => .Some(std.text.concat("Undid ", path)),
-            }
-        },
-        .None => {
-            try {
-                std.sys.Fs.remove(path)?
-            }
-            catch {
-                std.sys.IoError {
-                    kind,..
-                } => {
-                    if !(kind is .NotFound) {
-                        return .Some(cannot_undo(path, std.sys.IoKind.message(kind)))
-                    }
-                },
-            }
-            .Some(std.text.concat("Undid ", path))
-        },
-    }
+    app.diff.rows(old, next, cols, PREVIEW_MAX_ROWS)
 }
 
 priv fn denied(name: str, args: str, cwd: str) -> bool needs { std.sys.Fs, std.sys.Env } {
@@ -569,65 +617,6 @@ priv fn real_target(path: str, cwd: str) -> Result<str, str> needs {
         return .Err("it is outside the workspace")
     }
     .Ok(r)
-}
-
-priv fn load_text(path: str) -> Result<Option<str>, str> needs {
-    std.sys.Fs
-} {
-    let st: std.sys.Stat = try {
-        std.sys.Fs.lstat(path)?
-    }
-    catch {
-        std.sys.IoError {
-            kind,..
-        } => {
-            if kind is .NotFound {
-                return .Ok( .None)
-            }
-            return .Err(std.sys.IoKind.message(kind))
-        },
-    }
-    if st.kind is .Dir {
-        return .Err("it is a folder")
-    }
-    if !(st.kind is .File) {
-        return .Err("it is not a regular file or symbolic links loop")
-    }
-    if st.len > LOAD_MAX {
-        return .Err("file is too large")
-    }
-    let bytes: std.bytes.Bytes = try {
-        std.sys.Fs.read_regular_bounded_nofollow(path, LOAD_MAX)?
-    }
-    catch {
-        std.sys.IoError {
-            kind,..
-        } =>
-        return .Err(std.sys.IoKind.message(kind)),
-    }
-    let text: str = try {
-        std.text.from_utf8_slice(bytes.view_of())?
-    }
-    catch {
-        std.Malformed {
-            ..
-        } =>
-        return .Err(BINARY),
-    }
-    if text.contains("\u{0}") {
-        return .Err(BINARY)
-    }
-    .Ok( .Some(text))
-}
-
-/// The file as the editor has it, else as it is on disk.
-priv fn current_text(path: str, u: Undo) -> Result<Option<str>, str> needs {
-    std.sys.Fs
-} {
-    if u.editor.text is .Some(t) {
-        return .Ok( .Some(t.clone()))
-    }
-    load_text(path)
 }
 
 priv fn near_name(a: str, b: str) -> bool {
@@ -1093,7 +1082,7 @@ priv fn plan_fuzzy(content: str, old: str, repl: str, all: bool, rel: str, owner
     .Ok(reps)
 }
 
-priv fn plan_one(content: str, e: Edit, rel: str, owner: u64) -> Result<Vec<Rep>, str> {
+priv fn plan_one(content: str, e: Edit, rel: str, owner: u64, strict: bool) -> Result<Vec<Rep>, str> {
     if e.old.len() == 0 {
         return .Err("old_text must not be empty")
     }
@@ -1115,14 +1104,15 @@ priv fn plan_one(content: str, e: Edit, rel: str, owner: u64) -> Result<Vec<Rep>
         }
         return .Ok(reps)
     }
+    if strict { return .Err("old_text is not in it word for word.") }
     plan_fuzzy(content, old, repl, e.all, rel, owner)
 }
 
-priv fn apply_edits(raw: str, folded: str, edits: Vec<Edit>, rel: str) -> Result<str, str> {
+priv fn apply_edits(folded: str, edits: Vec<Edit>, rel: str, strict: bool) -> Result<str, str> {
     let total: u64 = edits.len()
     let all_reps: Vec<Rep> = []
     for i in 0..total {
-        match plan_one(folded, edits[i], rel, i + 1) {
+        match plan_one(folded, edits[i], rel, i + 1, strict) {
             .Ok(rs) => {
                 for r in move rs {
                     all_reps.push(r)
@@ -1391,18 +1381,8 @@ priv fn with_bom(s: str) -> str {
     out
 }
 
-priv fn make_edit(path: str, cwd: str, rel: str, edits: Vec<Edit>, u: Undo) -> Result<EditOutcome, str> needs {
-    std.sys.Fs
-} {
-    let target: str = match real_target(path, cwd) {
-        .Ok(t) => t,
-        .Err(why) => return .Err(why.clone()),
-    }
-    let original: str = match current_text(target, u) {
-        .Ok( .Some(t)) => t,
-        .Ok( .None) => return .Err(missing_message(rel, target)),
-        .Err(why) => return .Err(cannot_edit(rel, why)),
-    }
+/// The text after the edits. `strict` takes no old_text that is merely alike.
+priv fn make_edit(original: str, edits: Vec<Edit>, rel: str, strict: bool) -> Result<str, str> {
     let bom: bool = has_bom(original)
     let body: str = if bom {
         original[3..].clone()
@@ -1410,7 +1390,7 @@ priv fn make_edit(path: str, cwd: str, rel: str, edits: Vec<Edit>, u: Undo) -> R
         original.clone()
     }
     let folded: str = fold_crlf(body)
-    let next: str = match apply_edits(body, folded, edits, rel) {
+    let next: str = match apply_edits(folded, edits, rel, strict) {
         .Ok(s) => s,
         .Err(msg) => return .Err(msg.clone()),
     }
@@ -1427,89 +1407,7 @@ priv fn make_edit(path: str, cwd: str, rel: str, edits: Vec<Edit>, u: Undo) -> R
     if updated == original {
         return .Err(no_change_message(rel))
     }
-    .Ok(EditOutcome {
-        target: target, original: original, updated: updated
-    })
-}
-
-priv fn save_text(target: str, path: str, content: str, mut u: Undo) -> Option<str> needs {
-    std.sys.Fs
-} {
-    if !u.editor.writes {
-        return store_text(target, content)
-    }
-    u.editor.path = path.clone()
-    u.editor.unsaved = .Some(content.clone())
-    .None
-}
-
-priv fn store_text(path: str, content: str) -> Option<str> needs {
-    std.sys.Fs
-} {
-    let old_mode: u16 = try {
-        std.sys.Fs.lstat(path)?.mode
-    }
-    catch {
-        std.sys.IoError {
-            ..
-        } => 0u16,
-    }
-    try {
-        std.sys.Fs.write_atomic(path, content)?
-        keep_mode(path, old_mode)
-        .None
-    }
-    catch {
-        std.sys.IoError {
-            kind,..
-        } => .
-        Some(std.sys.IoKind.message(kind)),
-    }
-}
-
-priv fn keep_mode(path: str, mode: u16) needs {
-    std.sys.Fs
-} {
-    if mode == 0 {
-        return
-    }
-    let fd: std.os.Fd = std.sys.Fs.open(path, .ReadWriteNoFollow) ?? return
-    defer std.sys.Fs.close_quiet(move fd)
-    try {
-        std.sys.set_file_mode(fd, mode.to_u32())?
-    }
-    catch {
-        std.sys.IoError {
-            ..
-        } => { }
-    }
-}
-
-priv fn push_undo(mut u: Undo, path: str, move old: Option<str>) {
-    u.paths.push(path.clone())
-    u.olds.push(old)
-    if u.paths.len() > MAX_UNDO {
-        u.paths.drop_front(1)
-        u.olds.drop_front(1)
-    }
-}
-
-priv fn cannot_edit(rel: str, why: str) -> str {
-    let msg: str = ""
-    put(mut msg, "Cannot edit ")
-    put(mut msg, rel)
-    put(mut msg, ": ")
-    put(mut msg, why)
-    msg
-}
-
-priv fn cannot_undo(rel: str, why: str) -> str {
-    let msg: str = ""
-    put(mut msg, "Could not undo ")
-    put(mut msg, rel)
-    put(mut msg, ": ")
-    put(mut msg, why)
-    msg
+    .Ok(updated)
 }
 
 priv fn no_change_message(rel: str) -> str {
@@ -1542,23 +1440,6 @@ priv fn edit_label_text(rel: str, added: u64, removed: u64) -> str {
     put(mut msg, "/-")
     putn(mut msg, removed)
     msg
-}
-
-priv fn cannot_create_folder(rel: str, why: str) -> str {
-    let msg: str = ""
-    put(mut msg, "Cannot create folder for ")
-    put(mut msg, rel)
-    put(mut msg, ": ")
-    put(mut msg, why)
-    msg
-}
-
-priv fn write_label(rel: str, added: u64, removed: u64, existed: bool) -> str {
-    return write_label_text(rel, added, removed, existed)
-}
-
-priv fn edit_label(rel: str, added: u64, removed: u64) -> str {
-    edit_label_text(rel, added, removed)
 }
 
 priv fn with_warning(head: str, warn: str) -> str {

@@ -51,7 +51,7 @@ typedef struct {
     uint8_t *data;
     size_t size;
     struct segment_command_64 *text, *writable, *linkedit;
-    range code, stubs, inits, unwind;
+    range code, stubs, inits, unwind, frames;
     uint32_t entry;
     const uint8_t *fixups;
     uint32_t fixups_size;
@@ -83,7 +83,7 @@ static program read_program(const char *path) {
         for (uint32_t k = 0; k < s->nsects; k++, c++) {
             static const struct { const char *name; size_t where; } known[] = {
                 {"__text", offsetof(program, code)}, {"__stubs", offsetof(program, stubs)}, {"__init_offsets", offsetof(program, inits)},
-                {"__unwind_info", offsetof(program, unwind)},
+                {"__unwind_info", offsetof(program, unwind)}, {"__eh_frame", offsetof(program, frames)},
             };
             range r = {(uint32_t)(c->addr - p.text->vmaddr), (uint32_t)c->size};
             for (size_t j = 0; j < sizeof known / sizeof *known; j++) if (is_named(c->sectname, known[j].name)) memcpy((char *)&p + known[j].where, &r, sizeof r);
@@ -141,6 +141,7 @@ static void pack_macos(const char *in, const char *out, const char *cuts) {
     /* Nobody reads the load commands and the unwind tables. */
     memset(image, 0, p.code.at);
     memset(image + p.unwind.at, 0, p.unwind.size);
+    memset(image + p.frames.at, 0, p.frames.size);
 
     pointer *pointers;
     int n = read_pointers(&p, image, h.size, &pointers);
