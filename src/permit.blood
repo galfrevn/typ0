@@ -429,6 +429,26 @@ priv fn path_secret(raw: str) -> bool {
     false
 }
 
+priv fn path_git_meta(p: str) -> bool {
+    let pb: [u8] = p
+    let n = pb.len()
+    let i: u64 = 0
+    let start: u64 = 0
+    while i <= n {
+        if i == n || pb[i] == '/' {
+            if i > start {
+                let c = pb[start..i]
+                if c.len() == 4 && b_ci_prefix(c, b".git") {
+                    return true
+                }
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    false
+}
+
 priv fn resolve_path(raw: str, workspace: str) -> str {
     if raw.starts_with("~") {
         return std.path.normalize(raw)
@@ -1044,7 +1064,7 @@ priv fn write_target_safe(t: [u8], ws: str) -> bool {
         return true
     }
     let ts = std.text.from_utf8_lossy(t)
-    if path_secret(ts) {
+    if path_secret(ts) || path_git_meta(ts) {
         return false
     }
     under_workspace(ts, ws)
@@ -1661,6 +1681,9 @@ priv fn rm_risky(argv: [str], from: u64, ws: str) -> bool {
         if !under_workspace(argv[j], ws) {
             return true
         }
+        if path_git_meta(argv[j]) {
+            return true
+        }
         if (rec || force) && dangerous_rm_target(argv[j], ws) {
             return true
         }
@@ -1921,24 +1944,63 @@ priv fn kill_risky(argv: [str], from: u64) -> bool {
     let n = argv.len()
     let j = from
     let sig = false
-    let target = false
+    let target1 = false
+    let target_all = false
+    let have_sig = false
     while j < n {
         let wb: [u8] = argv[j]
-        if in_list(wb, b"-9 -KILL -SIGKILL", 0) {
-            sig = true
+        if b_eq(wb, b"--") {
+            j += 1
+            while j < n {
+                let pb: [u8] = argv[j]
+                if b_eq(pb, b"1") {
+                    target1 = true
+                }
+                if b_eq(pb, b"-1") {
+                    target_all = true
+                }
+                j += 1
+            }
+            break
         }
-        if b_eq(wb, b"-s") && j + 1 < n {
-            let sb: [u8] = argv[j + 1]
-            if in_list(sb, b"9 KILL SIGKILL", 0) {
+        if !have_sig && wb.len() > 1 && wb[0] == '-' {
+            if b_eq(wb, b"-s") || b_eq(wb, b"-n") || b_eq(wb, b"--signal") {
+                if j + 1 < n {
+                    let sb: [u8] = argv[j + 1]
+                    if in_list(sb, b"9 KILL SIGKILL", 0) {
+                        sig = true
+                    }
+                    j += 2
+                } else {
+                    j += 1
+                }
+                have_sig = true
+                continue
+            }
+            if b_starts(wb, b"--signal=") {
+                if in_list(wb[eq_off(wb)..wb.len()], b"9 KILL SIGKILL", 0) {
+                    sig = true
+                }
+                j += 1
+                have_sig = true
+                continue
+            }
+            if in_list(wb, b"-9 -KILL -SIGKILL", 0) {
                 sig = true
             }
+            j += 1
+            have_sig = true
+            continue
         }
-        if b_eq(wb, b"1") || b_eq(wb, b"-1") {
-            target = true
+        if b_eq(wb, b"1") {
+            target1 = true
+        }
+        if b_eq(wb, b"-1") {
+            target_all = true
         }
         j += 1
     }
-    sig && target
+    target1 || (sig && target_all)
 }
 
 priv fn sed_risky(argv: [str], from: u64, ws: str) -> bool {
