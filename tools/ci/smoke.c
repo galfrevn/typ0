@@ -552,16 +552,27 @@ static void other_git(void) {
 }
 
 /* Commands that run without a question although the rules cannot follow them. Not below /tmp, which is open to all of them. */
-static void strict(void) {
-    ask("strict", "base=$(mktemp -d \"$USER_HOME/typ0-smoke.XXXXXX\"); mkdir -p \"$base/work/a/conf\" \"$base/other\"; cd \"$base/work\"; "
-                  "echo DEEP > a/conf/.env; echo VISIBLE > a/conf/ok; echo OTHER > ../other/ok; ln -s ../other link; "
-                  "\"$TYP0\" ask --mode auto x; code=$?; rm -rf \"$base\"; exit $code",
-        CALL("0", "bash", "{\\\"command\\\":\\\"perl -e 'open F, shift; print <F>' a/conf/.en?\\\"}")
-        CALL("1", "bash", "{\\\"command\\\":\\\"perl -e 'open F, shift; print <F>' a/conf/ok\\\"}")
-        CALL("2", "bash", "{\\\"command\\\":\\\"perl -e 'open F, shift; print <F>' link/ok\\\"}") FINISH("tool_calls"), ANSWER, 0, "auto mode runs code it cannot follow");
+#define PRINTS "perl -e 'open F, shift; print <F>' "
+static void strict_in(const char *name, const char *home) {
+    char command[1024];
+    snprintf(command, sizeof command,
+        "base=$(mktemp -d \"$USER_HOME/typ0-smoke.XXXXXX\"); mkdir -p \"$base/work/a/conf\" \"$base/other\" \"$base/.hidden\"; cd \"$base/work\"; %s"
+        "echo DEEP > a/conf/.env; echo VISIBLE > a/conf/ok; echo BESIDE > ../other/ok; ln -s ../other link; echo KEY > ../.hidden/key; ln -s .hidden ../shown; "
+        "echo 'cat ../shown/key; echo READ' > read.sh; \"$TYP0\" ask --mode auto x; code=$?; rm -rf \"$base\"; exit $code", home);
+    ask(name, command,
+        CALL("0", "bash", "{\\\"command\\\":\\\"" PRINTS "a/conf/.en?\\\"}") CALL("1", "bash", "{\\\"command\\\":\\\"" PRINTS "a/conf/ok\\\"}")
+        CALL("2", "bash", "{\\\"command\\\":\\\"" PRINTS "link/ok | tr B b\\\"}") CALL("3", "bash", "{\\\"command\\\":\\\"" PRINTS "../other/ok\\\"}")
+        CALL("4", "bash", "{\\\"command\\\":\\\"sh read.sh\\\"}") FINISH("tool_calls"), ANSWER, 0, "auto mode runs code it cannot follow");
     check(strstr(last_request, "VISIBLE") != NULL, "it reads the workspace", results());
     check(!strstr(last_request, "DEEP"), "but no secret in a folder of it", results());
-    check(!strstr(last_request, "OTHER"), "and nothing where a link leads out", results());
+    check(!strstr(last_request, "BESIDE"), "and nothing beside it", results());
+    check(!strstr(last_request, "bESIDE"), "nor where a link leads out", results());
+}
+
+static void strict(void) {
+    strict_in("strict", "");
+    strict_in("strict-own", "export HOME=\"$base\"; ");
+    check(strstr(last_request, "READ") && !strstr(last_request, "KEY\\n"), "a link in the home folder opens no closed folder to other commands", results());
 }
 
 static void codes(void) {
