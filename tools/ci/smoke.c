@@ -528,6 +528,26 @@ static void secrets(void) {
     check(strstr(last_request, "from-code") && !strstr(last_request, "from-env"), "grep finds the other file and leaves .env out", results());
 }
 
+/* The remote is a folder, and gh a script that keeps the title and the text it gets. typ0 takes no gh from below /tmp. */
+static void pull_request(void) {
+    static const char SETUP[] =
+        "exec 3>&2 2>/dev/null; base=$(mktemp -d \"$USER_HOME/typ0-smoke.XXXXXX\"); export PATH=\"$base:$PATH\"; "
+        "echo '#!/bin/sh\ncase \"$*\" in *title=@*) cat > title; for last; do :; done; cp \"${last#body=@}\" body; esac' > \"$base/gh\"; chmod +x \"$base/gh\"; "
+        "git init -q --bare up.git; git --git-dir=up.git symbolic-ref HEAD refs/heads/main; git init -q; git symbolic-ref HEAD refs/heads/main; "
+        "git config user.name smoke; git config user.email smoke; git remote add origin ./up.git; git commit -q --allow-empty -m one; "
+        "git push -q origin main; git checkout -q -b work; echo x > a; git add a; git commit -q -m two; "
+        "\"$TYP0\" pr 2>&3; code=$?; rm -rf \"$base\"; exit $code";
+    int fd;
+    first_reply = EVENT("{\"content\":\"feat: a `file`\\n\\nIt adds $(one).\\n\\nCo-Authored-By: a model\"}", "}]}") FINISH("stop");
+    pid_t pid = start("pr", SETUP, 1, &fd);
+    check(shows(fd, "push work to origin and create a pull request into origin/main?", 20), "pr asks before it sends anything", seen);
+    check(!*file("pr/up.git/refs/heads/work") && !*file("pr/title"), "nothing is sent before the answer", seen);
+    type(fd, "y\r");
+    check(leaves_with(0, pid, fd, 20), "a yes ends with code 0", seen);
+    check(*file("pr/up.git/refs/heads/work") && !strcmp(file("pr/title"), "feat: a `file`"), "the branch is pushed, and gh gets the title", seen);
+    check(!strcmp(file("pr/body"), "\nIt adds $(one).\n"), "gh gets the text as it is, without a co-author", file("pr/body"));
+}
+
 /* Commands that are more than they seem: a quote in a comment or after $ hides the rest of the line. */
 static void tricks(void) {
     ask("tricks-ask", "exec \"$TYP0\" ask --mode ask look",
@@ -741,8 +761,8 @@ static const struct {
 } CASES[] = {
     {"refused", start_refused}, /* it takes the longest, so the others run meanwhile */
     {"headless", headless}, {"interactive", interactive}, {"keys", keys}, {"page", page}, {"comment", comment}, {"long", long_reply}, {"undo", undo}, {"many", undo_many},
-    {"diff", diff}, {"resume", resume}, {"theme", theme}, {"earlier", earlier}, {"upgrade", upgrade}, {"each", each}, {"secrets", secrets}, {"tricks", tricks},
-    {"git-settings", git_settings}, {"other-git", other_git}, {"strict", strict},
+    {"diff", diff}, {"resume", resume}, {"theme", theme}, {"earlier", earlier}, {"upgrade", upgrade}, {"each", each}, {"secrets", secrets}, {"pr", pull_request},
+    {"tricks", tricks}, {"git-settings", git_settings}, {"other-git", other_git}, {"strict", strict},
     {"codes", codes}, {"doctor", doctor}, {"broken", broken}, {"endless", endless}, {"login", sign_in}, {"address", address}, {"key", key}, {"starts", starts}, {"refused", refused},
 };
 

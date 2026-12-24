@@ -1,0 +1,40 @@
+/// `pr`: a pull request from the commits and the diff of the branch. app.commit writes the text, and creates it or renews its text.
+namespace app.pr
+
+/// Prints the same as FACTS of app.commit. An open pull request keeps its base.
+/// git push gets both names in full: with push.default=upstream one name could mean the branch that this one came from.
+pub const FACTS: str = r#"exec 2>/dev/null
+why= note=
+ref=$(git symbolic-ref HEAD 2>&1) || fail "$ref"
+branch=${ref#refs/heads/}
+remote=$(git for-each-ref --format='%(push:remotename)' "$ref")
+remote=${remote:-origin}
+into=$(git remote | grep -x upstream || echo "$remote")
+heads=$(git ls-remote --symref "$remote" HEAD 2>&1)
+main=$(echo "$heads" | sed -n 's#^ref: refs/heads/\(.*\).HEAD$#\1#p')
+[ "$main" ] || fail "no default branch at $remote: $heads"
+page=$(git ls-remote --get-url "$remote" | sed -E 's#(\.git)?/*$##; s#.*(@|//)##; s#:#/#')
+head=${page%/*}
+head=${head##*/}:$branch
+known=$(gh api -X GET 'repos/{owner}/{repo}/pulls' -f "head=$head" -q '.[]|.number,.base.ref,.html_url' 2>&1) || why=$(echo gh: ${known##*gh: }) known=
+set -- $known
+base=${2:-${base:-$main}}
+case $branch in "$main" | "$base") fail "a pull request needs a branch of its own, not $branch" ;; esac
+git fetch -q "$into" "refs/heads/$base" || fail "$into has no branch $base"
+from=$(git rev-parse FETCH_HEAD)
+[ "$(git status --porcelain)" ] && note='Uncommitted changes are not part of it. '
+commits=$(git log --format=%x1e%B "$from.." | head -c 6000)
+[ "$commits" ] || fail "no commits beyond $into/$base. $note"
+act="create a ${draft:+draft }pull request into $into/$base" api='" -f "$3" -f "$4"'${draft:+ -F draft=true}
+[ "$1" ] && act="update the text of $3" api="/$1\" -X PATCH"
+[ "$why" ] && act="open https://$page/compare/$base...${branch//\#/%23}?expand=1"
+echo "set --$(git rev-parse --sq-quote "$remote" "$ref:$ref" "head=$head" "base=$base" "$note${why:-Ready to}${why:+; without it,} push $branch to $remote and $act"); ${why:+echo \"\$5\" >&2; false && }"'ask "$5" && { [ -z "$e" ] || eval "$(git var GIT_EDITOR) \"\$f\""; } && sed 1d "$f" >"$f.b" && git push -u "$1" "$2" && head -n1 "$f" | tr -d "\n" | gh api -q .html_url "repos/{owner}/{repo}/pulls'"$api"' -F title=@- -F body=@"$f.b"'
+printf '\035'
+{
+    printf 'Pull request of the branch %s\nCommits, newest first:\n%s\n\nMerged pull requests:\n' "$branch" "$commits"
+    gh pr list -s merged -L 5 --json title,body -q '.[]|"- "+.title,.body[:600]'
+    template=$(git ls-tree -r --full-tree --name-only "$from" | grep -im1 -E '^([^/]*/)?pull_request_template') && echo '
+The template:' && git show "$from:$template" | head -c 6000
+} | tr -d '\035'
+range=$from...HEAD
+"#
