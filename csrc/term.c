@@ -17,6 +17,7 @@
 #include <signal.h>
 #include <spawn.h>
 #include <stdatomic.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/wait.h>
@@ -66,12 +67,15 @@ static void term_cook(const void *text, size_t n) {
     }
 }
 
-void sys_term_leave(const uint8_t *text, size_t len) {
-    term_cook(text, len);
+static void term_restore(void) {
+    term_cook(RESTORE_SEQ, sizeof(RESTORE_SEQ) - 1);
     g_raw_on = 0;
 }
 
-static void term_restore(void) { sys_term_leave((const uint8_t *)RESTORE_SEQ, sizeof(RESTORE_SEQ) - 1); }
+void sys_term_exit(const uint8_t *text, size_t len, int32_t code) {
+    term_cook(text, len);
+    exit(code);
+}
 
 static void on_wake_signal(int sig) {
     int saved = errno;

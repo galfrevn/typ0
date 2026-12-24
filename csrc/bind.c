@@ -54,7 +54,7 @@ __asm__(
     "bind access, atexit, clock_gettime_nsec_np, dlerror, fchmod, fflush, flock, fstat, fstatat, getcwd, getentropy, getpagesize\n"
     "bind getpid, inet_pton, kill, lstat, mkdir, mprotect, nanosleep, openat, posix_memalign, pread, pwrite, raise, readlink\n"
     "bind renameat, rmdir, sched_yield, snprintf, socket, stat, strchr, strcmp, strncmp, strrchr, unlink, unlinkat\n"
-    "bind waitpid, __getdirentries64, __memcpy_chk, __stack_chk_fail, __ulock_wait, __ulock_wake\n"
+    "bind waitpid, exit, __getdirentries64, __memcpy_chk, __stack_chk_fail, __ulock_wait, __ulock_wake\n"
     "bind posix_spawn, posix_spawnp, posix_spawnattr_init, posix_spawnattr_destroy, posix_spawnattr_setflags\n"
     "bind posix_spawnattr_setsigdefault, posix_spawn_file_actions_init, posix_spawn_file_actions_destroy\n"
     "bind posix_spawn_file_actions_addchdir_np, posix_spawn_file_actions_addclose, posix_spawn_file_actions_adddup2\n"
