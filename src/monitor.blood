@@ -12,6 +12,7 @@ priv struct Job {
     id: u64 = 0u64
     handle: i32 = -1i32
     name: str = ""
+    command: str = ""
     output: std.bytes.Bytes = std.bytes.Bytes.new()
     total: u64 = 0u64
     read_at: u64 = 0u64
@@ -67,7 +68,7 @@ priv fn tagged(id: u64, name: str, suffix: str) -> str {
 }
 
 priv fn job_label(job: Job) -> str {
-    tagged(job.id, job.name, if job.deadline == 0 { " running" } else { " waiting for until" })
+    tagged(job.id, job.name, if job.deadline == 0 { " running" } else { " starting" })
 }
 
 priv fn append_output(mut job: Job, bytes: [u8]) {
@@ -114,12 +115,13 @@ pub fn Jobs.start(mut j: Jobs, args: str, cwd: str, kind: app.sandbox.Kind, fenc
         id: id,
         handle: handle,
         name: name,
+        command: cmd,
         until: if until.len() > 0 { until.to_owned() } else { "" },
         deadline: deadline,
         kind: kind,
         cwd: cwd.clone(),
     }
-    tool_result(true, tagged(id, j.jobs[slot].name, " started"), .Run, "Started job")
+    tool_result(true, tagged(id, j.jobs[slot].name, " started"), .Run, "Started ${job_tag(id, app.picker.clean(j.jobs[slot].name))}")
 }
 
 /// All that is kept of a job's output, for the screen.
@@ -127,7 +129,7 @@ pub fn Jobs.log(j: Jobs, id: u64) -> app.types.ToolResult {
     let r = app.types.ToolResult { ok: true, output: "", act: .Run, label: "" }
     for job in j.jobs {
         if job.handle < 0 || job.id != id { continue }
-        r.command = job.name.clone()
+        r.command = job.command.clone()
         r.output = output_text(job, 0, job.total)
     }
     if r.output.is_empty() { r.output = "(no output yet)" }
@@ -136,11 +138,12 @@ pub fn Jobs.log(j: Jobs, id: u64) -> app.types.ToolResult {
 
 priv fn stop_job(mut jobs: Jobs, slot: u64) -> app.types.ToolResult needs { app.sys.C } {
     let out: str = job_tag(jobs.jobs[slot].id, jobs.jobs[slot].name)
+    let label = "Stopped ${app.picker.clean(out)}"
     out.push(" stopped")
     app.sys.C.proc_kill(jobs.jobs[slot].handle)
     app.sys.C.proc_close(jobs.jobs[slot].handle)
     jobs.jobs[slot] = Job{}
-    tool_result(true, out, .Run, "Stopped job")
+    tool_result(true, out, .Run, label)
 }
 
 pub fn Jobs.call(mut j: Jobs, args: str) -> app.types.ToolResult needs { app.sys.C } {

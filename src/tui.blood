@@ -21,6 +21,7 @@ priv const DIFF: str = "d='git --no-pager diff --color=always'; $$d HEAD 2>/dev/
 
 priv const SKILL: str = "Skill"
 priv const BANG_ROWS: u64 = 40
+priv const UNDO_ROWS: u64 = 16
 priv const BANG_BYTES: u64 = 1_000_000
 priv const MENU_NONE: u8 = 0
 priv const MENU_SLASH: u8 = 1
@@ -103,6 +104,8 @@ priv struct App {
     want_model: str = ""
     /// The last turn failed: choosing a model goes on with it.
     stuck: bool = false
+    /// The work is a summary that the user asked for, not a turn.
+    summing: bool = false
     /// The model whose running context Ollama was asked for.
     asked_context: str = ""
     warned_context: bool = false
@@ -377,7 +380,7 @@ priv fn app_build_frame(mut ui: App, now: u64) -> app.screen.Frame needs { app.s
             if ui.detail_rows.get_view(i) is .Some(row) { app_push_row(mut live, row.to_owned()) }
         }
         if total == 0 { app_push_row(mut live, app.width.fit(app.style.paint(app.style.DIM, "  No turn details yet"), cols)) }
-        app_push_row(mut live, app.width.fit(app.style.paint(app.style.DIM, "  ↑↓ PgUp PgDn scroll · esc close"), cols))
+        app_push_row(mut live, app.width.fit(app.style.paint(app.style.DIM, "  ↑↓ pgup pgdn scroll    esc close"), cols))
         return app.screen.Frame { commit: [], live: live, row: 0, col: 0, hidden: true }
     }
     let commit: Vec<str> = std.mem.take(mut ui.commit)
@@ -658,7 +661,7 @@ priv fn app_open_files(mut ui: App, m: Mention) needs { std.sys.Fs } {
         ui.walking = true
     }
     ui.mention = Mention { at: m.at, query: m.query.clone() }
-    app_show_menu(mut ui, "files", app_file_items(ui), "↑↓ navigate     tab complete     enter insert     esc close", 5, MENU_FILES)
+    app_show_menu(mut ui, "files", app_file_items(ui), "↑↓ navigate    tab complete    enter insert    esc close", 5, MENU_FILES)
     ui.paint_dirty = true
 }
 
@@ -859,7 +862,7 @@ priv fn app_open_monitor_menu(mut ui: App) needs { app.sys.C, std.sys.Fs, std.sy
     ui.menu = app.menu.Menu {
         title: "jobs",
         items: items,
-        hint: "↑↓ navigate     enter output     ctrl+x stop     esc close",
+        hint: "↑↓ navigate    enter output    ctrl+x stop    esc close",
         rows: 6,
     }
     ui.menu_kind = MENU_JOBS
@@ -869,7 +872,7 @@ priv fn app_open_monitor_menu(mut ui: App) needs { app.sys.C, std.sys.Fs, std.sy
 priv fn app_open_picker(mut ui: App, query: str) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     let p = app.picker.Picker.open(ui.cwd, ui.a.session, query)
     if p.is_empty() {
-        app_notice_block(mut ui, "No saved conversations", false)
+        app_notice_block(mut ui, "No saved sessions", false)
         return
     }
     app_close_menu(mut ui)
@@ -899,7 +902,7 @@ priv fn app_enter_folder(mut ui: App, cwd: str) needs { app.sys.C, std.sys.Fs, s
     if cwd.is_empty() || cwd == ui.cwd { return }
     let there = if (try std.sys.Fs.stat(cwd)) is .Ok(st) { st.kind is .Dir } else { false }
     if !there {
-        app_notice_block(mut ui, "The folder of this conversation is gone: $cwd. Going on in ${ui.cwd}.", true)
+        app_notice_block(mut ui, "The folder of this session is gone: $cwd. Going on in ${ui.cwd}.", true)
         return
     }
     app.draft.save(ui.cwd, "")
@@ -917,7 +920,7 @@ priv fn app_open_prompt_menu(mut ui: App) {
         app_notice_block(mut ui, "No prompts to fork from", false)
         return
     }
-    app_show_menu(mut ui, "fork", move items, "↑↓ navigate     enter fork     esc close", 5, MENU_PROMPTS)
+    app_show_menu(mut ui, "fork", move items, "↑↓ navigate    enter fork    esc close", 5, MENU_PROMPTS)
 }
 
 priv fn app_start_get(ui: App, path: str, mut buf: std.bytes.Bytes) -> i32 needs { app.sys.C } {
@@ -1056,7 +1059,7 @@ priv fn app_start_bang(mut ui: App, command: str) needs { app.sys.C } {
 priv fn app_bang_rows(output: str, cols: u64) -> Vec<str> {
     let rows: Vec<str> = []
     let left: u64 = 0
-    for line in output.split("\n") {
+    for line in output.trim_end().split("\n") {
         if rows.len() < BANG_ROWS {
             app_push_row(mut rows, app.width.fit("  ${app.style.paint(app.style.DIM, line.replace("\t", "    "))}", cols))
         } else { left += 1 }
@@ -1264,6 +1267,10 @@ priv fn app_replace_agent(mut ui: App, sid: str, move msgs: Vec<app.types.Msg>) 
     next.context = ui.a.context
     ui.stuck = false
     app.agent.Agent.move_jobs_to(mut ui.a, mut next)
+    // What is typed and what waits belongs to the user, not to the conversation; the notes are about files that this one never saw.
+    app_take_back(mut ui)
+    ui.bang_notes = ""
+    for p in ui.a.pics { if ui.comp.text.contains(p.label) { next.pics.push(p.clone()) } }
     ui.a = next
     ui.live = app.markdown.Live.new()
     ui.stream_block = false
@@ -1273,8 +1280,6 @@ priv fn app_replace_agent(mut ui: App, sid: str, move msgs: Vec<app.types.Msg>) 
     ui.step_calls.clear()
     ui.turn_results.clear()
     ui.last_results.clear()
-    ui.queued.clear()
-    ui.queued_notes.clear()
     ui.turn_started_ms = 0
     ui.cancel_requested = false
     app_set_approval_none(mut ui)
@@ -1285,7 +1290,6 @@ priv fn app_replace_agent(mut ui: App, sid: str, move msgs: Vec<app.types.Msg>) 
     ui.mention = Mention {}
     ui.armed_until = 0
     app_clear_note(mut ui)
-    ui.comp.set("")
     app_close_menu(mut ui)
 }
 
@@ -1368,7 +1372,7 @@ priv fn app_load_session(mut ui: App, id: str) needs { app.sys.C, std.sys.Fs, st
             ui.paint_dirty = true
         }
         .None => {
-            let msg = "No such conversation: $id"
+            let msg = "No such session: $id"
             app_notice_block(mut ui, msg, true)
         }
     }
@@ -1464,14 +1468,14 @@ priv fn app_fork_prompt(mut ui: App, value: str, now: u64) needs { app.sys.C, st
     let keep = if adj && idx > 0 { idx - 1 } else { idx }
     if keep == 0 {
         app_reset_session(mut ui)
-        ui.comp.set(prompt)
+        ui.comp.put_before(prompt)
         ui.a.pics = pics
         return
     }
     match app.session.fork(ui.a.session, keep, app.sys.C.unix_ms()) {
         .Some(nid) => {
             app_load_session(mut ui, nid)
-            ui.comp.set(prompt)
+            ui.comp.put_before(prompt)
             ui.a.pics = pics
         }
         .None => app_notice_block(mut ui, "Could not fork the session", true),
@@ -1612,7 +1616,12 @@ priv fn app_cmd_undo(mut ui: App, rest: str, redo: bool) needs { app.sys.C, std.
     let now = app.sys.C.unix_ms()
     let did = if redo { ui.a.undo.log.redo(ui.cwd, now) } else { ui.a.undo.log.undo(std.text.parse_u64(rest) ?? 1, ui.cwd, now) }
     match did {
-        .Ok(text) => {
+        .Ok(all) => {
+            let lines = all.split("\n")
+            let more = lines.len().saturating_sub(UNDO_ROWS)
+            lines.truncate(UNDO_ROWS)
+            if more > 0 { lines.push("… ${app.search.counted(more, "more file", "more files")}") }
+            let text = std.text.join(lines, "\n")
             app_notice_block(mut ui, if redo { text } else { "$text\n/redo brings it back" }, false)
             let now_as = if redo { "/redo\nThese files are again as you left them:" } else { "/undo\nThese files are no longer as you left them:" }
             ui.bang_notes.push("<user-command>\n$now_as\n$text\n</user-command>\n")
@@ -1723,6 +1732,7 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
                 app_notice_block(mut ui, "Nothing to compact", false)
             } else {
                 ui.a.compact()
+                ui.summing = true
                 ui.spinner_word = "Working"
             }
         }
@@ -2158,7 +2168,7 @@ priv fn app_handle_key(mut ui: App, key: app.keys.Key, now: u64) needs { app.sys
                 let items: Vec<app.menu.Item> = []
                 for text in ui.comp.history { items.push(app.menu.Item { name: app.picker.clean(text), about: "", value: text.clone() }) }
                 items.reverse()
-                app_show_menu(mut ui, "earlier prompts", move items, "type to search     enter take it     esc close", 9, MENU_HISTORY)
+                app_show_menu(mut ui, "earlier prompts", move items, "type to search    ↑↓ navigate    enter use    esc close", 9, MENU_HISTORY)
                 ui.paint_dirty = true
                 return
             }
@@ -2203,6 +2213,7 @@ priv fn app_save_draft(mut ui: App) needs { app.sys.C, std.sys.Fs, std.sys.Env }
     let text = ui.comp.full()
     for i in 0..ui.queued.len() { text = "${ui.queued[ui.queued.len() - 1 - i]}\n$text" }
     if text.starts_with("/login") { text = "" }
+    text = app.images.unlabel(text, ui.a.pics)
     if text == ui.draft { return }
     app.draft.save(ui.cwd, text)
     ui.draft = text
@@ -2539,6 +2550,7 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env } {
             }
             .Rules(path) => app_rules_row(mut ui, path),
             .Compacted => {
+                ui.summing = false
                 app_notice_block(mut ui, "Context compacted", false)
             }
             .Failed(msg) => {
@@ -2558,23 +2570,24 @@ priv fn app_turn_end(mut ui: App, now: u64) needs { app.sys.C, std.sys.Env } {
     let elapsed = app_now_sub(now, ui.turn_started_ms)
     let used = ui.a.ended
     ui.last_results = ui.turn_results.clone()
+    let summing = std.mem.replace(mut ui.summing, false)
     if !ui.fail_text.is_empty() {
         let waiting = !ui.queued.is_empty()
         app_take_back(mut ui)
         let msg = std.mem.take(mut ui.fail_text)
-        ui.stuck = ui.queued.is_empty() && ui.a.phase == .Idle
+        ui.stuck = !summing && ui.queued.is_empty() && ui.a.phase == .Idle
         if ui.stuck { msg.push("\n/model goes on with this turn, on the same or another model.") }
         let rows = app.activity.notice(msg, true, cols)
         app_commit_block(mut ui, rows)
         // The prompt that waited is back in the composer, where /model would go.
         if ui.stuck && waiting { app_ask_models(mut ui) }
     } else if ui.cancel_requested {
-        let rows: Vec<str> = [app.activity.cancelled()]
+        let rows: Vec<str> = [app.width.fit(app.activity.cancelled(), cols)]
         app_commit_block(mut ui, rows)
     } else {
         let summary = app.activity.turn_summary(ui.turn_results, elapsed, app_turn_usage(ui, used))
         if !summary.is_empty() {
-            let rows: Vec<str> = [summary]
+            let rows: Vec<str> = [app.width.fit(summary, cols)]
             app_commit_block(mut ui, rows)
         }
         if app.notify.worth(elapsed, ui.focused) {
@@ -2693,7 +2706,7 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
             let id = info.id.clone()
             app_resume_at_start(mut ui, id, args.model.is_empty())
         } else {
-            app_notice_block(mut ui, "No saved conversations in this folder", false)
+            app_notice_block(mut ui, "No saved sessions in this folder", false)
         }
     }
     for path in args.images { let _ = app_attach(mut ui, path, start_ms) }
@@ -2711,7 +2724,8 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     if args.prompt.is_empty() && !(args.action is .Login) {
         let left = app.draft.take(ui.cwd)
         if !left.is_empty() {
-            let _ = ui.comp.key(.Paste(left.clone()))
+            let _ = ui.comp.key(.Paste(app.images.mentions(left, ui.cwd, mut ui.a.pics)))
+            for p in ui.a.pics { ui.comp.labels.push(p.label.clone()) }
             ui.draft = left
             app_flash_note(mut ui, "Your unsent text is back", app.sys.C.now_ms())
             ui.paint_dirty = true
@@ -2825,7 +2839,7 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
         ui.a.cancel()
     }
     ui.a.jobs_stop_all()
-    let had_messages = ui.a.msgs.len() > 0 && !ui.a.session.is_empty()
+    let had_messages = ui.a.msgs.len() > 0 && app.session.saved_at(ui.a.session) > 0
     let session_id = ui.a.session.clone()
     ui.out.clear()
     if ui.under is .Some(_) { app_toggle_detail(mut ui) }
