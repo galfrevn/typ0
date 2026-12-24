@@ -316,7 +316,8 @@ priv fn app_job_note_rows(notes: Vec<str>, cols: u64) -> Vec<str> {
     rows
 }
 
-priv fn app_spinner_word(a: App) -> str {
+priv fn app_spinner_word(a: App, now: u64) -> str {
+    if a.a.has_retry { return "Trying again in ${app.activity.time_text(app_now_sub(a.a.retry_deadline, now) + 999)}, esc stops" }
     match a.a.phase {
         .Waiting => "Working",
         .Tools => "Running",
@@ -422,7 +423,7 @@ priv fn app_build_frame(mut ui: App, now: u64) -> app.screen.Frame needs { app.s
         }
         let started = ui.a.started_ms
         let elapsed = app_now_sub(now, started)
-        let word = app_spinner_word(ui)
+        let word = app_spinner_word(ui, now)
         let beat = now / (SPINNER_MS / 2)
         if beat != ui.spin_beat || word != ui.spin_word {
             ui.spin_beat = beat
@@ -430,6 +431,10 @@ priv fn app_build_frame(mut ui: App, now: u64) -> app.screen.Frame needs { app.s
             ui.spin_word = word
         }
         app_push_row(mut live, ui.spin_row.clone())
+        if ui.a.tries > 0 && (ui.a.phase == .Waiting || ui.a.phase == .Compacting) {
+            let tries = if ui.a.tries == 1 { "" } else { " (${ui.a.tries} times)" }
+            app_push_row(mut live, app.width.fit(app.style.paint(app.style.DIM, "  ${ui.a.retry_why.replace("\n", " ")}$tries · /model asks another"), cols))
+        }
         app_push_row(mut live, "")
     }
     app_waiting_rows(ui, mut live)
@@ -1254,13 +1259,19 @@ priv fn app_parse_mode_name(s: str) -> Option<app.types.Mode> {
     else { .None }
 }
 
+/// Here a user watches: failures may last until esc, and prompts that wait can go back.
+priv fn app_own(mut a: app.agent.Agent) {
+    a.hold_queue = true
+    a.retry_budget_ms = 0
+}
+
 @inline(never)
 priv fn app_replace_agent(mut ui: App, sid: str, move msgs: Vec<app.types.Msg>) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     if ui.a.phase != .Idle || ui.cancel_requested { ui.a.cancel() }
     let old = ui.a.cfg
     let next = app.agent.Agent.new(old.clone(), ui.cwd, sid)
     next.pics = app.images.labelled(msgs)
-    next.hold_queue = true
+    app_own(mut next)
     next.msgs = move msgs
     next.context = ui.a.context
     ui.stuck = false
@@ -1413,6 +1424,7 @@ priv fn app_set_model(mut ui: App, id: str, now: u64) needs { app.sys.C, std.sys
         app_notice_block(mut ui, "Could not save the model", true)
     }
     if ui.a.context == 0 { ui.catalog.start(ui.a.cfg) }
+    ui.a.retry_now()
     if !ui.stuck { return }
     let problem = app_problem(ui)
     if !problem.is_empty() {
@@ -2616,7 +2628,7 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     let start_unix = app.sys.C.unix_ms()
     let sid = if !args.resume.is_empty() { args.resume.clone() } else { app.session.new_id(start_unix) }
     let agent = app.agent.Agent.new(mut_cfg, cwd.clone(), sid.clone())
-    agent.hold_queue = true
+    app_own(mut agent)
     let size = app_term_size()
     let scr = app.screen.Screen { cols: size.0, rows: size.1 }
     let ui = App { a: agent, cwd: cwd.clone(), scr: scr }

@@ -120,8 +120,8 @@ priv fn Decoder.dispatch(mut d: Decoder, mut out: Vec<app.types.StreamEvent>) {
     let moved: std.bytes.Bytes = std.mem.replace(mut d.data, std.bytes.Bytes.new())
     let payload: [u8] = moved.view_of()
     if is_done(payload) {
-        // Not every server sends a finish_reason.
-        if !d.finished {
+        // The gateway always says why a reply ended, other servers may not.
+        if d.loose && !d.finished {
             d.finished = true
             settle(mut d, mut out)
             out.push(.Finish("stop"))
@@ -430,7 +430,10 @@ priv fn parse_event(mut d: Decoder, src: [u8], mut out: Vec<app.types.StreamEven
         } else if key_is(src, k.0, k.1, "usage") {
             if parse_usage(mut s, src) is .Some(u) { d.used = .Some(u) }
         } else if key_is(src, k.0, k.1, "error") {
+            let before = out.len()
             parse_stream_error(mut s, src, mut out)
+            // [DONE] after an error ends no reply.
+            if out.len() > before { d.finished = true }
         } else {
             s.skip()
         }
