@@ -37,6 +37,7 @@ int32_t sys_net_wake_fd(void);   // used by sys_wait; -1 until started
 struct pollfd;
 int32_t sys_net_poll(struct pollfd *p, int32_t ms);  // poll for sys_wait's first three in one cheaper call, -2 when it cannot
 void sys_net_wake_drain(void);
+int sys_spare_low(int fd);  // the same file under a high number when many are open
 
 // ---- proc.c: shell commands in their own process group, stdout and stderr merged
 int32_t sys_proc_spawn(const uint8_t *cmd, size_t cmd_len, const uint8_t *cwd, size_t cwd_len);  // handle or -1

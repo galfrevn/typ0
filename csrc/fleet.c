@@ -11,8 +11,8 @@
 
 void sys_fleet_room(int32_t agents) {
     struct rlimit r;
-    // A request takes three descriptors, a command two.
-    rlim_t need = 64 + (rlim_t)agents * 8;
+    // Those below 1024 are for libcurl, see sys_spare_low.
+    rlim_t need = (agents > 20 ? 1024 : 128) + (rlim_t)agents * 6;
     if (getrlimit(RLIMIT_NOFILE, &r) != 0 || r.rlim_cur >= need) return;
     r.rlim_cur = r.rlim_max < need ? r.rlim_max : need;
     (void)setrlimit(RLIMIT_NOFILE, &r);

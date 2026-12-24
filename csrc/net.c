@@ -43,6 +43,13 @@ static Conn *g_conns[CONN_COUNT];  // each is made when it is first needed and t
 static int g_events = -1;  // the kqueue or epoll that sys_wait polls
 
 static void keep_private(int fd) { fcntl(fd, F_SETFD, FD_CLOEXEC); }
+// libcurl on macOS waits with select(), which only knows the numbers below 1024. With many requests they belong to it.
+int sys_spare_low(int fd) {
+    int high = fd < 128 ? -1 : fcntl(fd, F_DUPFD_CLOEXEC, 1024);
+    if (high < 0) return fd;
+    close(fd);
+    return high;
+}
 static int prefix_ci(const char *s, const char *p) {
     for (; *p; s++, p++) {
         unsigned char a = (unsigned char)*s;
@@ -382,6 +389,7 @@ int32_t sys_net_open(const uint8_t *u, size_t un, const uint8_t *h, size_t hn, c
     c->used = 0;
     if (g_events < 0 || pipe(p)) return -1;
     keep_private(p[0]); keep_private(p[1]);
+    p[0] = sys_spare_low(p[0]); p[1] = sys_spare_low(p[1]);
     fcntl(p[0], F_SETFL, O_NONBLOCK);
 #ifdef __APPLE__
     fcntl(p[1], F_SETNOSIGPIPE, 1);  // here the signal goes to the process, not to the thread that blocks it

@@ -364,7 +364,7 @@ int32_t sys_proc_spawn(const uint8_t *cmd, size_t cmd_len, const uint8_t *cwd, s
     wfd = pfd[1];
     int nr = proc_move_high(rfd);
     if (nr < 0) close(rfd);
-    rfd = nr;
+    rfd = nr < 0 ? nr : sys_spare_low(nr);
     if (rfd < 0) goto fail;
     nr = proc_move_high(wfd);
     if (nr < 0) close(wfd);

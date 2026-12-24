@@ -1,10 +1,13 @@
 /// `each` and `race`: many agents in one process, driven by one loop.
 namespace app.fleet
 
-priv const MAX_AGENTS: u64 = 500
+/// libcurl on macOS cannot serve many more than this in one process.
+priv const MAX_AGENTS: u64 = 300
 priv const PAINT_MS: u64 = 200
 /// So much of what a failed check printed goes back to the agent.
 priv const CHECK_TEXT: u64 = 8000
+/// Between two starts, so that not hundreds of connections open at once.
+priv const START_MS: u64 = 5
 priv const LONGEST_PAUSE_MS: u64 = 60_000
 /// After so many pauses without one answer the agents may give up.
 priv const MAX_PAUSES: u64 = 10
@@ -488,7 +491,7 @@ priv fn may_start(f: Fleet, busy: u64, now: u64) -> bool {
 priv fn begin(mut f: Fleet, i: u64, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     let item = f.next
     f.next += 1
-    if f.gap > 0 { f.turn = now + f.gap }
+    f.turn = now + std.num.max(f.gap, START_MS)
     let agent = app.agent.Agent.new(f.cfg.clone(), f.cwd, "")
     agent.gate_writes = f.o.jobs > 1
     agent.msgs.push(app.types.Msg { role: .System, text: f.system.clone() })
@@ -786,8 +789,7 @@ priv fn grant(mut f: Fleet, i: u64, now: u64) needs { app.sys.C, std.sys.Fs, std
     f.team[i].want = ""
     f.team[i].until += now - f.team[i].want_ms
     if !refusal.is_empty() {
-        f.team[i].agent.answer(2)
-        f.team[i].agent.submit(refusal)
+        f.team[i].agent.refuse(refusal, "")
         return
     }
     f.tick += 1
