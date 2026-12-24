@@ -15,6 +15,115 @@ pub fn check(mode: app.types.Mode, call: app.types.ToolCall, workspace: str) -> 
     }
 }
 
+/// Where a command runs, and whether the user is asked first.
+/// `keys`: it runs outside, because it needs the user's keys and the rules know all of it.
+@derive(Copy) pub struct Place { pub ask: bool = true, pub kind: app.sandbox.Kind = .Open, pub keys: bool = false }
+
+/// `guard` comes from app.sandbox.guard.
+pub fn place(mode: app.types.Mode, call: app.types.ToolCall, workspace: str, guard: i32) -> Place needs { std.sys.Fs, std.sys.Env } {
+    if guard == 0 || mode == .Full || !runs_command(call) {
+        return Place { ask: check(mode, call, workspace) == .Ask }
+    }
+    if asks_outside(call.args) { return Place {} }
+    let cmd = targ(call.args, "command")
+    let risky = cmd == "" || command_risky(in_workspace(cmd, workspace), "$workspace/", 0)
+    if !risky && app.shell.needs_keys(cmd, guard == 2) { return Place { ask: mode == .Ask, keys: true } }
+    let kind: app.sandbox.Kind = if has_word(cmd, OUTSIDERS) || (risky && reaches_out(cmd, workspace)) { .Open } else { .Work }
+    if kind == .Work && !risky && (mode == .Auto || app.shell.read_only(cmd)) { return Place { ask: false, kind: .Work } }
+    // Tidying up its own test files is no reason to ask.
+    let dumps = cmd.trim() == "env" || cmd.contains("env |")
+    let tidies = (cmd.contains("/tmp") || cmd.contains("mktemp")) && !has_word(cmd, " git ")
+    if mode == .Auto && risky && !dumps && !has_word(cmd, NOT_ALONE) && (tidies || !has_word(cmd, " rm rmdir ")) && !(has_word(cmd, " git ") && has_word(cmd, GIT_CHANGES)) && !names_secret(cmd) {
+        return Place { ask: false, kind: .Strict }
+    }
+    Place { ask: true, kind: kind }
+}
+
+/// The command as if the temporary folder were one in the workspace, which it is as good as: commands may write in both.
+priv fn in_workspace(cmd: str, ws: str) -> str {
+    let out = std.text.with_capacity(cmd.len() + ws.len())
+    let from: u64 = 0
+    loop {
+        let at = cmd.find_from("/tmp", from) ?? cmd.len()
+        if at == cmd.len() { break }
+        let end = at + 4
+        let private = at >= 8 && cmd[at - 8..at] == "/private"
+        let start = if private { at - 8 } else { at }
+        let before = if start == 0 { ' ' } else { cmd.byte(start - 1) }
+        let after = if end == cmd.len() { ' ' } else { cmd.byte(end) }
+        let whole = !in_name(before) && before != '/' && before != '$' && before != '}' && !in_name(after)
+        out.push(cmd[from..if whole { start } else { end }])
+        // /tmp itself stands for the whole workspace, so that nobody empties it without a question.
+        if whole { out.push(if after == '/' { "$ws/tmp" } else { ws }) }
+        from = end
+    }
+    out.push(cmd[from..])
+    out
+}
+
+priv fn in_name(c: u8) -> bool { std.text.is_ascii_alnum(c) || c == '_' || c == '-' || c == '.' || c == '~' }
+
+/// Whether a command that the user approves would only fail in the sandbox: it names other places, or needs the user's keys or rights.
+priv fn reaches_out(cmd: str, ws: str) -> bool {
+    if names_secret(cmd) || has_word(cmd, OUT_WORDS) || (has_word(cmd, " git ") && has_word(cmd, " push pull fetch clone config submodule remote ")) { return true }
+    for raw in cmd.split(" ") {
+        let word = raw.trim()
+        while word.starts_with("'") || word.starts_with("\"") || word.starts_with(">") { word = word[1..].clone() }
+        if word.starts_with("~") || word.contains("$$HOME") || word.contains("../") || word == ".." { return true }
+        if word.starts_with("/") && !under_workspace(word, ws) && !in_list(word, b"/tmp /private/tmp /dev/ /usr/bin /usr/lib /usr/share /usr/include /bin /opt /etc", 1) { return true }
+    }
+    false
+}
+
+/// Whether the call starts a shell command.
+pub fn runs_command(call: app.types.ToolCall) -> bool {
+    call.name == "bash" || (call.name == "job" && targ(call.args, "action") == "start")
+}
+
+pub fn asks_outside(args: str) -> bool { app.json.bool_at(args, "outside") ?? false }
+
+// Programs that only talk to others which run outside.
+priv const OUTSIDERS: str = " docker podman colima nerdctl osascript open launchctl systemctl pbcopy pbpaste security xcodebuild simctl tmux screen "
+priv const OUT_WORDS: str = " sudo doas su chown gh ssh scp rsync sftp publish crontab brew apt install mkfs shutdown reboot halt kill pkill killall gpg "
+// The strict sandbox stops what these do, so the user is asked at once. That it stops them does not depend on this list.
+priv const NOT_ALONE: str = " unlink rmtree removedirs remove delete truncate shred dd mkfs sudo doas su chown kill pkill killall reboot shutdown halt crontab ssh scp rsync sftp ftp telnet nc ncat socat gpg curl wget http https socket requests urllib httpx aiohttp smtplib gh npm npx pnpm yarn bunx pip brew apt cargo gem publish printenv docker podman colima nerdctl osascript launchctl systemctl pbcopy pbpaste security xcodebuild simctl tmux screen "
+priv const GIT_CHANGES: str = " push pull fetch clean reset checkout switch restore add commit stash rebase merge cherry am apply branch tag clone config alias init "
+
+/// Whether one of the words of `text` is in `list`, whose words stand between spaces. The n of "\\n" belongs to no word.
+priv fn has_word(text: str, list: str) -> bool {
+    let b: [u8] = text
+    let start: u64 = 0
+    let probe = std.bytes.Bytes.with_capacity(32)
+    for i in 0..b.len + 1 {
+        if i < b.len && (std.text.is_ascii_alnum(b[i]) || b[i] == '_') && !(i > 0 && b[i - 1] == '\\') { continue }
+        // Not the npm of ~/.npm.
+        if i > start && i - start < 24 && !(start > 1 && b[start - 1] == '.' && b[start - 2] == '/') {
+            probe.clear()
+            probe.push_byte(' ')
+            probe.push_bytes(b[start..i])
+            probe.push_byte(' ')
+            if b_ci_has(list, probe.view_of()) { return true }
+        }
+        start = i + 1
+    }
+    false
+}
+
+/// Whether the text names a file that holds secrets, or a variable that sounds like one.
+priv fn names_secret(cmd: str) -> bool {
+    let b: [u8] = cmd
+    let start: u64 = 0
+    for i in 0..b.len + 1 {
+        if i < b.len && !letter_in(b[i], b" \t\n'\"`();|&<>=,") { continue }
+        if i > start {
+            let word: view str = cmd[start..i]
+            if (b_has(word, '$') && sensitive_word(word)) || (!word.ends_with("process.env") && path_components_secret(word)) { return true }
+        }
+        start = i + 1
+    }
+    false
+}
+
 priv fn decide(call: app.types.ToolCall, ws: str, ask: bool) -> Verdict needs { std.sys.Fs, std.sys.Env } {
     let nb: [u8] = call.name
     // A script's steps are checked one by one, and loading an installed skill only reads.
@@ -38,6 +147,7 @@ priv fn decide(call: app.types.ToolCall, ws: str, ask: bool) -> Verdict needs { 
     }
     if job || b_eq(nb, b"bash") {
         let cmd = targ(call.args, "command")
+        if asks_outside(call.args) { return .Ask }
         if cmd != "" && !command_risky(cmd, ws, 0) && (!ask || app.shell.read_only(cmd)) {
             return .Run
         }
@@ -364,7 +474,13 @@ priv fn b_path_ok(b: [u8], ws: str) -> bool {
     under_workspace(std.text.from_utf8_lossy(b), ws)
 }
 
+/// Whether files with this name hold secrets, such as .env or id_rsa.
+pub fn secret_name(name: str) -> bool { component_secret(name) }
+
 priv fn component_secret(c: [u8]) -> bool {
+    if in_list(c, b".example .sample .template .dist", 4) {
+        return false
+    }
     if in_list(c, SECRET_NAMES, 0) {
         return true
     }
@@ -470,6 +586,18 @@ priv fn under_workspace(raw: str, workspace: str) -> bool {
     false
 }
 
+priv const PLACE: str = "place"
+
+/// The call with what the user must know about where it runs. The first of two equal keys counts, so the model cannot say it for us.
+pub fn with_place(call: app.types.ToolCall, where: str) -> app.types.ToolCall {
+    let out = std.bytes.Bytes.with_capacity(call.args.len() + where.len() + 16)
+    out.push_str("{\"$PLACE\":")
+    app.json.quote(mut out, where)
+    out.push_byte(',')
+    out.push_str(call.args[(call.args.find("{") ?? 0) + 1..])
+    app.types.ToolCall { id: call.id.clone(), name: call.name.clone(), args: out.into_str_lossy() }
+}
+
 /// What "don't ask again" covers: later calls with the same `key`. `what` says the same to the user.
 pub struct Grant { pub key: str, pub what: str }
 
@@ -477,7 +605,9 @@ pub fn grant(call: app.types.ToolCall, ws: str) -> Grant needs { std.sys.Fs, std
     let name = call.name
     let command = targ(call.args, "command")
     if (name == "bash" || name == "job") && !command.is_empty() {
-        return Grant { key: "$name\0$command", what: "this exact command" }
+        if asks_outside(call.args) { return Grant { key: "outside\0$command", what: "this exact command outside the sandbox" } }
+        let staying = app.json.bool_at(call.args, "detach") ?? false
+        return Grant { key: "$name\0$staying\0$command", what: "this exact command" }
     }
     let path = targ(call.args, "path")
     if (name == "write" || name == "edit" || name == "read") && !path.is_empty() {
@@ -523,7 +653,7 @@ pub fn describe(call: app.types.ToolCall, ws: str, preview: Vec<str>) -> Panel n
         p.question = "Run this command?"
     } else if name == "job" {
         p.tag = "Background job"
-        p.question = "Run this command in the background?"
+        p.question = if app.json.bool_at(call.args, "detach") ?? false { "Run this command, and let it go on when ${app.NAME} ends?" } else { "Run this command in the background?" }
     } else if name == "write" || name == "edit" {
         p.tag = if name == "write" { "Write" } else { "Edit" }
         p.question = "Apply this change?"
@@ -570,6 +700,8 @@ pub fn describe(call: app.types.ToolCall, ws: str, preview: Vec<str>) -> Panel n
     } else if path_secret(path) {
         p.note = "may hold secrets or settings"
     }
+    let place = targ(call.args, PLACE)
+    if !command.is_empty() && !trust && !place.is_empty() { p.note = place }
     if trust {
         p.options = ["1. Yes, for this session", "2. No"]
     } else if name == "remember" {
@@ -1096,6 +1228,7 @@ priv fn scan_word(cmd: str, mut pos: u64, mut b: std.bytes.Bytes) -> str {
     b.to_str() ?? ""
 }
 
+/// A workspace that ends in a slash says that the sandbox holds. Then a target that only the shell knows is safe as well.
 priv fn write_target_safe(t: [u8], ws: str) -> bool {
     if t.len() == 0 || (t.len() == 1 && t[0] == '-') {
         return true
@@ -1107,7 +1240,7 @@ priv fn write_target_safe(t: [u8], ws: str) -> bool {
     if path_secret(ts) || path_git_meta(ts) {
         return false
     }
-    under_workspace(ts, ws)
+    under_workspace(ts, ws) || (ws.ends_with("/") && (b_has(t, '$') || b_has(t, '`')))
 }
 
 priv fn fd_target(t: str) -> bool {
@@ -1636,15 +1769,34 @@ priv fn sed_script_risky(wb: [u8]) -> bool {
     false
 }
 
-priv fn dangerous_rm_target(t: str, ws: str) -> bool {
+priv const MADE_FOLDERS: [u8; 189] = b"build dist out target bin obj node_modules __pycache__ coverage htmlcov tmp temp venv .venv .next .nuxt .turbo .cache .pytest_cache .mypy_cache .ruff_cache .tox .gradle .build .parcel-cache"
+priv const MADE_FILES: [u8; 93] = b"*.o *.a *.so *.dylib *.obj *.d *.pyc *.pyo *.class *.log *.tmp *.out *.bak *.orig *.rej *.swp"
+
+/// A folder that builds make again, or a file: a single file can be taken back (app.checkpoint.named), a folder cannot.
+priv fn made_again(path: [u8]) -> bool {
+    let end = path.len()
+    while end > 1 && path[end - 1] == '/' { end -= 1 }
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= end {
+        if i == end || path[i] == '/' {
+            if in_list(path[start..i], MADE_FOLDERS, 0) { return true }
+            if i < end { start = i + 1 }
+        }
+        i += 1
+    }
+    end > start + 1 && b_has(path[start + 1..end], '.')
+}
+
+priv fn dangerous_rm_target(t: str, ws: str, many: bool) -> bool {
     if t == "" {
         return false
     }
     let tb: [u8] = t
-    if has_dotdot(tb) || b_has(tb, '?') {
+    if (many && has_dotdot(tb)) || b_has(tb, '?') {
         return true
     }
-    if b_has(tb, '*') && (tb.len() < 3 || tb[0] != '*' || tb[1] != '.' || b_has(tb, '/')) {
+    if b_has(tb, '*') && !in_list(tb[last_slash(tb)..tb.len()], MADE_FILES, 0) {
         return true
     }
     resolve_path(t, ws) == std.path.normalize(ws)
@@ -1724,7 +1876,7 @@ priv fn rm_risky(argv: [str], from: u64, ws: str) -> bool {
         if path_git_meta(argv[j]) {
             return true
         }
-        if (rec || force) && dangerous_rm_target(argv[j], ws) {
+        if dangerous_rm_target(argv[j], ws, rec || force) || (rec && !made_again(wb)) {
             return true
         }
         j += 1
@@ -1820,10 +1972,8 @@ priv fn shell_risky(argv: [str], from: u64, ws: str, depth: u64) -> bool {
         }
         return command_risky(argv[j], ws, depth + 1)
     }
-    if j < n {
-        return true
-    }
-    false
+    // `sh x.sh` is `./x.sh`, which the sandbox holds to its place.
+    j < n && !(ws.ends_with("/") && path_arg_ok(argv[j], ws))
 }
 
 priv fn git_config_risky(argv: [str], from: u64) -> bool {
@@ -1851,6 +2001,13 @@ priv fn git_config_risky(argv: [str], from: u64) -> bool {
         k += 1
     }
     !read && pos >= 2
+}
+
+priv fn in_any(argv: [str], from: u64, list: [u8]) -> bool {
+    for i in from..argv.len() {
+        if in_list(argv[i], list, 0) { return true }
+    }
+    false
 }
 
 priv fn git_risky(argv: [str], from: u64, ws: str) -> bool {
@@ -1931,13 +2088,23 @@ priv fn git_risky(argv: [str], from: u64, ws: str) -> bool {
     }
     if b_eq(sb, b"checkout") || b_eq(sb, b"restore") {
         let k = j + 1
+        let named = b_eq(sb, b"restore")
         while k < n {
             let kb: [u8] = argv[k]
-            if b_eq(kb, b".") || b_eq(kb, b"./") {
+            // Files that the command names can be taken back (app.checkpoint.named), folders and whole trees cannot.
+            if b_eq(kb, b".") || b_eq(kb, b"./") || b_eq(kb, b":/") || in_list(kb, b"-f --force", 0) {
                 return true
             }
+            if named && !made_again(kb) && !b_starts(kb, b"-") {
+                return true
+            }
+            if b_eq(kb, b"--") { named = true }
+            if in_list(kb, b"--staged -S", 0) { return false }
             k += 1
         }
+    }
+    if b_eq(sb, b"switch") && in_any(argv, j + 1, b"-f --force --discard-changes") {
+        return true
     }
     if b_eq(sb, b"stash") {
         if j + 1 < n && in_list(argv[j + 1], b"drop clear", 0) {
@@ -2037,6 +2204,10 @@ priv fn kill_risky(argv: [str], from: u64) -> bool {
         }
         if b_eq(wb, b"-1") {
             target_all = true
+        }
+        // By its number it can be any program of the user.
+        if wb.len() > 1 && fd_target(argv[j]) {
+            target1 = true
         }
         j += 1
     }
@@ -2560,7 +2731,9 @@ priv fn cd_risky(argv: [str], from: u64, ws: str) -> bool {
     if publish_risky(prog, argv, i + 1) {
         return true
     }
-    if in_list(prog, READERS, 0) && readers_risky(prog, argv, i + 1, ws) {
+    // `sed -i` shows nothing of the files that only the shell knows, and the sandbox says where they can be.
+    let blind = ws.ends_with("/") && b_eq(prog, b"sed") && in_any(argv, i + 1, b"-i --in-place")
+    if in_list(prog, READERS, 0) && !blind && readers_risky(prog, argv, i + 1, ws) {
         return true
     }
     if jmp.xargs && in_list(prog, XARGS_MUT, 0) {

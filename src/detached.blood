@@ -1,0 +1,116 @@
+/// Commands that go on after this program ends. Each has a record and a log in ~/.typ0/jobs, which commands in the
+/// sandbox can neither read nor change.
+namespace app.detached
+
+priv const LOG_SHOWN: u64 = 8192
+/// Apart from the ids of other jobs, which count from 1.
+priv const FIRST_ID: u64 = 1_000_000
+priv const KEEP_MS: u64 = 172_800_000
+
+pub struct Job {
+    pub pid: i32
+    /// Start time of the process: numbers of processes are used again.
+    born: u64
+    pub command: str
+    cwd: str
+    session: str
+    pub log: str
+}
+
+/// Starts a command that the permission check has let through, behind the fence that belongs to it.
+pub fn start(args: str, cwd: str, session: str, fence: str) -> app.types.ToolResult needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    let command = (app.json.text_at(args, "command") ?? "").trim()
+    let dir = app.home.folder("jobs")
+    if command.is_empty() || dir.is_empty() { return result(false, if dir.is_empty() { "could not make ~/.${app.NAME}/jobs" } else { "missing command" }) }
+    sweep(dir)
+    let log = "$dir/${app.session.new_id(app.sys.C.unix_ms())}.log"
+    let pid = app.sys.C.proc_detach(command, cwd, fence, log)
+    let born = if pid > 0 { app.sys.C.proc_born(pid) } else { 0 }
+    if born == 0 { return result(false, "the command did not start, or ended at once:\n${tail(log)}") }
+    let out = app.record.open()
+    app.record.number(mut out, "pid", pid.to_u64())
+    app.record.number(mut out, "born", born)
+    app.record.text(mut out, "command", command)
+    app.record.text(mut out, "cwd", cwd)
+    app.record.text(mut out, "session", session)
+    app.record.text(mut out, "log", log)
+    out.push_str("}\n")
+    if !app.config.write_private("$dir/$pid.json", out.view_of()) {
+        let _ = app.sys.C.proc_stop(pid, born)
+        return result(false, "could not write the record of the job")
+    }
+    let id = FIRST_ID + pid.to_u64()
+    result(true, "job $id started, and goes on after this session. Before you say that it works, check it: job read with id $id shows its output.")
+}
+
+pub fn Job.id(j: Job) -> u64 { FIRST_ID + j.pid.to_u64() }
+
+/// Jobs that are still running, of one folder or of one session; "" stands for all.
+pub fn running(cwd: str, session: str) -> Vec<Job> needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    let dir = app.home.path("jobs")
+    let out: Vec<Job> = []
+    for e in std.sys.Fs.list(dir) ?? [] {
+        if !e.name.ends_with(".json") { continue }
+        let .Some(job) = load("$dir/${e.name}") else { continue }
+        if app.sys.C.proc_born(job.pid) != job.born { continue }
+        if (cwd.is_empty() || job.cwd == cwd) && (session.is_empty() || job.session == session) { out.push(job) }
+    }
+    out
+}
+
+/// `read` and `stop` for such a job of this folder. None when the id is not one.
+pub fn call(action: str, id: u64, cwd: str) -> Option<app.types.ToolResult> needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    let .Some(job) = load("${app.home.path("jobs")}/${id.saturating_sub(FIRST_ID)}.json") else { return .None }
+    if job.cwd != cwd { return .None }
+    let state = if app.sys.C.proc_born(job.pid) != job.born { "has ended" } else if action != "stop" { "is running" }
+        else if app.sys.C.proc_stop(job.pid, job.born) == 0 { "stops now" } else { "could not be stopped" }
+    .Some(result(true, "job $id $state. Its output:\n${tail(job.log)}"))
+}
+
+/// For the end of a session: what is still running, and how to stop it.
+pub fn farewell(session: str) -> str needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    let out = ""
+    for job in running("", session) {
+        out.push("still running: ${app.picker.clean(job.command)}\n  output in ${job.log}, stop it with: kill -- -${job.pid}\n")
+    }
+    out
+}
+
+priv fn result(ok: bool, output: str) -> app.types.ToolResult {
+    app.types.ToolResult { ok: ok, output: output.clone(), act: .Run, label: output[0..output.find(". ") ?? output.len()].clone() }
+}
+
+priv fn load(path: str) -> Option<Job> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) ?? return .None
+    let field = app.json.num_at(text, "pid") ?? 0
+    if field == 0 || field > 2_000_000_000 { return .None }
+    .Some(Job {
+        pid: field.to_i32()
+        born: app.json.num_at(text, "born") ?? 0
+        command: app.json.text_at(text, "command") ?? ""
+        cwd: app.json.text_at(text, "cwd") ?? ""
+        session: app.json.text_at(text, "session") ?? ""
+        log: app.json.text_at(text, "log") ?? ""
+    })
+}
+
+priv fn tail(path: str) -> str needs { std.sys.Fs } {
+    let data: Vec<u8> = std.sys.Fs.read(path) ?? return ""
+    let from = data.len().saturating_sub(LOG_SHOWN)
+    let text = std.text.from_utf8_lossy(data.view_of()[from..])
+    if from > 0 { "[…]\n$text" } else if text.trim().is_empty() { "(nothing yet)" } else { text }
+}
+
+/// Forgets jobs that ended more than two days ago.
+priv fn sweep(dir: str) needs { app.sys.C, std.sys.Fs } {
+    let now = app.sys.C.unix_ms()
+    for e in std.sys.Fs.list(dir) ?? [] {
+        if !e.name.ends_with(".json") { continue }
+        let path = "$dir/${e.name}"
+        let .Some(job) = load(path) else { continue }
+        let changed = std.sys.Fs.stat(if std.sys.Fs.exists(job.log) ?? false { job.log.clone() } else { path.clone() }) ?? continue
+        if app.sys.C.proc_born(job.pid) == job.born || std.num.max(changed.modified.ns, 0).to_u64() / 1_000_000 + KEEP_MS > now { continue }
+        std.sys.Fs.remove(job.log) ?? ()
+        std.sys.Fs.remove(path) ?? ()
+    }
+}

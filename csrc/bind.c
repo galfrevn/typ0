@@ -62,6 +62,7 @@ __asm__(
     "bind pthread_attr_init, pthread_attr_destroy, pthread_attr_set_qos_class_np, pthread_attr_setdetachstate, pthread_attr_setguardsize\n"
     "bind pthread_attr_setstacksize, pthread_cond_signal, pthread_cond_wait, pthread_mutex_lock, pthread_mutex_unlock\n"
     "bind kqueue, kevent\n"
+    "bind fork, _exit, confstr, getpgid, getuid, proc_pidinfo, strcpy\n"
     ".zerofill __DATA,__bss,_bind_slots,index*8,3\n"
 );
 

@@ -3,7 +3,6 @@ namespace app.commit
 
 /// Small and fast is enough for a message; other servers use the configured model.
 priv const MODEL: str = "deepseek/deepseek-v4.1-flash"
-priv const GATEWAY: str = "https://ai-gateway.vercel.sh/v1"
 priv const DIFF_SHOWN: u64 = 40_960
 priv const FILE_SHOWN: u64 = 10_240
 priv const LINE_SHOWN: u64 = 240
@@ -49,8 +48,10 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
 
 priv fn message(args: app.cli.Args, move cfg: app.config.Config, cwd: str, hook: bool) -> Result<str, str>
 needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
-    if !args.model.is_empty() { cfg.model = args.model.clone() } else if cfg.base == GATEWAY { cfg.model = MODEL }
-    if cfg.key.is_empty() && cfg.base == GATEWAY { return .Err("no key. Run `login` or set AI_GATEWAY_API_KEY") }
+    if !args.model.is_empty() { cfg.model = args.model.clone() } else if cfg.base == app.config.GATEWAY && app.providers.name_of(cfg, cfg.model).is_empty() { cfg.model = MODEL }
+    // With a model of the user's own server the diff goes there and nowhere else.
+    let problem = app.providers.route(cfg, cfg.model).problem
+    if !problem.is_empty() { return .Err(problem.replace("/login", "login").replace("/model", "--model")) }
     app.sys.C.net_warm("")
     let diff = app.command.run("git rev-parse --git-dir >/dev/null && git diff --cached --no-color --no-ext-diff --no-textconv -M -U2", cwd)
     if diff.0 != 0 { return .Err(app.command.first_line(diff.1)) }
@@ -62,13 +63,13 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
         if line.starts_with("### ") && line.ends_with(SECRET) { std.sys.Stdio.eprintln("careful, this may hold secrets: ${line[4..]}") }
     }
     if !hook && !args.prompt.is_empty() { request = "The user says about this commit: ${args.prompt}\n\n$request" }
-    let answer = ask(cfg, request, cwd, if hook { HOOK_WAIT_MS } else { WAIT_MS })?
+    let answer = ask(cfg, request, cwd, hook)?
     let text = clean(answer)
     if text.is_empty() { .Err("the model gave no message") } else { .Ok(text) }
 }
 
 /// One request without tools; the agent brings the provider, retries and errors.
-priv fn ask(move cfg: app.config.Config, request: str, cwd: str, limit_ms: u64) -> Result<str, str> needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+priv fn ask(move cfg: app.config.Config, request: str, cwd: str, hook: bool) -> Result<str, str> needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     cfg.effort = "low"
     let a = app.agent.Agent.new(move cfg, cwd, "")
     a.tools = false
@@ -76,6 +77,7 @@ priv fn ask(move cfg: app.config.Config, request: str, cwd: str, limit_ms: u64) 
     a.submit(request)
     let answer = ""
     let problem = ""
+    let limit_ms = if hook { HOOK_WAIT_MS } else { WAIT_MS }
     let end = app.sys.C.now_ms() + limit_ms
     while a.phase != .Idle {
         let left = end.saturating_sub(app.sys.C.now_ms()).to_i32()
@@ -87,6 +89,12 @@ priv fn ask(move cfg: app.config.Config, request: str, cwd: str, limit_ms: u64) 
         let _ = app.sys.C.wait(if wait < 0 || wait > left { left } else { wait })
         let events: Vec<app.agent.Event> = []
         a.poll(mut events)
+        // git waits: a lost connection is not waited out.
+        if hook && a.has_retry {
+            problem = a.retry_why.clone()
+            a.cancel()
+            break
+        }
         for e in move events {
             match e {
                 .Text(t) => answer.push(t),
