@@ -83,7 +83,7 @@ priv fn plain_path(path: str) -> str {
 }
 
 /// The head of a request with the lines `headers`, of which none can end the head or change how long the body is.
-pub fn head(u: Url, headers: str, size: Option<u64>) -> std.bytes.Bytes {
+pub fn head(u: Url, headers: str, size: Option<u64>, zip: bool) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.with_capacity(u.path.len() + headers.len() + 128)
     out.push_str(if size is .None { "GET " } else { "POST " })
     out.push_str(u.path)
@@ -112,6 +112,7 @@ pub fn head(u: Url, headers: str, size: Option<u64>) -> std.bytes.Bytes {
         out.push_bytes(line)
     }
     if !accept { out.push_str("\r\nAccept: */*") }
+    if zip { out.push_str("\r\nAccept-Encoding: gzip") }
     if size is .Some(n) {
         out.push_str("\r\nContent-Length: ")
         out.push_u64(n)
@@ -121,7 +122,7 @@ pub fn head(u: Url, headers: str, size: Option<u64>) -> std.bytes.Bytes {
 }
 
 /// What only `head` may say.
-priv const OURS: str = " host content-length transfer-encoding connection expect te trailer upgrade keep-alive "
+priv const OURS: str = " host accept-encoding content-length transfer-encoding connection expect te trailer upgrade keep-alive "
 
 /// The name of a header between spaces, to look it up in a list.
 priv fn small(name: [u8]) -> str {
@@ -146,6 +147,8 @@ pub struct Reply {
     pub location: str = ""
     /// Whether the connection can take another request when this reply is over.
     pub keep: bool = false
+    /// Whether the body is packed with gzip.
+    pub zipped: bool = false
     priv part: Part = .Head
     priv head: std.bytes.Bytes = std.bytes.Bytes.new()
     /// What is left of the body or of the chunk.
@@ -238,6 +241,8 @@ priv fn Reply.read_head(mut r: Reply) {
     let length: Option<u64> = .None
     let chunked = false
     let keep = b[7] != '0'
+    let now: u64 = 0
+    let until: u64 = 0
     let at = std.bytes.find_byte(b, 0, b.len(), '\n') + 1
     while at < b.len() {
         let end = std.bytes.find_byte(b, at, b.len(), '\n')
@@ -260,7 +265,14 @@ priv fn Reply.read_head(mut r: Reply) {
         } else if is(name, "connection") {
             if small(value).contains("close") { keep = false }
         } else if is(name, "retry-after") {
-            r.retry_after = std.num.min(number(value) ?? 0, 1_000_000)
+            r.retry_after = number(value) ?? 0
+            until = date(value) ?? 0
+        } else if is(name, "date") {
+            now = date(value) ?? 0
+        } else if is(name, "content-encoding") {
+            r.zipped = is(value, "gzip") || is(value, "x-gzip")
+            // Nobody asked for that.
+            if !r.zipped && !is(value, "identity") && !value.is_empty() { return }
         } else if is(name, "location") { r.location = std.text.from_utf8_lossy(value) }
     }
     if status < 200 {
@@ -268,6 +280,9 @@ priv fn Reply.read_head(mut r: Reply) {
         r.part = .Head
         return
     }
+    // A moment is one of the server's clock, which may be another than ours.
+    if now > 0 && until > now { r.retry_after = until - now }
+    r.retry_after = std.num.min(r.retry_after, 1_000_000)
     r.status = status.to_i32()
     r.left = 0
     r.keep = keep
@@ -303,6 +318,23 @@ priv fn number(text: [u8]) -> Option<u64> {
     }
     .Some(n)
 }
+
+/// Seconds since 1970 of a date like "Sun, 06 Nov 1994 08:49:37 GMT", the only form that servers may still write.
+priv fn date(text: [u8]) -> Option<u64> {
+    if text.len() != 29 || !is(text[25..29], " GMT") { return .None }
+    let day = number(text[5..7])?
+    let year = number(text[12..16])?
+    let month: u64 = 0
+    while month < 12 && !is(text[8..11], MONTHS[month]) { month += 1 }
+    let time = number(text[17..19])? * 3600 + number(text[20..22])? * 60 + number(text[23..25])?
+    if month == 12 || day == 0 || day > 31 || year < 1970 { return .None }
+    // Counted from March, so that the day a leap year adds is the last one.
+    let m = (month + 10) % 12
+    let y = if month < 2 { year - 1 } else { year }
+    let days = 365 * y + y / 4 - y / 100 + y / 400 + (153 * m + 2) / 5 + day
+    .Some((days - 719_469) * 86400 + time)
+}
+priv const MONTHS: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
 
 /// The value of a hexadecimal digit, 16 for anything else.
 priv fn digit(c: u8) -> u64 {

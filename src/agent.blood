@@ -1515,6 +1515,7 @@ priv fn agent_poll_net(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, std
 /// The connection has nothing more: a whole reply, or something to try again.
 priv fn agent_reply_ended(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     let lost = a.net.status() < 0
+    let stale = a.net.stale
     let why = if lost { agent_error_msg(a.net, "network error") } else { a.stream_fail.clone() }
     // A server of the user's own that does not answer is not running; waiting does not start it.
     let absent = lost && a.phase != .Streaming && a.route.name.len() > 0 && a.route.base.starts_with("http:")
@@ -1543,6 +1544,7 @@ priv fn agent_reply_ended(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, 
         // The server says no each time.
         if !lost && a.tries >= 9 { a.bad_replies = MAX_BAD }
         agent_try_again(mut a, mut out, why, silent)
+        if stale { a.retry_deadline = 0 }
         return
     }
     if a.job == .Compact { agent_handle_compact_eof(mut a, mut out) } else { agent_handle_chat_eof(mut a, mut out) }

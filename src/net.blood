@@ -20,9 +20,13 @@ pub struct Call {
     priv sent: u64 = 0
     /// The connection has served another request before.
     priv used: bool = false
+    /// It failed because that connection had died while nobody used it: a new one will do, at once.
+    pub stale: bool = false
     priv reply: app.http.Reply = app.http.Reply.new()
     /// The start of the body, which came with the head.
     priv rest: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// All of a packed body is unpacked.
+    priv unzipped: bool = false
     /// Where redirects have led, and how many they were.
     priv at: str = ""
     priv hops: u64 = 0
@@ -77,7 +81,7 @@ priv fn Call.dial(mut c: Call) needs { app.sys.C } {
     if c.fetches() && (c.hops > 0 || !(u.host == "localhost" || is_number(u.host))) { how |= FAR }
     c.h = app.sys.C.wire_open(u.host, u.port.to_i32(), how)
     if c.h == -2 { c.through_curl() } else if c.h < 0 { c.fail("Too many connections") } else {
-        c.first = app.http.head(u, c.headers, if c.posts { .Some(c.body.len()) } else { .None })
+        c.first = app.http.head(u, c.headers, if c.posts { .Some(c.body.len()) } else { .None }, !c.posts && app.sys.C.unzip_ready() == 1)
         c.along = std.num.min(c.body.len(), FIRST.saturating_sub(c.first.len()))
         c.first.push_bytes(c.body.view_range(0, c.along))
         c.stage = .Opening
@@ -87,7 +91,7 @@ priv fn Call.dial(mut c: Call) needs { app.sys.C } {
 
 /// From the start, for a request of which nothing has been sent, or one that changes nothing.
 priv fn Call.through_curl(mut c: Call) needs { app.sys.C } {
-    c.hang_up(false)
+    c.hang_up(0)
     c.h = app.sys.C.net_open(c.url, c.headers, c.body)
     c.stage = .Curl
     if c.h < 0 { c.fail("The address cannot be used") }
@@ -102,13 +106,13 @@ priv fn Call.forget(mut c: Call) {
     if c.posts { c.headers = "" }
 }
 
-priv fn Call.hang_up(mut c: Call, keep: bool) needs { app.sys.C } {
-    if c.h >= 0 { app.sys.C.wire_close(c.h, if keep { 1 } else { 0 }) }
+priv fn Call.hang_up(mut c: Call, keep: i32) needs { app.sys.C } {
+    if c.h >= 0 { app.sys.C.wire_close(c.h, keep) }
     c.h = -1
 }
 
 priv fn Call.fail(mut c: Call, why: str) needs { app.sys.C } {
-    if c.stage != .Curl { c.hang_up(false) }
+    if c.stage != .Curl { c.hang_up(0) }
     c.forget()
     c.why = why.clone()
     c.stage = .Failed
@@ -153,10 +157,11 @@ priv fn Call.step(mut c: Call) needs { app.sys.C } {
 
 /// The connection ended without an answer. A request that may have been carried out is not sent again, unless it changes nothing: the caller decides.
 priv fn Call.lost(mut c: Call) needs { app.sys.C } {
-    if c.used && (c.sent == 0 || !c.posts) {
-        c.hang_up(false)
-        c.dial()
-    } else { c.fail("The server closed the connection without an answer") }
+    if c.used { c.hang_up(-1) }
+    if c.used && (c.sent == 0 || !c.posts) { c.dial() } else {
+        c.stale = c.used
+        c.fail("The server closed the connection without an answer")
+    }
 }
 
 /// 0 until the head of the answer is here, -1 when something went wrong, then `error` says what.
@@ -197,7 +202,7 @@ priv fn Call.answered(mut c: Call) needs { app.sys.C } {
     }
     let moved = c.reply.status > 300 && c.reply.status < 309 && !c.reply.location.is_empty() && c.reply.status != 304
     if !moved || c.posts || !c.fetches() { return }
-    c.hang_up(false)
+    c.hang_up(0)
     c.hops += 1
     if c.hops > MAX_HOPS {
         c.fail("Too many redirects")
@@ -213,6 +218,7 @@ pub fn Call.read(mut c: Call, mut out: [u8]) -> i64 needs { app.sys.C } {
     if c.stage == .Curl { return app.sys.C.net_read(c.h, mut out) }
     let status = c.status()
     if status <= 0 { return status.to_i64() }
+    if c.reply.zipped { return c.read_zipped(mut out) }
     if !c.rest.is_empty() {
         let n = std.slice.copy_bytes(mut out, c.rest.view_of())
         c.rest.consume(n)
@@ -226,10 +232,44 @@ pub fn Call.read(mut c: Call, mut out: [u8]) -> i64 needs { app.sys.C } {
         if c.reply.bad() { c.fail("The connection closed before the answer was complete") }
         if kept > 0 { return kept.to_i64() }
     }
-    if c.stage == .Reading {
-        c.hang_up(c.reply.keep)
-        c.stage = .Over
+    if c.stage == .Reading { c.done() } else { -1 }
+}
+
+/// The same for a body that is packed: what has arrived waits in `rest`.
+@inline(never)
+priv fn Call.read_zipped(mut c: Call, mut out: [u8]) -> i64 needs { app.sys.C } {
+    let buf: [u8; 4096] = [0; 4096]
+    while c.stage == .Reading {
+        if !c.rest.is_empty() {
+            let r = app.sys.C.wire_unzip(c.h, c.rest.view_of(), mut out)
+            let made = (r & 0xffff_ffff) >> 1
+            if r >= 0 { c.rest.consume((r >> 32).to_u64()) }
+            if r >= 0 && r & 1 == 1 {
+                // What follows is not part of it.
+                c.rest.clear()
+                c.unzipped = true
+            }
+            if r < 0 || (made == 0 && !c.rest.is_empty()) { c.fail("The answer cannot be unpacked") } else if made > 0 { return made }
+        } else if c.reply.over() {
+            if c.unzipped { return c.done() }
+            c.fail("The connection closed before the answer was complete")
+        } else {
+            let n = app.sys.C.wire_recv(c.h, mut buf)
+            if n == 0 { return 0 }
+            if n < 0 { c.reply.end(n == -1) } else {
+                let kept = c.reply.feed(mut buf, n.to_u64())
+                if !c.unzipped { c.rest.push_bytes(buf[0..kept]) }
+            }
+            if c.reply.bad() { c.fail("The connection closed before the answer was complete") }
+        }
     }
+    -1
+}
+
+/// The connection is free for the next request.
+priv fn Call.done(mut c: Call) -> i64 needs { app.sys.C } {
+    c.hang_up(if c.reply.keep { 1 } else { 0 })
+    c.stage = .Over
     -1
 }
 
@@ -250,6 +290,6 @@ pub fn Call.error(c: Call) -> str needs { app.sys.C } {
 
 /// Ends it, wherever it is.
 pub fn Call.close(mut c: Call) needs { app.sys.C } {
-    if c.stage == .Curl { app.sys.C.net_close(c.h) } else { c.hang_up(false) }
+    if c.stage == .Curl { app.sys.C.net_close(c.h) } else { c.hang_up(0) }
     c = Call {}
 }
