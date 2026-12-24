@@ -1,25 +1,6 @@
 /// Parallel subagents driven inside the one event loop.
 namespace app.subagent
 
-@inline(never) priv fn sp(mut out: str, part: view str) {
-    out.push(part)
-}
-
-@inline(never) priv fn spn(n: u64, tail: str) -> str {
-    let out: str = ""
-    out.push_u64(n)
-    out.push(tail)
-    out
-}
-
-priv fn ran(n: u64) -> str {
-    let out: str = ""
-    sp(mut out, "Ran ")
-    out.push_u64(n)
-    sp(mut out, " agents")
-    out
-}
-
 priv const MAX_TASKS: u64 = 8
 priv const MAX_RUN: u64 = 6
 priv const MAX_STEPS: u64 = 60
@@ -35,6 +16,7 @@ priv struct Task {
     state: State = .Queued
     steps: u64 = 0
     deadline_ms: u64 = 0
+    took_ms: u64 = 0
     doing: str = ""
     ok: bool = true
 }
@@ -99,7 +81,7 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env } {
         if p.tasks[i].state != .Running { continue }
         if p.tasks[i].deadline_ms > 0 && now >= p.tasks[i].deadline_ms {
             p.agents[i].cancel()
-            finish_task(mut p, i)
+            finish_task(mut p, i, now)
             continue
         }
         p.agents[i].poll(mut events)
@@ -114,7 +96,7 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env } {
                     p.tasks[i].doing = ""
                     if p.tasks[i].steps >= MAX_STEPS {
                         p.agents[i].cancel()
-                        finish_task(mut p, i)
+                        finish_task(mut p, i, now)
                     } else {
                         p.tasks[i].steps += 1
                     }
@@ -127,7 +109,7 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env } {
                     }
                 }
                 .Failed(_) => { p.tasks[i].ok = false }
-                .TurnEnd => finish_task(mut p, i),
+                .TurnEnd => finish_task(mut p, i, now),
                 _ => {}
             }
         }
@@ -144,31 +126,14 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     .None
 }
 
-pub fn Pool.rows(p: Pool, cols: u64) -> Vec<str> {
+pub fn Pool.rows(p: Pool, cols: u64) -> Vec<str> needs { app.sys.C } {
     let rows: Vec<str> = []
-    if cols == 0 || p.tasks.len() == 0 { return rows }
-    let n = p.tasks.len()
-    for i in 0..n {
-        let glyph = if i + 1 == n { "└ " } else { "├ " }
-        let what = row_state(p, i)
-        let steps = p.tasks[i].steps
-        let count = if steps == 1 { "1 step" } else { spn(steps, " steps") }
-        let dim = app.style.DIM
-        let bright = app.style.BRIGHT
-        let reset = app.style.RESET
-        let line = ""
-        sp(mut line, dim)
-        sp(mut line, glyph)
-        sp(mut line, bright)
-        sp(mut line, p.tasks[i].title)
-        sp(mut line, reset)
-        sp(mut line, dim)
-        sp(mut line, " · ")
-        sp(mut line, what)
-        sp(mut line, " · ")
-        sp(mut line, count)
-        sp(mut line, reset)
-        rows.push(app.width.fit(line, cols))
+    if cols == 0 { return rows }
+    let now = app.sys.C.now_ms()
+    for i in 0..p.tasks.len() {
+        let t = p.tasks[i]
+        let ms = if t.state == .Running { (now + LIMIT_MS).saturating_sub(t.deadline_ms) } else { t.took_ms }
+        rows.push(app.fleet.row(if i + 1 == p.tasks.len() { "└ " } else { "├ " }, t.title, row_state(p, i), t.steps, ms, p.agents[i].used.cost, cols))
     }
     rows
 }
@@ -264,9 +229,10 @@ priv fn row_state(p: Pool, i: u64) -> str {
     "Thinking"
 }
 
-priv fn finish_task(mut p: Pool, i: u64) {
+priv fn finish_task(mut p: Pool, i: u64, now: u64) {
     if p.tasks[i].state == .Done { return }
     p.tasks[i].state = .Done
+    p.tasks[i].took_ms = (now + LIMIT_MS).saturating_sub(p.tasks[i].deadline_ms)
     p.tasks[i].doing = ""
     add_usage(mut p.spent, p.agents[i].used)
 }
@@ -345,7 +311,7 @@ priv fn finish_all(mut p: Pool) -> Option<app.types.ToolResult> {
             }
         }
     }
-    let label = if n == 1 { "Ran 1 agent" } else { ran(n) }
+    let label = if n == 1 { "Ran 1 agent" } else { "Ran $n agents" }
     let result = app.types.ToolResult {
         ok: ok,
         output: out.to_str() ?? "",
