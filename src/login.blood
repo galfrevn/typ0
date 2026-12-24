@@ -6,7 +6,7 @@ pub const ASKING: str = "Asking the gateway"
 /// The page is the one that makes keys, for whatever team is signed in.
 pub const WHERE: str = "Vercel AI Gateway. Create one at\nhttps://vercel.com/d?to=%2F%5Bteam%5D%2F%7E%2Fai-gateway%2Fapi-keys"
 
-pub struct Check { pub key: str = "", handle: i32 = -1, body: std.bytes.Bytes = std.bytes.Bytes.new(), pub since: u64 = 0 }
+pub struct Check { pub key: str = "", net: app.net.Call = app.net.none(), body: std.bytes.Bytes = std.bytes.Bytes.new(), pub since: u64 = 0 }
 
 /// `text` is what there is to say, "" for nothing. A key that is not `good` may still be one to `keep`.
 pub struct Verdict { pub keep: bool = true, pub good: bool = true, pub text: str = "" }
@@ -53,7 +53,7 @@ pub fn visible(text: str) -> str {
 }
 
 pub fn start(base: str, key: str) -> Check needs { app.sys.C } {
-    Check { key: key.clone(), handle: app.sys.C.net_open("$base/credits", app.request.headers(key), ""), since: app.sys.C.now_ms() }
+    Check { key: key.clone(), net: app.net.open("$base/credits", app.request.headers(key), std.bytes.Bytes.new()), since: app.sys.C.now_ms() }
 }
 
 /// None while the answer is on its way. Only a clear no throws the key away.
@@ -61,14 +61,13 @@ pub fn Check.poll(mut c: Check) -> Option<Verdict> needs { app.sys.C } {
     let late = app.sys.C.now_ms() >= c.since + LONGEST_MS
     let buf: [u8; 4096] = [0; 4096]
     while !late {
-        let n = app.sys.C.net_read(c.handle, mut buf)
+        let n = c.net.read(mut buf)
         if n == 0 { return .None }
         if n < 0 { break }
         if c.body.len() < 65536 { c.body.push_bytes(buf[0..n.to_u64()]) }
     }
-    let status = if late { -1 } else { app.sys.C.net_status(c.handle) }
-    let n = if late { 0 } else { app.sys.C.net_error(c.handle, mut buf).to_u64() }
-    let why = if n > 0 { std.text.from_utf8_lossy(buf[0..n]) } else { "it took longer than 10 seconds" }
+    let status = if late { -1 } else { c.net.status() }
+    let why = if late { "it took longer than 10 seconds" } else { c.net.error() }
     let key = std.mem.take(mut c.key)
     c.stop()
     if status < 0 { return .Some(Verdict { good: false, text: "No answer from the gateway: $why" }) }
@@ -90,7 +89,6 @@ pub fn Check.poll(mut c: Check) -> Option<Verdict> needs { app.sys.C } {
 pub fn Check.busy(c: Check) -> bool { !c.key.is_empty() }
 
 pub fn Check.stop(mut c: Check) needs { app.sys.C } {
-    if c.handle >= 0 { app.sys.C.net_close(c.handle) }
-    c.handle = -1
+    if c.net.is_open() { c.net.close() }
     c.key = ""
 }

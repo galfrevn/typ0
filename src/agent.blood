@@ -98,7 +98,7 @@ priv struct ProcJob {
 
 priv struct FetchJob {
     pub slot: u64 = 0
-    pub handle: i32 = -1
+    pub net: app.net.Call = app.net.none()
     pub host: str = ""
     pub deadline_ms: u64 = 0
     pub body: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -163,7 +163,7 @@ pub struct Agent {
     offered: str = ""
     prep: app.images.Prep = app.images.Prep {}
     sent_model: str = ""
-    net_h: i32 = -1
+    net: app.net.Call = app.net.none()
     job: Job = .None
     sd: app.stream.Decoder = app.stream.Decoder.new()
     /// READ_BUF bytes from the first read on; apart, so that an agent stays cheap to move.
@@ -411,7 +411,7 @@ pub fn Agent.editor_answer(mut a: Agent, ok: bool, text: str) {
 
 /// Stops the stream or the command. The conversation stays valid.
 pub fn Agent.cancel(mut a: Agent) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
-    if a.phase == .Idle && !a.cancel_pending && a.net_h < 0 &&
+    if a.phase == .Idle && !a.cancel_pending && !a.net.is_open() &&
         a.proc_jobs.len() == 0 && a.fetch_jobs.len() == 0 && a.pending_fail.len() == 0 {
         return
     }
@@ -538,7 +538,7 @@ pub fn Agent.timeout_ms(a: Agent) -> i32 needs { app.sys.C } {
     let idle = a.proc_jobs.len() == 0 && a.fetch_jobs.len() == 0 && a.mcp_pos < 0 && a.task_pos < 0
     let asking = a.phase == .Waiting || a.phase == .Streaming || a.phase == .Compacting
     if a.cancel_pending || a.pending_fail.len() > 0 || (a.phase == .Tools && idle) ||
-        (asking && a.net_h < 0 && !a.has_retry && !a.prep.busy()) { return 0 }
+        (asking && !a.net.is_open() && !a.has_retry && !a.prep.busy()) { return 0 }
     if a.phase == .Question { return -1 }
     let now = app.sys.C.now_ms()
     let next = std.u64.MAX
@@ -610,10 +610,7 @@ priv fn agent_append_queued(mut a: Agent, mut out: Vec<Event>) {
 }
 
 priv fn agent_close_net(mut a: Agent) needs { app.sys.C } {
-    if a.net_h >= 0 {
-        app.sys.C.net_close(a.net_h)
-        a.net_h = -1
-    }
+    if a.net.is_open() { a.net.close() }
     if a.prep.busy() { a.prep.stop() }
 }
 
@@ -653,9 +650,7 @@ priv fn agent_kill_jobs(mut a: Agent) needs { app.sys.C, std.sys.Fs, std.sys.Env
     if a.fetch_jobs.len() > 0 {
         let jobs = std.mem.take(mut a.fetch_jobs)
         for f in move jobs {
-            if f.handle >= 0 {
-                app.sys.C.net_close(f.handle)
-            }
+            f.net.close()
         }
     }
 }
@@ -814,9 +809,7 @@ priv fn agent_open_net(mut a: Agent, job: Job) -> str needs { app.sys.C, std.sys
     // Both send the next step to the server that has this conversation in its cache.
     if a.session.len() > 0 && (!other || a.route.is_openrouter()) { headers.push("x-session-id: ${a.session}\n") }
     let url = std.text.concat(a.route.base, "/chat/completions")
-    let h = app.sys.C.net_open(url, headers, body)
-    if h < 0 { return "Network error" }
-    a.net_h = h
+    a.net = app.net.open(url, headers, move body)
     return ""
 }
 
@@ -1432,20 +1425,16 @@ priv fn agent_need_buf(mut a: Agent) {
     if a.buf.is_empty() { a.buf = std.Vec.zeroed_u8(READ_BUF) }
 }
 
-priv fn agent_error_msg(mut a: Agent, h: i32, fallback: str) -> str needs { app.sys.C } {
-    let n = app.sys.C.net_error(h, mut a.buf)
-    let len = agent_clamp_len(n, READ_BUF)
-    if len > 0 {
-        return std.text.from_utf8_lossy(a.buf[0..len])
-    }
-    fallback.clone()
+priv fn agent_error_msg(net: app.net.Call, fallback: str) -> str needs { app.sys.C } {
+    let why = net.error()
+    if why.is_empty() { fallback.clone() } else { why }
 }
 
 /// Moves what has arrived into `body`, which keeps its first `cap` bytes. True at the end of the response.
 @inline(never)
-priv fn agent_drain(mut buf: Vec<u8>, h: i32, mut body: std.bytes.Bytes, cap: u64) -> bool needs { app.sys.C } {
+priv fn agent_drain(mut buf: Vec<u8>, mut net: app.net.Call, mut body: std.bytes.Bytes, cap: u64) -> bool needs { app.sys.C } {
     loop {
-        let n = app.sys.C.net_read(h, mut buf)
+        let n = net.read(mut buf)
         if n <= 0 { return n < 0 }
         let room = std.u64.saturating_sub(cap, body.len())
         body.push_bytes(buf[0..std.num.min(room, agent_clamp_len(n, READ_BUF))])
@@ -1467,19 +1456,18 @@ priv fn agent_poll_net(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, std
         agent_reopen_job(mut a, mut out, job)
         return
     }
-    if a.net_h < 0 {
+    if !a.net.is_open() {
         if !a.has_retry {
             agent_fail_turn(mut a, mut out, "Network error".clone())
         }
         return
     }
-    let h = a.net_h
-    let status = app.sys.C.net_status(h)
+    let status = a.net.status()
     if status == 0 { return }
     if status > 0 { a.reached = true }
     agent_need_buf(mut a)
     if job == .Window {
-        if status < 0 || agent_drain(mut a.buf, h, mut a.http_body, CATALOG_MAX) { agent_take_window(mut a) }
+        if status < 0 || agent_drain(mut a.buf, mut a.net, mut a.http_body, CATALOG_MAX) { agent_take_window(mut a) }
         return
     }
     if status < 0 {
@@ -1493,7 +1481,7 @@ priv fn agent_poll_net(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, std
         let eof = false
         let going = true
         while going {
-            let n = app.sys.C.net_read(h, mut a.buf)
+            let n = a.net.read(mut a.buf)
             if n > 0 {
                 let len = agent_clamp_len(n, READ_BUF)
                 a.sd.feed(a.buf[0..len], mut a.decoded)
@@ -1517,8 +1505,8 @@ priv fn agent_poll_net(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, std
         return
     }
     // Some servers say no and keep the connection open.
-    if agent_drain(mut a.buf, h, mut a.http_body, READ_BUF) || (status < 429 && app.json.is_object(std.text.from_utf8_lossy(a.http_body.view_of()))) {
-        a.retry_after_ms = app.sys.C.net_retry_after(h).to_u64() * 1000
+    if agent_drain(mut a.buf, mut a.net, mut a.http_body, READ_BUF) || (status < 429 && app.json.is_object(std.text.from_utf8_lossy(a.http_body.view_of()))) {
+        a.retry_after_ms = a.net.retry_after() * 1000
         agent_close_net(mut a)
         agent_handle_status_error(mut a, mut out, status)
     }
@@ -1526,9 +1514,8 @@ priv fn agent_poll_net(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, std
 
 /// The connection has nothing more: a whole reply, or something to try again.
 priv fn agent_reply_ended(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
-    let h = a.net_h
-    let lost = app.sys.C.net_status(h) < 0
-    let why = if lost { agent_error_msg(mut a, h, "network error") } else { a.stream_fail.clone() }
+    let lost = a.net.status() < 0
+    let why = if lost { agent_error_msg(a.net, "network error") } else { a.stream_fail.clone() }
     // A server of the user's own that does not answer is not running; waiting does not start it.
     let absent = lost && a.phase != .Streaming && a.route.name.len() > 0 && a.route.base.starts_with("http:")
     if absent {
@@ -2041,11 +2028,9 @@ priv fn agent_begin_fetch(cfg: app.config.Config, call: app.types.ToolCall, slot
         failed = std.text.concat("Could not fetch ", host)
         why = failed
     }
-    let h = app.sys.C.net_open(url, headers, body)
-    if h < 0 { return .Err(agent_failed(.Fetch, why, failed)) }
     .Ok(FetchJob {
         slot: slot,
-        handle: h,
+        net: app.net.open(url, headers, move body),
         host: host,
         deadline_ms: std.u64.saturating_add(app.sys.C.now_ms(), FETCH_TIMEOUT_MS),
         search: search,
@@ -2176,9 +2161,8 @@ priv fn agent_poll_fetches(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C,
     let keep: Vec<FetchJob> = []
     let now = app.sys.C.now_ms()
     for j in move jobs {
-        let h = j.handle
-        let eof = agent_drain(mut a.buf, h, mut j.body, FETCH_RAW_MAX)
-        let status = app.sys.C.net_status(h)
+        let eof = agent_drain(mut a.buf, mut j.net, mut j.body, FETCH_RAW_MAX)
+        let status = j.net.status()
         let late = !eof && now >= j.deadline_ms
         if !eof && !late && status >= 0 && (status < 400 || j.search) {
             keep.push(move j)
@@ -2194,10 +2178,10 @@ priv fn agent_poll_fetches(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C,
             app.types.ToolResult { ok: true, output: text, act: .Fetch, label: std.text.concat("Fetched ", j.host) }
         } else {
             let what = if j.search { "Search failed" } else { "Fetch failed" }
-            let msg = if status <= 0 { agent_error_msg(mut a, h, what) } else { "HTTP $status" }
+            let msg = if status <= 0 { agent_error_msg(j.net, what) } else { "HTTP $status" }
             agent_failed(.Fetch, msg, if j.search { what } else { std.text.concat("Could not fetch ", j.host) })
         }
-        app.sys.C.net_close(h)
+        j.net.close()
         if j.slot != SCRIPT_SLOT { app.shell.shorten(mut r, "", a.session, "fetch-${a.step}") }
         agent_job_result(mut a, j.slot, mut r, mut out)
     }
@@ -2261,8 +2245,7 @@ priv fn agent_next_step(mut a: Agent) needs { app.sys.C, std.sys.Fs, std.sys.Env
 priv fn agent_ask_window(mut a: Agent) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     a.job = .Window
     a.phase = .Waiting
-    a.net_h = app.sys.C.net_open("${a.route.base}/models", "${app.request.headers(a.route.key)}${a.route.headers}", "")
-    if a.net_h < 0 { agent_take_window(mut a) }
+    a.net = app.net.open("${a.route.base}/models", "${app.request.headers(a.route.key)}${a.route.headers}", std.bytes.Bytes.new())
 }
 
 /// Reads the window out of the catalog in `http_body` and goes on.

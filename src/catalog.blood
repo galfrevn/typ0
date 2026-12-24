@@ -9,7 +9,7 @@ priv const LOCAL_MS: u64 = 700
 pub struct Source {
     name: str
     base: str
-    handle: i32
+    pub net: app.net.Call
     deadline: u64
     /// Asks for the context that Ollama gave to its running models.
     running: bool = false
@@ -61,11 +61,9 @@ priv fn ask(mut c: Catalog, r: app.providers.Route) needs { app.sys.C } {
 pub fn open(mut c: Catalog, r: app.providers.Route, url: str, running: bool) needs { app.sys.C } {
     let headers = "Accept: application/json\n${r.headers}"
     if !r.key.is_empty() { headers.push("Authorization: Bearer ${app.login.visible(r.key)}\n") }
-    let body = std.bytes.Bytes.new()
-    let handle = app.sys.C.net_open(url, headers, body)
     let wait = if is_local(r.base) { LOCAL_MS } else { SLOW_MS }
     c.sources.push(Source {
-        name: r.name.clone(), base: r.base.clone(), handle: handle, running: running,
+        name: r.name.clone(), base: r.base.clone(), net: app.net.open(url, headers, std.bytes.Bytes.new()), running: running,
         deadline: std.u64.saturating_add(app.sys.C.now_ms(), wait),
     })
 }
@@ -83,7 +81,7 @@ pub fn Catalog.poll(mut c: Catalog, cfg: app.config.Config) -> bool needs { app.
             continue
         }
         let s = c.sources.swap_remove(i) ?? return changed
-        app.sys.C.net_close(s.handle)
+        s.net.close()
         changed = true
         if s.running { take_context(mut c, s) } else { take_models(mut c, cfg, s, ok) }
     }
@@ -102,7 +100,7 @@ pub fn Catalog.timeout_ms(c: Catalog) -> i64 needs { app.sys.C } {
 }
 
 pub fn Catalog.stop(mut c: Catalog) needs { app.sys.C } {
-    for s in c.sources { app.sys.C.net_close(s.handle) }
+    for s in mut c.sources { s.net.close() }
     c.sources.clear()
 }
 
@@ -118,12 +116,12 @@ pub fn Catalog.context_of(c: Catalog, id: str) -> u64 {
 
 /// None while the answer is on its way, then whether it is a good one.
 pub fn step(mut s: Source) -> Option<bool> needs { app.sys.C } {
-    let status = app.sys.C.net_status(s.handle)
+    let status = s.net.status()
     if status != 0 && status != 200 { return .Some(false) }
     let buf: [u8; 8192] = [0; 8192]
     while status == 200 {
-        let n = app.sys.C.net_read(s.handle, mut buf)
-        if n < 0 { return .Some(app.sys.C.net_status(s.handle) == 200) }
+        let n = s.net.read(mut buf)
+        if n < 0 { return .Some(s.net.status() == 200) }
         if n == 0 { break }
         if s.body.len() < MAX_BYTES { s.body.push_bytes(buf[0..std.num.min(n.to_u64(), 8192)]) }
     }

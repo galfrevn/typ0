@@ -44,6 +44,25 @@ struct pollfd;
 int32_t sys_net_poll(struct pollfd *p, int32_t ms);  // poll for sys_wait's first three in one cheaper call, -2 when it cannot
 void sys_net_wake_drain(void);
 int sys_spare_low(int fd);  // the same file under a high number when many are open
+int sys_names(void *file, const char *names, void *table);  // the functions of a library into a table of pointers; 0 when one is missing
+int sys_net_events(void);   // the kqueue or epoll that sys_wait polls, made when it is needed; -1 without one
+void sys_net_watch(int fd, void *wire, int once_writable);  // from now on sys_wire_event hears of it
+struct sockaddr;
+int sys_net_local(const struct sockaddr *a, uint32_t len);  // whether it is an address of this machine or its network
+int sys_net_proxy(void);    // whether the environment names a proxy
+
+// ---- wire.c: connections of our own, without libcurl and without a thread; src/net.blood speaks HTTP over them
+#define SYS_WIRE_TLS 1    // with TLS, and the certificate must be good for the host
+#define SYS_WIRE_FAR 2    // not to an address of this machine or its network
+#define SYS_WIRE_AHEAD 4  // nobody needs it yet; the next one that opens the same gets it
+int32_t sys_wire_open(const uint8_t *host, size_t len, int32_t port, int32_t how);  // handle, -1 none is free, -2 this one is for libcurl
+int32_t sys_wire_state(int32_t h);  // 0 not there yet, 1 open, 2 open and used before, -1 failed, -2 failed here, but libcurl may do better
+int64_t sys_wire_send(int32_t h, const uint8_t *data, size_t len);  // bytes taken, 0 none now, -1 broken
+int64_t sys_wire_recv(int32_t h, uint8_t *buf, size_t cap);  // >0 bytes, 0 nothing now, -1 the server has closed, -2 broken
+int64_t sys_wire_why(int32_t h, uint8_t *buf, size_t cap);   // why it failed
+void sys_wire_close(int32_t h, int32_t keep);  // `keep`: another request may follow on it
+void sys_wire_event(void *wire, int fd, int ended);
+int32_t sys_wire_tick(void);  // ends what took too long; ms until there is more to do, -1 never
 
 // ---- proc.c: shell commands in their own process group, stdout and stderr merged
 int32_t sys_proc_spawn(const uint8_t *cmd, size_t cmd_len, const uint8_t *cwd, size_t cwd_len);  // handle or -1

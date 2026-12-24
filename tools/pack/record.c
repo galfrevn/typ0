@@ -86,7 +86,7 @@ static void answer(int fd, const char *text) {
 static void run(const struct scenario *s, const char *home, const char *work, const char *record) {
     char arguments[128], keys[512], variables[5][PATH_MAX], *argv[8] = {(char *)binary}, *key[64];
     char *env[16] = {variables[0], variables[1], variables[2], variables[3], "PATH=/usr/bin:/bin", "SHELL=/bin/zsh", "TERM=xterm-256color",
-                     "LANG=en_US.UTF-8", "AI_GATEWAY_API_KEY=x"};
+                     "LANG=en_US.UTF-8", "AI_GATEWAY_API_KEY=x", "TYP0_WIRE=1"};
     int fd = -1, status, nkeys = 0;
     struct winsize size = {.ws_row = (unsigned short)s->rows, .ws_col = (unsigned short)s->columns};
     snprintf(variables[0], sizeof *variables, "HOME=%s", home);

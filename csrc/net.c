@@ -101,6 +101,15 @@ typedef struct Job {
 } Job;
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER, g_load_mu = PTHREAD_MUTEX_INITIALIZER;
 
+int sys_names(void *file, const char *name, void *table) {
+    int ok = 1;
+    for (char *to = table; *name; name += strlen(name) + 1, to += sizeof(void *)) {
+        void *found = dlsym(file, name);
+        memcpy(to, &found, sizeof(found));
+        ok &= found != NULL;
+    }
+    return ok;
+}
 // NULL when libcurl is there, or the reason
 static const char *load_curl_locked(void) {
 #if defined(__APPLE__)
@@ -115,13 +124,7 @@ static const char *load_curl_locked(void) {
     void *file = NULL;
     for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]) && !file; i++) file = dlopen(paths[i], RTLD_LAZY | RTLD_LOCAL);
     if (!file) { const char *e = dlerror(); snprintf(error, sizeof(error), "libcurl could not be loaded: %s", e ? e : ""); return error; }
-    int ok = 1;
-    char *to = (char *)&lib;
-    for (const char *name = lib_names; *name; name += strlen(name) + 1, to += sizeof(void *)) {
-        void *found = dlsym(file, name);
-        memcpy(to, &found, sizeof(found));
-        ok &= found != NULL;
-    }
+    int ok = sys_names(file, lib_names, &lib);
     snprintf(error, sizeof(error), "libcurl could not be initialized");
 #if defined(__APPLE__)
     // Secure Transport asks the system which certificates to trust.
@@ -155,7 +158,7 @@ static int ipv6_local(const uint8_t *p) {
     if (p[0] == 0xfe && (p[1] & 0xc0) == 0xc0) return 1;
     return 0;
 }
-static int sockaddr_local(const struct sockaddr *sa, socklen_t len) {
+int sys_net_local(const struct sockaddr *sa, uint32_t len) {
     if (sa->sa_family == AF_INET && len >= (socklen_t)sizeof(struct sockaddr_in)) {
         const struct sockaddr_in *sin = (const struct sockaddr_in *)sa;
         return ipv4_local((const uint8_t *)&sin->sin_addr);
@@ -195,11 +198,11 @@ static int url_host_local(const char *url) {
 // The model, MCP servers and a proxy may have a name for a local address. A URL for the fetch tool comes from the model: neither it nor a
 // redirect may reach such an address, unless the URL itself is written as one.
 static int fetches(const Job *j) { return strncmp(j->hdr, "User-Agent:", 11) == 0; }
-static int has_proxy(void) { return getenv("https_proxy") || getenv("HTTPS_PROXY") || getenv("http_proxy") || getenv("all_proxy") || getenv("ALL_PROXY"); }
+int sys_net_proxy(void) { return getenv("https_proxy") || getenv("HTTPS_PROXY") || getenv("http_proxy") || getenv("all_proxy") || getenv("ALL_PROXY"); }
 static curl_socket_t opensocket_cb(void *ud, curlsocktype purpose, struct curl_sockaddr *address) {
     (void)purpose;
     Job *j = ud;
-    j->blocked = sockaddr_local(&address->addr, (socklen_t)address->addrlen) && (j->redirected || (fetches(j) && !url_host_local(j->url) && !has_proxy()));
+    j->blocked = sys_net_local(&address->addr, address->addrlen) && (j->redirected || (fetches(j) && !url_host_local(j->url) && !sys_net_proxy()));
     if (j->blocked) return CURL_SOCKET_BAD;
     curl_socket_t fd = socket(address->family, address->socktype, address->protocol);
     if (fd == CURL_SOCKET_BAD) return fd;
@@ -428,19 +431,40 @@ void sys_net_warm(const uint8_t *u, size_t n) {
     worker_locked("://", 0);
     pthread_mutex_unlock(&g_mu);
 }
-int32_t sys_net_open(const uint8_t *u, size_t un, const uint8_t *h, size_t hn, const uint8_t *b, size_t bn) {
-    int32_t slot = 0;
-    int p[2];
+int sys_net_events(void) {
 #ifdef __APPLE__
     if (g_events < 0) g_events = kqueue();
 #else
     if (g_events < 0) g_events = epoll_create1(EPOLL_CLOEXEC);
 #endif
+    return g_events;
+}
+// The events of wire.c and the ones here differ in the lowest bit of what they name.
+void sys_net_watch(int fd, void *wire, int once_writable) {
+    void *of = (char *)wire + 1;
+#ifdef __APPLE__
+    struct kevent ev;
+    EV_SET(&ev, fd, once_writable ? EVFILT_WRITE : EVFILT_READ, EV_ADD | (once_writable ? EV_ONESHOT : EV_CLEAR), 0, 0, of);
+    kevent(g_events, &ev, 1, NULL, 0, NULL);
+#else
+    struct epoll_event ev = {EPOLLIN | EPOLLRDHUP | EPOLLET | (once_writable ? EPOLLOUT : 0), {.ptr = of}};
+    if (epoll_ctl(g_events, EPOLL_CTL_ADD, fd, &ev)) epoll_ctl(g_events, EPOLL_CTL_MOD, fd, &ev);
+#endif
+}
+static void take_event(void *of, int fd, int ended) {
+    if ((uintptr_t)of & 1) { sys_wire_event((char *)of - 1, fd, ended); return; }
+    Conn *c = of;
+    c->dry = 0;
+    c->ended = ended;
+}
+int32_t sys_net_open(const uint8_t *u, size_t un, const uint8_t *h, size_t hn, const uint8_t *b, size_t bn) {
+    int32_t slot = 0;
+    int p[2];
     while (g_conns[slot] && g_conns[slot]->used) if (++slot == CONN_COUNT) return -1;
     Conn *c = g_conns[slot] ? g_conns[slot] : (g_conns[slot] = malloc(sizeof(Conn)));
     if (!c) return -1;
     c->used = 0;
-    if (g_events < 0 || pipe(p)) return -1;
+    if (sys_net_events() < 0 || pipe(p)) return -1;
     keep_private(p[0]); keep_private(p[1]);
     p[0] = sys_spare_low(p[0]); p[1] = sys_spare_low(p[1]);
     fcntl(p[0], F_SETFL, O_NONBLOCK);
@@ -526,10 +550,10 @@ static int take_events(const struct timespec *wait, struct pollfd *p) {
     struct kevent ev[16];
     int n = kevent(g_events, NULL, 0, ev, 16, wait);
     for (int i = 0; i < n; i++) {
-        Conn *c = ev[i].udata;
+        void *of = ev[i].udata;
         int ended = (ev[i].flags & EV_EOF) != 0;
-        if (c) { c->dry = 0; c->ended = ended; }
-        if (p) p[c ? 1 : (int)ev[i].ident == p[0].fd ? 0 : 2].revents = ended ? POLLIN | POLLHUP : POLLIN;
+        if (of) take_event(of, (int)ev[i].ident, ended);
+        if (p) p[of ? 1 : (int)ev[i].ident == p[0].fd ? 0 : 2].revents = ended ? POLLIN | POLLHUP : POLLIN;
     }
     return n;
 }
@@ -552,8 +576,7 @@ void sys_net_wake_drain(void) {
     struct epoll_event ev[16];
     int n = epoll_wait(g_events, ev, 16, 0);
     while (n-- > 0) {
-        Conn *c = ev[n].data.ptr;
-        c->dry = 0; c->ended = (ev[n].events & EPOLLHUP) != 0;
+        take_event(ev[n].data.ptr, -1, (ev[n].events & (EPOLLHUP | EPOLLRDHUP)) != 0);
     }
 }
 #endif
