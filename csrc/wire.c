@@ -103,6 +103,8 @@ static struct {
     void (*forget)(void);
     unsigned long (*last)(void);
     const char *(*text)(unsigned long);
+    Any *(*source)(const Any *);
+    void (*watch)(Any *, long (*)(Any *, int, const char *, int, long, long));
 } ssl;
 // Their names, in the same order.
 static const char ssl_names[] =
@@ -112,12 +114,26 @@ static const char ssl_names[] =
     "X509_VERIFY_PARAM_set1_host\0X509_VERIFY_PARAM_set1_ip_asc\0X509_verify_cert\0X509_STORE_CTX_get0_untrusted\0X509_STORE_CTX_get0_store\0"
     "X509_STORE_CTX_get1_issuer\0X509_STORE_add_cert\0X509_get_issuer_name\0i2d_X509_NAME\0d2i_X509\0i2d_X509\0X509_free\0"
     "X509_verify_cert_error_string\0sk_num\0sk_value\0ERR_clear_error\0ERR_get_error\0"
-    "ERR_reason_error_string\0";
+    "ERR_reason_error_string\0SSL_get_rbio\0BIO_set_callback\0";
 enum { WANT_READ = 2, WANT_WRITE = 3, GOODBYE = 6, NEW_VERSION = 0x0303, PEER = 1, MODE = 33, HOST_NAME = 55 };
 enum { STRICT = 4 | 32 };  // no star for a part of a word, and no name from the subject when the list of names has none
 enum { MODES = 1 | 2 | 16 };  // a write may take a part, go on from elsewhere, and an idle connection keeps no buffers
 static const char ROOTS[] = "/etc/ssl/cert.pem";
 static Any *g_tls;
+
+// LibreSSL reads over some things that a server can send without end and without a certificate, and does not come back while more arrives: no key
+// and no clock would be seen. No honest record takes this many reads of the socket in one call.
+enum { READS = 1000, READING = 2 };
+static int g_reads;
+static long count_reads(Any *from, int what, const char *to, int size, long unused, long result) {
+    (void)from; (void)to; (void)size; (void)unused;
+    return what == READING && ++g_reads > READS ? -1 : result;
+}
+// Before every call of the library that reads or writes.
+static void begin(void) {
+    g_reads = 0;
+    ssl.forget();
+}
 static struct { char host[256], why[120]; } g_refused[4];  // whose TLS failed here: libcurl asks the keychain, which knows the roots of a company
 
 // ---- the verdict of macOS
@@ -225,7 +241,10 @@ static int check_chain(Any *check, void *unused) {
     if (links < 1 || links > CHAIN) return 0;
     // Nobody has vouched for them yet, and LibreSSL before 4.4 copies the name of the issuer for each of certain entries of a certificate:
     // one of 92 KB took 2 GB and 13 s. What is larger than any honest chain is libcurl's.
-    for (int i = 0; i < links; i++) if ((have += (size_t)ssl.bytes(ssl.at(chain, i), NULL)) > CHAIN_MAX) return 0;
+    for (int i = 0; i < links; i++) {
+        int size = ssl.bytes(ssl.at(chain, i), NULL);
+        if (size < 1 || (have += (size_t)size) > CHAIN_MAX) return 0;
+    }
     FILE *file = ssl.issuer(&known, check, ssl.at(chain, links - 1)) == 1 ? NULL : fopen(ROOTS, "r");
     if (known) ssl.drop(known);
     for (int i = 0; file && i < links; i++) {
@@ -354,7 +373,7 @@ static void judged(Wire *w) {
     if (w->trusted > 0) ready(w); else if (w->trusted < 0 || !w->verdict) refuse(w, "macOS does not trust the certificate");
 }
 static void shake(Wire *w) {
-    ssl.forget();
+    begin();
     g_shaking = w;
     int r = ssl.connect(w->tls);
     g_shaking = NULL;
@@ -394,6 +413,7 @@ static void connected(Wire *w, int fd) {
             lose(w, -2, "TLS could not be set up");
             return;
         }
+        ssl.watch(ssl.source(w->tls), count_reads);
         shake(w);
         return;
     }
@@ -546,7 +566,7 @@ static int alive(Wire *w) {
     // After sleep the server or the way there has mostly forgotten it, and nothing tells.
     if (w->ended || naps() > w->naps + 1000) return 0;
     if (w->tls) {
-        ssl.forget();
+        begin();
         int r = ssl.read(w->tls, &b, 1);
         return r <= 0 && ssl.error(w->tls, r) == WANT_READ;
     }
@@ -608,7 +628,7 @@ int64_t sys_wire_send(int32_t h, const uint8_t *p, size_t n) {
         ssize_t r;
         int later;
         if (w->tls) {
-            ssl.forget();
+            begin();
             r = ssl.write(w->tls, p + done, n - done > 16384 ? 16384 : (int)(n - done));
             int e = r > 0 ? 0 : ssl.error(w->tls, (int)r);
             later = e == WANT_READ || e == WANT_WRITE;
@@ -634,7 +654,7 @@ int64_t sys_wire_recv(int32_t h, uint8_t *to, size_t cap) {
     if (!w || w->stage != OPEN) return -2;
     if (!w->in || !cap) return 0;
     if (w->tls) {
-        ssl.forget();
+        begin();
         r = ssl.read(w->tls, to, cap > 1 << 20 ? 1 << 20 : (int)cap);
         int e = r > 0 ? 0 : ssl.error(w->tls, (int)r);
         if (e == WANT_WRITE) sys_net_watch(w->fd, w, 1);
