@@ -43,7 +43,7 @@ static void mcp_kill_group(pid_t pid, int sig) {
     (void)kill(pid, sig);
 }
 
-static void mcp_shutdown(void) {
+void sys_mcp_shutdown(void) {
     for (Slot *s = g_slots; s < g_slots + MCP_SLOTS; s++)
         if (s->pid) mcp_kill_group(s->pid, SIGKILL);
 }
@@ -144,7 +144,7 @@ int32_t sys_mcp_spawn(const uint8_t *argv, size_t argv_len,
     if (argv_len == 0 || !argv[0]) return -1;
     if (!started) {
         started = 1;
-        (void)atexit(mcp_shutdown);
+        (void)atexit(sys_mcp_shutdown);
         sys_watch_children();
         struct sigaction sa;
         memset(&sa, 0, sizeof(sa));

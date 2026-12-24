@@ -242,7 +242,8 @@ static size_t keep_text(size_t length, const char *text, ssize_t n) {
     return length;
 }
 
-/* Reads until the text shows, the program closes its side or the time is over. Without a text, until it closes its side. */
+/* Reads until the text shows, the program closes its side or the time is over. Without a text, until it closes its side.
+   It forgets what came before: of two texts wait for the later one, and look for the other in `seen`. */
 static int shows(int fd, const char *text, int seconds) {
     char fresh[4096];
     size_t length = keep_text(0, "", 0), known = 0;
@@ -665,7 +666,7 @@ static void doctor(void) {
     check(strstr(seen, "{\"state\":\"fail\",\"name\":\"model\",") && !strstr(seen, "not-to-be-shown") && !strstr(seen, root), "as JSON it names the model, but neither key nor home folder", seen);
     pid_t pid = open_session("doctor-session", "export TYP0_RELEASES=${TYP0_BASE_URL%/v1}; ", &fd);
     type(fd, "/doctor\r");
-    check(shows(fd, "The gateway answers", 10) && shows(fd, "with /model", 10), "/doctor shows the same in a session", seen);
+    check(shows(fd, "with /model", 10) && strstr(seen, "The gateway answers"), "/doctor shows the same in a session", seen);
     close_session(pid, fd);
     models = MODELS;
 }
@@ -677,6 +678,8 @@ static void address(void) {
         ANSWER, ANSWER, 1, "an address that cannot be used ends with code 1");
     check(connections == before, "no request leaves", seen);
     check(strstr(seen, "TYP0_BASE_URL") != NULL, "the error names TYP0_BASE_URL", seen);
+    /* It leaves while a thread still loads libcurl. */
+    ask("no-prompt", "for i in 1 2 3 4 5 6 7 8 9 10; do \"$TYP0\" ask < /dev/null; code=$?; [ $code = 2 ] || exit $code; done", ANSWER, ANSWER, 0, "without a prompt it ends with code 2, ten times");
 }
 
 static void key(void) {
@@ -721,7 +724,7 @@ static void late_key(void) {
     type(fd, "/credits\r");
     usleep(200000);
     type(fd, "hello\r");
-    check(shows(fd, "API key for corp", 5) && shows(fd, "$5.00 left", 10), "/credits answers while the program asks for the key of a provider", seen);
+    check(shows(fd, "$5.00 left", 10) && strstr(seen, "API key for corp"), "/credits answers while the program asks for the key of a provider", seen);
     check(!strstr(file("late-credits-home/.typ0/config.json"), "smoke"), "the provider does not get the key of the gateway", file("late-credits-home/.typ0/config.json"));
     type(fd, "\33\25");
     close_session(pid, fd);

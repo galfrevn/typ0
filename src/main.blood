@@ -7,28 +7,35 @@ pub const VERSION: str = "0.0.5"
 pub fn main() -> u8 {
     provide { std.sys.Host, app.sys.C } {
         let args = app.cli.parse(std.os.args())
-        if args.action is .Ask { return app.ask.run(move args, app.config.load(), cwd()) }
-        match args.action {
-            .Help => { say(app.cli.help_text()); 0 }
-            .Version => { say("$NAME $VERSION\n"); 0 }
-            .Bad(why) => { std.sys.Stdio.eprintln("$NAME: $why"); 2 }
-            .Fleet => app.fleet.run(args, app.config.load(), cwd())
-            .Acp => app.acp.run(args, app.config.load())
-            .Login => {
-                let cfg = app.config.load()
-                let .Some((name, key)) = app.login.read(cfg, "", args.prompt) else {
-                    std.sys.Stdio.eprintln("$NAME: ${app.login.NOBODY}")
-                    return 2
-                }
-                if key.is_empty() { app.tui.run(args, cfg, cwd()) } else { app_login(cfg, name, key) }
+        let code = run(move args)
+        // To return would be an exit, which crashes while a thread still loads libcurl.
+        app.sys.C.term_exit("", code.to_i32())
+        code
+    }
+}
+
+priv fn run(move args: app.cli.Args) -> u8 needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    if args.action is .Ask { return app.ask.run(move args, app.config.load(), cwd()) }
+    match args.action {
+        .Help => { say(app.cli.help_text()); 0 }
+        .Version => { say("$NAME $VERSION\n"); 0 }
+        .Bad(why) => { std.sys.Stdio.eprintln("$NAME: $why"); 2 }
+        .Fleet => app.fleet.run(args, app.config.load(), cwd())
+        .Acp => app.acp.run(args, app.config.load())
+        .Login => {
+            let cfg = app.config.load()
+            let .Some((name, key)) = app.login.read(cfg, "", args.prompt) else {
+                std.sys.Stdio.eprintln("$NAME: ${app.login.NOBODY}")
+                return 2
             }
-            .Models => app_list_models(app.config.load()),
-            .Sessions => app_list_sessions(),
-            .Upgrade => app.upgrade.run(),
-            .Doctor => app.doctor.run(args, app.config.load(), cwd(), false),
-            .Commit | .Pr => app.commit.run(args, app.config.load(), cwd())
-            _ => app.tui.run(args, app.config.load(), cwd())
+            if key.is_empty() { app.tui.run(args, cfg, cwd()) } else { app_login(cfg, name, key) }
         }
+        .Models => app_list_models(app.config.load()),
+        .Sessions => app_list_sessions(),
+        .Upgrade => app.upgrade.run(),
+        .Doctor => app.doctor.run(args, app.config.load(), cwd(), false),
+        .Commit | .Pr => app.commit.run(args, app.config.load(), cwd())
+        _ => app.tui.run(args, app.config.load(), cwd())
     }
 }
 
