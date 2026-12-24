@@ -97,7 +97,7 @@ await patch("providers.blood", "save one, set AI_GATEWAY_API_KEY, or choose a mo
 // request can go to another server.
 await stub("login.blood", "pub fn items", `    [
         app.menu.Item { name: app.providers.title(""), about: "the models of all vendors with one key", tail: if c.key.is_empty() { "" } else { "connected" } },
-        app.menu.Item { name: "OpenAI, Anthropic, ChatGPT, Ollama and others", about: "not on this page", value: "openai" },
+        app.menu.Item { name: "Others, not on this page", about: "OpenAI, Anthropic, ChatGPT plans, Ollama, your own server", value: "openai" },
     ]`)
 await patch("tui.blood", "    let name = whose.name\n    app_ask_key(mut ui, whose.clone())\n", `    if !whose.name.is_empty() || !whose.base.is_empty() {
         app_notice_block(mut ui, app.web.ONLY, true)
@@ -107,6 +107,7 @@ await patch("tui.blood", "    let name = whose.name\n    app_ask_key(mut ui, who
     let name = whose.name
     app_ask_key(mut ui, whose.clone())
 `)
+await patch("tui.blood", "esc not now\", 14, MENU_LOGIN", "esc not now\", 2, MENU_LOGIN")
 await patch("tui.blood", "    ui.whose = whose\n", "    ui.whose = app.login.Account {}\n")
 await patch("tui.blood", "if rest == app.chatgpt.NAME {\n                ui.check = app.login.leave()", "if !rest.is_empty() {\n                app_notice_block(mut ui, app.web.ONLY, true)")
 await patch("commands.blood", "connect a provider: OpenAI, Anthropic, Ollama, your own server", "connect the Vercel AI Gateway")
