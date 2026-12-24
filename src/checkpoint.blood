@@ -14,6 +14,8 @@ pub struct Log {
     title: str = ""
     titled: bool = false
     dir: str = ""
+    /// Why the changes of commands are not known in this turn.
+    missed: str = ""
     /// Contents that must not reach the disk (secrets) or could not: they last as long as the program.
     held: Vec<Held> = []
 }
@@ -41,6 +43,8 @@ priv struct Group {
     title: str = ""
     over: Vec<u64> = []
     changes: Vec<Change> = []
+    /// Why some changes of commands are not among them.
+    missed: Vec<str> = []
 }
 
 /// A turn that can be taken back, for the menu.
@@ -64,6 +68,7 @@ pub fn Log.begin(mut l: Log, prompt: str, now_ms: u64) {
     l.title = line[0..line.floor_char_boundary(end)].clone()
     l.turn = now_ms
     l.titled = false
+    l.missed = ""
 }
 
 /// The log of a subagent: its changes count for the same turn.
@@ -95,13 +100,21 @@ pub fn reason(code: i32) -> str {
     std.sys.IoKind.message(std.sys.io_of(code, "").kind)
 }
 
+/// The folder of this session's log, "" when there is none.
+pub fn Log.folder(mut l: Log) -> str needs { std.sys.Fs, std.sys.Env } { if open_dir(mut l) { l.dir.clone() } else { "" } }
+
 /// Keeps the contents and returns their name.
-pub fn Log.put(mut l: Log, path: str, data: [u8]) -> str needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+pub fn Log.put(mut l: Log, path: str, data: [u8]) -> str needs { app.sys.C, std.sys.Fs, std.sys.Env } { store(mut l, path, data, "") }
+
+/// The same for contents that no change names yet. They go when the program ends.
+pub fn Log.hold(mut l: Log, path: str, data: [u8]) -> str needs { app.sys.C, std.sys.Fs, std.sys.Env } { store(mut l, path, data, "held/") }
+
+priv fn store(mut l: Log, path: str, data: [u8], place: str) -> str needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     let name = name_of(data)
     if l.session.is_empty() { return name }
     for h in l.held { if h.name == name { return name } }
     if !secret(path) && open_dir(mut l) {
-        let at = "${l.dir}/$name"
+        let at = "${l.dir}/$place$name"
         let facts: [u64; 6] = [0; 6]
         let found = app.sys.C.file_look(at, mut facts) == 0 && facts[1] == data.len()
         if found || app.sys.C.file_save(at, data, PRIVATE_FILE, facts[0]) == 0 { return name }
@@ -110,16 +123,45 @@ pub fn Log.put(mut l: Log, path: str, data: [u8]) -> str needs { app.sys.C, std.
     name
 }
 
-/// Writes the change down, before it happens or right after it.
-pub fn Log.add(mut l: Log, c: Change) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
-    if !open_dir(mut l) { return }
+/// Writes changes down, right after they happened.
+pub fn Log.add(mut l: Log, changes: Vec<Change>) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    if changes.is_empty() || !open_dir(mut l) { return }
     let out = std.bytes.Bytes.with_capacity(256)
     if !l.titled {
         l.titled = true
         push_head(mut out, l.turn, "title", l.title)
+        if !l.missed.is_empty() { push_head(mut out, l.turn, "missed", l.missed) }
     }
-    push_change(mut out, l.turn, c)
+    for c in changes {
+        if !c.old.is_empty() { keep_held(mut l, c) }
+        push_change(mut out, l.turn, c)
+    }
     append(l, out)
+}
+
+/// Says that a command of this turn may have changed files that nobody can take back. Without other changes it is not written down.
+pub fn Log.miss(mut l: Log, why: str) needs { std.sys.Fs } {
+    if l.missed == why { return }
+    l.missed = why.clone()
+    if !l.titled { return }
+    let out = std.bytes.Bytes.new()
+    push_head(mut out, l.turn, "missed", why)
+    append(l, out)
+}
+
+/// Forgets what was held for changes that did not come, and the folder when there was no change at all.
+pub fn Log.close(l: Log) needs { std.sys.Fs } {
+    if l.dir.is_empty() { return }
+    clear("${l.dir}/held", 1)
+    clear("${l.dir}/git", 2)
+    if !(std.sys.Fs.exists("${l.dir}/log") ?? true) { clear(l.dir, 1) }
+}
+
+/// Moves contents that were held to those that stay.
+priv fn keep_held(mut l: Log, c: Change) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    if load("${l.dir}/held/${c.old}", std.u64.MAX / 4) is .Ok(file) {
+        if file.stamp != 0 { let _ = l.put(c.path, file.data) }
+    }
 }
 
 /// The turns that can be taken back, newest first.
@@ -143,17 +185,19 @@ pub fn Log.undo(mut l: Log, count: u64, cwd: str, now_ms: u64) -> Result<str, st
     if done.is_empty() { return .Err("Nothing to undo in this session") }
     let from = done.len() - std.num.clamp(count, 1, done.len())
     let changes: Vec<Change> = []
+    let missed = ""
     let ids = ""
     for k in from..done.len() {
         let g = groups[done[k]]
         for c in g.changes { changes.push(c.clone()) }
+        for why in g.missed { missed.push("\nwhat commands changed may still be there: $why") }
         ids.push("${g.id} ")
     }
     let n = done.len() - from
     let what = if n == 1 { "\"${groups[done[from]].title}\"" } else { "$n turns, back to before \"${groups[done[from]].title}\"" }
     let rows = ""
-    if !take_back(mut l, changes, "undo", ids.trim(), cwd, now_ms, mut rows) { return .Err("Could not take back $what$rows") }
-    .Ok("Took back $what$rows")
+    if !take_back(mut l, changes, "undo", ids.trim(), cwd, now_ms, mut rows) { return .Err("Could not take back $what$rows$missed") }
+    .Ok("Took back $what$rows$missed")
 }
 
 /// Brings back what the last /undo took.
@@ -347,6 +391,7 @@ priv fn read_log(mut l: Log) -> Vec<Group> needs { app.sys.C, std.sys.Fs, std.sy
             continue
         }
         if app.json.text_at(line, "title") is .Some(title) { out[at].title = title }
+        if app.json.text_at(line, "missed") is .Some(why) { if !out[at].missed.contains(why) { out[at].missed.push(why) } }
         for how in ["undo", "redo"] {
             if app.json.text_at(line, how) is .Some(over) {
                 out[at].kind = if how == "undo" { .Undo } else { .Redo }
