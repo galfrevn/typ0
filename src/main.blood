@@ -29,6 +29,8 @@ pub fn main() -> u8 {
     }
 }
 
+priv const ID_WIDTH: u64 = 44
+
 priv fn say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out(text) ?? () }
 
 priv fn cwd() -> str needs { std.sys.Env } { std.sys.Env.var("PWD") ?? "." }
@@ -46,8 +48,11 @@ priv fn app_list_models(cfg: app.config.Config) -> u8 needs { app.sys.C, std.sys
         std.sys.Stdio.eprintln("$NAME: could not load the models of $who")
     }
     let out = std.text.with_capacity(4096u64)
+    // Other programs get the names alone.
+    let person = app.sys.C.is_tty(1) == 1
     for m in catalog.models {
         out.push(m.id)
+        if person { out.push("${std.text.repeat(" ", ID_WIDTH.saturating_sub(m.id.len()))}  ${app.models.tokens_text(m.context)}  ${app.models.prices(m)}") }
         out.push_byte('\n')
     }
     let _ = app.sys.C.stdout_write(out)
@@ -63,8 +68,7 @@ priv fn app_list_sessions() -> u8 needs { app.sys.C, std.sys.Fs, std.sys.Env } {
         out.push_byte(' ')
         out.push(app.picker.clean(info.title))
         out.push_byte(' ')
-        out.push(app.session.ago(info.at_ms, now))
-        out.push_byte('\n')
+        out.push("${app.session.ago(info.used_ms, now)}  ${app.picker.clean(info.cwd)}\n")
     }
     let _ = app.sys.C.stdout_write(out)
     0

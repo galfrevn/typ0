@@ -28,242 +28,104 @@ priv const OP_WORDB: u8 = 8
 
 priv struct IgnoreRule {
     pattern: str
-    base: str
-    negated: bool = false
-    dir_only: bool = false
-    anchored: bool = false
+    /// Where the path begins that an anchored pattern is about.
+    from: u64
+    negated: bool
+    dir_only: bool
+    anchored: bool
 }
 
+/// A folder on the way down, and how much of `dir` and `rules` was there before it.
 priv struct WalkFrame {
-    entries: Vec<std.sys.DirEntry> = []
+    entries: Vec<std.sys.DirEntry>
     next: u64 = 0
-    mark: u64 = 0
-    abs_mark: u64 = 0
-    saved: u64 = 0
+    dir: u64
+    rules: u64
 }
 
+/// Lists the files under a folder a little at a time, without .git and what .gitignore names.
 pub struct Walk {
     root: str = ""
     cap: u64 = 0
+    /// The paths one after the other, and where each begins.
     buf: std.bytes.Bytes = std.bytes.Bytes.new()
-    offs: Vec<u64> = []
+    offs: Vec<u64> = [0]
     dir: std.bytes.Bytes = std.bytes.Bytes.new()
-    abs: std.bytes.Bytes = std.bytes.Bytes.new()
     frames: Vec<WalkFrame> = []
     rules: Vec<IgnoreRule> = []
     started: bool = false
     done: bool = false
 }
 
-pub fn Walk.new(cwd: str, cap: u64) -> Walk {
-    let w: Walk = Walk {
-        root: cwd.clone(), cap: cap
-    }
-    w.abs.push_str(cwd)
-    w.offs.push(0u64)
-    w
-}
+pub fn Walk.new(root: str, cap: u64) -> Walk { Walk { root: root.clone(), cap: cap } }
 
-pub fn Walk.len(w: Walk) -> u64 {
-    if w.offs.is_empty() {
-        0u64
-    } else {
-        w.offs.len() - 1u64
-    }
-}
+pub fn Walk.len(w: Walk) -> u64 { w.offs.len() - 1 }
 
 pub fn Walk.done(w: Walk) -> bool { w.done }
 
 pub fn Walk.path(w: Walk, i: u64) -> str {
-    if i >= Walk.len(w) {
-        return ""
-    }
     std.text.from_utf8_slice(w.buf.view_of()[w.offs[i]..w.offs[i + 1u64]]) ?? ""
 }
 
-pub fn Walk.paths(w: Walk) -> Vec<str> {
-    let n: u64 = Walk.len(w)
-    let out: Vec<str> = Vec.with_capacity(n)
-    for i in 0..n {
-        out.push(Walk.path(w, i))
+/// Goes into the folder `dir`, whose path was `before` long without its last part.
+priv fn enter(mut w: Walk, before: u64) needs { std.sys.Fs } {
+    let path = if w.dir.is_empty() { w.root.clone() } else { std.path.join(w.root, w.dir.to_str() ?? "") }
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(path) ?? []
+    let frame = WalkFrame { entries: [], dir: before, rules: w.rules.len() }
+    for e in entries {
+        if e.name == ".gitignore" && e.kind is .File { load_gitignore("$path/.gitignore", if w.dir.is_empty() { 0 } else { w.dir.len() + 1 }, mut w.rules) }
     }
-    out
+    frame.entries = entries
+    w.frames.push(frame)
 }
 
-pub fn Walk.step(mut w: Walk, budget_files: u64) -> bool needs { std.sys.Fs } {
-    if w.done {
-        return true
-    }
-    if budget_files == 0u64 {
-        return false
-    }
-    if !w.started {
-        w.started = true
-        let es: Vec<std.sys.DirEntry> = try {
-            std.sys.Fs.list(w.root.clone())?
-        } catch {
-            std.sys.IoError {
-                ..
-            } => {
-                w.done = true
-                return true
-            }
-        }
-        let gi: bool = false
-        for e in es {
-            if e.kind is .File && e.name == ".gitignore" {
-                gi = true
-            }
-        }
-        let sv: u64 = w.rules.len()
-        if gi {
-            load_gitignore(w.root.clone(), "", mut w.rules)
-        }
-        w.frames.push(WalkFrame {
-            entries: es, mark: 0u64, abs_mark: w.abs.len(), saved: sv
-        })
-    }
+/// Looks at about `budget` files. True when there are no more.
+pub fn Walk.step(mut w: Walk, budget: u64) -> bool needs { std.sys.Fs } {
+    if !w.started { enter(mut w, 0) }
+    w.started = true
     let got: u64 = 0u64
-    while got < budget_files && !w.done {
-        if w.frames.is_empty() {
+    while got < budget && !w.done {
+        let top = w.frames.len()
+        if top == 0 || (w.cap > 0 && w.len() >= w.cap) {
             w.done = true
             break
         }
-        let f: WalkFrame = w.frames.pop() ?? WalkFrame { }
-        let fl: u64 = f.entries.len()
-        let rules: bool = !w.rules.is_empty()
-        let down: bool = false
-        let child: Vec<std.sys.DirEntry> = []
-        let cmark: u64 = 0u64
-        let camark: u64 = 0u64
-        let csave: u64 = 0u64
-        while f.next<fl && got < budget_files && !down && !w.done {
-            let idx: u64 = f.next
-            f.next += 1u64
-            let name: view str = f.entries[idx].name
-            if name == ".git" {
-                continue
-            }
-            let kind: std.sys.FileKind = f.entries[idx].kind
-            let dir: bool = kind is .Dir
-            if !dir && !(kind is .File) {
-                continue
-            }
-            if !dir && !rules {
-                if w.dir.len() > 0u64 {
-                    w.buf.push_bytes(w.dir.view_of())
-                    w.buf.push_byte('/')
-                }
-                w.buf.push_str(name)
-                w.offs.push(w.buf.len())
-                got += 1u64
-                if w.cap > 0u64 && w.offs.len() - 1u64 >= w.cap {
-                    w.done = true
-                }
-                continue
-            }
-            let mark: u64 = w.dir.len()
-            if mark > 0u64 {
-                w.dir.push_byte('/')
-            }
-            w.dir.push_str(name)
-            if rules && is_ignored(w.rules, w.dir.view_of(), name, dir) {
-                w.dir.truncate(mark)
-                continue
-            }
-            if dir {
-                let abs_mark: u64 = w.abs.len()
-                if abs_mark > 0u64 && w.abs.byte(abs_mark - 1u64) != '/' {
-                    w.abs.push_byte('/')
-                }
-                w.abs.push_str(name)
-                let as: str = w.abs.to_str() ?? ""
-                let sub: Vec<std.sys.DirEntry> = try {
-                    std.sys.Fs.list(as)?
-                } catch {
-                    std.sys.IoError {
-                        ..
-                    } => {
-                        w.dir.truncate(mark)
-                        w.abs.truncate(abs_mark)
-                        continue
-                    }
-                }
-                let gi: bool = false
-                for e in sub {
-                    if e.kind is .File && e.name == ".gitignore" {
-                        gi = true
-                    }
-                }
-                csave = w.rules.len()
-                if gi {
-                    load_gitignore(as, w.dir.to_str() ?? "", mut w.rules)
-                }
-                child = sub
-                got += 8
-                cmark = mark
-                camark = abs_mark
-                down = true
-                break
-            }
-            w.buf.push_bytes(w.dir.view_of())
-            w.offs.push(w.buf.len())
-            w.dir.truncate(mark)
-            got += 1u64
-            if w.cap > 0u64 && w.offs.len() - 1u64 >= w.cap {
-                w.done = true
-            }
+        let at = w.frames[top - 1].next
+        w.frames[top - 1].next += 1
+        if at >= w.frames[top - 1].entries.len() {
+            w.dir.truncate(w.frames[top - 1].dir)
+            w.rules.truncate(w.frames[top - 1].rules)
+            w.frames.truncate(top - 1)
+            continue
         }
-        if down {
-            w.frames.push(f)
-            w.frames.push(WalkFrame {
-                entries: child, mark: cmark, abs_mark: camark, saved: csave
-            })
-        } else if !w.done && f.next<fl {
-            w.frames.push(f)
-        } else if !w.done {
-            w.rules.truncate(f.saved)
-            w.dir.truncate(f.mark)
-            w.abs.truncate(f.abs_mark)
+        let before: u64 = w.dir.len()
+        let kind = w.frames[top - 1].entries[at].kind
+        let folder = kind is .Dir
+        if before > 0u64 { w.dir.push_byte('/') }
+        let from = w.dir.len()
+        w.dir.push_str(w.frames[top - 1].entries[at].name)
+        let path: [u8] = w.dir.view_of()
+        if !(folder || kind is .File) || path[from..] == b".git"[..] || is_ignored(w.rules, path, path[from..], folder) {
+            w.dir.truncate(before)
+        } else if folder {
+            enter(mut w, before)
+            // A folder is more work than a file.
+            got += 8
+        } else {
+            w.buf.push_bytes(path)
+            w.offs.push(w.buf.len())
+            w.dir.truncate(before)
+            got += 1u64
         }
     }
     w.done
 }
 
-priv fn resolve_path(p: str, cwd: str) -> str needs { std.sys.Env } {
-    if p.is_empty() || p == "." {
-        return cwd.clone()
-    }
-    if p == "~" || p.starts_with("~/") {
-        let h: str = std.sys.Env.var("HOME") ?? ""
-        if h.is_empty() {
-            return cwd.clone()
-        }
-        if p == "~" {
-            return h
-        }
-        return std.path.join(h, p[2..].clone())
-    }
-    if p.starts_with("/") {
-        return std.path.normalize(p)
-    }
-    std.path.normalize(std.path.join(cwd, p))
-}
-
-priv fn display_path(root: str, rel: str, cwd: str) -> str {
-    let abs: str = if rel.is_empty() {
-        root.clone()
-    } else {
-        std.path.join(root, rel)
-    }
-    if abs == cwd {
-        return "."
-    }
-    if cwd.len() > 0u64 && abs.len() > cwd.len() && (cwd.len() == 1u64 || abs.byte(cwd.len()) == '/') {
-        if abs.starts_with(cwd) {
-            return abs[cwd.len() + 1u64..].clone()
-        }
-    }
+/// `path` as the workspace knows it, "." for the workspace itself.
+priv fn shown_path(root: str, rel: str, cwd: str) -> str {
+    let abs = if rel.is_empty() { root.clone() } else { std.path.join(root, rel) }
+    if abs == cwd { return "." }
+    if abs.starts_with(cwd) && abs.len() > cwd.len() && abs.byte(cwd.len()) == '/' { return abs[cwd.len() + 1..].clone() }
     abs
 }
 
@@ -386,85 +248,29 @@ priv fn glob_match(p: [u8], t: [u8]) -> bool {
     }
 }
 
-priv fn add_ignore_line(line: str, base: str, mut rules: Vec<IgnoreRule>) {
-    let s: str = line.trim().clone()
-    if s.is_empty() || s.starts_with("#") {
-        return
-    }
-    let neg: bool = s.starts_with("!")
-    let pat: str = if neg {
-        s[1..].clone()
-    } else {
-        s
-    }
-    if pat.is_empty() {
-        return
-    }
-    let dir: bool = pat.ends_with("/")
-    if dir {
-        pat = pat[0..pat.len() - 1u64].clone()
-    }
-    if pat.is_empty() {
-        return
-    }
-    let anch: bool = pat.starts_with("/") || pat.contains("/")
-    if pat.starts_with("/") {
-        pat = pat[1..].clone()
-    }
-    if pat.is_empty() {
-        return
-    }
-    rules.push(IgnoreRule {
-        pattern: pat, base: base.clone(), negated: neg, dir_only: dir, anchored: anch
-    })
-}
-
-priv fn load_gitignore(abs_dir: str, base: str, mut rules: Vec<IgnoreRule>) needs { std.sys.Fs } {
-    let text: str = std.sys.Fs.read_text(std.path.join(abs_dir, ".gitignore")) ?? ""
-    if text.is_empty() || text.len() > GITIGNORE_BYTES {
-        return
-    }
+priv fn load_gitignore(path: str, from: u64, mut rules: Vec<IgnoreRule>) needs { std.sys.Fs } {
+    let text: str = std.sys.Fs.read_text(path) ?? ""
+    if text.len() > GITIGNORE_BYTES { return }
     for line in text.lines() {
-        add_ignore_line(line, base, mut rules)
+        let pat = line.trim()
+        if pat.starts_with("#") { continue }
+        let negated = pat.starts_with("!")
+        if negated { pat = pat[1..].clone() }
+        let dir_only = pat.ends_with("/")
+        if dir_only { pat = pat[..pat.len() - 1].clone() }
+        let anchored = pat.contains("/")
+        if pat.starts_with("/") { pat = pat[1..].clone() }
+        if !pat.is_empty() { rules.push(IgnoreRule { pattern: pat, from: from, negated: negated, dir_only: dir_only, anchored: anchored }) }
     }
-}
-
-priv fn rule_matches(r: IgnoreRule, full: [u8], name: [u8]) -> bool {
-    if !r.anchored {
-        return glob_match(r.pattern, name)
-    }
-    let bl: u64 = r.base.len()
-    if bl == 0u64 {
-        return glob_match(r.pattern, full)
-    }
-    if full.len() <= bl || full[bl] != '/' {
-        return false
-    }
-    for i in 0..bl {
-        if full[i] != r.base.byte(i) {
-            return false
-        }
-    }
-    glob_match(r.pattern, full[bl + 1u64..])
 }
 
 priv fn is_ignored(rules: Vec<IgnoreRule>, full: [u8], name: [u8], is_dir: bool) -> bool {
     let out: bool = false
     for r in rules {
-        if r.dir_only && !is_dir {
-            continue
-        }
-        if rule_matches(r, full, name) {
-            out = !r.negated
-        }
+        if r.negated != out || (r.dir_only && !is_dir) { continue }
+        if glob_match(r.pattern, if r.anchored { full[r.from..] } else { name }) { out = !out }
     }
     out
-}
-
-priv fn collect_files(root: str, cap: u64) -> Vec<str> needs { std.sys.Fs } {
-    let w: Walk = Walk.new(root, cap)
-    while !Walk.step(mut w, STEP_FILES) { }
-    Walk.paths(w)
 }
 
 @derive(Copy)
@@ -1280,7 +1086,7 @@ pub fn grep(args: str, cwd: str) -> app.types.ToolResult needs { std.sys.Fs, std
     let icase: bool = app.json.bool_at(args, "ignore_case") ?? false
     let filt: str = app.json.text_at(args, "glob") ?? ""
     let globs = parse_globs(filt, cwd)
-    let root: str = resolve_path(app.json.text_at(args, "path") ?? "", cwd)
+    let root: str = app.files.resolve(app.json.text_at(args, "path") ?? ".", cwd)
     let max = app.json.num_at(args, "max") ?? MAX_MATCHES
     let g = Grep {
         ctx: std.num.min(app.json.num_at(args, "context") ?? 0u64, GREP_CONTEXT_MAX),
@@ -1288,9 +1094,13 @@ pub fn grep(args: str, cwd: str) -> app.types.ToolResult needs { std.sys.Fs, std
     }
     let st = std.sys.Fs.stat(root) ?? return no_search(.Search, "grep: path not found: $root")
     let files: Vec<str> = []
+    let secret: u64 = 0
     if st.kind is .Dir {
-        for rel in move collect_files(root, 0u64) {
-            if filt.is_empty() || globs.fit(rel, display_path(root, rel, cwd)) { files.push(rel) }
+        // Who names such a file, in the path or in the glob, has been asked about it.
+        let asked = app.permit.path_secret(filt)
+        for rel in move index(root, 0) {
+            if !filt.is_empty() && !globs.fit(rel, shown_path(root, rel, cwd)) { continue }
+            if !asked && app.permit.path_secret(rel) { secret += 1 } else { files.push(rel) }
         }
     } else if st.kind is .File {
         // The folder of a file that was named is not searched, so a glob has nothing to choose.
@@ -1299,9 +1109,10 @@ pub fn grep(args: str, cwd: str) -> app.types.ToolResult needs { std.sys.Fs, std
         return no_search(.Search, "grep: not a regular file or folder: $root")
     }
     let label = "Searched for $pat"
+    let left = if secret == 0 { "" } else { "\n[${counted(secret, "file", "files")} that may hold secrets left out; to search one, give it as the path]\n" }
     if files.is_empty() {
         let why = if filt.is_empty() { "$root has no files" } else { "No file matches the glob $filt, so nothing was searched" }
-        return app.types.ToolResult { ok: true, output: why, act: .Search, label: label }
+        return app.types.ToolResult { ok: true, output: "$why$left", act: .Search, label: label }
     }
 
     // When no line matches, the pattern may be meant in another way.
@@ -1326,12 +1137,13 @@ pub fn grep(args: str, cwd: str) -> app.types.ToolResult needs { std.sys.Fs, std
     }
     if g.shown == 0 {
         if !odd.is_empty() {
-            return no_search(.Search, "grep: nothing was found, but this pattern has $odd, which grep does not know. It knows . [] [^] () | * + ? {2,3} ^ $$ \\b \\w \\d \\s [[:alpha:]] (?i). Search again with these.")
+            return no_search(.Search, "grep: nothing was found, but this pattern has $odd, which grep does not know. It knows . [] [^] () | * + ? {2,3} ^ $$ \\b \\w \\d \\s [[:alpha:]] (?i). Search again with these.$left")
         }
         g.out.clear()
         g.out.push_str("No matches for $pat")
     }
     if g.cut { g.out.push_str("\n... more matches omitted (limit: ${g.max} matches or 40 KB)\n") }
+    g.out.push_str(left)
     app.types.ToolResult {
         ok: true, output: g.out.into_str_lossy(), act: .Search, label: "$label · ${counted(g.shown, "match", "matches")}"
     }
@@ -1353,20 +1165,20 @@ priv fn grep_files(mut g: Grep, re: Regex, root: str, files: Vec<str>, cwd: str)
     for i in 0..files.len() {
         if g.cut { return }
         if marked && hits.byte(i) == 0 { continue }
-        grep_file(mut g, re, if files[i].is_empty() { root.clone() } else { std.path.join(root, files[i]) }, display_path(root, files[i], cwd))
+        grep_file(mut g, re, if files[i].is_empty() { root.clone() } else { std.path.join(root, files[i]) }, shown_path(root, files[i], cwd))
     }
 }
 
 pub fn glob(args: str, cwd: str) -> app.types.ToolResult needs { std.sys.Fs, std.sys.Env } {
     let pat: str = app.json.text_at(args, "pattern") ?? ""
     if pat.is_empty() { return no_search(.Search, "glob needs a pattern") }
-    let root: str = resolve_path(app.json.text_at(args, "path") ?? "", cwd)
+    let root: str = app.files.resolve(app.json.text_at(args, "path") ?? ".", cwd)
     let st = std.sys.Fs.stat(root) ?? return no_search(.Search, "glob: path not found: $root")
     if !(st.kind is .Dir) { return no_search(.Search, "glob: not a folder: $root") }
     let globs = parse_globs(pat, cwd)
     let hits: Vec<(i64, str)> = []
-    for rel in collect_files(root, 0u64) {
-        let shown = display_path(root, rel, cwd)
+    for rel in index(root, 0) {
+        let shown = shown_path(root, rel, cwd)
         if !globs.fit(rel, shown) { continue }
         if (try std.sys.Fs.stat(std.path.join(root, rel))) is .Ok(fs) { hits.push((fs.modified.ns, shown)) }
     }
@@ -1386,7 +1198,7 @@ pub fn glob(args: str, cwd: str) -> app.types.ToolResult needs { std.sys.Fs, std
 }
 
 pub fn list(args: str, cwd: str) -> app.types.ToolResult needs { std.sys.Fs, std.sys.Env } {
-    let root: str = resolve_path(app.json.text_at(args, "path") ?? "", cwd)
+    let root: str = app.files.resolve(app.json.text_at(args, "path") ?? ".", cwd)
     let st = std.sys.Fs.stat(root) ?? return no_search(.List, "list: path not found: $root")
     if !(st.kind is .Dir) { return no_search(.List, "list: not a folder: $root") }
     let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(root) ?? return no_search(.List, "list: cannot list $root")
@@ -1407,17 +1219,15 @@ pub fn list(args: str, cwd: str) -> app.types.ToolResult needs { std.sys.Fs, std
     if total > MAX_ENTRIES { out.push_str("... ${total - MAX_ENTRIES} more entries omitted (limit: 500)\n") }
     if total == 0u64 { out.push_str("(empty)\n") }
     app.types.ToolResult {
-        ok: true, output: out.into_str_lossy(), act: .List, label: "Listed ${display_path(root, "", cwd)} · ${counted(total, "entry", "entries")}"
+        ok: true, output: out.into_str_lossy(), act: .List, label: "Listed ${shown_path(root, "", cwd)} · ${counted(total, "entry", "entries")}"
     }
 }
 
-pub fn index(cwd: str, cap: u64) -> Vec<str> needs { std.sys.Fs } {
-    if cap == 0u64 {
-        return []
-    }
-    let w: Walk = Walk.new(cwd, cap)
-    while !Walk.step(mut w, STEP_FILES) { }
-    Walk.paths(w)
+/// The files under a folder, at most `cap` when it is not 0.
+pub fn index(root: str, cap: u64) -> Vec<str> needs { std.sys.Fs } {
+    let w = Walk.new(root, cap)
+    while !w.step(STEP_FILES) { }
+    [w.path(i) for i in 0..w.len()]
 }
 
 /// A match in a list, and how good it is.
