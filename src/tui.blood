@@ -411,7 +411,7 @@ priv fn app_build_frame(mut ui: App, now: u64) -> app.screen.Frame needs { app.s
     app_live_add(mut live, move tasks)
     if ui.has_approval {
         app_live_gap(mut live)
-        app_waiting_rows(ui, mut live)
+        if !ui.queued.is_empty() { app_waiting_rows(ui, mut live) }
         return app_approval_frame(mut ui, move commit, move live, now)
     }
     let busy = app_busy(ui)
@@ -433,7 +433,7 @@ priv fn app_build_frame(mut ui: App, now: u64) -> app.screen.Frame needs { app.s
         }
         app_push_row(mut live, "")
     }
-    app_waiting_rows(ui, mut live)
+    if !ui.queued.is_empty() { app_waiting_rows(ui, mut live) }
     let cv = app_composer_view(mut ui, cols)
     let comp_top = live.len()
     std.Vec.append_move(mut live, move cv.rows)
@@ -481,7 +481,6 @@ priv fn app_frame_status(ui: App, cols: u64, now: u64) -> Vec<str> {
 /// The prompts that wait for the next step.
 @inline(never)
 priv fn app_waiting_rows(ui: App, mut live: Vec<str>) {
-    if ui.queued.is_empty() { return }
     let cols = ui.scr.cols
     for q in ui.queued {
         let rows = app.width.wrap(q, app_now_sub(cols, 2), "", "")
@@ -997,7 +996,7 @@ priv fn app_net_eof(h: i32, mut out: std.bytes.Bytes, cap: u64) -> bool needs { 
 
 @inline(never)
 priv fn app_poll_catalog(mut ui: App) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
-    if !ui.catalog.busy() || !ui.catalog.poll(ui.a.cfg) { return }
+    if !ui.catalog.poll(ui.a.cfg) { return }
     app_sync_context(mut ui)
     app_small_context(mut ui)
     ui.paint_dirty = true
@@ -1049,7 +1048,6 @@ priv fn app_start_credits(mut ui: App) needs { app.sys.C } {
 
 @inline(never)
 priv fn app_poll_credits(mut ui: App) needs { app.sys.C } {
-    if ui.credits_h < 0 { return }
     let h = ui.credits_h
     let status = app.sys.C.net_status(h)
     if status == 0 { return }
@@ -1138,7 +1136,6 @@ priv fn app_finish_bang(mut ui: App, code: i32) needs { std.sys.Fs, std.sys.Env 
 
 @inline(never)
 priv fn app_poll_diff(mut ui: App) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
-    if ui.diff_h < 0 { return }
     let h = ui.diff_h
     let buf: [u8; 8192] = [0; 8192]
     let n = app.sys.C.proc_read(h, mut buf)
@@ -1224,7 +1221,6 @@ priv fn app_start_clip(mut ui: App, now: u64) needs { app.sys.C } {
 
 @inline(never)
 priv fn app_poll_clip(mut ui: App, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
-    if ui.clip_h < 0 { return }
     let buf: [u8; 8192] = [0; 8192]
     let n = app.sys.C.proc_read(ui.clip_h, mut buf)
     while n > 0 {
@@ -2893,10 +2889,10 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
             ui.quit = true
         }
         if ui.quit { break }
-        app_poll_catalog(mut ui)
-        app_poll_credits(mut ui)
-        app_poll_diff(mut ui)
-        app_poll_clip(mut ui, now2)
+        if ui.catalog.busy() { app_poll_catalog(mut ui) }
+        if ui.credits_h >= 0 { app_poll_credits(mut ui) }
+        if ui.diff_h >= 0 { app_poll_diff(mut ui) }
+        if ui.clip_h >= 0 { app_poll_clip(mut ui, now2) }
         if ui.a.jobs_count() > 0 {
             let notes = ui.a.poll_jobs()
             if notes.len() > 0 {
@@ -2906,7 +2902,7 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
         }
         let events: Vec<app.agent.Event> = []
         ui.a.poll(mut events)
-        app_handle_events(mut ui, move events, now2)
+        if !events.is_empty() { app_handle_events(mut ui, move events, now2) }
         if app_should_paint(ui, now2) || ui.out.len() > 0 {
             app_draw(mut ui, now2)
         }
