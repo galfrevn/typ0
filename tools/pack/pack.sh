@@ -7,7 +7,8 @@ here="$(dirname "$0")"
 kind="$1" in="$2" out="$3"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
-"${CC:-cc}" -std=gnu11 -O2 -Wall -Wextra -o "$work/pack" "$here/pack.c" -lm
+if [ "$kind" = macos ]; then tight=0; else tight=1; fi # as macos.c and linux.c have it
+"${CC:-cc}" -std=gnu11 -O2 -Wall -Wextra "-DTIGHT=$tight" -o "$work/pack" "$here/pack.c" -lm
 case "$kind" in
 macos)
     "$work/pack" macos "$in" "$work/payload" "${4:-}"

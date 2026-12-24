@@ -510,7 +510,7 @@ typedef struct {
     bool needed;    // something other than address arithmetic names it
 } Slot;
 
-typedef struct { int slot; int64_t at; int next; } Origin;  // a value points into `slot`, `at` bytes behind its start, or -1
+typedef struct { int slot; int64_t at; int next; bool maybe; } Origin;  // a value points into `slot`, `at` bytes behind its start, or -1; `maybe`: or somewhere else
 typedef struct { int line, slot; u64 use, kill; bool touch; } Effect;
 typedef struct { int first, last, effect, effects, next[2], *more, more_count; } Block;
 typedef struct { bool keeps, returns, reads, writes; u64 fills; } Param;
@@ -546,27 +546,33 @@ static int origins_of(Str name) {
     return head ? *head : -1;
 }
 
-// `name` may point where the list `from` points, `move` bytes further; true when that is news.
-static bool derive(Str name, int from, int64_t move, bool known) {
+// `name` points where the list `from` points, `move` bytes further, or for a `choice` perhaps somewhere else; true when that is news.
+static bool derive(Str name, int from, int64_t move, bool known, bool choice) {
     bool news = false;
     for (; from >= 0; from = origins[from].next) {
         int slot = origins[from].slot, i;
         int64_t at = known && origins[from].at >= 0 ? origins[from].at + move : -1;
+        bool maybe = choice || origins[from].maybe;
         int *head = look(&values, name, true);
         for (i = *head; i >= 0 && origins[i].slot != slot; i = origins[i].next) {}
         if (i < 0) {
-            PUSH(origins, origin_count, origin_cap, (Origin){slot, at, *head});
+            PUSH(origins, origin_count, origin_cap, (Origin){slot, at, *head, maybe});
             *head = origin_count - 1;
             news = true;
-        } else if (origins[i].at != at && origins[i].at >= 0) {
-            origins[i].at = -1;
+        } else if ((origins[i].at != at && origins[i].at >= 0) || (maybe && !origins[i].maybe)) {
+            if (origins[i].at != at) origins[i].at = -1;
+            origins[i].maybe |= maybe;
             news = true;
         }
     }
     return news;
 }
 
+// Whether a value points into one slot and nowhere else.
+static bool sure(int from) { return from >= 0 && origins[from].next < 0 && !origins[from].maybe; }
+
 static void touch(int line, int from, u64 len, bool use, bool kill) {
+    kill &= sure(from);  // of several places only one is written
     for (; from >= 0; from = origins[from].next) {
         Slot *s = &slots[origins[from].slot];
         int64_t at = origins[from].at;
@@ -640,7 +646,7 @@ static void read_call(int i, Str line, Str result, bool record, bool *news) {
             continue;
         }
         if (p.keeps) escape(from);
-        if (p.returns && result.len) *news |= derive(result, from, 0, false);
+        if (p.returns && result.len) *news |= derive(result, from, 0, false, true);
         if (!record) continue;
         const char *sret = find(arg, S("sret("));
         if (!sret) sret = find(param, S("sret("));
@@ -686,7 +692,7 @@ static void read_line(int i, bool record, bool *news) {
         } else if (constant) {
             move = number(skip(index, 4)) * size_of(t).bytes;
         }
-        *news |= derive(result, origins_of(value_in(base)), move, constant);
+        *news |= derive(result, origins_of(value_in(base)), move, constant, false);
     } else if (starts(rest, S("load "))) {
         Str parts = rest, type = next_part(&parts), from = next_part(&parts);
         const char *open = type.at + 5;
@@ -703,7 +709,8 @@ static void read_line(int i, bool record, bool *news) {
     } else {
         bool kept = starts(rest, S("select ")) || starts(rest, S("phi ")) || starts(rest, S("freeze ")) || starts(rest, S("extractvalue ")) || starts(rest, S("insertvalue "))
             || starts(rest, S("ptrtoint ")) || starts(rest, S("inttoptr "));
-        for (Str n; (n = next_name(&rest, '%')).len;) *news |= derive(result, origins_of(n), 0, kept);
+        bool choice = !starts(rest, S("freeze ")) && !starts(rest, S("ptrtoint ")) && !starts(rest, S("inttoptr "));
+        for (Str n; (n = next_name(&rest, '%')).len;) *news |= derive(result, origins_of(n), 0, kept, choice);
     }
 }
 
@@ -768,7 +775,7 @@ static void read_function(int first, int last) {
         Size size = size_of(type);
         if (!size.bytes || (parts.len && !starts(trim(parts), S("align ")))) continue;
         u64 grain = rounded(size.bytes / 64 + (size.bytes % 64 != 0), 8);
-        PUSH(origins, origin_count, origin_cap, (Origin){slot_count, 0, -1});
+        PUSH(origins, origin_count, origin_cap, (Origin){slot_count, 0, -1, false});
         *look(&values, name_at(line), true) = origin_count - 1;
         const char *align = find(parts, S("align "));
         if (align && number((Str){align + 6, 8}) > size.align) size.align = number((Str){align + 6, 8});
@@ -872,10 +879,10 @@ static bool lift_constants(void) {
                 Str parts = skip(line, 6);
                 next_part(&parts);
                 int from = origins_of(value_in(next_part(&parts)));
-                if (slots[effects[e].slot].size.bytes == 24) remember(known[effects[e].slot], line, origins[from].at);
+                if (slots[effects[e].slot].size.bytes == 24) remember(known[effects[e].slot], line, sure(from) ? origins[from].at : -1);
             } else if (has(line, S("call ")) && !has(line, S("@llvm.")) && call_of(line, &c)) {
                 Str room = known[effects[e].slot][2];
-                if (starts(c.callee, S("@__blood_drop_t_Str_")) && stop == e + 1 && starts(room, S("i64 ")) && (room.at[4] == '-' || same(room, S("i64 0")))) {
+                if (starts(c.callee, S("@__blood_drop_t_Str_")) && sure(origins_of(value_in(c.args))) && starts(room, S("i64 ")) && (room.at[4] == '-' || same(room, S("i64 0")))) {
                     lines[i] = (Str){"", 0};  // a constant text owns nothing
                     any = true;
                     e = stop;
@@ -1132,7 +1139,7 @@ static void put_function(int first, int last) {
         if (is_copy(line) && call_of(line, &c)) {
             Str args = c.args;
             int to = origins_of(value_in(next_part(&args))), from = origins_of(value_in(next_part(&args)));
-            if (to >= 0 && from >= 0 && origins[to].next < 0 && origins[from].next < 0 && origins[to].at >= 0 && origins[to].at == origins[from].at
+            if (sure(to) && sure(from) && origins[to].at >= 0 && origins[to].at == origins[from].at
                 && home_of(origins[to].slot) == home_of(origins[from].slot)) continue;
         }
         put_shared(lines[i]);
