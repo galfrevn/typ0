@@ -40,7 +40,6 @@ static void *map(size_t size); /* new pages, all zeros */
 static void unmap(void *at, size_t size);
 static void sleep_while(atomic_uint *at, unsigned value);
 static void wake_all(atomic_uint *at);
-static int has_forked(void); /* 1 in a child, once */
 /* Gives the memory to unpack a block of the image into, and puts it into place when it is done. Until then nobody else can use any of it. */
 static uint8_t *open_block(uint32_t at, uint32_t size);
 static void close_block(uint32_t at, uint32_t size, uint8_t *from, int is_code);
@@ -170,13 +169,14 @@ static void unpack(uint32_t i) {
     close_block(b->at, b->raw, to, is_code(i));
 }
 
+/* A fork copies the blocks that other threads were at, but not the threads: the child calls this to start those over, before anything else. */
+static void start_over(void) {
+    for (uint32_t k = 0; k < pack.nblocks; k++) if (atomic_load(&state[k]) != READY) atomic_store(&state[k], PACKED);
+    atomic_store(&mixer, FREE);
+}
+
 /* Makes a block ready, or waits until the thread that is at it has done so. */
 static void load(uint32_t i) {
-    /* A fork copies the blocks that other threads were at, but not the threads: the child starts those over. */
-    if (has_forked()) {
-        for (uint32_t k = 0; k < pack.nblocks; k++) if (atomic_load(&state[k]) != READY) atomic_store(&state[k], PACKED);
-        atomic_store(&mixer, FREE);
-    }
     for (unsigned now; (now = atomic_load(&state[i])) != READY;) {
         if (now == PACKED) {
             if (!atomic_compare_exchange_strong(&state[i], &now, BUSY)) continue;

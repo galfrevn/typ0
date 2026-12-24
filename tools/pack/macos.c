@@ -4,7 +4,6 @@
 #include <mach-o/loader.h>
 #include <pthread.h>
 #include <signal.h>
-#include <unistd.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <sys/mman.h>
@@ -29,10 +28,8 @@ static __typeof__(&munmap) unmap_memory;
 static __typeof__(&mprotect) protect;
 static __typeof__(&sigaction) set_action;
 static __typeof__(&raise) send;
-static __typeof__(&getpid) process;
 static __typeof__(&__ulock_wait) sleep_on;
 static __typeof__(&__ulock_wake) wake;
-static pid_t owner;
 /* What the program wants done on SIGBUS, the signal for a page without access. It takes effect at the first one that is not about packed code. */
 static struct sigaction theirs;
 static atomic_uchar given_back;
@@ -58,13 +55,6 @@ static void *map(size_t size) {
 static void unmap(void *at, size_t size) { unmap_memory(at, size); }
 static void sleep_while(atomic_uint *at, unsigned value) { sleep_on(COMPARE_AND_WAIT, at, value, 0); }
 static void wake_all(atomic_uint *at) { wake(COMPARE_AND_WAIT | WAKE_ALL, at, 0); }
-
-static int has_forked(void) {
-    pid_t now = process();
-    if (now == owner) return 0;
-    owner = now;
-    return 1;
-}
 
 /* Blocks unpack where they belong. Until that is done, code cannot run there, and only code that comes later uses the constants. */
 static uint8_t *open_block(uint32_t at, uint32_t size) {
@@ -146,10 +136,9 @@ int main(int argc, char **argv, char **envp) {
     protect = FIND(mprotect);
     set_action = FIND(sigaction);
     send = FIND(raise);
-    process = FIND(getpid);
     sleep_on = FIND(__ulock_wait);
     wake = FIND(__ulock_wake);
-    owner = process();
+    FIND(pthread_atfork)(NULL, NULL, start_over);
     image = map_memory(NULL, pack.size + RECORD_ROOM, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (image == MAP_FAILED) return 127;
     protect(image + pack.writable, pack.size - pack.writable, PROT_READ | PROT_WRITE);
