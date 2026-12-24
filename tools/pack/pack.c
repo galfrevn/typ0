@@ -314,7 +314,7 @@ static void write_payload(program *p, const char *cuts, const char *out) {
     h.classes = add_list(&payload, classes.p, classes.n);
     for (uint32_t i = 0; i <= l.n; i++) {
         l.table[i].src = (uint32_t)payload.n;
-        if (i < l.n) put(&payload, l.of[i].packed, l.of[i].packed_size);
+        if (i < l.n) put(&payload, l.of[i].packed, l.of[i].packed_size), l.table[i].check = check_of(p->image + l.table[i].at, l.table[i].raw);
     }
     memcpy(payload.p, &h, sizeof h);
     memcpy(payload.p + sizeof h, l.table, sizeof *l.table * (size_t)(l.n + 1));

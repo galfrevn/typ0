@@ -3,7 +3,8 @@
    says how all of it lies in memory and in the payload.
    The data is unpacked before the program runs, because it may pass any of it to the kernel, which fails on pages that are not there. Code that is not
    there yet has no access, and the handler of the fault unpacks the block that it hit. So are the constants that only such code uses: they are there
-   before it runs. Two threads unpack what always runs in the meantime. pack.c has checked the layout, so nothing is checked here. */
+   before it runs. Two threads unpack what always runs in the meantime. pack.c has checked the layout, so all that is
+   checked here is that each block came out as it was: code that is wrong must not run. */
 #include <stdatomic.h>
 #include "codec.h"
 #include "layout.h"
@@ -142,6 +143,7 @@ static void unpack(uint32_t i) {
     const struct packed_block *b = &pack.blocks[i];
     if (i == DATA) {
         unpack_plain(i, image + b->at, b->raw);
+        if (check_of(image + b->at, b->raw) != b->check) fail();
         return;
     }
     uint8_t *to = open_block(b->at, b->raw), *memory = NULL;
@@ -160,6 +162,7 @@ static void unpack(uint32_t i) {
         unpack_plain(i, (uint8_t *)work.words, b->words * 4);
     }
     if (is_code(i)) place_code(i, work.words, to);
+    if (check_of(to, b->raw) != b->check) fail();
     if (memory) unmap(memory, size);
     if (i >= pack.mixed && atomic_exchange(&mixer, FREE) == AWAITED) wake_all(&mixer);
     /* The constants that it uses, as it may give them to the kernel without looking at them. */

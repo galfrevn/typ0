@@ -27,7 +27,18 @@ enum { OUR_SIGACTION = 1, OUR_THREAD, OURS_END };
 struct packed_block {
     uint32_t at, raw, src;
     uint32_t words; /* of code: the instructions, or the words of x86.h */
+    uint32_t check; /* check_of what is in the image when the block is ready */
 };
+
+/* Two sums, so that the order counts too. Reads up to 7 bytes after the end: a block ends with its last page, and nothing but zeros is there. */
+static inline uint32_t check_of(const uint8_t *p, uint32_t size) {
+    uint64_t sum = 0, sums = 0, v;
+    for (const uint8_t *end = p + size; p < end; p += 8) {
+        __builtin_memcpy(&v, p, 8);
+        sums += sum += v;
+    }
+    return (uint32_t)((sum + sums * 0x9E3779B97F4A7C15ull) >> 32);
+}
 
 /* x86-64: the bytes of an instruction that starts in the block before, and the words of one that goes on in the next. */
 struct block_ends {
