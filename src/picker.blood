@@ -1,9 +1,10 @@
 /// Finds saved conversations by their title or by anything said in them, for the menu.
 namespace app.picker
 
-/// Work between two looks at the keyboard: files opened, and bytes searched.
+/// Work between two looks at the keyboard: files opened, bytes searched by C, and bytes read here.
 priv const HEADS: u64 = 256
-priv const SCAN_BYTES: u64 = 8_388_608
+priv const SCAN_BYTES: u64 = 33_554_432
+priv const PROVE_BYTES: u64 = 2_097_152
 priv const SHOWN: u64 = 200
 priv const EXCERPT_BEFORE: u64 = 10
 priv const EXCERPT_MAX: u64 = 160
@@ -77,8 +78,15 @@ pub fn Picker.step(mut p: Picker) -> bool needs { std.sys.Fs, std.sys.Env, app.s
     let marks: [u8] = hits.slice_mut(0, batch.len())
     let dir = app.home.path("sessions")
     let ok = app.sys.C.grep_scan(dir, names.view_of(), needle.view_of()[1..needle.len() - 1], 3, mut marks) == 0
+    let read: u64 = 0
     for k in 0..batch.len() {
         if ok && hits.byte(k) == 0 { continue }
+        if read > PROVE_BYTES {
+            // C is fast enough to look at the rest again.
+            p.searched = batch[k]
+            break
+        }
+        read += p.entries[batch[k]].size
         let said = prove("$dir/${p.entries[batch[k]].id}.jsonl", words, word)
         p.entries[batch[k]].said = said
     }

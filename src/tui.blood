@@ -1147,7 +1147,7 @@ priv fn app_poll_diff(mut ui: App) needs { app.sys.C, std.sys.Fs, std.sys.Env } 
     ui.paint_dirty = true
 }
 
-priv fn app_open_slash_command(mut ui: App, name: str, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+priv fn app_open_slash_command(mut ui: App, name: str, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     app_close_menu(mut ui)
     ui.comp.set("")
     app_run_line(mut ui, name, now)
@@ -1249,7 +1249,7 @@ priv fn app_accept_files(mut ui: App, now: u64) needs { app.sys.C, std.sys.Fs, s
     app_close_menu(mut ui)
 }
 
-priv fn app_accept_slash(mut ui: App, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+priv fn app_accept_slash(mut ui: App, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     let picked = app_picked(ui)
     if picked is .Some(item) {
         if item.tail == SKILL {
@@ -1700,7 +1700,7 @@ priv fn app_cmd_login(mut ui: App, is_login: bool, rest: str, now: u64) needs { 
 
 @inline(never)
 priv fn app_run_command(mut ui: App, cmd: app.commands.Command, rest: str, now: u64)
-needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     match cmd {
         .Help => {
             let rows = app.commands.help_rows(ui.scr.cols)
@@ -1805,6 +1805,7 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env } {
                 app_notice_block(mut ui, "Nothing to rename yet", false)
             }
         }
+        .Race => { app_race(mut ui, rest, now) }
         .Remember => {
             let r = app.rules.remember(rest)
             app_notice_block(mut ui, if r.ok { app.style.plain(r.label) } else { r.output }, !r.ok)
@@ -1822,7 +1823,7 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     ui.paint_dirty = true
 }
 
-priv fn app_run_line(mut ui: App, line: str, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+priv fn app_run_line(mut ui: App, line: str, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     if line.trim().is_empty() { return }
     if line.byte(0) != '/' && line.byte(0) != '!' { app.prompts.add(ui.cwd, app.images.unlabel(line, ui.a.pics)) }
     if line.byte(0) == '/' {
@@ -1964,7 +1965,7 @@ priv fn app_handle_approval_key(mut ui: App, k: app.keys.Key) needs { app.sys.C,
 }
 
 @inline(never)
-priv fn app_handle_menu_key(mut ui: App, k: app.keys.Key, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+priv fn app_handle_menu_key(mut ui: App, k: app.keys.Key, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     if k is .Up | .Down | .PageUp | .PageDown {
         let by: i64 = match k {
             .Up => -1,
@@ -2056,7 +2057,7 @@ priv fn app_handle_menu_key(mut ui: App, k: app.keys.Key, now: u64) needs { app.
     }
 }
 
-priv fn app_handle_composer_key(mut ui: App, k: app.keys.Key, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+priv fn app_handle_composer_key(mut ui: App, k: app.keys.Key, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     if k is .Up && ui.comp.text.is_empty() && ui.queued.len() > 0 {
         let q = ui.queued.pop() ?? ""
         let _ = ui.a.unqueue()
@@ -2100,7 +2101,7 @@ priv fn app_handle_composer_key(mut ui: App, k: app.keys.Key, now: u64) needs { 
 }
 
 @inline(never)
-priv fn app_handle_key(mut ui: App, key: app.keys.Key, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+priv fn app_handle_key(mut ui: App, key: app.keys.Key, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     let k: app.keys.Key = match key {
         .CtrlO => .Ctrl('o'),
         .CtrlG => .Ctrl('g'),
@@ -2249,6 +2250,30 @@ priv fn app_save_draft(mut ui: App) needs { app.sys.C, std.sys.Fs, std.sys.Env }
     ui.draft = text
 }
 
+
+/// The race of the command line, while the interface steps aside.
+@inline(never)
+priv fn app_race(mut ui: App, rest: str, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    if rest.is_empty() || app_busy(ui) {
+        app_notice_block(mut ui, if rest.is_empty() { "Several tries at once, the first that passes wins: /race -n 3 --check \"npm test\" fix the login test" } else { "Wait until the reply is there" }, true)
+        return
+    }
+    app_commit_block(mut ui, app.activity.prompt_card("/race $rest", ui.scr.cols))
+    app_draw(mut ui, now)
+    // An empty live area: what the race prints comes after the transcript, and the interface after that.
+    ui.out.clear()
+    ui.scr.paint(app.screen.Frame { commit: [], live: [""], row: 0, col: 0 }, mut ui.out)
+    app_flush_out(mut ui, false)
+    ui.out.clear()
+    app.sys.C.term_cooked()
+    let argv: Vec<str> = ["race"]
+    argv.append_move(app.fleet.words(rest))
+    let _ = app.fleet.run(argv, ui.a.cfg.clone(), ui.cwd)
+    let _ = app.sys.C.term_raw()
+    let _ = app.sys.C.stdout_write("\x1b[?2004h\x1b[>1u\x1b[?7l")
+    ui.force_live = true
+    ui.paint_dirty = true
+}
 
 /// Writes the prompt in $VISUAL or $EDITOR.
 @inline(never)
