@@ -18,11 +18,10 @@ pub struct Log {
     dir: str = ""
     /// Why the changes of commands are not known in this turn.
     missed: str = ""
-    /// Contents that must not reach the disk (secrets) or could not: they last as long as the program.
-    held: Vec<Held> = []
+    /// Contents that must not reach the disk (secrets) or could not, with their name as `path`: they last as long as the program.
+    held: Vec<Named> = []
 }
 
-priv struct Held { name: str, data: Vec<u8> }
 
 /// `old` and `fresh` name contents; "" is no file. `keep` is the length of the path of the nearest folder that was there before.
 /// `why` says why this change cannot be taken back.
@@ -114,14 +113,14 @@ pub fn Log.hold(mut l: Log, path: str, data: [u8]) -> str needs { app.sys.C, std
 priv fn store(mut l: Log, path: str, data: [u8], place: str) -> str needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     let name = name_of(data)
     if l.session.is_empty() { return name }
-    for h in l.held { if h.name == name { return name } }
+    for h in l.held { if h.path == name { return name } }
     if !secret(path) && open_dir(mut l) {
         let at = "${l.dir}/$place$name"
         let facts: [u64; 6] = [0; 6]
         let found = app.sys.C.file_look(at, mut facts) == 0 && facts[1] == data.len()
         if found || app.sys.C.file_save(at, data, PRIVATE_FILE, facts[0]) == 0 { return name }
     }
-    l.held.push(Held { name: name.clone(), data: data.to_vec() })
+    l.held.push(Named { path: name.clone(), file: File { data: data.to_vec() }, keep: 0 })
     name
 }
 
@@ -169,7 +168,7 @@ priv fn keep_held(mut l: Log, c: Change) needs { app.sys.C, std.sys.Fs, std.sys.
     }
 }
 
-/// A file that a command names, as it was before the command ran.
+/// A file that a command names, as it was before the command ran. Also contents in memory.
 pub struct Named { path: str, file: File, keep: u64 }
 
 priv const NAMED_BYTES: u64 = 4_194_304
@@ -369,7 +368,7 @@ priv fn save_copy(mut l: Log, path: str, name: str, now_ms: u64) -> str needs { 
 }
 
 priv fn get(l: Log, name: str) -> Option<Vec<u8>> needs { app.sys.C } {
-    for h in l.held { if h.name == name { return .Some(h.data.clone()) } }
+    for h in l.held { if h.path == name { return .Some(h.file.data.clone()) } }
     let .Ok(file) = load("${l.dir}/$name", std.u64.MAX / 4) else { return .None }
     if file.stamp == 0 || name_of(file.data) != name { return .None }
     .Some(file.data)

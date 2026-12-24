@@ -1216,7 +1216,7 @@ static void place_constants(Str rest) {
 }
 
 // Those without pointers get one section.
-static void put_constant(Str line, const char *section, bool on_page) {
+static void put_constant(Str line, const char *section, int page_size) {
     Str rest = line, align = S(", align ");
     next_name(&rest, '@');
     const char *end = 0;
@@ -1227,7 +1227,7 @@ static void put_constant(Str line, const char *section, bool on_page) {
         size_t kept = merged && merged < end ? merged - line.at : 0;
         const char *from = kept ? merged + strlen(" unnamed_addr") : line.at;
         fprintf(out, "%.*s%.*s, section \"%s\"", (int)kept, line.at, (int)(end - from), from, section);
-        if (on_page) fprintf(out, ", align 16384\n"); else fprintf(out, "%.*s\n", (int)(line.at + line.len - end), end);
+        if (page_size) fprintf(out, ", align %d\n", page_size); else fprintf(out, "%.*s\n", (int)(line.at + line.len - end), end);
     } else fprintf(out, "%.*s\n", (int)line.len, line.at);
 }
 
@@ -1283,8 +1283,14 @@ static void order_program(const char *path) {
     bool *is_seen = room(line_count, sizeof *is_seen);
     Placed *most = 0, *last = 0;
     int most_count = 0, most_cap = 0, last_count = 0, last_cap = 0, starts_at[8] = {0}, parts = 1;
+    bool macos = false, in_last = false;
+    int page_size = 16384;
+    for (int i = 0; i < functions; i++) if (starts(lines[i], S("target triple "))) {
+        macos = has(lines[i], S("apple"));
+        if (has(lines[i], S("x86_64"))) page_size = 4096;
+        break;
+    }
     read_all(path);
-    bool macos = *lines[functions].at == '_', in_last = false;
     for (int i = functions; i < line_count; i++) {
         int line = line_of(&defined, lines[i], macos);
         if (line) is_seen[line] = true;
@@ -1301,7 +1307,7 @@ static void order_program(const char *path) {
             if (later && parts == 8) die("too many parts", p.name);
             if (later) starts_at[parts++] = order_count;
             in_last = page;
-            p.align = part ? 16 : 16384;
+            p.align = part ? 16 : page_size;
         } else {
             p.line = line_of(&defined, lines[i], macos);
             if (!p.line || !is_seen[p.line]) continue;
@@ -1314,11 +1320,11 @@ static void order_program(const char *path) {
     const char *section = macos ? "__TEXT,__const" : ".rodata";
     for (int i = 0; i < functions; i++) {
         if (i == first_global) {
-            for (int k = 0; k < functions; k++) if (starts(lines[k], S("@")) && is_constant(k) && !is_placed[k]) put_constant(lines[k], section, false); // only data points to it
+            for (int k = 0; k < functions; k++) if (starts(lines[k], S("@")) && is_constant(k) && !is_placed[k]) put_constant(lines[k], section, 0); // only data points to it
             for (int k = 0, part = 1; k < order_count; k++) {
                 bool on_page = part < parts && k >= starts_at[part] && !next_name(&(Str){lines[order[k]].at + 1, lines[order[k]].len - 1}, '@').len;
                 while (on_page && part < parts && k >= starts_at[part]) part++;
-                put_constant(lines[order[k]], section, on_page);
+                put_constant(lines[order[k]], section, on_page ? page_size : 0);
             }
         }
         if (starts(lines[i], S("define "))) while (!starts(lines[i], S("}"))) i++;

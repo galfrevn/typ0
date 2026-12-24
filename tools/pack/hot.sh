@@ -58,7 +58,9 @@ elif [ "$1" = list ]; then
         }' "$work/ran" | LC_ALL=C sort | awk 'last && last != $1 { print "" } { print $2; last = $1 }'
     exit
 fi
-if [ "$1" = order ]; then cat "$2"; else nm -n "$2" | awk 'NF == 3 && $3 !~ /^(_init|_fini|frame_dummy|_start)$|_tm_clones$|_global_dtors_aux$/ && $2 ~ /[tT]/ { print $3, $1 }'; fi | awk -v mode="$1" -v features="$features" "$names"'
+elf=1
+if [ "$1" = order ]; then cat "$2"; else nm "$2"; fi | grep -c '^_blood\$app\| _blood\$app' > /dev/null && elf=0
+if [ "$1" = order ]; then cat "$2"; else nm -n "$2" | awk 'NF == 3 && $3 !~ /^(_init|_fini|frame_dummy|_start)$|_tm_clones$|_global_dtors_aux$/ && $2 ~ /[tT]/ { print $3, $1 }'; fi | awk -v mode="$1" -v features="$features" -v elf="$elf" "$names"'
     BEGIN {
         count = split(features, lists, "|")
         for (i = 1; i <= count; i++) for (k = split(lists[i], modules, " "); k; k--) feature[modules[k]] = i
@@ -82,7 +84,6 @@ if [ "$1" = order ]; then cat "$2"; else nm -n "$2" | awk 'NF == 3 && $3 !~ /^(_
         return n
     }
     NR == FNR { if ($0 == "") groups++; else { of[$0] = groups; listed[++n] = $0 }; next }
-    !lines_seen++ { elf = $1 !~ /^_/ }
     $1 ~ /^_?typ0_(part|page|later)_/ { sub(/.*_/, "", $1); start[$1] = offset($2); next }
     $1 ~ /^_?mix_unpack$/ { mixer = "/" offset($2) }
     { name = key($1); found[name] = found[plain(name)] = 1; k = group(name) }
