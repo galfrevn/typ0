@@ -105,12 +105,13 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     if args.max_steps > 0 { agent.max_steps = args.max_steps }
     agent.max_cost = args.max_cost
     let r = Report { session: sid.clone(), model: model }
-    if args.stream { event("start", [("session_id", sid.clone()), ("model", r.model.clone()), ("cwd", cwd.clone())]) }
+    if args.stream { let _ = event("start", [("session_id", sid.clone()), ("model", r.model.clone()), ("cwd", cwd.clone())]) }
     agent.submit(prompt)
     let events: Vec<app.agent.Event> = []
     let out = std.bytes.Bytes.new()
     let pending: Vec<app.types.ToolResult> = []
     let repairs: u64 = 0
+    let heard = true
     let finished = false
     let styled = std.sys.Stdio.is_tty(2) && app.style.colors()
     while !finished {
@@ -139,7 +140,7 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
         let spoken = ""
         for e in move evs {
             if !spoken.is_empty() && !(e is .Text(_)) {
-                event("text", [("text", spoken)])
+                heard = event("text", [("text", spoken)])
                 spoken = ""
             }
             match e {
@@ -149,7 +150,7 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
                 }
                 .TextEnd => { r.steps += 1 }
                 .CallBegan(call) => {
-                    if args.stream { event("tool_start", [("tool", call.name.clone()), ("label", app.tools.doing(call))]) }
+                    if args.stream { heard = event("tool_start", [("tool", call.name.clone()), ("label", app.tools.doing(call))]) }
                 }
                 .CallDone(done) => {
                     if args.stream { result_event(done) }
@@ -176,7 +177,13 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
                 .Joined(_) => {}
             }
         }
-        if !spoken.is_empty() { event("text", [("text", spoken)]) }
+        if !spoken.is_empty() { heard = event("text", [("text", spoken)]) }
+        if !heard {
+            r.code = FAILED
+            r.error = "Stopped, because nobody reads the events"
+            agent.cancel()
+            break
+        }
         if !finished || r.code != 0 || schema.is_empty() { continue }
         r.value = app.schema.extract(std.text.from_utf8_lossy(out.view_of()))
         let why = if r.value.is_empty() { "it is not one JSON value" } else { app.schema.check(schema, r.value) }
@@ -231,8 +238,8 @@ priv fn count_turn(mut r: Report, a: app.agent.Agent) {
     for x in a.results { r.results.push(x.clone()) }
 }
 
-/// One line of --json-stream.
-priv fn event(kind: str, values: [(str, str)]) needs { app.sys.C } {
+/// One line of --json-stream; false when nobody reads it any more.
+priv fn event(kind: str, values: [(str, str)]) -> bool needs { app.sys.C } {
     let out = std.bytes.Bytes.with_capacity(256)
     out.push_str("{\"type\":\"$kind\"")
     for v in values {
@@ -240,7 +247,7 @@ priv fn event(kind: str, values: [(str, str)]) needs { app.sys.C } {
         app.json.quote(mut out, v.1)
     }
     out.push_str("}\n")
-    let _ = app.sys.C.stdout_write(out.view_of())
+    app.sys.C.stdout_write(out.view_of()) == 0
 }
 
 priv fn result_event(r: app.types.ToolResult) needs { app.sys.C } {
