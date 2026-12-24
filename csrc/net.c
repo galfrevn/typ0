@@ -14,6 +14,7 @@
 #include <pthread.h>
 #include <signal.h>
 #include <stddef.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -32,6 +33,7 @@
 // any of them comes -1 when the transfer failed, and after it the reason.
 #define CONN_COUNT 16
 typedef struct Conn {
+    struct Job *job;  // while it runs, under g_mu
     int used, fd, dry, ended, done;
     int32_t status, left;  // left: what remains of the current piece
     size_t at, have;
@@ -68,13 +70,15 @@ static FnEasyGetinfo p_easy_getinfo; static FnEasyStrerror p_easy_strerror;
 static FnSlistAppend p_slist_append; static FnSlistFreeAll p_slist_free_all;
 typedef struct Worker {
     struct Worker *next;
+    struct Job *job;  // NULL while it is free
     int sock;  // of its connection, -1 when there is none
-    Conn *conn;  // whose request it runs
+    char origin[128];  // where that leads
+    pthread_cond_t wake;
 } Worker;
 typedef struct Job {
-    struct Job *next;
     Worker *worker;
     Conn *conn;
+    atomic_int cancel;
     int fd;  // where the response goes, -1 to only open a connection
     int shown, redirected, blocked;
     size_t body_len;
@@ -82,12 +86,9 @@ typedef struct Job {
     CURL *easy;
 } Job;
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER, g_load_mu = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t g_cond = PTHREAD_COND_INITIALIZER;
-static Job *g_jobs;
-static Worker *g_workers;
-static int g_job_count, g_idle_threads;
 
-static const char *load_curl(void) {
+// NULL when libcurl is there, or the reason
+static const char *load_curl_locked(void) {
 #if defined(__APPLE__)
     static const char *const paths[] = {"/usr/lib/libcurl.4.dylib", "libcurl.4.dylib"};
 #else
@@ -114,6 +115,12 @@ static const char *load_curl(void) {
     if (!ok || p_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) return error;
     state = 1;
     return NULL;
+}
+static const char *load_curl(void) {
+    pthread_mutex_lock(&g_load_mu);
+    const char *why = load_curl_locked();
+    pthread_mutex_unlock(&g_load_mu);
+    return why;
 }
 static int ipv4_local(const uint8_t *p) {
     return p[0] == 0 || p[0] == 127 || p[0] == 10 ||
@@ -199,17 +206,13 @@ static size_t write_cb(char *p, size_t size, size_t n, void *ud) {
     }
     return n;
 }
-// Stops the transfer when the main thread has closed its end of the pipe.
 static int progress_cb(void *ud, curl_off_t a, curl_off_t b, curl_off_t c, curl_off_t d) {
     (void)a; (void)b; (void)c; (void)d;
-    struct pollfd p = {((Job *)ud)->fd, POLLOUT, 0};
-    return poll(&p, 1, 0) > 0 && (p.revents & (POLLERR | POLLHUP)) != 0;
+    return atomic_load(&((Job *)ud)->cancel);
 }
 #define OPT(o, v) p_easy_setopt(e, CURLOPT_##o, (v))
 static void run_job(Job *j, CURL **kept) {
-    pthread_mutex_lock(&g_load_mu);
     const char *why = load_curl();
-    pthread_mutex_unlock(&g_load_mu);
     int get = j->fd >= 0 && !j->body_len;
     CURL *e = why ? NULL : !get && *kept ? *kept : p_easy_init();
     struct curl_slist *list = NULL;
@@ -242,6 +245,9 @@ static void run_job(Job *j, CURL **kept) {
         if (!rc) rc = p_easy_perform(e);
         if (rc) why = j->blocked ? "redirect to local address refused" : p_easy_strerror(rc);
     }
+    pthread_mutex_lock(&g_mu);
+    if (j->conn && j->conn->job == j) j->conn->job = NULL;
+    pthread_mutex_unlock(&g_mu);
     if (j->fd >= 0) {
         char fault[260] = {-1, -1, -1, -1};
         if (!why) send_piece(j, NULL, 0);
@@ -253,28 +259,53 @@ static void run_job(Job *j, CURL **kept) {
     free(j->url); free(j->hdr); free(j->body); free(j);
 }
 static void *lib_thread(void *arg) {
+    Worker *w = arg;
     CURL *kept = NULL;
-    Worker me = {NULL, -1, NULL};
     sigset_t all;
     sigfillset(&all);
     // Faults stay open: blocked ones would hang the thread, and the packed program unpacks its code on them.
     sigdelset(&all, SIGSEGV); sigdelset(&all, SIGBUS);
     pthread_sigmask(SIG_SETMASK, &all, NULL);
+    load_curl();
     pthread_mutex_lock(&g_mu);
-    me.next = g_workers; g_workers = &me;
     for (;;) {
-        me.conn = NULL;
-        g_idle_threads++;
-        while (!g_jobs) pthread_cond_wait(&g_cond, &g_mu);
-        g_idle_threads--; g_job_count--;
-        Job *j = g_jobs;
-        g_jobs = j->next;
-        me.conn = j->conn; j->worker = &me;
+        while (!w->job) pthread_cond_wait(&w->wake, &g_mu);
         pthread_mutex_unlock(&g_mu);
-        run_job(j, &kept);
+        run_job(w->job, &kept);
         pthread_mutex_lock(&g_mu);
+        w->job = NULL;
     }
-    return arg;
+    return NULL;
+}
+static size_t origin_len(const char *url) { return strcspn(strstr(url, "://") + 3, "/?#") + (size_t)(strstr(url, "://") + 3 - url); }
+// A free thread, a new one if need be: the one connected to the host of `url`, for a GET rather one without connection.
+static Worker *worker_locked(const char *url, int get) {
+    static Worker *all;
+    Worker *best = NULL;
+    int most = -1;
+    for (Worker *w = all; w; w = w->next) {
+        int same = w->sock >= 0 && !strncmp(w->origin, url, sizeof(w->origin) - 1 < origin_len(url) ? sizeof(w->origin) - 1 : origin_len(url));
+        int fit = get ? w->sock < 0 : 2 * same + (w->sock < 0);
+        if (!w->job && fit > most) { best = w; most = fit; }
+    }
+    if (best) return best;
+    Worker *w = calloc(1, sizeof(*w));
+    pthread_t tid;
+    pthread_attr_t attr;
+    if (!w) return NULL;
+    w->sock = -1;
+    pthread_cond_init(&w->wake, NULL);
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 128 * 1024);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+#ifdef __APPLE__
+    pthread_attr_set_qos_class_np(&attr, QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
+    int failed = pthread_create(&tid, &attr, lib_thread, w);
+    pthread_attr_destroy(&attr);
+    if (failed) { free(w); return NULL; }
+    w->next = all;
+    return all = w;
 }
 // Takes copies of everything. `fd` gets the response, -1 to only open a connection.
 static int lib_start(Conn *c, int fd, const void *u, size_t un, const void *h, size_t hn, const void *b, size_t bn) {
@@ -282,24 +313,17 @@ static int lib_start(Conn *c, int fd, const void *u, size_t un, const void *h, s
     if (!j) return 0;
     j->conn = c; j->fd = fd; j->url = copy_of(u, un); j->hdr = copy_of(h, hn); j->body = copy_of(b, bn); j->body_len = bn;
     if (j->url && j->hdr && j->body && valid_url(j->url)) {
+        int get = fd >= 0 && !bn;
         pthread_mutex_lock(&g_mu);
-        j->next = g_jobs; g_jobs = j;
-        int ok = 1;
-        if (++g_job_count > g_idle_threads) {
-            pthread_t tid;
-            pthread_attr_t attr;
-            pthread_attr_init(&attr);
-            pthread_attr_setstacksize(&attr, 128 * 1024);
-            pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-#ifdef __APPLE__
-            pthread_attr_set_qos_class_np(&attr, QOS_CLASS_USER_INTERACTIVE, 0);
-#endif
-            ok = pthread_create(&tid, &attr, lib_thread, NULL) == 0;
-            pthread_attr_destroy(&attr);
-            if (!ok) { g_jobs = j->next; g_job_count--; }
-        } else pthread_cond_signal(&g_cond);
+        Worker *w = j->worker = worker_locked(j->url, get);
+        if (w) {
+            if (!get) snprintf(w->origin, sizeof(w->origin), "%.*s", (int)origin_len(j->url), j->url);
+            if (c) c->job = j;
+            w->job = j;
+            pthread_cond_signal(&w->wake);
+        }
         pthread_mutex_unlock(&g_mu);
-        if (ok) return 1;
+        if (w) return 1;
     }
     free(j->url); free(j->hdr); free(j->body); free(j);
     return 0;
@@ -328,7 +352,12 @@ static int number(Conn *c, int32_t *out) {
 }
 static Conn *conn_of(int32_t h) { return h >= 0 && h < CONN_COUNT && g_conns[h].used ? &g_conns[h] : NULL; }
 
-void sys_net_warm(const uint8_t *u, size_t n) { lib_start(NULL, -1, u, n, NULL, 0, NULL, 0); }
+void sys_net_warm(const uint8_t *u, size_t n) {
+    if (n) { lib_start(NULL, -1, u, n, NULL, 0, NULL, 0); return; }
+    pthread_mutex_lock(&g_mu);
+    worker_locked("://", 0);
+    pthread_mutex_unlock(&g_mu);
+}
 int32_t sys_net_open(const uint8_t *u, size_t un, const uint8_t *h, size_t hn, const uint8_t *b, size_t bn) {
     Conn *c = g_conns;
     int p[2];
@@ -344,8 +373,8 @@ int32_t sys_net_open(const uint8_t *u, size_t un, const uint8_t *h, size_t hn, c
 #ifdef __APPLE__
     fcntl(p[1], F_SETNOSIGPIPE, 1);  // here the signal goes to the process, not to the thread that blocks it
 #endif
-    if (!lib_start(c, p[1], u, un, h, hn, b, bn)) { close(p[0]); close(p[1]); return -1; }
     memset(c, 0, offsetof(Conn, in));
+    if (!lib_start(c, p[1], u, un, h, hn, b, bn)) { close(p[0]); close(p[1]); return -1; }
     c->used = 1; c->fd = p[0];
 #ifdef __APPLE__
     struct kevent ev;
@@ -401,9 +430,13 @@ void sys_net_close(int32_t h) {
     if (!c) return;
     close(c->fd); c->used = 0;
     if (c->done) return;
-    // The server learns at once; a libcurl that waits would look only every second.
     pthread_mutex_lock(&g_mu);
-    for (Worker *w = g_workers; w; w = w->next) if (w->conn == c && w->sock >= 0) shutdown(w->sock, SHUT_RDWR);
+    if (c->job) {
+        atomic_store(&c->job->cancel, 1);
+        // libcurl looks at the flag once a second; a dead socket wakes it, and the server learns at once.
+        if (c->job->worker->sock >= 0) shutdown(c->job->worker->sock, SHUT_RDWR);
+        c->job = NULL;
+    }
     pthread_mutex_unlock(&g_mu);
 }
 int32_t sys_net_wake_fd(void) { return g_events; }
