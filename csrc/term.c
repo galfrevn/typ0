@@ -143,12 +143,16 @@ int32_t sys_term_raw(void) {
     g_raw.c_oflag &= ~(tcflag_t)OPOST;
     g_raw.c_cc[VMIN] = 0;
     g_raw.c_cc[VTIME] = 0;
-    if (tcsetattr(STDIN_FILENO, TCSANOW, &g_raw) != 0) return -1;
+    // The handlers come first: a signal in between would leave the terminal raw.
     g_raw_on = 1;
     set_handler(SIGPIPE, SIG_IGN, 0);
     set_handler(SIGTSTP, on_stop_signal, 0);
     for (size_t i = 0; i < sizeof(wake); i++) set_handler(wake[i], on_wake_signal, 0);
     for (size_t i = 0; i < sizeof(fatal); i++) set_handler(fatal[i], on_fatal_signal, SA_RESETHAND | SA_NODEFER);
+    if (tcsetattr(STDIN_FILENO, TCSANOW, &g_raw) != 0) {
+        g_raw_on = 0;
+        return -1;
+    }
     g_stdin_tty = 1;
     g_stdin_eof = 0;
     g_stdin_hup = 0;

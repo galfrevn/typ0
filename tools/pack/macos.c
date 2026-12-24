@@ -36,7 +36,9 @@ static pid_t (*process)(void);
 static pid_t owner;
 static atomic_uchar state[MAX_BLOCKS];
 static atomic_uint taken;
-static uint32_t ahead;
+/* A helper sleeps on `wanted` until the first fault, which comes with the first key, and then unpacks what a prompt needs. */
+static atomic_uint wanted;
+static int (*_Atomic wake)(uint32_t, void *, uint64_t);
 /* What the program wants done on SIGBUS, the signal for a page without access. It takes effect at the first one that is not about packed code. */
 static struct sigaction theirs;
 static atomic_uchar given_back;
@@ -69,22 +71,10 @@ static void load_section(uint32_t i) {
     atomic_fetch_add(&unpacked_sections, 1);
 }
 
-/* Makes a block ready, or waits until the thread that is at it has done so. Until then no other thread can run any of it. */
-static void load(uint32_t i) {
-    for (;;) {
-        unsigned char seen = PACKED;
-        if (atomic_compare_exchange_strong(&state[i], &seen, BUSY)) break;
-        if (seen == READY) return;
-        /* A fork copies the blocks that other threads were at, but not the threads: the child starts those over. */
-        if (process() != owner) {
-            owner = process();
-            for (uint32_t k = 0; k < pack.nblocks; k++) {
-                seen = BUSY;
-                atomic_compare_exchange_strong(&state[k], &seen, PACKED);
-            }
-        }
-        __asm__ volatile("yield");
-    }
+/* Makes a block ready that nobody has started. Until then no other thread can run any of it. */
+static void unpack(uint32_t i) {
+    unsigned char packed = PACKED;
+    if (!atomic_compare_exchange_strong(&state[i], &packed, BUSY)) return;
     const struct packed_block *b = &pack.blocks[i];
     uint8_t *p = image + b->at;
     uint32_t end = b->at + b->raw;
@@ -102,22 +92,43 @@ static void load(uint32_t i) {
     atomic_store(&state[i], READY);
 }
 
-/* The queue of what to unpack ahead: the model, the constants, and then the first blocks of code. */
-static void work(void) {
-    uint32_t n;
-    while ((n = atomic_fetch_add(&taken, 1)) < SECTIONS + ahead - CONSTANTS) {
+/* Makes a block ready, or waits until the thread that is at it has done so. */
+static void load(uint32_t i) {
+    for (unpack(i); atomic_load(&state[i]) != READY; unpack(i)) {
+        /* A fork copies the blocks that other threads were at, but not the threads: the child starts those over. */
+        if (process() != owner) {
+            owner = process();
+            for (uint32_t k = 0; k < pack.nblocks; k++) {
+                unsigned char busy = BUSY;
+                atomic_compare_exchange_strong(&state[k], &busy, PACKED);
+            }
+        }
+        __asm__ volatile("yield");
+    }
+}
+
+/* Works on the queue of what to unpack ahead, which is the model, the constants, and then the blocks of code, up to the end of a group. */
+static void work(uint32_t group) {
+    uint32_t n = atomic_load(&taken);
+    while (n < SECTIONS + pack.ahead[group] - CONSTANTS) {
+        if (!atomic_compare_exchange_weak(&taken, &n, n + 1)) continue;
         if (n < SECTIONS) load_section(n);
-        else load(n - SECTIONS + CONSTANTS);
+        else unpack(n - SECTIONS + CONSTANTS);
+        n = atomic_load(&taken);
     }
 }
 
 /* No signal may land on a helper: its handler could be in the very block that the helper is unpacking. */
-static void *help(void *unused) {
+static void *help(void *group) {
     sigset_t all = ~0u;
     CALL(int (*)(int, const sigset_t *, sigset_t *), "pthread_sigmask")(SIG_SETMASK, &all, NULL);
     CALL(int (*)(pthread_t), "pthread_detach")(CALL(pthread_t (*)(void), "pthread_self")());
-    work();
-    return unused;
+    work((uint32_t)(uintptr_t)group);
+    if ((uintptr_t)group != KEYS || atomic_exchange(&wake, CALL(int (*)(uint32_t, void *, uint64_t), "__ulock_wake"))) return NULL;
+    int (*sleep_on)(uint32_t, void *, uint64_t, uint32_t) = CALL(int (*)(uint32_t, void *, uint64_t, uint32_t), "__ulock_wait");
+    while (!atomic_load(&wanted)) sleep_on(1, &wanted, 0, 0); /* 1: while it has this value, 0 */
+    work(PROMPT);
+    return NULL;
 }
 
 /* Runs with all signals blocked, for the same reason. */
@@ -130,6 +141,7 @@ static void on_fault(int sig, siginfo_t *info, void *context) {
     if (cpu->__es.__esr >> 26 == 0x20 && cpu->__es.__far == cpu->__ss.__pc && at < pack.blocks[SHARED].at) {
         uint32_t i = CODE;
         while (i + 1 < pack.nblocks && at >= pack.blocks[i + 1].at) i++;
+        if (i >= pack.ahead[KEYS] && !atomic_exchange(&wanted, 1) && atomic_load(&wake)) wake(1, &wanted, 0);
         load(i);
     } else {
         /* A crash, or a signal that somebody sent: nothing tells which. Both are the program's own matter from now on. Its handler may be in any
@@ -183,15 +195,16 @@ int main(int argc, char **argv, char **envp) {
     protect(image + shared, pack.size - shared, PROT_READ | PROT_WRITE);
 
     unpack_with = &model;
-    /* Options answer and leave, the screen needs more, and a prompt nearly everything. */
-    ahead = argc < 2 ? pack.ahead[1] : argv[1][0] == '-' ? pack.ahead[0] : pack.nblocks;
+    /* The helpers go on with the code for the first keys while the screen comes up. */
+    uint32_t group = argc < 2 ? SCREEN : argv[1][0] == '-' ? OPTION : PROMPT;
+    uintptr_t further = group == SCREEN ? KEYS : group;
     for (int i = 0; i < HELPERS; i++) {
         pthread_t thread;
-        CALL(int (*)(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *), "pthread_create")(&thread, NULL, help, NULL);
+        CALL(int (*)(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *), "pthread_create")(&thread, NULL, help, (void *)further);
     }
     load(DATA);
     bind();
-    work();
+    work(group);
     for (uint32_t i = CONSTANTS; i <= CODE; i++) load(i);
     protect(image + shared, pack.writable - shared, PROT_READ | PROT_EXEC);
 

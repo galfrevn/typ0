@@ -139,10 +139,11 @@ INLINE uint8_t *copy(uint8_t *dst, uint8_t *to, const uint8_t *from, const uint8
 }
 
 /* A block of bytes is a list of steps: some bytes as they are, the literals, and then a copy of earlier output. All literals unpack first, to the
-   end of the output, where the steps never get to them before they are read. */
+   end of the output, where the steps never get to them before they are read. Not inline, as its tables take 10 KB of stack: a block of code may
+   unpack at the end of a thread's stack. */
 enum { LONG_RUN = 7, LONG_COPY = 7, SHORTEST = 2, LITERAL_ROUND = 12 };
 
-static int unpack_bytes(const uint8_t *src, size_t n, uint8_t *dst, size_t raw) {
+static __attribute__((noinline)) int unpack_bytes(const uint8_t *src, size_t n, uint8_t *dst, size_t raw) {
     struct unpack_reader r;
     struct big_table literal, step;
     struct small_table near, far, length;
