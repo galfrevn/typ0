@@ -1,6 +1,6 @@
 # Install typ0
 
-typ0 is a coding agent for the terminal: one binary of about 210 KB. These steps are for a coding agent installing it for someone.
+typ0 is a coding agent for the terminal: one binary of under 300 KB. These steps are for a coding agent installing it for someone.
 A person can run the command in step 2.
 
 1. Check the platform with `uname -sm`. There are builds for `Darwin arm64`, `Linux x86_64` and `Linux aarch64`. On anything else, stop and say so.
@@ -10,9 +10,9 @@ A person can run the command in step 2.
 
 3. Check it with `~/.local/bin/typ0 --version`.
 4. If the installer said to add `~/.local/bin` to PATH, ask before you edit a shell profile.
-5. typ0 needs a Vercel AI Gateway key. Do not ask for the key or type it yourself. Tell the person to run `typ0`, then `/login`, or to set
+5. typ0 needs a Vercel AI Gateway key, except for models on the same machine (`typ0 -m ollama/NAME`). Do not ask for the key or type it yourself. Tell the person to run `typ0`, then `/login`, or to set
    `AI_GATEWAY_API_KEY`.
 
-To update, run step 2 again. To remove it, delete `~/.local/bin/typ0`. Settings are in `~/.typ0/`.
+To update, run `~/.local/bin/typ0 upgrade`, or step 2 again for a version before 0.1.0. To remove it, delete `~/.local/bin/typ0`. Settings are in `~/.typ0/`.
 
 Source: https://github.com/galfrevn/typ0
