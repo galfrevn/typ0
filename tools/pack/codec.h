@@ -11,7 +11,7 @@ enum {
     BIG_TABLES = 64,
     SMALL_TABLES = 256,
     REPEATS = 3, /* the last offsets have symbols of their own */
-    LENGTHS = 8, /* so do the short lengths; the last one stands for all the longer ones */
+    LENGTHS = 4, /* so do the short lengths; the last one stands for all the longer ones */
     ESCAPE = (REPEATS + 1) * LENGTHS, /* an instruction without a class */
     MAX_CLASSES = 256 - ESCAPE - 2,
     GROUPS = 32,
