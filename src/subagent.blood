@@ -126,8 +126,11 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env } {
                     }
                 }
                 .NeedApproval(call) => {
-                    let choice = approval_choice(p.tasks[i].write, p.base_mode, p.cwd, call)
-                    p.agents[i].answer(choice)
+                    if approval_choice(p.tasks[i].write, p.base_mode, p.cwd, call) == 0 {
+                        p.agents[i].answer(0)
+                    } else {
+                        p.agents[i].refuse("Not allowed: ${if p.tasks[i].write { "this needs the user's approval, which a subagent cannot ask for" } else { "this agent may only read" }}. Say in your report what is left to do.", "")
+                    }
                 }
                 .Failed(_) => { p.tasks[i].ok = false }
                 .TurnEnd => finish_task(mut p, i),
@@ -319,6 +322,13 @@ priv fn field_span(text: str, key: str) -> Option<(u64, u64)> {
     .None
 }
 
+/// One line per task, for the question to the user.
+pub fn titles(args: str) -> Vec<str> {
+    let list: Vec<Task> = []
+    let _ = read_tasks(args, mut list)
+    [if t.write { "${t.title} (may change files)" } else { t.title.clone() } for t in list]
+}
+
 priv fn read_tasks(args: str, mut out: Vec<Task>) -> Option<str> {
     let bad = "task arguments must be a JSON object"
     let need = "task needs \"tasks\": a non-empty list of {title, prompt, write?}"
@@ -358,8 +368,8 @@ priv fn read_tasks(args: str, mut out: Vec<Task>) -> Option<str> {
 
 priv fn approval_choice(write: bool, base_mode: app.types.Mode, cwd: str, call: app.types.ToolCall) -> u64 needs { std.sys.Fs, std.sys.Env } {
     if call.name == "task" { return 2 }
-    if !write && call.name == "fetch" { return 0 }
-    let mode: app.types.Mode = if write { base_mode } else { .Ask }
+    // One that only reads may still fetch public pages.
+    let mode: app.types.Mode = if write { base_mode } else if call.name == "fetch" || call.name == "search_web" { .Auto } else { .Ask }
     if app.permit.check(mode, call, cwd) == .Run { return 0 }
     2
 }
