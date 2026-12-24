@@ -422,9 +422,7 @@ priv fn app_build_frame(mut ui: App, now: u64) -> app.screen.Frame needs { app.s
     }
     let busy = app_busy(ui)
     if busy {
-        if has_body || ui.step_results.len() > 0 {
-            app_live_gap(mut live)
-        }
+        app_live_gap(mut live)
         let started = ui.a.started_ms
         let elapsed = app_now_sub(now, started)
         let word = app_spinner_word(ui, now)
@@ -803,7 +801,7 @@ priv fn app_open_mode_menu(mut ui: App) {
 
 priv fn app_open_sandbox_menu(mut ui: App) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     let items: Vec<app.menu.Item> = [
-        app.menu.Item { name: "on", about: "write in the workspace, temporary folders and build caches; no secrets", tail: "", value: "on" },
+        app.menu.Item { name: "on", about: "write in the workspace, temp folders and caches; read no secrets", tail: "", value: "on" },
         app.menu.Item { name: "offline", about: "the same, and no network", tail: "", value: "offline" },
         app.menu.Item { name: "off", about: "commands run as you", tail: "", value: "off" },
     ]
@@ -2253,12 +2251,12 @@ priv fn app_race(mut ui: App, rest: str, now: u64) needs { app.sys.C, std.sys.Fs
     let argv: Vec<str> = ["race"]
     argv.append_move(app.fleet.words(rest))
     let args = app.cli.parse(argv)
-    if args.action is .Bad(why) {
-        app_notice_block(mut ui, why, true)
-        return
-    }
-    if rest.is_empty() || app_busy(ui) {
-        app_notice_block(mut ui, if rest.is_empty() { "Several tries at once, the first that passes wins: /race -n 3 --check \"npm test\" fix the login test" } else { "Wait until the reply is there" }, true)
+    let problem = if rest.is_empty() { "Several tries at once, the first that passes wins: /race -n 3 --check \"npm test\" fix the login test" }
+        else if app_busy(ui) { "Stop the turn first (esc)" }
+        else if args.action is .Bad(why) { why.clone() }
+        else { "" }
+    if !problem.is_empty() {
+        app_notice_block(mut ui, problem, true)
         return
     }
     app_commit_block(mut ui, app.activity.prompt_card("/race $rest", ui.scr.cols))
@@ -2266,12 +2264,19 @@ priv fn app_race(mut ui: App, rest: str, now: u64) needs { app.sys.C, std.sys.Fs
     // An empty live area: what the race prints comes after the transcript, and the interface after that.
     ui.out.clear()
     ui.scr.paint(app.screen.Frame { commit: [], live: [""], row: 0, col: 0 }, mut ui.out)
+    ui.out.push_str("\r\n")
     app_flush_out(mut ui, false)
     ui.out.clear()
     app.sys.C.term_cooked()
     let _ = app.fleet.run(args, ui.a.cfg.clone(), ui.cwd)
     let _ = app.sys.C.term_raw()
-    let _ = app.sys.C.stdout_write("\x1b[?2004h\x1b[>1u\x1b[?7l")
+    app_take_terminal(mut ui)
+}
+
+/// Sets up the terminal again after another program had it.
+priv fn app_take_terminal(mut ui: App) needs { app.sys.C } {
+    let _ = app.sys.C.stdout_write("\x1b[?2004h\x1b[>1u\x1b[?7l${app.notify.FOCUS_ON}")
+    ui.focused = true
     ui.force_live = true
     ui.paint_dirty = true
 }
@@ -2296,9 +2301,7 @@ priv fn app_edit_outside(mut ui: App) needs { app.sys.C, std.sys.Fs, std.sys.Env
         ui.comp.set(text.trim_end())
     }
     std.sys.Fs.remove(path) ?? {}
-    let _ = app.sys.C.stdout_write("\x1b[?2004h\x1b[>1u\x1b[?7l")
-    ui.force_live = true
-    ui.paint_dirty = true
+    app_take_terminal(mut ui)
 }
 
 priv fn app_fill_detail(mut ui: App) {
