@@ -201,34 +201,22 @@ pub fn saved_at(id: str) -> u64 needs { std.sys.Fs, std.sys.Env } {
 /// Copies the header and the first `keep_msgs` messages (all when 0) into a new session.
 @overflow(wrap)
 pub fn fork(id: str, keep_msgs: u64, now_ms: u64) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
-    if bad_id(id) { return .None }
-    let .Some(dir) = sessions_dir() else { return .None }
-    let orig: str = std.path.join(dir, file_name(id))
-    let .Some(head) = read_head(orig) else { return .None }
-    let bytes: Vec<u8> = try { std.sys.Fs.read(orig)? } catch { std.sys.IoError { .. } => return .None }
-    let data: [u8] = bytes.view_of()
-    let n: u64 = data.len
-    let header_end: u64 = find_nl(data, 0)
-    let pos: u64 = if header_end < n { header_end + 1u64 } else { n }
+    let head = info(id) ?? return .None
+    let text = std.text.from_utf8_lossy(std.sys.Fs.read(file_path(id) ?? return .None) ?? return .None)
     // What a summary replaced is not part of the conversation.
-    if (try std.text.from_utf8_lossy(data).rfind(RESTART)) is .Ok(last) { pos = last + RESTART.len() }
+    let pos = if (try text.rfind(RESTART)) is .Ok(last) { last + RESTART.len() } else { (text.find("\n") ?? return .None) + 1 }
     let nid: str = new_id(now_ms)
-    let path: str = std.path.join(dir, file_name(nid))
+    let path = file_path(nid) ?? return .None
     if std.sys.Fs.exists(path) ?? true { return .None }
-    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(std.u64.saturating_add(n, 128u64))
+    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len() + 128)
     write_header(mut body, nid, head.cwd, now_ms, head.title, head.named)
     let kept: u64 = 0
-    let at: u64 = pos
-    while at < n {
+    for line in text[pos..].clone().split("\n") {
         if keep_msgs != 0u64 && kept >= keep_msgs { break }
-        let start: u64 = at
-        while at < n && data[at] != '\n' { at = at + 1u64 }
-        if at > start {
-            body.push_bytes(data[start..at])
-            body.push_byte('\n')
-            if !std.bytes.starts_with(data[start..at], NOTE) { kept = std.u64.saturating_add(kept, 1u64) }
-        }
-        if at < n { at = at + 1u64 }
+        if line.is_empty() { continue }
+        body.push_str(line)
+        body.push_byte('\n')
+        if !line.starts_with(NOTE) { kept += 1 }
     }
     if app.config.write_private(path, body.view_of()) { .Some(nid) } else { .None }
 }
@@ -307,12 +295,7 @@ pub fn remove(id: str) -> bool needs { std.sys.Fs, std.sys.Env } {
     let .Some(path) = file_path(id) else { return false }
     app.spill.drop(id)
     app.checkpoint.forget(id)
-    try {
-        std.sys.Fs.remove(path)?
-        true
-    } catch {
-        std.sys.IoError { .. } => false,
-    }
+    (try std.sys.Fs.remove(path)).is_ok()
 }
 
 @inline(never)
@@ -389,22 +372,8 @@ priv fn title_line(text: str) -> str {
 
 @overflow(wrap)
 pub fn first_line_cut(text: str) -> str {
-    let n: u64 = text.len()
-    let end: u64 = 0u64
-    let i: u64 = 0u64
-    let found: bool = false
-    while i < n && !found {
-        let b: u8 = text.byte(i)
-        if b == '\n' || b == '\r' {
-            end = i
-            found = true
-        } else {
-            i = i + 1u64
-        }
-    }
-    if !found { end = n }
-    let line: str = text[0..end].clone()
-    cut_chars(line, TITLE_CHARS)
+    let line: view str = text[..text.find("\n") ?? text.len()]
+    cut_chars(line[..line.find("\r") ?? line.len()].clone(), TITLE_CHARS)
 }
 
 @overflow(wrap)
