@@ -22,6 +22,7 @@
 #include <time.h>
 #include <unistd.h>
 #ifdef __APPLE__
+#include <mach/mach.h>
 #include <pthread/qos.h>
 #include <sys/event.h>
 #else
@@ -37,7 +38,7 @@ typedef struct Conn {
     int used, fd, dry, ended, done;
     int32_t status, left, after;  // left: what remains of the current piece
     size_t at, have;
-    uint8_t in[16384];
+    uint8_t in[16384 - 64];  // so that all of it fills a page of macOS
 } Conn;
 static Conn *g_conns[CONN_COUNT];  // each is made when it is first needed and then stays
 static int g_events = -1;  // the kqueue or epoll that sys_wait polls
@@ -86,8 +87,6 @@ typedef struct Worker {
     struct Job *job;  // NULL while it is free
     int sock;  // of its connection, -1 when there is none
     char origin[128];  // where that leads
-    char *body;  // of its last POST, kept for the next one
-    size_t body_cap;
     pthread_cond_t wake;
 } Worker;
 typedef struct Job {
@@ -97,7 +96,7 @@ typedef struct Job {
     int fd;  // where the response goes, -1 to only open a connection
     int shown, redirected, blocked;
     size_t body_len;
-    char *url, *hdr;
+    char *url, *hdr, *body;
     CURL *easy;
 } Job;
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER, g_load_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -266,6 +265,24 @@ static const struct { uint16_t option, value; } ALWAYS[] = {
     {CURLOPT_LOW_SPEED_TIME, 300}, {CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_2TLS}, {CURLOPT_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS},
     {CURLOPT_REDIR_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS},
 };
+// A body is as large as the whole conversation. On macOS a copy shares its memory until somebody writes there, and the caller drops its own at once.
+static char *copy_of_body(const void *p, size_t n) {
+#ifdef __APPLE__
+    vm_offset_t to;
+    mach_msg_type_number_t size;
+    return vm_read(mach_task_self(), (vm_address_t)p, n, &to, &size) ? NULL : (char *)to;
+#else
+    return copy_of(p, n);
+#endif
+}
+static void drop_job(Job *j) {
+#ifdef __APPLE__
+    if (j->body) vm_deallocate(mach_task_self(), (vm_address_t)j->body, j->body_len);
+#else
+    free(j->body);
+#endif
+    free(j->url); free(j->hdr); free(j);
+}
 static void run_job(Job *j, CURL **kept) {
     const char *why = load_curl();
     int get = j->fd >= 0 && !j->body_len;
@@ -288,7 +305,7 @@ static void run_job(Job *j, CURL **kept) {
             OPT(FOLLOWLOCATION, (long)fetches(j)); OPT(MAXREDIRS, 5L); OPT(ACCEPT_ENCODING, "gzip"); OPT(HEADERFUNCTION, header_cb); OPT(HEADERDATA, j);
             rc = OPT(FORBID_REUSE, 1L);
         } else if (j->fd >= 0) {
-            OPT(POST, 1L); OPT(POSTFIELDS, j->worker->body); OPT(POSTFIELDSIZE_LARGE, (curl_off_t)j->body_len);
+            OPT(POST, 1L); OPT(POSTFIELDS, j->body); OPT(POSTFIELDSIZE_LARGE, (curl_off_t)j->body_len);
         } else { OPT(NOBODY, 1L); OPT(TIMEOUT, 15L); }
         if (j->fd >= 0) { OPT(NOPROGRESS, 0L); OPT(XFERINFOFUNCTION, progress_cb); OPT(XFERINFODATA, j); }
         if (!rc) rc = OPT(OPENSOCKETDATA, j);
@@ -309,7 +326,7 @@ static void run_job(Job *j, CURL **kept) {
     }
     if (list) lib.slist_free_all(list);
     if (get && e) lib.easy_cleanup(e);
-    free(j->url); free(j->hdr); free(j);
+    drop_job(j);
 }
 static void *lib_thread(void *arg) {
     Worker *w = arg;
@@ -364,21 +381,13 @@ static Worker *worker_locked(const char *url, int get) {
 static int lib_start(Conn *c, int fd, const void *u, size_t un, const void *h, size_t hn, const void *b, size_t bn) {
     Job *j = calloc(1, sizeof(*j));
     if (!j) return 0;
-    j->conn = c; j->fd = fd; j->url = copy_of(u, un); j->hdr = copy_of(h, hn); j->body_len = bn;
-    if (j->url && j->hdr && valid_url(j->url)) {
+    j->conn = c; j->fd = fd; j->url = copy_of(u, un); j->hdr = copy_of(h, hn); j->body_len = bn; j->body = bn ? copy_of_body(b, bn) : NULL;
+    if (j->url && j->hdr && (j->body || !bn) && valid_url(j->url)) {
         int get = fd >= 0 && !bn;
         pthread_mutex_lock(&g_mu);
         Worker *w = j->worker = worker_locked(j->url, get);
-        if (w && bn > w->body_cap) {
-            size_t cap = 16384;
-            while (cap < bn) cap *= 2;
-            free(w->body);
-            w->body = malloc(cap); w->body_cap = w->body ? cap : 0;
-            if (!w->body) w = NULL;
-        }
         if (w) {
             if (!get) snprintf(w->origin, sizeof(w->origin), "%.*s", (int)origin_len(j->url), j->url);
-            if (bn) memcpy(w->body, b, bn);
             if (c) c->job = j;
             w->job = j;
             pthread_cond_signal(&w->wake);
@@ -386,7 +395,7 @@ static int lib_start(Conn *c, int fd, const void *u, size_t un, const void *h, s
         pthread_mutex_unlock(&g_mu);
         if (w) return 1;
     }
-    free(j->url); free(j->hdr); free(j);
+    drop_job(j);
     return 0;
 }
 

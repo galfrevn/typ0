@@ -165,7 +165,6 @@ pub struct Agent {
     buf: Vec<u8> = []
     decoded: Vec<app.types.StreamEvent> = []
     http_body: std.bytes.Bytes = std.bytes.Bytes.new()
-    body: std.bytes.Bytes = std.bytes.Bytes.new()
     stream_text: std.bytes.Bytes = std.bytes.Bytes.new()
     stream_reason: std.bytes.Bytes = std.bytes.Bytes.new()
     stream_sealed: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -780,7 +779,9 @@ priv fn agent_open_net(mut a: Agent, job: Job) -> str needs { app.sys.C, std.sys
     let n = a.msgs.len()
     if job == .Compact { a.msgs.push(app.types.Msg { role: .User, text: app.compact.request() }) }
     else if !a.nudge.is_empty() { a.msgs.push(app.types.Msg { role: .User, text: a.nudge.clone() }) }
-    app.request.body(mut a.body, a.msgs, opts)
+    // Gone when it is sent: with a long conversation it is the largest thing in memory.
+    let body = std.bytes.Bytes.new()
+    app.request.body(mut body, a.msgs, opts)
     a.msgs.truncate(n)
     a.sd.loose = other
     a.offered = if other { opts.tools.clone() } else { "" }
@@ -788,7 +789,7 @@ priv fn agent_open_net(mut a: Agent, job: Job) -> str needs { app.sys.C, std.sys
     // Both send the next step to the server that has this conversation in its cache.
     if a.session.len() > 0 && (!other || a.route.is_openrouter()) { headers.push("x-session-id: ${a.session}\n") }
     let url = std.text.concat(a.route.base, "/chat/completions")
-    let h = app.sys.C.net_open(url, headers, a.body)
+    let h = app.sys.C.net_open(url, headers, body)
     if h < 0 { return "Network error" }
     a.net_h = h
     return ""
@@ -807,7 +808,6 @@ priv fn agent_finish_turn(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, 
     a.has_retry = false
     a.after_compact = .Idle
     a.phase = .Idle
-    a.body = std.bytes.Bytes.new()
     a.ended = a.used
     agent_note(a)
     out.push(.TurnEnd)
