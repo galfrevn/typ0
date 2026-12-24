@@ -211,12 +211,16 @@ priv fn at_pat(text: view str, at: u64, pat: [u8]) -> bool {
     at <= b.len && std.bytes.starts_with(b[at..], pat)
 }
 
-// Whether text[s..e] is one of the words in `list`, which has a space around each.
+/// Whether `word` is one of the words in `list`, which has a space around each.
 @overflow(wrap)
-priv fn one_of(text: view str, s: u64, e: u64, list: [u8]) -> bool {
-    let b: [u8] = text
-    let at = std.bytes.find(list, 0, list.len, b[s..e])
-    at < list.len && list[at - 1] == ' ' && list[at + e - s] == ' '
+pub fn one_of(word: [u8], list: [u8]) -> bool {
+    let from: u64 = 1
+    while from < list.len {
+        let at = std.bytes.find(list, from, list.len, word)
+        if at < list.len && list[at - 1] == ' ' && list[at + word.len] == ' ' { return true }
+        from = at + 1
+    }
+    false
 }
 
 @overflow(wrap)
@@ -600,6 +604,7 @@ priv const S_LUA_STRING: u64 = 10
 @overflow(wrap)
 priv fn line_raw(text: str, lang: str, mut state: u64) -> str {
     let tv: view str = text
+    let bytes: [u8] = text
     let id = lid(lang, 0, lang.len())
     if id == 0 { return text.clone() }
     let fl = FLAGS[id.to_u64()]
@@ -751,8 +756,8 @@ priv fn line_raw(text: str, lang: str, mut state: u64) -> str {
             } else {
                 if !after_fn { paint = kw_paint(tv, i, te, KM[id.to_u64()], (fl & F_FOLD) != 0) }
                 if paint != 0 {
-                    after_fn = (b == 'f' || b == 'd' || b == 's') && one_of(tv, i, te, b" fn fun func function defp sub ")
-                    cmd = shell && (fl & F_DOCKER) == 0 && one_of(tv, i, te, b" if then else elif while until do done time ifdef ifeq ifndef ifneq ")
+                    after_fn = (b == 'f' || b == 'd' || b == 's') && one_of(bytes[i..te], b" fn fun func function defp sub ")
+                    cmd = shell && (fl & F_DOCKER) == 0 && one_of(bytes[i..te], b" if then else elif while until do done time ifdef ifeq ifndef ifneq ")
                 } else {
                     paint = if (fl & F_MAKE) != 0 && (sign == ':' || sign == '=') { if sign == '=' || sign2 == '=' { P_PROPERTY } else { P_FUNCTION } }
                         else if id == 40 && sign == '=' && !all_caps(tv, i, te) { P_PROPERTY }
