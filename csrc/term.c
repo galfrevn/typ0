@@ -229,7 +229,7 @@ uint32_t sys_wait(int32_t timeout_ms) {
             child_ms = sys_proc_timeout_ms();
         }
         struct pollfd p[CHILD + MAX_PROC_FDS + MAX_MCP_FDS];  // poll skips the ones below 0
-        p[IN] = (struct pollfd){g_stdin_eof ? -1 : STDIN_FILENO, POLLIN, 0};
+        p[IN] = (struct pollfd){g_raw_on && !g_stdin_eof ? STDIN_FILENO : -1, POLLIN, 0};
         p[NET] = (struct pollfd){sys_net_wake_fd(), POLLIN, 0};
         p[WAKE] = (struct pollfd){g_wake_r, POLLIN, 0};
         for (int i = 0; i < children; i++) p[CHILD + i] = (struct pollfd){fds[i], POLLIN, 0};
@@ -242,17 +242,16 @@ uint32_t sys_wait(int32_t timeout_ms) {
         if (child_ms >= 0 && (wait_ms < 0 || child_ms < wait_ms)) wait_ms = child_ms;
         if (atomic_load_explicit(&g_pending, memory_order_relaxed)) wait_ms = 0;
 
-        int r = poll(p, (nfds_t)(CHILD + children), wait_ms);
+        int net = children ? -2 : sys_net_poll(p, wait_ms);
+        int r = net == -2 ? poll(p, (nfds_t)(CHILD + children), wait_ms) : net;
         int failed = r < 0 && errno != EINTR;
         uint32_t ev = 0;
         if (r > 0) {
             if (p[IN].revents) ev |= SYS_EV_STDIN;
             if (p[IN].revents & (POLLHUP | POLLERR)) g_stdin_hup = 1;
             if (p[IN].revents & POLLNVAL) g_stdin_eof = 1;
-            if (p[NET].revents) {
-                sys_net_wake_drain();
-                ev |= SYS_EV_NET;
-            }
+            if (p[NET].revents) ev |= SYS_EV_NET;
+            if (p[NET].revents && net == -2) sys_net_wake_drain();
             if (p[WAKE].revents) drain_wake_pipe();
             for (int i = 0; i < children; i++)
                 if (p[CHILD + i].revents) ev |= SYS_EV_PROC;

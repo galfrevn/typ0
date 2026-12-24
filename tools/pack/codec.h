@@ -5,7 +5,7 @@
 #include <stdint.h>
 
 enum {
-    BIG_BITS = 10,  /* precision of the big tables */
+    BIG_BITS = 9,   /* precision of the big tables */
     SMALL_BITS = 9, /* and of the small ones: parts of an instruction, offsets, lengths, and the sizes in tables */
     SMALL_SYMBOLS = 64,
     BIG_TABLES = 64,
@@ -334,7 +334,7 @@ static int unpack_instructions(const struct unpack_model *m, const uint8_t *src,
 static const struct unpack_model *unpack_with;
 
 /* 1 if all of it came out. The first byte is the size of the units. */
-static __attribute__((noinline)) int unpack_block(const uint8_t *src, size_t n, uint8_t *dst, size_t raw) {
+static __attribute__((noinline, unused)) int unpack_block(const uint8_t *src, size_t n, uint8_t *dst, size_t raw) {
     if (*src == 1) return unpack_bytes(src + 1, n - 1, dst, raw);
     return unpack_instructions(unpack_with, src + 1, n - 1, dst, raw);
 }

@@ -1,7 +1,11 @@
 /* Turns a program into the payload of a launcher (macos.c, linux.c), and a linked launcher into the file to ship. pack.sh runs it.
    usage: pack macos PROGRAM PAYLOAD CUTS   CUTS: the pages where the groups of hot.txt end, as hot.sh prints them
-          pack macos-finish LAUNCHER        drops what the launcher does not need and signs it */
+          pack macos-finish LAUNCHER        drops what the launcher does not need and signs it
+          pack linux PROGRAM PAYLOAD
+          pack linux-finish LAUNCHER        cuts what no segment has */
 #include "encode.h"
+#include "linux.h"
+#include "x86_words.h"
 
 static bytes read_file(const char *path) {
     bytes b = {0};
@@ -336,11 +340,107 @@ static void finish_macos(const char *path) {
 }
 #endif
 
+/* ---- Linux ---- */
+enum { ELF_X86_64 = 62, ELF_ARM64 = 183, ELF_LOAD = 1, ELF_CAN_RUN = 1, ELF_CAN_WRITE = 2 };
+typedef struct { uint8_t name[16]; uint16_t type, machine; uint32_t version; uint64_t entry, segments, sections; uint32_t flags; uint16_t size, segment_size, segment_count, section_size, section_count, names; } elf_header;
+typedef struct { uint32_t type, flags; uint64_t offset, address, physical, size, memory, align; } elf_segment;
+
+/* Nobody reads the sections of a program that runs. */
+static bytes read_elf(const char *path) {
+    bytes b = read_file(path);
+    elf_header *h = (void *)b.p;
+    if (b.n < sizeof *h || memcmp(h->name, "\177ELF\2\1", 6) || h->segment_size != sizeof(elf_segment)) die("not a 64-bit ELF program");
+    const elf_segment *s = (const void *)(b.p + h->segments);
+    size_t end = h->segments + h->segment_count * sizeof *s;
+    for (int i = 0; i < h->segment_count; i++) if (s[i].type == ELF_LOAD && s[i].offset + s[i].size > end) end = s[i].offset + s[i].size;
+    if (end > b.n) die("the program is cut off");
+    h->sections = 0;
+    h->section_count = h->names = 0;
+    b.n = end;
+    return b;
+}
+
+typedef struct { struct linux_block of[LINUX_BLOCKS]; block b[LINUX_BLOCKS]; int n; } linux_blocks;
+
+static void add_linux_block(linux_blocks *l, const void *p, uint32_t at, uint32_t raw, uint32_t words) {
+    if (l->n == LINUX_BLOCKS) die("too many blocks");
+    l->of[l->n] = (struct linux_block){.at = at, .raw = raw, .words = words};
+    l->b[l->n++] = (block){.bytes = p, .size = (int)(words ? words * 4 : raw), .unit = words ? 4 : 1};
+}
+
+static void add_bytes(linux_blocks *l, const uint8_t *file, uint32_t from, uint32_t to) {
+    uint32_t parts = (to - from + BLOCK_BYTES - 1) / BLOCK_BYTES;
+    for (uint32_t i = 0; i < parts; i++) {
+        uint32_t a = from + (to - from) / parts * i, b = i + 1 < parts ? from + (to - from) / parts * (i + 1) : to;
+        add_linux_block(l, file + a, a, b - a, 0);
+    }
+}
+
+static void pack_linux(const char *in, const char *out) {
+    bytes file = read_elf(in), sections[SECTIONS], payload = {0};
+    const elf_header *e = (const void *)file.p;
+    const elf_segment *s = (const void *)(file.p + e->segments), *code = NULL, *data = NULL;
+    for (int i = 0; i < e->segment_count; i++) if (s[i].type == ELF_LOAD) {
+        if (s[i].flags & ELF_CAN_RUN) code = &s[i];
+        if (s[i].flags & ELF_CAN_WRITE) data = &s[i];
+    }
+    if (!code || !data) die("the program lacks a segment");
+    static linux_blocks l;
+    struct linux_pack h = {.size = (uint32_t)file.n, .code = (uint32_t)code->address, .globals = (uint32_t)(data->address - code->address), .address = (uint32_t)(code->address - code->offset)};
+    uint32_t from = (uint32_t)code->offset, to = from + (uint32_t)code->size;
+    if (e->machine == ELF_X86_64) {
+        static x86_table t;
+        uint32_t *words = need(sizeof(uint32_t) * (size_t)(to - from + 16));
+        int *starts = need(sizeof(int) * (size_t)(to - from + 16)), n = 0;
+        t.layout = (struct x86_layout){h.code, h.globals};
+        put_words(&t, file.p + from, (int)(to - from), h.code, words, starts);
+        t.n = keep_common(&t);
+        n = put_words(&t, file.p + from, (int)(to - from), h.code, words, starts);
+        starts[n] = (int)(to - from);
+        add_linux_block(&l, t.op, 0, (uint32_t)t.n * (uint32_t)sizeof *t.op, 0);
+        add_bytes(&l, file.p, 0, from);
+        for (int a = 0, b; a < n; a = b) {
+            for (b = a + BLOCK_WORDS < n ? a + BLOCK_WORDS : n; b < n && starts[b] == starts[b - 1]; b--) {}
+            uint32_t at = from + (uint32_t)starts[a], raw = (uint32_t)(starts[b] - starts[a]);
+            uint8_t *back = need(raw + 16);
+            if (x86_assemble(t.op, &t.layout, words + a, (uint32_t)(b - a), back, raw, at + h.address) != back + raw || memcmp(back, file.p + at, raw)) die("a block does not assemble back");
+            free(back);
+            add_linux_block(&l, words + a, at, raw, (uint32_t)(b - a));
+        }
+    } else if (e->machine == ELF_ARM64) {
+        to &= ~3u;
+        add_bytes(&l, file.p, 0, from);
+        filter_arm64(file.p, from, to);
+        for (uint32_t a = from, b; a < to; a = b) {
+            b = to - a > BLOCK_WORDS * 4 ? a + BLOCK_WORDS * 4 : to;
+            add_linux_block(&l, file.p + a, a, b - a, (b - a) / 4);
+        }
+    } else {
+        die("unknown processor");
+    }
+    add_bytes(&l, file.p, to, h.size);
+
+    compress(l.b, l.n, sections);
+    uint32_t src = (uint32_t)(sizeof h + sizeof(struct linux_block) * (size_t)(l.n + 1));
+    h.nblocks = (uint32_t)l.n;
+    for (int i = 0; i < SECTIONS; i++) h.sections[i] = src, src += (uint32_t)sections[i].n;
+    for (int i = 0; i < l.n; i++) l.of[i].src = src, src += (uint32_t)l.b[i].packed_size;
+    put(&payload, &h, sizeof h);
+    put(&payload, l.of, sizeof(struct linux_block) * (size_t)l.n);
+    put(&payload, &(struct linux_block){.src = src}, sizeof(struct linux_block));
+    for (int i = 0; i < SECTIONS; i++) put(&payload, sections[i].p, sections[i].n);
+    for (int i = 0; i < l.n; i++) put(&payload, l.b[i].packed, l.b[i].packed_size);
+    put(&payload, "\0\0\0", 4);
+    write_file(out, &payload);
+    fprintf(stderr, "%u bytes in %d blocks, and a model of %u, from %u\n", src, l.n, l.of[0].src - h.sections[0], h.size);
+}
+
 int main(int argc, char **argv) {
 #ifdef __APPLE__
     if (argc == 5 && !strcmp(argv[1], "macos")) return pack_macos(argv[2], argv[3], argv[4]), 0;
     if (argc == 3 && !strcmp(argv[1], "macos-finish")) return finish_macos(argv[2]), 0;
 #endif
-    (void)argc; (void)argv;
+    if (argc == 4 && !strcmp(argv[1], "linux")) return pack_linux(argv[2], argv[3]), 0;
+    if (argc == 3 && !strcmp(argv[1], "linux-finish")) return write_file(argv[2], &(bytes[]){read_elf(argv[2])}[0]), 0;
     die("wrong arguments");
 }
