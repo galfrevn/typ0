@@ -1,9 +1,9 @@
-/// The gateway's model catalog (GET {base}/models).
+/// The model lists of the gateway and of other servers (GET {base}/models).
 namespace app.models
 
-/// Language models that can use tools, in catalog order.
+/// Language models that can use tools, in catalog order. `provider` is "" for the gateway, or goes before each id.
 @overflow(wrap)
-pub fn parse(body: [u8]) -> Vec<app.types.Model> {
+pub fn parse(body: [u8], provider: str) -> Vec<app.types.Model> {
     let out: Vec<app.types.Model> = Vec.new()
     let pos: u64 = 0
     loop {
@@ -17,7 +17,7 @@ pub fn parse(body: [u8]) -> Vec<app.types.Model> {
             for item in items {
                 if item.0 < item.1 && body[item.0] == '{' {
                     let raw: str = std.text.from_utf8_slice(body[item.0..item.1]) ?? return out
-                    parse_entry(raw, mut out)
+                    if provider.is_empty() { parse_entry(raw, mut out) } else { parse_other(raw, provider, mut out) }
                 }
             }
         }
@@ -102,6 +102,7 @@ priv fn is_digit(c: u8) -> bool {
 @overflow(wrap)
 priv fn parse_entry(raw: str, mut out: Vec<app.types.Model>) {
     let .Some(id) = app.json.text_at(raw, "id") else { return }
+    if id != app.stream.plain(id) { return }
     if (app.json.text_at(raw, "type") ?? "") != "language" { return }
     if !raw.contains("\"tool-use\"") { return }
     out.push(app.types.Model {
@@ -114,6 +115,27 @@ priv fn parse_entry(raw: str, mut out: Vec<app.types.Model>) {
         vision: raw.contains("\"vision\""),
         files: raw.contains("\"file-input\""),
     })
+}
+
+priv const NO_CHAT: [str; 8] = ["embed", "whisper", "tts", "image", "moderation", "transcribe", "realtime", "rerank"]
+priv const CONTEXT_KEYS: [str; 7] = ["loaded_context_length", "context_length", "context_window", "max_model_len", "max_context_length", "\"n_ctx\"", "\"n_ctx_train\""]
+
+/// Servers say little about their models, each in its own way.
+priv fn parse_other(raw: str, provider: str, mut out: Vec<app.types.Model>) {
+    let .Some(id) = app.json.text_at(raw, "id") else { return }
+    if id != app.stream.plain(id) { return }
+    for word in NO_CHAT { if id.contains(word) { return } }
+    if raw.contains("\"supported_parameters\"") && !raw.contains("\"tools\"") { return }
+    let context: u64 = 0
+    for key in CONTEXT_KEYS {
+        if context == 0 {
+            context = if key.starts_with("\"") { price_after(raw, key) / 1_000_000_000_000 } else { app.json.num_at(raw, key) ?? 0 }
+        }
+    }
+    // OpenRouter lists what goes in, LM Studio has its own type for it; the others say nothing.
+    let says = raw.contains("\"input_modalities\"") || raw.contains("\"type\":\"llm\"") || raw.contains("\"type\": \"llm\"")
+    let vision = !says || raw.contains("\"image\",") || raw.contains("\"image\"]")
+    out.push(app.types.Model { id: "$provider/$id", context: context, max_output: 0, price_in: 0, price_out: 0, reasoning: false, vision: vision, files: false })
 }
 
 @overflow(wrap)
