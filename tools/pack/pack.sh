@@ -11,7 +11,7 @@ trap 'rm -rf "$work"' EXIT
 case "$kind" in
 macos)
     "$work/pack" macos "$in" "$work/payload" "${4:-}"
-    cc -target arm64-apple-macosx15.0 -O2 -fwrapv -Wall -Wextra -fno-vectorize -fno-slp-vectorize -fno-unroll-loops -fno-unwind-tables -Wno-unused-function \
+    cc -target arm64-apple-macosx15.0 -Os -fwrapv -Wall -Wextra -fno-vectorize -fno-slp-vectorize -fno-unroll-loops -fno-unwind-tables -Wno-unused-function \
         -fno-asynchronous-unwind-tables -fno-stack-protector -fno-builtin \
         -Wl,-dead_strip -Wl,-x -Wl,-no_function_starts -Wl,-no_exported_symbols -Wl,-no_source_version -Wl,-no_adhoc_codesign \
         -Wl,-no_fixup_chains -Wl,-bind_at_load "-Wl,-sectcreate,__TEXT,__payload,$work/payload" ${LAUNCHER_FLAGS:-} "$here/macos.c" -o "$work/launcher"

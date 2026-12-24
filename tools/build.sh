@@ -35,7 +35,7 @@ else
             -Wl,--no-warn-symbol-ordering -lm -ldl -pthread)
         order=-Wl,--symbol-ordering-file,
     fi
-    if [ "$(uname -m)" = x86_64 ]; then plain+=(-x86-cmov-converter=false); else plain+=(-homogeneous-prolog-epilog -frame-helper-size-threshold=6); fi
+    if [ "$(uname -m)" = x86_64 ]; then plain+=(-x86-cmov-converter=false -disable-x86-lea-opt); else plain+=(-homogeneous-prolog-epilog -frame-helper-size-threshold=6); fi
     codegen=(-mllvm -disable-lsr -mllvm -enable-machine-outliner=never)
     for flag in "${plain[@]}"; do codegen+=(-mllvm "$flag"); done
     work="$(mktemp -d)"
@@ -48,8 +48,6 @@ else
             -Xclang -disable-llvm-passes -S -emit-llvm "csrc/$file.c" -o "$work/$file.ll"
     done
     "$cc" "${target[@]}" -std=c11 -Oz -c csrc/bind.c -o "$work/bind.o"
-    "$llvm/clang" "${target[@]}" -std=gnu11 -O2 -fwrapv -fno-builtin -fno-stack-protector -fno-asynchronous-unwind-tables -fno-vectorize \
-        -fno-slp-vectorize -fno-unroll-loops -Wno-unused-function -c tools/pack/mix.c -o "$work/mix.o"
     blood build --emit ir -o "$work/ir" >/dev/null
     "$llvm/llvm-link" "$work"/ir/*.ll "$work"/{term,net,proc,fence,mcp,search,fleet,files,std}.ll -S -o "$work/linked.ll" 2>/dev/null
     "$work/shrink2" std "$work/linked.ll" "$work/all.ll"
@@ -59,12 +57,40 @@ else
     tool shrink late "$work/opt.ll" "$work/late.ll"
     "$llvm/opt" -passes='function(simplifycfg,dce,adce,simplifycfg),mergefunc,globaldce,function(instnamer)' "$work/late.ll" -S -o "$work/named.ll"
     "$work/shrink2" slots "$work/named.ll" "$work/small.ll"
-    "$llvm/clang" "${target[@]}" -Oz -Wno-override-module "${codegen[@]}" -c "$work/small.ll" -o "$work/small.o"
+    generate() { # IN.ll OUT.o
+        "$llvm/clang" "${target[@]}" -Oz -Wno-override-module "${codegen[@]}" -S "$1" -o "$work/code.s"
+        if [ "$(uname -m)" = x86_64 ]; then
+            # LLVM makes small constants with a push and a pop, which are shorter than a mov. As two instructions they pack worse.
+            awk '
+                /^\tpushq\t\$-?[0-9]+$/ { push = $0; n = substr($2, 2); next }
+                push && $1 == "popq" && $2 ~ /^%r/ {
+                    name = substr($2, 3)
+                    half = name ~ /^[0-9]+$/ ? "r" name "d" : "e" name
+                    print (n < 0 ? "\tmovq\t$" n ", " $2 : "\tmovl\t$" n ", %" half)
+                    push = ""
+                    next
+                }
+                push { print push; push = "" }
+                { print }' "$work/code.s" > "$work/movs.s"
+            mv "$work/movs.s" "$work/code.s"
+        fi
+        "$llvm/clang" "${target[@]}" -c "$work/code.s" -o "$2"
+    }
+    generate "$work/small.ll" "$work/small.o"
     tool order "$work/small.o" "$work/similar.txt"
-    tools/pack/hot.sh order "$work/similar.txt" > "$work/order.txt"
-    "$work/shrink2" constants "$work/small.ll" "$work/ordered.ll" "$work/order.txt"
-    "$llvm/clang" "${target[@]}" -Oz -Wno-override-module "${codegen[@]}" -c "$work/ordered.ll" -o "$work/small.o"
-    "$cc" "${target[@]}" -o "$out" "$work"/{bind,mix,small}.o "${link[@]}" "$order$work/order.txt"
+    parts=("$work/bind.o")
+    if [ "$(uname -s)" = Darwin ]; then
+        # Constants go by the order of the code, and the launcher finds a part of itself in the program.
+        tools/pack/hot.sh order "$work/similar.txt" > "$work/order.txt"
+        "$work/shrink2" constants "$work/small.ll" "$work/ordered.ll" "$work/order.txt"
+        generate "$work/ordered.ll" "$work/small.o"
+        "$llvm/clang" "${target[@]}" -std=gnu11 -O2 -fwrapv -fno-builtin -fno-stack-protector -fno-asynchronous-unwind-tables -fno-vectorize \
+            -fno-slp-vectorize -fno-unroll-loops -Wno-unused-function -c tools/pack/mix.c -o "$work/mix.o"
+        parts+=("$work/mix.o") # before the others, or its constants would be among those that it unpacks
+    else
+        mv "$work/similar.txt" "$work/order.txt"
+    fi
+    "$cc" "${target[@]}" -o "$out" "${parts[@]}" "$work/small.o" "${link[@]}" "$order$work/order.txt"
     if [ "$(uname -s)" = Darwin ]; then
         if [ -n "${RECORD:-}" ]; then
             tools/pack/hot.sh list "$out" > "$work/hot.txt"

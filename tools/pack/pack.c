@@ -1,8 +1,9 @@
 /* Turns a program into the payload of a launcher (macos.c, linux.c), and a linked launcher into the file to ship. pack.sh runs it.
-   usage: pack macos|linux PROGRAM PAYLOAD CUTS   CUTS: the addresses where groups of code end, a slash and those where constants start, a slash and
-                                                  that of mix_unpack, as hot.sh prints them
-          pack macos-finish LAUNCHER              drops what the launcher does not need and signs it
-          pack linux-finish LAUNCHER              cuts what no segment has */
+   usage: pack macos PROGRAM PAYLOAD CUTS   CUTS: the addresses where groups of code end, a slash and those where constants start, a slash and
+                                            that of mix_unpack, as hot.sh prints them
+          pack macos-finish LAUNCHER        drops what the launcher does not need and signs it
+          pack linux PROGRAM PAYLOAD
+          pack linux-finish LAUNCHER        cuts what no segment has */
 #include "encode.h"
 #include "mix_encode.h"
 #include "layout.h"
@@ -172,6 +173,7 @@ static void write_payload(program *p, const char *cuts, const char *out) {
 
     bytes sections[SECTIONS], payload = {0}, classes = {0}, fast = {0}, rest = {0};
     int plain = (int)h.mixed;
+    most_tables = 32;
     compress(l.of, plain, sections);
     for (int i = CODE; i < (int)l.n; i++) if (l.table[i].words) put(i < plain ? &fast : &rest, l.of[i].bytes, (size_t)l.of[i].size);
     if (rest.n) {
@@ -210,8 +212,9 @@ static void write_payload(program *p, const char *cuts, const char *out) {
     write_file(out, &payload);
 }
 
-/* A pointer in the data: to a place in the image, or to an import. They become a chain: each holds what it points to, the distance to the next one,
-   and in the top bit whether it is an import. */
+/* A pointer in the data: to a place in the image, or to an import. They become a chain: each holds the number of the import or how far its place is
+   from the one of the last pointer, the distance to the next one, and in the top bit whether it is an import. Most are of texts, which have their
+   length behind the pointer and lie one after the other, so that length counts too. */
 typedef struct { uint32_t at, import, value; } pointer;
 
 static int by_place(const void *a, const void *b) { return (((const pointer *)a)->at > ((const pointer *)b)->at) - (((const pointer *)a)->at < ((const pointer *)b)->at); }
@@ -219,8 +222,14 @@ static int by_place(const void *a, const void *b) { return (((const pointer *)a)
 static void chain_pointers(program *p, pointer *list, int n) {
     if (!n) die("no pointers");
     qsort(list, (size_t)n, sizeof *list, by_place);
-    for (int i = 0; i < n; i++) {
-        uint64_t v = (uint64_t)list[i].import << 63 | (uint64_t)(i + 1 < n ? list[i + 1].at - list[i].at : 0) << 32 | list[i].value;
+    for (int i = 0, last = -1; i < n; i++) {
+        uint64_t v = (uint64_t)list[i].import << 63 | (uint64_t)(i + 1 < n ? list[i + 1].at - list[i].at : 0) << 32;
+        uint32_t value = list[i].value;
+        if (!list[i].import) {
+            if (last >= 0) value -= list[last].value + (list[i].at - list[last].at > 8 ? load32(p->image + list[last].at + 8) : 0);
+            last = i;
+        }
+        v |= value;
         memcpy(p->image + list[i].at, &v, 8);
     }
     p->h.pointers = list[0].at;
@@ -480,87 +489,100 @@ static void finish_macos(const char *path) {
 #endif
 
 /* ---- Linux ---- */
-#include "elf.h"
+#include "linux.h"
 
-static bytes read_elf(const char *path) {
-    bytes b = read_file(path);
-    const elf_header *h = (const void *)b.p;
-    if (b.n < sizeof *h || memcmp(h->name, "\177ELF\2\1", 6) || h->segment_size != sizeof(elf_segment)) die("not a 64-bit ELF program");
-    return b;
-}
+enum { ELF_X86_64 = 62, ELF_ARM64 = 183, ELF_LOAD = 1, ELF_CAN_RUN = 1, ELF_CAN_WRITE = 2 };
+typedef struct { uint8_t name[16]; uint16_t type, machine; uint32_t version; uint64_t entry, segments, sections; uint32_t flags; uint16_t size, segment_size, segment_count, section_size, section_count, names; } elf_header;
+typedef struct { uint32_t type, flags; uint64_t offset, address, physical, size, memory, align; } elf_segment;
 
 /* Nobody reads the sections of a program that runs. */
-static void finish_linux(const char *path) {
-    bytes b = read_elf(path);
+static bytes read_elf(const char *path) {
+    bytes b = read_file(path);
     elf_header *h = (void *)b.p;
+    if (b.n < sizeof *h || memcmp(h->name, "\177ELF\2\1", 6) || h->segment_size != sizeof(elf_segment)) die("not a 64-bit ELF program");
     const elf_segment *s = (const void *)(b.p + h->segments);
     size_t end = h->segments + h->segment_count * sizeof *s;
     for (int i = 0; i < h->segment_count; i++) if (s[i].type == ELF_LOAD && s[i].offset + s[i].size > end) end = s[i].offset + s[i].size;
-    if (end > b.n) die("the launcher is cut off");
+    if (end > b.n) die("the program is cut off");
     h->sections = 0;
     h->section_count = h->names = 0;
     b.n = end;
-    write_file(path, &b);
+    return b;
 }
 
-/* The program is linked as usual, but the launcher does what the dynamic linker would do for it. */
-static void pack_linux(const char *in, const char *out, const char *cuts) {
-    bytes file = read_elf(in);
+typedef struct { struct linux_block of[LINUX_BLOCKS]; block b[LINUX_BLOCKS]; int n; } linux_blocks;
+
+static void add_linux_block(linux_blocks *l, const void *p, uint32_t at, uint32_t raw, uint32_t words) {
+    if (l->n == LINUX_BLOCKS) die("too many blocks");
+    l->of[l->n] = (struct linux_block){.at = at, .raw = raw, .words = words};
+    l->b[l->n++] = (block){.bytes = p, .size = (int)(words ? words * 4 : raw), .unit = words ? 4 : 1};
+}
+
+static void add_linux_bytes(linux_blocks *l, const uint8_t *file, uint32_t from, uint32_t to) {
+    uint32_t parts = (to - from + BLOCK_BYTES - 1) / BLOCK_BYTES;
+    for (uint32_t i = 0; i < parts; i++) {
+        uint32_t a = from + (to - from) / parts * i, b = i + 1 < parts ? from + (to - from) / parts * (i + 1) : to;
+        add_linux_block(l, file + a, a, b - a, 0);
+    }
+}
+
+static void pack_linux(const char *in, const char *out) {
+    bytes file = read_elf(in), sections[SECTIONS], payload = {0};
     const elf_header *e = (const void *)file.p;
-    const elf_segment *s = (const void *)(file.p + e->segments);
-    const elf_section *sections = (const void *)(file.p + e->sections), *names = &sections[e->names], *symbols = NULL;
-    program p = {.page = e->machine == ELF_X86_64 ? 0x1000 : 0x4000};
-    static x86_table x86;
-    if (e->machine == ELF_X86_64) p.x86 = &x86; else if (e->machine != ELF_ARM64) die("unknown processor");
-    for (int i = 0; i < e->segment_count; i++) {
-        if (s[i].type == ELF_TLS) die("the launcher does not know thread variables");
-        if (s[i].type == ELF_LOAD && s[i].address + s[i].memory > p.h.size) p.h.size = (uint32_t)(s[i].address + s[i].memory);
+    const elf_segment *s = (const void *)(file.p + e->segments), *code = NULL, *data = NULL;
+    for (int i = 0; i < e->segment_count; i++) if (s[i].type == ELF_LOAD) {
+        if (s[i].flags & ELF_CAN_RUN) code = &s[i];
+        if (s[i].flags & ELF_CAN_WRITE) data = &s[i];
     }
-    p.h.size = rounded_up(p.h.size, 0x1000) + 0x4000; /* room for the names */
-    p.image = need(p.h.size);
-    pointer *pointers = need(sizeof *pointers * (file.n / sizeof(elf_relocation) + 1));
-    int n = 0, imports = 0;
-    for (int i = 0; i < e->section_count; i++) {
-        const elf_section *c = &sections[i];
-        const char *name = (const char *)file.p + names->offset + c->name;
-        range r = {(uint32_t)c->address, (uint32_t)c->size};
-        if (c->type == ELF_SYMBOLS) symbols = c;
-        if (!strcmp(name, ".text")) p.code.at = r.at;
-        if (!strcmp(name, ".plt")) p.calls = r;
-        if (!strcmp(name, ".rodata")) p.constants = r;
-        if (!strcmp(name, ".init_array") && r.size > 8) die("the program has constructors, which the launcher does not run");
-        if (!(c->flags & ELF_IN_MEMORY) || c->type == ELF_NOTHING) continue;
-        if (c->flags & ELF_WRITABLE) p.h.writable = p.h.writable ? p.h.writable : r.at & ~(p.page - 1);
-        else if (!(c->flags & ELF_CODE) && strcmp(name, ".rodata")) continue; /* only the dynamic linker reads the others */
-        if (c->flags & ELF_CODE) p.code.size = r.at + r.size - p.code.at;
-        memcpy(p.image + c->address, file.p + c->offset, c->size);
-    }
-    if (!symbols || !p.code.at || !p.calls.at || !p.constants.at || !p.h.writable) die("a part of the program is missing");
-    if (p.calls.at < p.code.at || p.calls.at + p.calls.size != p.code.at + p.code.size) die("the calls to libraries are not at the end of the code");
-    const elf_symbol *symbol = (const void *)(file.p + symbols->offset);
-    for (uint64_t i = 0; i < symbols->size / sizeof *symbol; i++)
-        if (symbol[i].name && !strcmp((const char *)file.p + sections[symbols->link].offset + symbol[i].name, "main")) p.h.entry = (uint32_t)symbol[i].value;
-    if (!p.h.entry) die("the program has no main");
-    int has_sigaction = 0;
-    for (int i = 0; i < e->section_count; i++) if (sections[i].type == ELF_RELOCATIONS && sections[i].flags & ELF_IN_MEMORY) {
-        const elf_section *list = &sections[sections[i].link], *text = &sections[list->link];
-        const elf_relocation *r = (const void *)(file.p + sections[i].offset), *end = r + sections[i].size / sizeof *r;
-        for (; r < end; r++) {
-            uint32_t kind = (uint32_t)r->info, relative = p.x86 ? 8 : 1027, bound = p.x86 ? kind == 1 || kind == 6 || kind == 7 : kind == 257 || kind == 1025 || kind == 1026;
-            if (kind == relative) { pointers[n++] = (pointer){(uint32_t)r->offset, 0, (uint32_t)r->addend}; continue; }
-            if (!bound || r->addend) die("a relocation that the launcher does not know");
-            const elf_symbol *to = (const elf_symbol *)(const void *)(file.p + list->offset) + (r->info >> 32);
-            const char *name = (const char *)file.p + text->offset + to->name;
-            if (to->section) die("an import that the program has itself");
-            if (imports == MAX_IMPORTS) die("too many imports");
-            pointers[n++] = (pointer){(uint32_t)r->offset, 1, (uint32_t)imports++};
-            has_sigaction |= !strcmp(name, "sigaction");
-            add_name(&p, name);
+    if (!code || !data) die("the program lacks a segment");
+    static linux_blocks l;
+    struct linux_pack h = {.size = (uint32_t)file.n, .code = (uint32_t)code->address, .globals = (uint32_t)(data->address - code->address), .address = (uint32_t)(code->address - code->offset)};
+    uint32_t from = (uint32_t)code->offset, to = from + (uint32_t)code->size;
+    if (e->machine == ELF_X86_64) {
+        static x86_table t;
+        uint32_t *words = need(sizeof(uint32_t) * (size_t)(to - from + 16));
+        int *starts = need(sizeof(int) * (size_t)(to - from + 16)), n = 0;
+        t.layout = (struct x86_layout){h.code, h.globals};
+        put_words(&t, file.p + from, (int)(to - from), h.code, words, starts);
+        t.n = keep_common(&t);
+        n = put_words(&t, file.p + from, (int)(to - from), h.code, words, starts);
+        starts[n] = (int)(to - from);
+        add_linux_block(&l, t.op, 0, (uint32_t)t.n * (uint32_t)sizeof *t.op, 0);
+        add_linux_bytes(&l, file.p, 0, from);
+        for (int a = 0, b; a < n; a = b) {
+            for (b = a + BLOCK_WORDS < n ? a + BLOCK_WORDS : n; b < n && starts[b] == starts[b - 1]; b--) {}
+            uint32_t at = from + (uint32_t)starts[a], raw = (uint32_t)(starts[b] - starts[a]);
+            uint8_t *back = need(raw + 16);
+            if (x86_assemble(t.op, &t.layout, words + a, (uint32_t)(b - a), back, raw, at + h.address) != back + raw || memcmp(back, file.p + at, raw)) die("a block does not assemble back");
+            free(back);
+            add_linux_block(&l, words + a, at, raw, (uint32_t)(b - a));
         }
+    } else if (e->machine == ELF_ARM64) {
+        to &= ~3u;
+        add_linux_bytes(&l, file.p, 0, from);
+        filter_arm64((uint32_t *)(void *)(file.p + from), from, (to - from) / 4);
+        for (uint32_t a = from, b; a < to; a = b) {
+            b = to - a > BLOCK_WORDS * 4 ? a + BLOCK_WORDS * 4 : to;
+            add_linux_block(&l, file.p + a, a, b - a, (b - a) / 4);
+        }
+    } else {
+        die("unknown processor");
     }
-    if (!has_sigaction) die("the program does not import sigaction, so it could take the faults on packed code away from the launcher");
-    chain_pointers(&p, pointers, n);
-    write_payload(&p, cuts, out);
+    add_linux_bytes(&l, file.p, to, h.size);
+
+    compress(l.b, l.n, sections);
+    uint32_t src = (uint32_t)(sizeof h + sizeof(struct linux_block) * (size_t)(l.n + 1));
+    h.nblocks = (uint32_t)l.n;
+    for (int i = 0; i < SECTIONS; i++) h.sections[i] = src, src += (uint32_t)sections[i].n;
+    for (int i = 0; i < l.n; i++) l.of[i].src = src, src += (uint32_t)l.b[i].packed_size;
+    put(&payload, &h, sizeof h);
+    put(&payload, l.of, sizeof(struct linux_block) * (size_t)l.n);
+    put(&payload, &(struct linux_block){.src = src}, sizeof(struct linux_block));
+    for (int i = 0; i < SECTIONS; i++) put(&payload, sections[i].p, sections[i].n);
+    for (int i = 0; i < l.n; i++) put(&payload, l.b[i].packed, l.b[i].packed_size);
+    put(&payload, "\0\0\0", 4);
+    write_file(out, &payload);
+    fprintf(stderr, "%u bytes in %d blocks, and a model of %u, from %u\n", src, l.n, l.of[0].src - h.sections[0], h.size);
 }
 
 int main(int argc, char **argv) {
@@ -568,7 +590,7 @@ int main(int argc, char **argv) {
     if (argc == 5 && !strcmp(argv[1], "macos")) return pack_macos(argv[2], argv[3], argv[4]), 0;
     if (argc == 3 && !strcmp(argv[1], "macos-finish")) return finish_macos(argv[2]), 0;
 #endif
-    if (argc == 5 && !strcmp(argv[1], "linux")) return pack_linux(argv[2], argv[3], argv[4]), 0;
-    if (argc == 3 && !strcmp(argv[1], "linux-finish")) return finish_linux(argv[2]), 0;
+    if (argc == 4 && !strcmp(argv[1], "linux")) return pack_linux(argv[2], argv[3]), 0;
+    if (argc == 3 && !strcmp(argv[1], "linux-finish")) return write_file(argv[2], &(bytes[]){read_elf(argv[2])}[0]), 0;
     die("wrong arguments");
 }

@@ -11,7 +11,7 @@
 set -eu
 here="$(dirname "$0")"
 hot="$here/hot.txt"
-features='fleet subagent race|mcp websearch html schema|acp|commit upgrade images|tui picker'
+features='fleet subagent race activity detached clone|mcp websearch html schema acp|commit upgrade images|tui picker menu'
 names='
     # The name without the hashes and numbers that change with the code.
     function plain(name) {

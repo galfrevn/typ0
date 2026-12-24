@@ -210,13 +210,19 @@ static void bind(void *const *ours) {
         while (*name) *name++ = 0;
         name++;
     }
-    /* Each holds what it points to, the distance to the next one, and in the top bit whether it is an import. */
-    uint8_t *at = image + pack.pointers;
-    for (uint32_t step = 1; step;) {
+    /* See chain_pointers in pack.c. */
+    uint8_t *at = image + pack.pointers, *last = NULL;
+    uint32_t place = 0;
+    for (uint32_t step = 1; step; at += step) {
         uint64_t value = *(uint64_t *)at;
         step = value >> 32 & 0x7fffffff;
-        *(void **)at = value >> 63 ? imports[(uint32_t)value] : image + (uint32_t)value;
-        at += step;
+        if (value >> 63) {
+            *(void **)at = imports[(uint32_t)value];
+            continue;
+        }
+        place += (uint32_t)value + (last && at - last > 8 ? *(uint32_t *)(last + 8) : 0);
+        *(void **)at = image + place;
+        last = at;
     }
 }
 
