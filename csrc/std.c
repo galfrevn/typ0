@@ -23,7 +23,7 @@ typedef struct { u8 *at; u64 cap; } Block;
 
 #define STD(result, id, name, ...) result id(__VA_ARGS__) __asm__("blood$std." name); result id(__VA_ARGS__)
 // What the replaced functions looked like when this file was written; tools/shrink2.c stops the build when one of them has changed.
-const char digest[] __asm__("blood$digest") = "d063f141d92a8dfa";
+const char digest[] __asm__("blood$digest") = "c34c918f2806ca35";
 
 #define LENT __attribute__((noescape))  // a pointer the function does not keep
 #define TRAP() __builtin_trap()
@@ -1126,6 +1126,13 @@ STD(void, box_lend, "rt.hot_slot_lease_idle_scoped", Three *out, u64 box) {
     *state = BOX_LENT;
     *out = (Three){box, box, 0};
 }
+
+STD(u64, box_claim, "rt.hot_slot_claim", u64 box, u64 state) {
+    if (((u64 *)box)[1] != state) TRAP();
+    return box;
+}
+STD(void, box_taken, "rt.hot_slot_mark_taken", u64 box) { ((u64 *)box)[1] = BOX_LENT; }
+STD(void, box_put, "rt.hot_slot_finish_put", u64 box) { ((u64 *)box)[1] = BOX_FREE; }
 
 STD(bool, box_lent, "rt.hot_slot_leased_ok", u64 box) { return ((u64 *)box)[1] == BOX_LENT; }
 STD(void, box_back, "rt.hot_slot_unclaim_leased", u64 box) { ((u64 *)box)[1] = BOX_FREE; }

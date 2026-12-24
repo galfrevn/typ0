@@ -38,6 +38,8 @@ static const char CALLS[] = CALL("0", "write", "{\\\"path\\\":\\\"hello.txt\\\",
                             CALL("1", "bash", "{\\\"command\\\":\\\"echo from-the-shell\\\"}") FINISH("tool_calls");
 static const char ANSWER[] = EVENT("{\"content\":\"**Smoke** test \"}", "}]}") EVENT("{\"content\":\"finished.\"}", "}]}") FINISH("stop");
 
+/* <p>packed caf&#233;</p> and more around it, as gzip has it */
+static const char PACKED[] = "\37\213\10\0\0\0\0\0\2\23\263\311(\311\315\261\263I\312O\251\264\263)\260+HL\316NMQHNLSS\66\62\66\266\266\321/\260\263\321\207\310\352\203\225\2\0\206\241\253\335\61\0\0";
 static const char PAGE[] = "<html><body><p>caf&#233; &euro;</p></body></html>";
 
 static const char *models = MODELS, *first_reply = CALLS, *last_reply = ANSWER;
@@ -45,6 +47,8 @@ static const char *refusal;    /* the status and the message for each request to
 static const char *wanted_key; /* every other one is refused */
 static int pause_ms; /* between the events of an answer, and before a refusal */
 static char keys_sent[1 << 16]; /* "PATH KEY" of each request with a key */
+static enum { USUAL, PIECES, OLD, FORGETFUL } way; /* how the gateway sends: with the length, in chunks that cut everything, until it closes, or it
+                                                      closes instead of a second answer on the same connection */
 static const char *binary;
 static char root[] = "/tmp/typ0-smoke.XXXXXX";
 static int port;
@@ -55,7 +59,7 @@ static char last_request[1 << 20]; /* written by the gateway before it answers *
 static char ending[96];            /* how the last wait for a program ended */
 static struct rusage usage;        /* of the program that ended last */
 static struct { pid_t pid; int fd; } running[8];
-static pid_t refused_pid;           /* runs beside the other cases */
+static pid_t refused_pid[2];        /* run beside the other cases */
 static jmp_buf next_case;
 static int failures;
 
@@ -88,7 +92,7 @@ static void check(int ok, const char *what, const char *detail) {
     }
     size_t length = strlen(detail);
     usleep(200000); /* one that crashed may need a moment */
-    for (int i = 0; i < 8; i++) if (running[i].pid && running[i].pid != refused_pid) {
+    for (int i = 0; i < 8; i++) if (running[i].pid && running[i].pid != refused_pid[0] && running[i].pid != refused_pid[1]) {
         int status;
         if (waitpid(running[i].pid, &status, WNOHANG) <= 0) stop(i, &status);
         else {
@@ -118,9 +122,18 @@ static const char *events_of(const char *text) {
     return events;
 }
 
+enum { WEB = 1, ZIPPED, MOVED }; /* the pages */
 /* The model calls two tools, and answers once their results are back. */
 static void reply(FILE *client, const char *body, int page, int known, int head) {
     const char *kind = page ? "text/html" : "application/json", *content = page ? PAGE : models;
+    if (!*body && (page == ZIPPED || page == MOVED)) {
+        size_t size = page == ZIPPED ? sizeof PACKED : 0;
+        if (size) fprintf(client, "HTTP/1.1 200 OK\r\ncontent-encoding: gzip\r\ncontent-length: %zu\r\n\r\n", size);
+        else fprintf(client, "HTTP/1.1 302 Found\r\nlocation: page\r\ncontent-length: 0\r\n\r\n");
+        fwrite(PACKED, 1, size, client);
+        fflush(client);
+        return;
+    }
     if (!known || (*body && refusal)) {
         const char *why = known ? refusal : "401 Unauthorized\r\n\r\n{\"error\":{\"message\":\"Authentication failed.\"}}";
         if (*body) usleep((useconds_t)pause_ms * 1000);
@@ -132,7 +145,16 @@ static void reply(FILE *client, const char *body, int page, int known, int head)
         kind = "text/event-stream";
         content = strstr(body, TOOL_RESULT) || strstr(body, "was cut off") ? last_reply : first_reply;
     }
-    fprintf(client, "HTTP/1.1 200 OK\r\ncontent-type: %s\r\ncontent-length: %zu\r\n\r\n", kind, strlen(content));
+    if (*body && way == PIECES) {
+        fprintf(client, "HTTP/1.1 103 Early Hints\r\nlink: </a>\r\n\r\nHTTP/1.1 200 OK\r\nTransfer-Encoding: Chunked\r\n\r\n");
+        for (int n; *content; content += n) {
+            n = (int)strnlen(content, 7);
+            fprintf(client, "%x;of=7\r\n%.*s\r\n", (unsigned)n, n, content);
+            fflush(client);
+        }
+        fprintf(client, "0\r\nx-end: 1\r\n\r\n");
+    } else if (*body && way == OLD) fprintf(client, "HTTP/1.0 200 OK\n\n");
+    else fprintf(client, "HTTP/1.1 200 OK\r\ncontent-type: %s\r\ncontent-length: %zu\r\n\r\n", kind, strlen(content));
     /* typ0 opens its connection with a HEAD. A body after it would be read as the answer to the prompt that follows. */
     if (head) content = "";
     for (const char *next; *content; content = next) {
@@ -148,9 +170,9 @@ static void *serve(void *arg) {
     FILE *in = fdopen((int)(long)arg, "r"), *out = fdopen(dup((int)(long)arg), "w");
     char line[4096], path[128] = "", *body = calloc(1, sizeof last_request);
     size_t length = 0;
-    int page = 0, open = 0, known = 0, head = 0;
+    int page = 0, open = 0, known = 0, asked = 0, head = 0;
     while (fgets(line, sizeof line, in)) {
-        if (!strncmp(line, "GET ", 4)) page = !strncmp(line + 4, "/page", 5);
+        if (!strncmp(line, "GET ", 4)) page = !strncmp(line + 4, "/page", 5) ? WEB : !strncmp(line + 4, "/packed", 7) ? ZIPPED : !strncmp(line + 4, "/moved", 6) ? MOVED : 0;
         if (strstr(line, " HTTP/1.1")) head = !strncmp(line, "HEAD ", 5);
         if (strstr(line, " HTTP/1.1")) snprintf(path, sizeof path, "%s", strchr(line, '/')), path[strcspn(path, " ")] = 0;
         if (!strncasecmp(line, "authorization: Bearer ", 22) && strlen(keys_sent) + sizeof path + strlen(line) < sizeof keys_sent) sprintf(keys_sent + strlen(keys_sent), "%s %s", path, line + 22);
@@ -161,7 +183,9 @@ static void *serve(void *arg) {
         if (length >= sizeof last_request || fread(body, 1, length, in) != length) break;
         body[length] = 0;
         if (length) strcpy(last_request, body);
+        if (length && ++asked == 2 && way == FORGETFUL) break;
         reply(out, body, page, open || known || !wanted_key, head);
+        if (length && way == OLD) break;
         length = 0;
     }
     fclose(in);
@@ -313,6 +337,7 @@ static void type(int fd, const char *keys) {
     if (write(fd, keys, strlen(keys)) < 0) perror("the terminal");
 }
 
+#define WIRE "export TYP0_WIRE=1; "
 /* Starts a session in which everything is allowed. */
 static pid_t open_session(const char *name, const char *before, int *fd) {
     char command[512];
@@ -380,6 +405,65 @@ static void page(void) {
     ask("page", "exec \"$TYP0\" ask --mode full 'read the page'", calls, ANSWER, 0, "a task fetches a page");
     check(strstr(last_request, "café €") != NULL, "characters that the page writes as numbers and names arrive", results());
 }
+
+/* HTTP and TLS without libcurl, which macOS only tries when TYP0_WIRE is 1. */
+static void fetch(const char *name, const char *on, const char *path, const char *want, const char *what) {
+    char calls[1024], command[128];
+    snprintf(calls, sizeof calls, CALL("0", "fetch", "{\\\"url\\\":\\\"http://127.0.0.1:%d/%s\\\"}") FINISH("tool_calls"), port, path);
+    snprintf(command, sizeof command, "%sexec \"$TYP0\" ask --mode full 'read the page'", on);
+    ask(name, command, calls, ANSWER, 0, *on ? "a task fetches a page over the wire" : "and through libcurl");
+    check(strstr(last_request, want) != NULL, what, results());
+}
+static void moved(void) { fetch("curl-moved", "", "moved", "leads to a local address", "a redirect to a local address is not followed"); }
+#ifdef __APPLE__
+static void wire(void) {
+    int fd;
+    static const char TASK[] = WIRE "exec \"$TYP0\" ask --mode full 'say hello'", *const WAYS[] = {"with a length", "in chunks that cut everything", "until the server closes"};
+    for (way = USUAL; way <= OLD; way++) {
+        char name[16], what[80];
+        snprintf(name, sizeof name, "wire-%d", way);
+        snprintf(what, sizeof what, "the wire reads an answer %s", WAYS[way]);
+        ask(name, TASK, CALLS, ANSWER, 0, what);
+        check(strstr(seen, "Smoke** test finished.") != NULL, "all of it", seen);
+        check(usage.ru_maxrss < 6 << 20, "libcurl stays out of memory", "more than 6 MB");
+    }
+    way = FORGETFUL;
+    connections = 0;
+    ask("wire-dead", TASK, CALLS, ANSWER, 0, "a connection that died between two requests ends no task");
+    check(strstr(seen, "trying again\n") != NULL, "it says so and tries again at once", seen);
+    check(connections == 2, "on a new connection", seen);
+    way = USUAL;
+    fetch("wire-page", WIRE, "page", "café €", "its text arrives");
+    fetch("wire-packed", WIRE, "packed", "packed café", "its text arrives unpacked");
+    fetch("wire-moved", WIRE, "moved", "leads to a local address", "a redirect to a local address is not followed");
+    refusal = "429 Too Many Requests\r\nDate: Sun, 06 Nov 1994 08:49:37 GMT\r\nRetry-After: Sun, 06 Nov 1994 08:50:17 GMT\r\n\r\n{\"error\":{\"message\":\"slow down\"}}";
+    first_reply = last_reply = ANSWER;
+    pid_t pid = start("wire-later", TASK, 0, &fd);
+    check(shows(fd, "trying again in 40s", 10), "a date tells when to come back", seen);
+    kill(pid, SIGINT);
+    leaves_with(130, pid, fd, 10);
+    refusal = NULL;
+    ask("wire-each", WIRE "seq 40 > lines; exec \"$TYP0\" each -j 40 --mode full 'do {}' < lines", ANSWER, ANSWER, 0, "40 agents share the wire");
+    pid = open_session("wire-session", WIRE, &fd);
+    pause_ms = 400;
+    type(fd, "first\r");
+    check(shows(fd, "Smoke", 10), "an answer comes word by word", seen);
+    type(fd, "\33");
+    check(shows(fd, "Cancelled", 5), "esc ends it", seen);
+    pause_ms = 0;
+    type(fd, "second\r");
+    check(shows(fd, "finished.", 10), "the next one comes whole", seen);
+    close_session(pid, fd);
+    static const char *const REASONS[][2] = {{WIRE, "own connections"}, {"export TYP0_WIRE=0; ", "through libcurl: TYP0_WIRE is "}, {WIRE "export all_proxy=http://127.0.0.1:1; ", "through libcurl: a proxy is set"}};
+    for (size_t i = 0; i < sizeof REASONS / sizeof *REASONS; i++) {
+        char name[16], command[200];
+        snprintf(name, sizeof name, "wire-why-%zu", i);
+        snprintf(command, sizeof command, "%sexport TYP0_RELEASES=${TYP0_BASE_URL%%/v1}; \"$TYP0\" doctor --json; exit 0", REASONS[i][0]);
+        ask(name, command, ANSWER, ANSWER, 0, "the doctor");
+        check(strstr(seen, "\"name\":\"network\"") && strstr(seen, REASONS[i][1]), "it says which way the requests go, and why", seen);
+    }
+}
+#endif
 
 static void comment(void) {
     int fd;
@@ -881,17 +965,23 @@ static void sign_in(void) {
     close_session(pid, fd);
 }
 
-static int refused_fd;
+static int refused_fd[2];
 static time_t refused_at;
 
 static void start_refused(void) {
     refused_at = time(NULL);
-    refused_pid = start("refused", "TYP0_BASE_URL=http://127.0.0.1:1/v1 exec \"$TYP0\" ask hello", 0, &refused_fd);
+    refused_pid[0] = start("refused", "TYP0_BASE_URL=http://127.0.0.1:1/v1 exec \"$TYP0\" ask hello", 0, &refused_fd[0]);
+    /* On a busy machine the no comes while the program still asks for the connection, and then no event tells of it. */
+    refused_pid[1] = start("refused-wire", WIRE "export TYP0_BASE_URL=http://127.0.0.1:1/v1; for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do \"$TYP0\" ask hello & all=\"$all $!\"; done; "
+                           "(sleep 24; kill $all) >/dev/null 2>&1 & guard=$!; for one in $all; do wait $one; [ $? = 1 ] || bad=1; done; kill $guard; [ $bad ] && exit 9; exit 1", 0, &refused_fd[1]);
 }
 
 static void refused(void) {
-    int left = 25 - (int)(time(NULL) - refused_at);
-    check(leaves_with(1, refused_pid, refused_fd, left > 0 ? left : 0), "a host that refuses the connection ends with code 1 within 25 s", seen);
+    for (int i = 0; i < 2; i++) {
+        int left = 25 - (int)(time(NULL) - refused_at);
+        check(leaves_with(1, refused_pid[i], refused_fd[i], left > 0 ? left : 0),
+              i ? "over the wire too, 16 of them at once" : "a host that refuses the connection ends with code 1 within 25 s", seen);
+    }
 }
 
 static void starts(void) {
@@ -924,7 +1014,10 @@ static const struct {
     void (*run)(void);
 } CASES[] = {
     {"refused", start_refused}, /* it takes the longest, so the others run meanwhile */
-    {"headless", headless}, {"interactive", interactive}, {"keys", keys}, {"page", page}, {"comment", comment}, {"long", long_reply}, {"undo", undo}, {"many", undo_many},
+#ifdef __APPLE__
+    {"wire", wire},
+#endif
+    {"headless", headless}, {"interactive", interactive}, {"keys", keys}, {"page", page}, {"moved", moved}, {"comment", comment}, {"long", long_reply}, {"undo", undo}, {"many", undo_many},
     {"diff", diff}, {"resume", resume}, {"bang", bang}, {"theme", theme}, {"earlier", earlier}, {"upgrade", upgrade}, {"each", each}, {"secrets", secrets}, {"pr", pull_request},
     {"tricks", tricks}, {"git-settings", git_settings}, {"other-git", other_git}, {"strict", strict},
     {"codes", codes}, {"doctor", doctor}, {"broken", broken}, {"endless", endless}, {"login", sign_in}, {"address", address}, {"key", key}, {"late-key", late_key}, {"whose-key", whose_key}, {"starts", starts}, {"refused", refused},
@@ -943,6 +1036,7 @@ int main(int argc, char **argv) {
         if (argc == 3 && strcmp(argv[2], CASES[i].name)) continue;
         ran = 1;
         pause_ms = with_escapes = 0;
+        way = USUAL;
         refusal = wanted_key = NULL;
         models = MODELS;
         if (!setjmp(next_case)) CASES[i].run();

@@ -51,7 +51,7 @@ typedef struct {
     uint8_t *data;
     size_t size;
     struct segment_command_64 *text, *writable, *linkedit;
-    range code, stubs, inits, unwind, frames;
+    range code, stubs, inits, texts, unwind, frames;
     uint32_t entry;
     const uint8_t *fixups;
     uint32_t fixups_size;
@@ -83,7 +83,7 @@ static program read_program(const char *path) {
         for (uint32_t k = 0; k < s->nsects; k++, c++) {
             static const struct { const char *name; size_t where; } known[] = {
                 {"__text", offsetof(program, code)}, {"__stubs", offsetof(program, stubs)}, {"__init_offsets", offsetof(program, inits)},
-                {"__unwind_info", offsetof(program, unwind)}, {"__eh_frame", offsetof(program, frames)},
+                {"__unwind_info", offsetof(program, unwind)}, {"__eh_frame", offsetof(program, frames)}, {"__cstring", offsetof(program, texts)},
             };
             range r = {(uint32_t)(c->addr - p.text->vmaddr), (uint32_t)c->size};
             for (size_t j = 0; j < sizeof known / sizeof *known; j++) if (is_named(c->sectname, known[j].name)) memcpy((char *)&p + known[j].where, &r, sizeof r);
@@ -177,7 +177,8 @@ static void pack_macos(const char *in, const char *out, const char *cuts) {
     uint32_t code_end = p.stubs.at + p.stubs.size, shared = code_end & ~(PAGE - 1u), constants_end = h.writable, at = 0, group = 0;
     filter_arm64(image, 0, code_end);
     while (!image[constants_end - 1]) constants_end--;
-    uint32_t middle = code_end + (constants_end - code_end) / 2;
+    /* Texts pack better without the other constants, as each block has tables of its own. */
+    uint32_t middle = p.texts.at > code_end && p.texts.at < constants_end ? p.texts.at : code_end + (constants_end - code_end) / 2;
     add_block(b, &nb, image, h.writable, h.names_end, 1);
     add_block(b, &nb, image, code_end, middle, 1);
     add_block(b, &nb, image, middle, constants_end, 1);
@@ -187,7 +188,7 @@ static void pack_macos(const char *in, const char *out, const char *cuts) {
         cuts += *cuts == ',';
         if (!cut || cut > shared) cut = shared;
         while (at < cut) {
-            uint32_t pages = group < PROMPT ? 1 : BLOCK_PAGES, to = cut - at > pages * PAGE ? at + pages * PAGE : cut;
+            uint32_t pages = group < PROMPT ? FIRST_PAGES : group == PROMPT ? PROMPT_PAGES : OTHER_PAGES, to = cut - at > pages * PAGE ? at + pages * PAGE : cut;
             add_block(b, &nb, image, at, to, 4);
             at = to;
         }
