@@ -312,6 +312,8 @@ static Str label_of(Str name) {
 
 static bool is_original(Str label) { return label.len > 33 && label.at[label.len - 33] == '$' && all_hex(skip(label, label.len - 32)); }
 
+static bool ends_in_digits(Str graft) { return graft.len > 9 && graft.at[graft.len - 9] == '_' && all_hex(skip(graft, graft.len - 8)); }
+
 // Does the C function `graft` stand for the Blood function `label`? A generic one or a method has _ and a hash behind its name, and
 // the C name may hold the first digits of that hash.
 static bool stands_for(Str graft, Str label) {
@@ -319,7 +321,7 @@ static bool stands_for(Str graft, Str label) {
     if (!starts(name, graft)) return false;
     Str rest = skip(name, graft.len);
     if (!rest.len) return true;
-    if (graft.len > 9 && graft.at[graft.len - 9] == '_' && all_hex(skip(graft, graft.len - 8))) return all_hex(rest);
+    if (ends_in_digits(graft)) return all_hex(rest);
     return *rest.at == '_' && rest.len > 20 && all_hex(skip(rest, 1));
 }
 
@@ -441,7 +443,9 @@ static void graft_std(void) {
     Graft *grafts = 0;
     int count = 0, cap = 0;
     Head h;
-    Str texts = {0, 0}, bytes = {0, 0};
+    Str texts = {0, 0}, bytes = {0, 0}, expected = {0, 0};
+    u64 digest = 0;
+    for (int i = 0; i < line_count; i++) if (starts(lines[i], S("@")) && has(lines[i], S("blood$digest\" = ")) && has(lines[i], S(" c\""))) expected = (Str){find(lines[i], S(" c\"")) + 3, 16};
     for (int i = 0; i < line_count; i++) {
         if (!starts(lines[i], S("define ")) || !head_of(lines[i], &h)) continue;
         Str label = label_of(h.name);
@@ -471,10 +475,16 @@ static void graft_std(void) {
         put_head(lines[i], h, c);
         put_call(h, c);
         grafts[g].used = true;
+        // the hash of a generic function changes with the program's own types
+        bool generic = label.len > grafts[g].label.len + 33 && !ends_in_digits(grafts[g].label);
+        digest += hash(generic ? grafts[g].label : label) ^ hash(h.params) * 3 ^ hash(result_of(h.before)) * 7;
         while (!starts(lines[++i], S("}"))) {}
         fputs("}\n", out);
     }
-    for (int g = 0; g < count; g++) if (!grafts[g].used) fprintf(stderr, "shrink2: no function named %.*s\n", (int)grafts[g].label.len, grafts[g].label.at);
+    for (int g = 0; g < count; g++) if (!grafts[g].used) die("csrc/std.c replaces a function that the program does not have", grafts[g].label);
+    // A Blood name ends in the hash of its definition, so any change in a function that is replaced here shows.
+    char *found = print("%016llx", (unsigned long long)digest);
+    if (!same(expected, text_from(found))) die("Blood's std has changed: compare csrc/std.c with it, then write this digest there", text_from(found));
 }
 
 // ---- slots: what a function does with its locals
@@ -1128,6 +1138,7 @@ static void share_slots(void) {
         } else if (head_of(lines[i], &h)) {
             PUSH(heads, head_count, head_cap, h);
             *look(&params_of, h.name, true) = head_count - 1;
+            if (starts(lines[i], S("define ")) && has(h.name, S("blood$std.rt.slab_"))) die("Blood's own allocator is back: csrc/std.c lacks a function that takes memory", h.name);
         }
     }
     PUSH(heads, head_count, head_cap, (Head){S("@typ0_clone"), S("define void "), S(CLONE_PARAMS)});

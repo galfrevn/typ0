@@ -21,6 +21,9 @@ typedef struct { u8 *at; u64 len, cap; } Buf;  // a str or a Vec; a str of up to
 typedef struct { u8 *at; u64 cap; } Block;
 
 #define STD(result, id, name, ...) result id(__VA_ARGS__) __asm__("blood$std." name); result id(__VA_ARGS__)
+// What the replaced functions looked like when this file was written; tools/shrink2.c stops the build when one of them has changed.
+const char digest[] __asm__("blood$digest") = "933c142169a36db7";
+
 #define LENT __attribute__((noescape))  // a pointer the function does not keep
 #define TRAP() __builtin_trap()
 
@@ -318,8 +321,8 @@ typedef struct { u8 *at; u64 len, cap, used; } Bytes;  // `len` is the room, `us
 static u8 *grow(Bytes *b, u64 more) {
     u64 want = b->used + more, room = b->len ? b->len : 32;
     if (want > b->len) {
+        if (want < more || want >> 47) TRAP();
         while (room <= want) room *= 2;
-        if (want < more) TRAP();
         b->at = resize(b->at, b->cap, b->used, &room, 1);
         b->len = b->cap = room;
     }
