@@ -1007,10 +1007,9 @@ priv struct Grep {
     /// There is more than fits.
     cut: bool = false
     vm: Vm = Vm { }
-    buf: std.bytes.Bytes = std.bytes.Bytes.new()
 }
 
-priv fn grep_row(mut g: Grep, disp: str, lineno: u64, from: u64, to: u64, mark: u8) {
+priv fn grep_row(mut g: Grep, text: [u8], disp: str, lineno: u64, from: u64, to: u64, mark: u8) {
     let n: u64 = std.num.min(to - from, LINE_LIMIT)
     if g.out.len() + disp.len() + n + 24u64 > MAX_OUTPUT - 128u64 {
         g.cut = true
@@ -1020,25 +1019,25 @@ priv fn grep_row(mut g: Grep, disp: str, lineno: u64, from: u64, to: u64, mark: 
     g.out.push_byte(mark)
     g.out.push_u64(lineno)
     g.out.push_byte(mark)
-    g.out.push_bytes(g.buf.view_range(from, from + n))
+    g.out.push_bytes(text[from..from + n])
     g.out.push_byte('\n')
 }
 
-priv fn grep_file(mut g: Grep, re: Regex, abs: str, disp: str) needs { std.sys.Fs } {
-    g.buf.clear()
-    try {
-        std.sys.Fs.read_into(abs, mut g.buf)?
-    } catch {
-        std.sys.IoError {
-            ..
-        } => return
+/// `abs` has no link in it: a link that a command puts there in the meantime must not lead to a file that the user was not asked about.
+priv fn grep_file(mut g: Grep, re: Regex, abs: str, disp: str, mut buf: Vec<u8>) needs { app.sys.C } {
+    let got = app.sys.C.file_read(abs, mut buf)
+    while got == buf.len().to_i64() && buf.len() <= MAX_FILE_BYTES {
+        buf = std.Vec.zeroed_u8(buf.len() * 8)
+        got = app.sys.C.file_read(abs, mut buf)
     }
-    let size = g.buf.len()
+    if got <= 0 { return }
+    let size = got.to_u64()
+    let text: [u8] = buf[0..size]
     let probe: u64 = std.num.min(size, BINARY_PROBE)
-    if size > MAX_FILE_BYTES || std.bytes.find_byte(g.buf.view_of(), 0u64, probe, 0u8) < probe {
+    if size > MAX_FILE_BYTES || std.bytes.find_byte(text, 0u64, probe, 0u8) < probe {
         return
     }
-    if re.has_lit && lit_at(re, g.buf.view_of()) >= size { return }
+    if re.has_lit && lit_at(re, text) >= size { return }
     let at: u64 = 0u64
     let lineno: u64 = 0u64
     // Behind the last line that was shown, and how many lines still belong to it.
@@ -1046,11 +1045,11 @@ priv fn grep_file(mut g: Grep, re: Regex, abs: str, disp: str) needs { std.sys.F
     let after: u64 = 0u64
     while at < size && !g.cut {
         let s: u64 = at
-        let e: u64 = std.bytes.next_line(g.buf.view_of(), mut at)
+        let e: u64 = std.bytes.next_line(text, mut at)
         lineno += 1u64
-        if !line_matches(re, g.buf.view_range(s, e), mut g.vm) {
+        if !line_matches(re, text[s..e], mut g.vm) {
             if after > 0 {
-                grep_row(mut g, disp, lineno, s, e, '-')
+                grep_row(mut g, text, disp, lineno, s, e, '-')
                 after -= 1
                 done = at
             }
@@ -1064,16 +1063,16 @@ priv fn grep_file(mut g: Grep, re: Regex, abs: str, disp: str) needs { std.sys.F
         let lines: u64 = 0
         while lines < g.ctx && back > done {
             back -= 1
-            while back > done && g.buf.byte(back - 1) != '\n' { back -= 1 }
+            while back > done && text[back - 1] != '\n' { back -= 1 }
             lines += 1
         }
         while back < s {
             let from = back
-            let to = std.bytes.next_line(g.buf.view_of(), mut back)
-            grep_row(mut g, disp, lineno - lines, from, to, '-')
+            let to = std.bytes.next_line(text, mut back)
+            grep_row(mut g, text, disp, lineno - lines, from, to, '-')
             lines -= 1
         }
-        grep_row(mut g, disp, lineno, s, e, ':')
+        grep_row(mut g, text, disp, lineno, s, e, ':')
         g.shown += 1u64
         after = g.ctx
         done = at
@@ -1162,10 +1161,13 @@ priv fn grep_files(mut g: Grep, re: Regex, root: str, files: Vec<str>, cwd: str)
         let marks: [u8] = hits.slice_mut(0, files.len())
         marked = app.sys.C.grep_scan(root, names.view_of(), re.literal.view_of(), if re.icase { 1 } else { 0 }, mut marks) == 0
     }
+    // The permission check has followed the links of the path; those above the workspace are left.
+    let real = if root == cwd || root.starts_with("$cwd/") { "${std.sys.Fs.resolve(cwd) ?? cwd}${root[cwd.len()..]}" } else { root.clone() }
+    let buf: Vec<u8> = std.Vec.zeroed_u8(65_536)
     for i in 0..files.len() {
         if g.cut { return }
         if marked && hits.byte(i) == 0 { continue }
-        grep_file(mut g, re, if files[i].is_empty() { root.clone() } else { std.path.join(root, files[i]) }, shown_path(root, files[i], cwd))
+        grep_file(mut g, re, if files[i].is_empty() { real.clone() } else { std.path.join(real, files[i]) }, shown_path(root, files[i], cwd), mut buf)
     }
 }
 
