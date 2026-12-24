@@ -533,6 +533,13 @@ priv fn work(mut f: Fleet) -> u8 needs { app.sys.C, std.sys.Fs, std.sys.Env, std
             if !f.team[i].want.is_empty() { grant(mut f, i, now) }
         }
     }
+    // A patch goes in as a whole.
+    while f.applying {
+        let _ = app.sys.C.wait(20)
+        for i in 0..agents {
+            if f.team[i].stage == .Applying { serve_shell(mut f, i, app.sys.C.now_ms()) }
+        }
+    }
     for i in 0..agents { dismiss(mut f, i) }
     summary(mut f, interrupted)
     if interrupted { return 130 }
@@ -630,7 +637,7 @@ priv fn cost_now(f: Fleet) -> u64 {
 
 priv fn serve(mut f: Fleet, i: u64, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     if f.team[i].stage == .Free { return }
-    if now >= f.team[i].until {
+    if now >= f.team[i].until && f.team[i].stage != .Applying {
         if !f.stop.is_empty() {
             dismiss(mut f, i)
             return
@@ -817,8 +824,6 @@ priv fn add_usage(mut u: app.types.Usage, v: app.types.Usage) {
 /// Ends the agent and all it started.
 priv fn dismiss(mut f: Fleet, i: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     if f.team[i].stage == .Free { return }
-    // A patch goes in as a whole.
-    while f.team[i].stage == .Applying && f.team[i].shell >= 0 && app.sys.C.proc_exit(f.team[i].shell) < 0 { let _ = app.sys.C.wait(20) }
     bank(mut f, i)
     if f.team[i].agent.phase == .Waiting || f.team[i].agent.phase == .Streaming { f.cut_off = true }
     f.team[i].agent.cancel()
