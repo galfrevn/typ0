@@ -56,9 +56,14 @@ static void unmap(void *at, size_t size) { unmap_memory(at, size); }
 static void sleep_while(atomic_uint *at, unsigned value) { sleep_on(COMPARE_AND_WAIT, at, value, 0); }
 static void wake_all(atomic_uint *at) { wake(COMPARE_AND_WAIT | WAKE_ALL, at, 0); }
 
+/* Without memory for this the same fault would come again and again. */
+static void allow(uint32_t at, uint32_t size, int access) {
+    if (protect(image + at, size, access)) fail();
+}
+
 /* Blocks unpack where they belong. Until that is done, code cannot run there, and only code that comes later uses the constants. */
 static uint8_t *open_block(uint32_t at, uint32_t size) {
-    protect(image + at, size, PROT_READ | PROT_WRITE);
+    allow(at, size, PROT_READ | PROT_WRITE);
     return image + at;
 }
 
@@ -69,7 +74,7 @@ static void close_block(uint32_t at, uint32_t size, uint8_t *from, int is_code) 
         for (uint32_t k = 0; k < size; k += 64) __asm__ volatile("ic ivau, %0" :: "r"(from + k));
         __asm__ volatile("dsb ish\nisb");
     }
-    protect(image + at, size, is_code ? PROT_READ | PROT_EXEC : PROT_READ);
+    allow(at, size, is_code ? PROT_READ | PROT_EXEC : PROT_READ);
 }
 
 /* All signals but those of a crash: with them blocked, macOS would try the instruction that crashed again for ever, and the program would hang. */
@@ -141,7 +146,7 @@ int main(int argc, char **argv, char **envp) {
     FIND(pthread_atfork)(NULL, NULL, start_over);
     image = map_memory(NULL, pack.size + RECORD_ROOM, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (image == MAP_FAILED) return 127;
-    protect(image + pack.writable, pack.size - pack.writable, PROT_READ | PROT_WRITE);
+    allow(pack.writable, pack.size - pack.writable, PROT_READ | PROT_WRITE);
 
     uint32_t group = group_for(argc, argv);
     for (int i = 0; i < HELPERS; i++) {
