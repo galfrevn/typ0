@@ -3,9 +3,11 @@
 
 enum {
     MAX_BLOCKS = 128,
-    BLOCK_PAGES = 2, /* the size of a block of code; those that unpack ahead have one page, so that the threads end together */
-    GROUPS_AHEAD = 2,
+    BLOCK_PAGES = 2, /* the size of a block of code; those of the first groups have one page, so that the threads end together */
 };
+
+/* The groups of hot.txt: what an option needs, the first screen, the first keys, and a first prompt. */
+enum { OPTION, SCREEN, KEYS, PROMPT, GROUPS_AHEAD };
 
 /* The image is code, then constants, then from `writable` on data. Block 0 is the data. The next ones are the constants, in two halves, and the
    code that ends in their first page. From CODE on comes the code before that page, by address: what runs first is there first.
@@ -23,7 +25,7 @@ struct pack {
     uint32_t size, writable;
     uint32_t entry, inits, inits_size;
     uint32_t pointers, names, names_end;
-    uint32_t ahead[GROUPS_AHEAD]; /* where the blocks end that an option needs, and those of the first frame */
+    uint32_t ahead[GROUPS_AHEAD]; /* where the blocks of each group end */
     uint32_t nblocks;
     uint32_t sections[3]; /* of the model */
     struct packed_block blocks[];
