@@ -483,7 +483,11 @@ uint64_t sys_proc_born(int32_t pid) {
     if (!at || at[1] != ' ' || at[2] == 'Z') return 0;
     at++;
     for (int i = 0; i < 19 && at; i++) at = strchr(at + 1, ' ');
-    return at ? strtoull(at + 1, NULL, 10) + 1 : 0;
+    if (!at) return 0;
+    // By hand: strtoull of C23 is a function that only glibc 2.38 and later have.
+    uint64_t start = 0;
+    while (*++at >= '0' && *at <= '9') start = start * 10 + (uint64_t)(*at - '0');
+    return start + 1;
 #endif
 }
 
