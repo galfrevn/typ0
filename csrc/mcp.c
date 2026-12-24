@@ -51,6 +51,20 @@ typedef struct {
 static Slot g_slots[MCP_SLOTS];
 static Retired g_retired[MCP_RETIRED];
 static int g_sigpipe_done;
+static int g_shutdown_done;
+
+static void mcp_kill_group(pid_t pid, int sig) {
+    if (pid <= 0) return;
+    (void)kill(-pid, sig);
+    (void)kill(pid, sig);
+}
+
+static void mcp_shutdown(void) {
+    for (int i = 0; i < MCP_SLOTS; i++)
+        if (g_slots[i].used) mcp_kill_group(g_slots[i].pid, SIGKILL);
+    for (int i = 0; i < MCP_RETIRED; i++)
+        if (g_retired[i].used) mcp_kill_group(g_retired[i].pid, SIGKILL);
+}
 
 static uint64_t mcp_now_ms(void) {
     struct timespec ts;
@@ -69,7 +83,7 @@ static void mcp_retire_add(pid_t pid, int reap, uint64_t due) {
             return;
         }
     }
-    if (pid > 0) kill(-pid, SIGKILL);
+    mcp_kill_group(pid, SIGKILL);
     if (reap && pid > 0) {
         int st = 0;
         (void)waitpid(pid, &st, WNOHANG);
@@ -94,7 +108,7 @@ static void mcp_advance(void) {
             if (w > 0 || (w < 0 && errno == ECHILD)) r->reap = 0;
         }
         if (!r->kill_sent && now >= r->due) {
-            if (r->pid > 0) kill(-r->pid, SIGKILL);
+            mcp_kill_group(r->pid, SIGKILL);
             r->kill_sent = 1;
         }
         if (!r->reap && r->kill_sent) r->used = 0;
@@ -313,6 +327,10 @@ int32_t sys_mcp_spawn(const uint8_t *argv, size_t argv_len,
                       const uint8_t *env, size_t env_len,
                       const uint8_t *cwd, size_t cwd_len) {
     if (!argv || argv_len == 0) return -1;
+    if (!g_shutdown_done) {
+        g_shutdown_done = 1;
+        (void)atexit(mcp_shutdown);
+    }
     if (!g_sigpipe_done) {
         g_sigpipe_done = 1;
         struct sigaction sa;
@@ -443,7 +461,7 @@ void sys_mcp_close(int32_t h) {
     mcp_close_fd(&s->out_fd);
     if (s->pid > 0) {
         if (!s->reaped) {
-            kill(-s->pid, SIGTERM);
+            mcp_kill_group(s->pid, SIGTERM);
             mcp_retire_add(s->pid, 1, mcp_now_ms() + MCP_KILL_MS);
         } else {
             mcp_retire_add(s->pid, 0, mcp_now_ms() + MCP_KILL_MS);
@@ -462,3 +480,20 @@ int32_t sys_mcp_fds(int32_t *fds, int32_t cap) {
     }
     return n;
 }
+
+int32_t mcp_timeout_ms_internal(void) {
+    uint64_t now = mcp_now_ms(), best = 0;
+    int has = 0;
+    for (int i = 0; i < MCP_RETIRED; i++) {
+        Retired *r = &g_retired[i];
+        if (!r->used) continue;
+        uint64_t due = r->kill_sent ? now + 10 : r->due;
+        if (!has || due < best) { best = due; has = 1; }
+    }
+    if (!has) return -1;
+    if (best <= now) return 0;
+    uint64_t rem = best - now;
+    return rem > 0x7fffffffu ? 0x7fffffff : (int32_t)rem;
+}
+
+void mcp_tick_internal(void) { mcp_advance(); }

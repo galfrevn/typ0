@@ -15,6 +15,8 @@
 #endif
 
 extern char **environ;
+extern int32_t mcp_timeout_ms_internal(void);
+extern void mcp_tick_internal(void);
 
 #define PROC_SLOTS 16
 #define PROC_GRACE_MS 200
@@ -141,7 +143,7 @@ static void proc_advance(void) {
     }
 }
 
-void sys_proc_tick(void) { proc_advance(); }
+void sys_proc_tick(void) { proc_advance(); mcp_tick_internal(); }
 
 static void proc_due(uint64_t *best, int *has, uint64_t due) {
     if (!*has || due < *best) { *best = due; *has = 1; }
@@ -158,6 +160,11 @@ int32_t sys_proc_timeout_ms(void) {
     }
     for (int i = 0; i < PROC_RETIRED; i++)
         if (g_retired[i].pid > 0) proc_due(&best, &has, g_retired[i].due);
+    int32_t mcp_rem = mcp_timeout_ms_internal();
+    if (mcp_rem >= 0) {
+        uint64_t due = now + (uint64_t)mcp_rem;
+        if (!has || due < best) { best = due; has = 1; }
+    }
     if (!has) return -1;
     if (best <= now) return 0;
     uint64_t rem = best - now;
