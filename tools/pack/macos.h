@@ -3,14 +3,16 @@
 
 enum {
     MAX_BLOCKS = 128,
-    BLOCK_PAGES = 2, /* the size of a block of code; those of the first groups have one page, so that the threads end together */
+    /* The size of a block of code. Large ones pack better, as copies stay within a block. Those of the first groups have one page, so that the threads
+       end together. A key waits for a block of what a prompt needs, 0.2 ms; the rest is unpacked right after that and is one block. */
+    FIRST_PAGES = 1, PROMPT_PAGES = 4, OTHER_PAGES = 64,
 };
 
 /* The groups of hot.txt: what an option needs, the first screen, the first keys, and a first prompt. */
 enum { OPTION, SCREEN, KEYS, PROMPT, GROUPS_AHEAD };
 
-/* The image is code, then constants, then from `writable` on data. Block 0 is the data. The next ones are the constants, in two halves, and the
-   code that ends in their first page. From CODE on comes the code before that page, by address: what runs first is there first.
+/* The image is code, then constants, then from `writable` on data. Block 0 is the data. The next ones are the constants, first those that are no
+   texts, and the code that ends in their first page. From CODE on comes the code before that page, by address: what runs first is there first.
    Every block ends in the payload where the next one starts. */
 enum { DATA, CONSTANTS, SHARED = CONSTANTS + 2, CODE };
 
