@@ -130,10 +130,11 @@ priv fn edit(mut c: Composer, start: u64, cut: u64, t: str, grp: u8) -> Done {
 }
 
 @overflow(wrap)
-priv fn do_undo(mut c: Composer) -> Done {
-    if c.undo.len() == 0 { return .Ignored }
-    let s = std.Vec.pop(mut c.undo) ?? Snap { text: "", cursor: 0 }
-    snap_push(mut c.redo, c.text, c.cursor)
+priv fn shift_snap(mut c: Composer, redo: bool) -> Done {
+    let from = if redo { c.redo } else { c.undo }
+    if from.len() == 0 { return .Ignored }
+    let s = if redo { std.Vec.pop(mut c.redo) ?? Snap { text: "", cursor: 0 } } else { std.Vec.pop(mut c.undo) ?? Snap { text: "", cursor: 0 } }
+    if redo { snap_push(mut c.undo, c.text, c.cursor) } else { snap_push(mut c.redo, c.text, c.cursor) }
     c.text = s.text
     c.cursor = clamp_at(c.text, s.cursor)
     c.undo_group = 0
@@ -143,17 +144,10 @@ priv fn do_undo(mut c: Composer) -> Done {
 }
 
 @overflow(wrap)
-priv fn do_redo(mut c: Composer) -> Done {
-    if c.redo.len() == 0 { return .Ignored }
-    let s = std.Vec.pop(mut c.redo) ?? Snap { text: "", cursor: 0 }
-    snap_push(mut c.undo, c.text, c.cursor)
-    c.text = s.text
-    c.cursor = clamp_at(c.text, s.cursor)
-    c.undo_group = 0
-    c.hist_at = 0
-    c.draft = ""
-    .Edited
-}
+priv fn do_undo(mut c: Composer) -> Done { shift_snap(mut c, false) }
+
+@overflow(wrap)
+priv fn do_redo(mut c: Composer) -> Done { shift_snap(mut c, true) }
 
 @overflow(wrap)
 priv fn text_group(t: str) -> u8 {
@@ -341,6 +335,20 @@ priv fn move_line(mut c: Composer, up: bool) -> bool {
 }
 
 @overflow(wrap)
+priv fn hist_set(mut c: Composer) -> Done {
+    if c.hist_at > 0 {
+        let idx = c.history.len() - c.hist_at
+        c.text = c.history[idx].clone()
+        c.cursor = c.text.len()
+    } else {
+        c.text = c.draft.clone()
+        c.cursor = clamp_at(c.text, c.draft_cursor)
+    }
+    c.undo_group = 0
+    .Edited
+}
+
+@overflow(wrap)
 priv fn history_up(mut c: Composer) -> Done {
     if move_line(mut c, true) { return .Edited }
     if c.history.len() == 0 { return .Ignored }
@@ -353,29 +361,15 @@ priv fn history_up(mut c: Composer) -> Done {
     } else {
         return .Ignored
     }
-    let idx = c.history.len() - c.hist_at
-    c.text = c.history[idx].clone()
-    c.cursor = c.text.len()
-    c.undo_group = 0
-    .Edited
+    hist_set(mut c)
 }
 
 @overflow(wrap)
 priv fn history_down(mut c: Composer) -> Done {
     if move_line(mut c, false) { return .Edited }
     if c.hist_at == 0 { return .Ignored }
-    if c.hist_at > 1 {
-        c.hist_at -= 1
-        let idx = c.history.len() - c.hist_at
-        c.text = c.history[idx].clone()
-        c.cursor = c.text.len()
-    } else {
-        c.hist_at = 0
-        c.text = c.draft.clone()
-        c.cursor = clamp_at(c.text, c.draft_cursor)
-    }
-    c.undo_group = 0
-    .Edited
+    if c.hist_at > 1 { c.hist_at -= 1 } else { c.hist_at = 0 }
+    hist_set(mut c)
 }
 
 @overflow(wrap)
@@ -392,14 +386,19 @@ priv fn insert_paste(mut c: Composer, t: str) -> Done {
 }
 
 @overflow(wrap)
+priv fn kill_to(mut c: Composer, a: u64, b: u64) -> Done {
+    if a >= b { return .Ignored }
+    c.kill = ""
+    c.kill.push(c.text[a..b])
+    edit(mut c, a, b, "", 0)
+}
+
+@overflow(wrap)
 priv fn do_word_delete(mut c: Composer) -> Done {
     if c.cursor == 0 { return .Ignored }
     let p = placeholder_ending_at(c, c.cursor)
     let start = if p < c.cursor { p } else { word_edge(c.text, c.cursor, false) }
-    if start >= c.cursor { return .Ignored }
-    c.kill = ""
-    c.kill.push(c.text[start..c.cursor])
-    edit(mut c, start, c.cursor, "", 0)
+    kill_to(mut c, start, c.cursor)
 }
 
 @overflow(wrap)
@@ -407,10 +406,7 @@ priv fn do_word_delete_forward(mut c: Composer) -> Done {
     if c.cursor >= c.text.len() { return .Ignored }
     let n = placeholder_at(c, c.cursor).1
     let end = if n > 0 { c.cursor + n } else { word_edge(c.text, c.cursor, true) }
-    if end <= c.cursor { return .Ignored }
-    c.kill = ""
-    c.kill.push(c.text[c.cursor..end])
-    edit(mut c, c.cursor, end, "", 0)
+    kill_to(mut c, c.cursor, end)
 }
 
 @overflow(wrap)
@@ -448,8 +444,7 @@ pub fn Composer.key(mut c: Composer, k: app.keys.Key) -> Done {
             return edit(mut c, c.cursor, c.cursor, t, text_group(t))
         },
         .Paste(t) => return insert_paste(mut c, t),
-        .Newline => return insert_newline(mut c),
-        .AltEnter => return insert_newline(mut c),
+        .Newline | .AltEnter => return insert_newline(mut c),
         .Enter => {
             if c.cursor > 0 && c.text.byte(c.cursor - 1) == '\\' {
                 return insert_newline(mut c)
@@ -464,8 +459,8 @@ pub fn Composer.key(mut c: Composer, k: app.keys.Key) -> Done {
         .Delete => return delete_forward(mut c),
         .Left | .ShiftLeft => to = prev_char(c.text, c.cursor),
         .Right | .ShiftRight => to = next_char(c.text, c.cursor),
-        .Up | .ShiftUp => return history_up(mut c),
-        .Down | .ShiftDown => return history_down(mut c),
+        .Up | .ShiftUp | .CtrlUp => return history_up(mut c),
+        .Down | .ShiftDown | .CtrlDown => return history_down(mut c),
         .WordLeft | .CtrlLeft => {
             let p = placeholder_ending_at(c, c.cursor)
             to = if p < c.cursor { p } else { word_edge(c.text, c.cursor, false) }
@@ -474,39 +469,33 @@ pub fn Composer.key(mut c: Composer, k: app.keys.Key) -> Done {
             let n = placeholder_at(c, c.cursor).1
             to = if n > 0 { c.cursor + n } else { word_edge(c.text, c.cursor, true) }
         }
-        .CtrlUp => return history_up(mut c),
-        .CtrlDown => return history_down(mut c),
         .DeleteWord => return do_word_delete(mut c),
         .DeleteWordForward => return do_word_delete_forward(mut c),
         .Redo => return do_redo(mut c),
         .Home => to = line_edge(c.text, c.cursor, false),
         .End => to = line_edge(c.text, c.cursor, true),
         .Ctrl(ch) => {
-            if ch == 'a' { to = line_edge(c.text, c.cursor, false) }
-            else if ch == 'e' { to = line_edge(c.text, c.cursor, true) }
-            else if ch == 'b' { to = prev_char(c.text, c.cursor) }
-            else if ch == 'f' { to = next_char(c.text, c.cursor) }
-            else if ch == 'd' { return delete_forward(mut c) }
-            else if ch == 'h' { return backspace(mut c) }
-            else if ch == 'w' { return do_word_delete(mut c) }
-            else if ch == 'p' { return history_up(mut c) }
-            else if ch == 'n' { return history_down(mut c) }
-            else if ch == 'z' { return do_undo(mut c) }
-            else if ch == 't' { return transpose(mut c) }
-            else if ch == 'k' || ch == 'u' {
-                let a = if ch == 'k' { c.cursor } else { line_edge(c.text, c.cursor, false) }
-                let b = if ch == 'k' { line_edge(c.text, c.cursor, true) } else { c.cursor }
-                if a >= b { return .Ignored }
-                c.kill = ""
-                c.kill.push(c.text[a..b])
-                return edit(mut c, a, b, "", 0)
+            match ch {
+                'a' => to = line_edge(c.text, c.cursor, false),
+                'e' => to = line_edge(c.text, c.cursor, true),
+                'b' => to = prev_char(c.text, c.cursor),
+                'f' => to = next_char(c.text, c.cursor),
+                'd' => return delete_forward(mut c),
+                'h' => return backspace(mut c),
+                'w' => return do_word_delete(mut c),
+                'p' => return history_up(mut c),
+                'n' => return history_down(mut c),
+                'z' => return do_undo(mut c),
+                't' => return transpose(mut c),
+                'k' => return kill_to(mut c, c.cursor, line_edge(c.text, c.cursor, true)),
+                'u' => return kill_to(mut c, line_edge(c.text, c.cursor, false), c.cursor),
+                'y' => {
+                    if c.kill.len() == 0 { return .Ignored }
+                    let y = c.kill.clone()
+                    return edit(mut c, c.cursor, c.cursor, y, 0)
+                },
+                _ => return .Ignored,
             }
-            else if ch == 'y' {
-                if c.kill.len() == 0 { return .Ignored }
-                let y = c.kill.clone()
-                return edit(mut c, c.cursor, c.cursor, y, 0)
-            }
-            else { return .Ignored }
         }
         _ => return .Ignored,
     }
@@ -599,9 +588,8 @@ pub fn Composer.view(c: Composer, cols: u64, max_rows: u64) -> View {
         return View { rows: [], row: 0, col }
     }
     let first: u64 = if lay.row + 1 > max_rows { lay.row + 1 - max_rows } else { 0 }
-    let show_more = first > 0 && max_rows >= 2
-    let cap = if show_more { max_rows - 1 } else { max_rows }
-    if show_more && lay.row + 1 > cap { first = lay.row + 1 - cap }
+    let cap = if first > 0 && max_rows >= 2 { max_rows - 1 } else { max_rows }
+    if first > 0 && max_rows >= 2 && lay.row + 1 > cap { first = lay.row + 1 - cap }
     let hidden = first
     let shown = hidden > 0 && max_rows >= 2
     let last = if total - first < cap { total } else { first + cap }

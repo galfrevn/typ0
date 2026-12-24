@@ -45,11 +45,13 @@ pub enum Key {
 
 pub struct Parser { pub buf: std.bytes.Bytes, pub pasting: bool = false, priv scan: u64 = 0, pub reply: str = "" }
 
+@overflow(wrap)
 pub fn Parser.new() -> Parser { Parser { buf: std.bytes.Bytes.new() } }
 
 const ESC: u8 = 0x1b
 const BEL: u8 = 0x07
 
+@overflow(wrap)
 priv fn key_num(x: u64, d: u64) -> u64 {
     if x > 1_000_000 { 1_000_000 } else { x * 10 + d }
 }
@@ -63,6 +65,7 @@ priv struct KeyArgs {
 }
 
 /// Parses numeric control-sequence parameters; subsequent fields are ignored.
+@overflow(wrap)
 priv fn key_args(ps: [u8]) -> KeyArgs {
     let r = KeyArgs {}
     let f: u64 = 0
@@ -96,20 +99,24 @@ priv fn key_args(ps: [u8]) -> KeyArgs {
     r
 }
 
+@overflow(wrap)
 priv fn key_event_ok(a: KeyArgs) -> bool {
     a.ok && (a.sub == 1_000_001 || a.sub == 1 || a.sub == 2)
 }
 
+@overflow(wrap)
 priv fn key_mods(raw: u64) -> u64 {
     if raw > 1 { (raw - 1) & 63 } else { 0 }
 }
 
+@overflow(wrap)
 pub fn Parser.feed(mut p: Parser, data: [u8], mut out: Vec<Key>) {
     if data.len() > 0 { p.buf.push_bytes(data) }
     key_process(mut p, mut out)
 }
 
 /// Call after about 30 ms without input: a lone ESC becomes Key.Esc.
+@overflow(wrap)
 pub fn Parser.flush(mut p: Parser, mut out: Vec<Key>) {
     if p.pasting { return }
     if p.buf.len() == 0 { return }
@@ -124,8 +131,10 @@ pub fn Parser.flush(mut p: Parser, mut out: Vec<Key>) {
 }
 
 /// True while an unfinished escape sequence is buffered.
+@overflow(wrap)
 pub fn Parser.pending(p: Parser) -> bool { p.buf.len() > 0 }
 
+@overflow(wrap)
 priv fn key_process(mut p: Parser, mut out: Vec<Key>) {
     loop {
         if p.pasting {
@@ -139,6 +148,7 @@ priv fn key_process(mut p: Parser, mut out: Vec<Key>) {
     }
 }
 
+@overflow(wrap)
 priv fn key_paste_step(mut p: Parser, mut out: Vec<Key>) -> bool {
     let b = p.buf.view_of()
     let n = b.len()
@@ -166,6 +176,7 @@ priv fn key_paste_step(mut p: Parser, mut out: Vec<Key>) -> bool {
     false
 }
 
+@overflow(wrap)
 priv fn key_push_paste(b: [u8], end: u64, mut out: Vec<Key>) {
     let tmp = std.bytes.Bytes.with_capacity(end)
     if std.bytes.find_byte(b, 0, end, '\r') >= end {
@@ -187,6 +198,7 @@ priv fn key_push_paste(b: [u8], end: u64, mut out: Vec<Key>) {
 }
 
 /// UTF-8 length at `at`: 0 incomplete, 1 invalid, 2..4 valid.
+@overflow(wrap)
 priv fn key_utf8_at(b: [u8], at: u64) -> u64 {
     let b0 = b[at]
     let n: u64 = if b0 >= 0xc2 && b0 <= 0xdf { 2 }
@@ -206,6 +218,7 @@ priv fn key_utf8_at(b: [u8], at: u64) -> u64 {
 }
 
 /// Consumes one printable or UTF-8 run. Returns 0 when more bytes are needed.
+@overflow(wrap)
 priv fn key_text(p: Parser, mut out: Vec<Key>) -> u64 {
     let b = p.buf.view_of()
     let i: u64 = 0
@@ -233,6 +246,7 @@ priv fn key_text(p: Parser, mut out: Vec<Key>) -> u64 {
     i
 }
 
+@overflow(wrap)
 priv fn key_one(mut p: Parser, mut out: Vec<Key>) -> u64 {
     let b = p.buf.view_of()
     let c = b[0]
@@ -254,6 +268,7 @@ priv fn key_one(mut p: Parser, mut out: Vec<Key>) -> u64 {
 }
 
 /// Offset just past a control string terminator, or 0 when incomplete.
+@overflow(wrap)
 priv fn key_string_end(b: [u8], from: u64, allow_bel: bool) -> u64 {
     let i = from
     while i < b.len() {
@@ -267,6 +282,7 @@ priv fn key_string_end(b: [u8], from: u64, allow_bel: bool) -> u64 {
     0
 }
 
+@overflow(wrap)
 priv fn key_escape(mut p: Parser, mut out: Vec<Key>) -> u64 {
     let b = p.buf.view_of()
     let n = b.len()
@@ -307,6 +323,7 @@ priv fn key_escape(mut p: Parser, mut out: Vec<Key>) -> u64 {
     2
 }
 
+@overflow(wrap)
 priv fn key_ss3(mut out: Vec<Key>, b: [u8]) -> u64 {
     let n = b.len()
     if n < 3 { return 0 }
@@ -332,6 +349,7 @@ priv fn key_ss3(mut out: Vec<Key>, b: [u8]) -> u64 {
     3
 }
 
+@overflow(wrap)
 priv fn key_arrow(mut out: Vec<Key>, letter: u8, mods: u64) {
     if (mods & 5) != 0 {
         let ctrl = (mods & 4) != 0
@@ -351,6 +369,7 @@ priv fn key_arrow(mut out: Vec<Key>, letter: u8, mods: u64) {
     else if letter == 'D' { out.push(Key.Left) }
 }
 
+@overflow(wrap)
 priv fn key_nav(mut out: Vec<Key>, letter: u8, mods: u64) {
     match letter {
         'A' | 'B' | 'C' | 'D' => key_arrow(mut out, letter, mods),
@@ -363,6 +382,7 @@ priv fn key_nav(mut out: Vec<Key>, letter: u8, mods: u64) {
     }
 }
 
+@overflow(wrap)
 priv fn key_csi(mut p: Parser, mut out: Vec<Key>, b: [u8]) -> u64 {
     let n = b.len()
     let i: u64 = 2
@@ -385,6 +405,7 @@ priv fn key_csi(mut p: Parser, mut out: Vec<Key>, b: [u8]) -> u64 {
     0
 }
 
+@overflow(wrap)
 priv fn key_mouse(mut out: Vec<Key>, b: [u8], end: u64) {
     if end < 5 || b[2] != '<' || b[end] != 'M' { return }
     let p0: u64 = 0
@@ -406,6 +427,7 @@ priv fn key_mouse(mut out: Vec<Key>, b: [u8], end: u64) {
     else if btn == 1 { out.push(Key.WheelDown) }
 }
 
+@overflow(wrap)
 priv fn key_csi_done(mut p: Parser, mut out: Vec<Key>, b: [u8], end: u64) -> u64 {
     let used = end + 1
     if end > 2 && b[2] == '<' {
@@ -454,6 +476,7 @@ priv fn key_csi_done(mut p: Parser, mut out: Vec<Key>, b: [u8], end: u64) -> u64
 // Key codes 57344..57454: e Esc, n Enter, t Tab, b Backspace, d Delete, x ignore, A..V nav, else text.
 const KITTY_MAP: str = "entbxdDCABUVHFxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx0123456789./*-+n=xDCABUVHFxdxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
 
+@overflow(wrap)
 priv fn key_kitty(mut out: Vec<Key>, raw: u64, mods: u64) {
     let c = raw
     if raw >= 57344 && raw <= 57454 {

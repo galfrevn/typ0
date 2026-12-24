@@ -135,6 +135,7 @@ priv const ZERO: [u32; 730] = [
     0xE0100, 0xE01EF,
 ]
 
+@overflow(wrap)
 priv fn in_ranges(t: [u32], c: u32) -> bool {
     loop (lo: u64 = 0, hi: u64 = t.len() / 2) {
         if lo >= hi { break false }
@@ -146,6 +147,7 @@ priv fn in_ranges(t: [u32], c: u32) -> bool {
 }
 
 /// Cells one code point takes: 0, 1 or 2.
+@overflow(wrap)
 pub fn char_cells(c: u32) -> u64 {
     if c < 0x20 || c == 0x7f { return 0 }
     if c < 0x7f { return 1 }
@@ -154,8 +156,10 @@ pub fn char_cells(c: u32) -> u64 {
     1
 }
 
+@overflow(wrap)
 priv fn csi_final(b: u8) -> bool { b >= 0x40 && b <= 0x7e }
 
+@overflow(wrap)
 priv fn esc_end(s: str, at: u64) -> u64 {
     let n: u64 = s.len()
     if at + 1 >= n { return n }
@@ -179,8 +183,10 @@ priv fn esc_end(s: str, at: u64) -> u64 {
     }
 }
 
+@overflow(wrap)
 priv fn regional(c: u32) -> bool { c >= 0x1F1E6 && c <= 0x1F1FF }
 
+@overflow(wrap)
 priv fn cluster_at(s: str, at: u64, n: u64) -> (u64, u64) {
     let d = std.text.decode_char_bounded(s, at, n)
     let len: u64 = if d.len == 0 { 1 } else { d.len }
@@ -221,22 +227,28 @@ priv fn cluster_at(s: str, at: u64, n: u64) -> (u64, u64) {
     (mut_i, mut_w)
 }
 
+priv fn glyph(s: str, at: u64, n: u64, b: u8) -> (u64, u64) {
+    if b < 0x80 {
+        return (1, if b < 0x20 || b == 0x7f { 0 } else { 1 })
+    }
+    let st = cluster_at(s, at, n)
+    (st.0 - at, st.1)
+}
+
 /// Cells of a styled text.
+@overflow(wrap)
 pub fn cells(s: str) -> u64 {
     let n: u64 = s.len()
     loop (i: u64 = 0, w: u64 = 0) {
         if i >= n { break w }
         let b: u8 = s.byte(i)
         if b == ESC { continue(esc_end(s, i), w) }
-        if b < 0x80 {
-            let add: u64 = if b < 0x20 || b == 0x7f { 0 } else { 1 }
-            continue(i + 1, w + add)
-        }
-        let st = cluster_at(s, i, n)
-        continue(st.0, w + st.1)
+        let st = glyph(s, i, n, b)
+        continue(i + st.0, w + st.1)
     }
 }
 
+@overflow(wrap)
 priv fn sgr_reset(s: str, from: u64, stop: u64) -> bool {
     loop (i: u64 = from) {
         if i >= stop { break true }
@@ -246,6 +258,7 @@ priv fn sgr_reset(s: str, from: u64, stop: u64) -> bool {
     }
 }
 
+@overflow(wrap)
 priv fn osc8_open(s: str, at: u64, end: u64) -> bool {
     if at + 4 > end { return false }
     if s.byte(at + 2) != '8' || s.byte(at + 3) != ';' { return false }
@@ -257,6 +270,7 @@ priv fn osc8_open(s: str, at: u64, end: u64) -> bool {
     }
 }
 
+@overflow(wrap)
 priv fn active_flags(s: str, end: u64) -> (bool, bool) {
     loop (i: u64 = 0, sgr: bool = false, link: bool = false) {
         if i >= end { break (sgr, link) }
@@ -276,12 +290,14 @@ priv fn active_flags(s: str, end: u64) -> (bool, bool) {
     }
 }
 
+@overflow(wrap)
 priv fn append_close(mut out: std.bytes.Bytes, sgr: bool, link: bool) {
     if link { out.push_str(LINK_CLOSE) }
     if sgr { out.push_str(RESET) }
 }
 
 /// Cuts to at most `max` cells, ending in "…" when cut and closing open styles.
+@overflow(wrap)
 pub fn fit(s: str, max: u64) -> str {
     if cells(s) <= max { return s.clone() }
     if max == 0 { return "" }
@@ -291,15 +307,9 @@ pub fn fit(s: str, max: u64) -> str {
         if i >= n { break end }
         let b: u8 = s.byte(i)
         if b == ESC { continue(esc_end(s, i), w, end) }
-        if b < 0x80 {
-            let c: u64 = if b < 0x20 || b == 0x7f { 0 } else { 1 }
-            if w + c > budget { break end }
-            continue(i + 1, w + c, i + 1)
-        }
-        let st = cluster_at(s, i, n)
-        let c: u64 = st.1
-        if w + c > budget { break end }
-        continue(st.0, w + c, st.0)
+        let st = glyph(s, i, n, b)
+        if w + st.1 > budget { break end }
+        continue(i + st.0, w + st.1, i + st.0)
     }
     let flags = active_flags(s, cut)
     let out = std.bytes.Bytes.new()
@@ -310,6 +320,7 @@ pub fn fit(s: str, max: u64) -> str {
 }
 
 /// Pads with spaces on the right to `n` cells.
+@overflow(wrap)
 pub fn pad(s: str, n: u64) -> str {
     let w: u64 = cells(s)
     if w >= n { return s.clone() }
@@ -319,6 +330,7 @@ pub fn pad(s: str, n: u64) -> str {
     out.into_str() ?? ""
 }
 
+@overflow(wrap)
 priv fn apply_esc(s: str, at: u64, e: u64, mut sgr: std.bytes.Bytes, mut link: std.bytes.Bytes) {
     if at + 1 >= e { return }
     if s.byte(at + 1) == '[' && e > at + 2 && s.byte(e - 1) == 'm' {
@@ -335,6 +347,7 @@ priv fn apply_esc(s: str, at: u64, e: u64, mut sgr: std.bytes.Bytes, mut link: s
     }
 }
 
+@overflow(wrap)
 priv fn wrap_flush(mut out: Vec<str>, mut row: std.bytes.Bytes, mut start_sgr: std.bytes.Bytes, mut start_link: std.bytes.Bytes, end_sgr: std.bytes.Bytes, end_link: std.bytes.Bytes, first: str, rest: str) {
     let tmp = std.bytes.Bytes.new()
     if out.len() == 0 {
@@ -355,6 +368,7 @@ priv fn wrap_flush(mut out: Vec<str>, mut row: std.bytes.Bytes, mut start_sgr: s
     start_link.push_bytes(end_link.view_of())
 }
 
+@overflow(wrap)
 priv fn wrap_space(mut out: Vec<str>, mut row: std.bytes.Bytes, mut start_sgr: std.bytes.Bytes, mut start_link: std.bytes.Bytes, end_sgr: std.bytes.Bytes, end_link: std.bytes.Bytes, row_w: u64, first_budget: u64, rest_budget: u64, first: str, rest: str) -> u64 {
     let budget: u64 = if out.len() == 0 { first_budget } else { rest_budget }
     if row_w + 1 > budget && row_w > 0 {
@@ -366,6 +380,7 @@ priv fn wrap_space(mut out: Vec<str>, mut row: std.bytes.Bytes, mut start_sgr: s
     row_w + 1
 }
 
+@overflow(wrap)
 priv fn wrap_word(mut out: Vec<str>, mut row: std.bytes.Bytes, mut start_sgr: std.bytes.Bytes, mut start_link: std.bytes.Bytes, mut end_sgr: std.bytes.Bytes, mut end_link: std.bytes.Bytes, word: str, row_w: u64, first_budget: u64, rest_budget: u64, first: str, rest: str) -> u64 {
     let mut_rw: u64 = row_w
     let n: u64 = word.len()
@@ -378,13 +393,9 @@ priv fn wrap_word(mut out: Vec<str>, mut row: std.bytes.Bytes, mut start_sgr: st
             apply_esc(word, at, e, mut end_sgr, mut end_link)
             continue(e)
         }
-        let mut_len: u64 = 1
-        let mut_c: u64 = if b < 0x20 || b == 0x7f { 0 } else { 1 }
-        if b >= 0x80 {
-            let st = cluster_at(word, at, n)
-            mut_len = st.0 - at
-            mut_c = st.1
-        }
+        let st = glyph(word, at, n, b)
+        let mut_len: u64 = st.0
+        let mut_c: u64 = st.1
         let budget: u64 = if out.len() == 0 { first_budget } else { rest_budget }
         if mut_c > 0 && mut_rw + mut_c > budget && mut_rw > 0 {
             wrap_flush(mut out, mut row, mut start_sgr, mut start_link, end_sgr, end_link, first, rest)
@@ -398,6 +409,7 @@ priv fn wrap_word(mut out: Vec<str>, mut row: std.bytes.Bytes, mut start_sgr: st
 
 /// Word-wraps a styled text to `max` cells. Styles open at a break are closed and reopened. Words longer than
 /// `max` are split. `first` starts row one and `rest` every other row; both count toward `max`.
+@overflow(wrap)
 pub fn wrap(s: str, max: u64, first: str, rest: str) -> Vec<str> {
     let fw: u64 = cells(first)
     let rw: u64 = cells(rest)
@@ -457,13 +469,9 @@ pub fn wrap(s: str, max: u64, first: str, rest: str) -> Vec<str> {
             }
             continue(i + 1, mut_rw, mut_ww, mut_ls)
         }
-        let mut_len: u64 = 1
-        let mut_c: u64 = if b < 0x20 || b == 0x7f { 0 } else { 1 }
-        if b >= 0x80 {
-            let st = cluster_at(s, i, n)
-            mut_len = st.0 - i
-            mut_c = st.1
-        }
+        let st = glyph(s, i, n, b)
+        let mut_len: u64 = st.0
+        let mut_c: u64 = st.1
         word.push_str_range(s, i, mut_len)
         let ls2: bool = if mut_c > 0 { false } else { mut_ls }
         continue(i + mut_len, mut_rw, mut_ww + mut_c, ls2)

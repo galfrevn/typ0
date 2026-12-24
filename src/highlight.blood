@@ -185,23 +185,26 @@ priv const KM: [u64; 41] = [
     0x10000002, 0x20000003, 0, 0, 0x4000007, 0x8000007,
 ]
 
-@inline(never)
+@overflow(wrap)
 priv fn lower(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
-@inline(never)
+@overflow(wrap)
 priv fn is_alpha(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
-@inline(never)
+@overflow(wrap)
 priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
-@inline(never)
+@overflow(wrap)
 priv fn is_ident_start(c: u8) -> bool { is_alpha(c) || c == '_' || c == '$' }
+@overflow(wrap)
 priv fn is_ident_continue(c: u8) -> bool { is_ident_start(c) || is_digit(c) }
-@inline(never)
+@overflow(wrap)
 priv fn is_ws(c: u8) -> bool { c == ' ' || c == '\t' || c == '\r' || c == '\n' }
+@overflow(wrap)
 priv fn is_op(c: u8) -> bool {
     c == '+' || c == '-' || c == '*' || c == '/' || c == '%' || c == '=' || c == '<' || c == '>' ||
     c == '!' || c == '&' || c == '|' || c == '^' || c == '~' || c == '?' || c == ':'
 }
 
-priv fn at_pat(text: str, at: u64, pat: [u8]) -> bool {
+@overflow(wrap)
+priv fn at_pat(text: view str, at: u64, pat: [u8]) -> bool {
     let n = text.len()
     let m: u64 = pat.len
     if at > n || m > n - at { return false }
@@ -213,7 +216,8 @@ priv fn at_pat(text: str, at: u64, pat: [u8]) -> bool {
     true
 }
 
-priv fn eqi(text: str, at: u64, pat: [u8]) -> bool {
+@overflow(wrap)
+priv fn eqi(text: view str, at: u64, pat: [u8]) -> bool {
     let j: u64 = 0
     while j < pat.len {
         if lower(text.byte(at + j)) != lower(pat[j]) { return false }
@@ -222,8 +226,8 @@ priv fn eqi(text: str, at: u64, pat: [u8]) -> bool {
     true
 }
 
-@inline(never)
-priv fn lid(s: str, a: u64, b: u64) -> u8 {
+@overflow(wrap)
+priv fn lid(s: view str, a: u64, b: u64) -> u8 {
     if b <= a || b - a > 24 { return 0 }
     let m = b - a
     let h: u64 = 0
@@ -256,6 +260,7 @@ priv fn lid(s: str, a: u64, b: u64) -> u8 {
 }
 
 /// Language name from a file path, or "" when unknown.
+@overflow(wrap)
 pub fn lang_of(path: str) -> str {
     let n = path.len()
     if n == 0 { return "" }
@@ -281,8 +286,8 @@ pub fn lang_of(path: str) -> str {
     NAMES[id3.to_u64()]
 }
 
-@inline(never)
-priv fn kw_paint(text: str, s: u64, e: u64, hh: u64, mask: u64, fold: bool) -> u8 {
+@overflow(wrap)
+priv fn kw_paint(text: view str, s: u64, e: u64, hh: u64, mask: u64, fold: bool) -> u8 {
     let m = e - s
     if m > 16 { return 0 }
     let slot0 = (hh ^ (hh >> 16)) & 1023
@@ -322,6 +327,7 @@ priv fn kw_paint(text: str, s: u64, e: u64, hh: u64, mask: u64, fold: bool) -> u
     0
 }
 
+@overflow(wrap)
 priv fn push_styled(mut out: std.text.Builder, paint: u8, text: str, a: u64, b: u64) {
     if b <= a { return }
     out.push_str(PAINTS[(paint & 31).to_u64()])
@@ -329,14 +335,15 @@ priv fn push_styled(mut out: std.text.Builder, paint: u8, text: str, a: u64, b: 
     out.push_str(app.style.RESET)
 }
 
+@overflow(wrap)
 priv fn tok(mut out: std.text.Builder, text: str, run: u64, a: u64, b: u64, paint: u8) {
     if b <= a { return }
     if a > run { out.push_str_range(text, run, a - run) }
     push_styled(mut out, paint, text, a, b)
 }
 
-@inline(never)
-priv fn find_plain(text: str, start: u64, needle: [u8]) -> u64 {
+@overflow(wrap)
+priv fn find_plain(text: view str, start: u64, needle: [u8]) -> u64 {
     let n = text.len()
     let m: u64 = needle.len
     if m == 0 || start >= n { return n }
@@ -348,8 +355,8 @@ priv fn find_plain(text: str, start: u64, needle: [u8]) -> u64 {
     n
 }
 
-@inline(never)
-priv fn find_unescaped(text: str, start: u64, needle: [u8]) -> u64 {
+@overflow(wrap)
+priv fn find_unescaped(text: view str, start: u64, needle: [u8]) -> u64 {
     let n = text.len()
     let m: u64 = needle.len
     if m == 0 || start >= n { return n }
@@ -366,8 +373,8 @@ priv fn find_unescaped(text: str, start: u64, needle: [u8]) -> u64 {
     n
 }
 
-@inline(never)
-priv fn find_str(text: str, start: u64, q: u8, esc: u64) -> u64 {
+@overflow(wrap)
+priv fn find_str(text: view str, start: u64, q: u8, esc: u64) -> u64 {
     let n = text.len()
     let j = start
     while j < n {
@@ -385,8 +392,8 @@ priv fn find_str(text: str, start: u64, q: u8, esc: u64) -> u64 {
     n
 }
 
-@inline(never)
-priv fn raw_close(text: str, start: u64, hashes: u64) -> u64 {
+@overflow(wrap)
+priv fn raw_close(text: view str, start: u64, hashes: u64) -> u64 {
     let n = text.len()
     let j = start
     while j < n {
@@ -406,8 +413,8 @@ priv fn raw_close(text: str, start: u64, hashes: u64) -> u64 {
     n
 }
 
-@inline(never)
-priv fn find_brace(text: str, start: u64, limit: u64) -> u64 {
+@overflow(wrap)
+priv fn find_brace(text: view str, start: u64, limit: u64) -> u64 {
     let j = start
     let depth: u64 = 1
     while j < limit && depth > 0 {
@@ -419,7 +426,8 @@ priv fn find_brace(text: str, start: u64, limit: u64) -> u64 {
     j
 }
 
-priv fn bracket_close(text: str, start: u64, n: u64) -> u64 {
+@overflow(wrap)
+priv fn bracket_close(text: view str, start: u64, n: u64) -> u64 {
     let j = start
     let depth: u64 = 0
     while j < n {
@@ -434,8 +442,8 @@ priv fn bracket_close(text: str, start: u64, n: u64) -> u64 {
     n
 }
 
-@inline(never)
-priv fn find_paren(text: str, start: u64, limit: u64) -> u64 {
+@overflow(wrap)
+priv fn find_paren(text: view str, start: u64, limit: u64) -> u64 {
     let j = start
     let depth: u64 = 1
     while j < limit && depth > 0 {
@@ -447,8 +455,8 @@ priv fn find_paren(text: str, start: u64, limit: u64) -> u64 {
     j
 }
 
-@inline(never)
-priv fn var_end(text: str, i: u64, limit: u64) -> u64 {
+@overflow(wrap)
+priv fn var_end(text: view str, i: u64, limit: u64) -> u64 {
     if i >= limit || text.byte(i) != '$' { return i }
     if i + 1 >= limit { return i + 1 }
     let b = text.byte(i + 1)
@@ -474,51 +482,53 @@ priv fn var_end(text: str, i: u64, limit: u64) -> u64 {
     }
 }
 
-priv fn shell_kw(text: str, at: u64) -> bool {
+@overflow(wrap)
+priv fn shell_kw(text: view str, at: u64) -> bool {
     at_pat(text, at, b"if") || at_pat(text, at, b"then") || at_pat(text, at, b"else") || at_pat(text, at, b"elif") ||
     at_pat(text, at, b"while") || at_pat(text, at, b"until") || at_pat(text, at, b"do") || at_pat(text, at, b"time") ||
     at_pat(text, at, b"sudo") || at_pat(text, at, b"env") || at_pat(text, at, b"command")
 }
 
 @overflow(wrap)
-priv fn hl_step(text: str, at: u64, limit: u64) -> u64 {
+priv fn hl_step(text: view str, at: u64, limit: u64) -> u64 {
     if at >= limit { return limit }
     let n = std.text.scalar_len(text.byte(at))
     let e = at + if n == 0 { 1 } else { n }
     if e > limit { limit } else { e }
 }
 
-@inline(never)
+@overflow(wrap)
 priv fn emit_part(mut out: std.text.Builder, text: str, seg: u64, a: u64, b: u64, base: u8, paint: u8) {
     if a > seg { push_styled(mut out, base, text, seg, a) }
     push_styled(mut out, paint, text, a, b)
 }
 
-@inline(never)
+@overflow(wrap)
 priv fn emit_string(mut out: std.text.Builder, text: str, a: u64, b: u64, esc: u64, interp: u64, paint: u8) {
+    let tv: view str = text
     let seg = a
     let i = a
     while i < b {
-        let c = text.byte(i)
+        let c = tv.byte(i)
         let e: u64 = 0
         let mark: u8 = 8
-        if (interp & 16) != 0 && c == '\\' && i + 1 < b && text.byte(i + 1) == '(' {
-            e = find_paren(text, i + 2, b)
+        if (interp & 16) != 0 && c == '\\' && i + 1 < b && tv.byte(i + 1) == '(' {
+            e = find_paren(tv, i + 2, b)
         } else if esc == 1 && c == '\\' {
-            e = if i + 1 < b { hl_step(text, i + 1, b) } else { b }
+            e = if i + 1 < b { hl_step(tv, i + 1, b) } else { b }
             mark = 7
-        } else if esc == 2 && (c == '"' || c == '\'') && i + 1 < b && text.byte(i + 1) == c {
+        } else if esc == 2 && (c == '"' || c == '\'') && i + 1 < b && tv.byte(i + 1) == c {
             e = i + 2
             mark = 7
         } else if (((interp & 1) != 0 && c == '#') || ((interp & 2) != 0 && c == '$'))
-            && i + 1 < b && text.byte(i + 1) == '{' {
-            e = find_brace(text, i + 2, b)
+            && i + 1 < b && tv.byte(i + 1) == '{' {
+            e = find_brace(tv, i + 2, b)
         } else if (interp & 4) != 0 && c == '$' {
-            let v = var_end(text, i, b)
+            let v = var_end(tv, i, b)
             if v > i { e = v }
         } else if (interp & 8) != 0 && c == '{' {
-            if i + 1 < b && text.byte(i + 1) == '{' { i += 2; continue }
-            e = find_brace(text, i + 1, b)
+            if i + 1 < b && tv.byte(i + 1) == '{' { i += 2; continue }
+            e = find_brace(tv, i + 1, b)
         }
         if e > i {
             emit_part(mut out, text, seg, i, e, paint, mark)
@@ -530,7 +540,8 @@ priv fn emit_string(mut out: std.text.Builder, text: str, a: u64, b: u64, esc: u
     }
     if seg < b { push_styled(mut out, paint, text, seg, b) }
 }
-priv fn hash16(text: str, a: u64, b: u64) -> u64 {
+@overflow(wrap)
+priv fn hash16(text: view str, a: u64, b: u64) -> u64 {
     let h: u64 = 5381
     let i = a
     while i < b {
@@ -557,14 +568,15 @@ priv const NUMCLASS: [u8; 256] = [
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
 ]
 
-priv fn run_mask(text: str, j0: u64, n: u64, mask: u64) -> u64 {
+@overflow(wrap)
+priv fn run_mask(text: view str, j0: u64, n: u64, mask: u64) -> u64 {
     let j = j0
     while j < n && (NUMCLASS[text.byte(j).to_u64()].to_u64() & mask) != 0 { j += 1 }
     j
 }
 
-@inline(never)
-priv fn scan_num(text: str, i: u64, n: u64, toml: bool, css: bool) -> u64 {
+@overflow(wrap)
+priv fn scan_num(text: view str, i: u64, n: u64, toml: bool, css: bool) -> u64 {
     let j = i
     let c = text.byte(j)
     if c == '-' || c == '+' { j += 1 }
@@ -593,7 +605,8 @@ priv fn scan_num(text: str, i: u64, n: u64, toml: bool, css: bool) -> u64 {
     }
     j
 }
-priv fn all_caps(text: str, s: u64, e: u64) -> bool {
+@overflow(wrap)
+priv fn all_caps(text: view str, s: u64, e: u64) -> bool {
     let k = s
     while k < e && text.byte(k) == '_' { k += 1 }
     if e <= k + 1 { return false }
@@ -607,7 +620,8 @@ priv fn all_caps(text: str, s: u64, e: u64) -> bool {
     true
 }
 
-priv fn at_bol(text: str, i: u64) -> bool {
+@overflow(wrap)
+priv fn at_bol(text: view str, i: u64) -> bool {
     let j = i
     while j > 0 {
         j -= 1
@@ -618,13 +632,15 @@ priv fn at_bol(text: str, i: u64) -> bool {
     true
 }
 
-priv fn next_ns(text: str, i: u64, n: u64) -> u64 {
+@overflow(wrap)
+priv fn next_ns(text: view str, i: u64, n: u64) -> u64 {
     let j = i
     while j < n && (text.byte(j) == ' ' || text.byte(j) == '\t') { j += 1 }
     j
 }
 
-priv fn key_end(text: str, i: u64, n: u64, fl: u64) -> u64 {
+@overflow(wrap)
+priv fn key_end(text: view str, i: u64, n: u64, fl: u64) -> u64 {
     let j = i
     while j < n {
         let c = text.byte(j)
@@ -644,7 +660,8 @@ priv fn key_end(text: str, i: u64, n: u64, fl: u64) -> u64 {
     i
 }
 
-priv fn key_string_after(text: str, from: u64, n: u64, fl: u64) -> bool {
+@overflow(wrap)
+priv fn key_string_after(text: view str, from: u64, n: u64, fl: u64) -> bool {
     let k = next_ns(text, from, n)
     if k >= n { return false }
     let c = text.byte(k)
@@ -656,46 +673,48 @@ priv fn key_string_after(text: str, from: u64, n: u64, fl: u64) -> bool {
     false
 }
 
-priv fn bare_key(text: str, i: u64, n: u64, fl: u64) -> u64 {
+@overflow(wrap)
+priv fn bare_key(text: view str, i: u64, n: u64, fl: u64) -> u64 {
     if i >= n { return 0 }
     if (fl & (F_TOML | F_INI)) != 0 && text.byte(i) == '.' { return 0 }
     let e = key_end(text, i, n, fl)
     if e > i { e } else { 0 }
 }
 
-@inline(never)
+@overflow(wrap)
 priv fn md_inline(mut out: std.text.Builder, text: str, from: u64, n: u64) {
+    let tv: view str = text
     let run = from
     let i = from
     while i < n {
-        let c = text.byte(i)
+        let c = tv.byte(i)
         let e: u64 = 0
         let mark: u8 = 0
         if c == '`' {
-            let close = find_plain(text, i + 1, b"`")
+            let close = find_plain(tv, i + 1, b"`")
             if close < n { e = close + 1; mark = 6 }
         }
-        if c == '[' || (c == '!' && i + 1 < n && text.byte(i + 1) == '[') {
+        if c == '[' || (c == '!' && i + 1 < n && tv.byte(i + 1) == '[') {
             let b = if c == '!' { i + 2 } else { i + 1 }
-            let rb = find_plain(text, b, b"]")
-            if rb < n && rb + 1 < n && text.byte(rb + 1) == '(' {
-                let rp = find_plain(text, rb + 2, b")")
+            let rb = find_plain(tv, b, b"]")
+            if rb < n && rb + 1 < n && tv.byte(rb + 1) == '(' {
+                let rp = find_plain(tv, rb + 2, b")")
                 if rp < n { e = rp + 1; mark = 19 }
             }
         }
-        if (c == '*' || c == '_') && i + 1 < n && text.byte(i + 1) == c {
+        if (c == '*' || c == '_') && i + 1 < n && tv.byte(i + 1) == c {
             let needle: [u8] = if c == '*' { b"**" } else { b"__" }
-            let close = find_plain(text, i + 2, needle)
+            let close = find_plain(tv, i + 2, needle)
             if close < n { e = close + 2; mark = 4 }
         }
         if c == '\\' && i + 1 < n {
-            e = hl_step(text, i + 1, n)
+            e = hl_step(tv, i + 1, n)
             mark = 7
         }
         if c == '&' {
             let j = i + 1
-            while j < n && j - i < 12 && (is_alpha(text.byte(j)) || is_digit(text.byte(j)) || text.byte(j) == '#') { j += 1 }
-            if j < n && text.byte(j) == ';' { e = j + 1; mark = 2 }
+            while j < n && j - i < 12 && (is_alpha(tv.byte(j)) || is_digit(tv.byte(j)) || tv.byte(j) == '#') { j += 1 }
+            if j < n && tv.byte(j) == ';' { e = j + 1; mark = 2 }
         }
         if e > i {
             if i > run { out.push_str_range(text, run, i - run) }
@@ -708,25 +727,27 @@ priv fn md_inline(mut out: std.text.Builder, text: str, from: u64, n: u64) {
     }
     if run < n { out.push_str_range(text, run, n - run) }
 }
+@overflow(wrap)
 priv fn md_line(text: str) -> str {
-    let n = text.len()
+    let tv: view str = text
+    let n = tv.len()
     let out = std.text.Builder.with_capacity(n + 32)
-    let s = next_ns(text, 0, n)
+    let s = next_ns(tv, 0, n)
     if s >= n {
         out.push_str_range(text, 0, n)
         return out.finish()
     }
-    let b = text.byte(s)
-    if (b == '`' || b == '~') && s + 2 < n && text.byte(s + 1) == b && text.byte(s + 2) == b {
+    let b = tv.byte(s)
+    if (b == '`' || b == '~') && s + 2 < n && tv.byte(s + 1) == b && tv.byte(s + 2) == b {
         push_styled(mut out, 12, text, 0, n)
         return out.finish()
     }
     if b == '#' {
         let j = s
-        while j < n && text.byte(j) == '#' { j += 1 }
-        if j - s <= 6 && (j >= n || text.byte(j) == ' ' || text.byte(j) == '\t') {
+        while j < n && tv.byte(j) == '#' { j += 1 }
+        if j - s <= 6 && (j >= n || tv.byte(j) == ' ' || tv.byte(j) == '\t') {
             if s > 0 { out.push_str_range(text, 0, s) }
-            let he = if j < n { next_ns(text, j, n) } else { j }
+            let he = if j < n { next_ns(tv, j, n) } else { j }
             push_styled(mut out, 4, text, s, he)
             md_inline(mut out, text, he, n)
             return out.finish()
@@ -739,8 +760,8 @@ priv fn md_line(text: str) -> str {
     if (b == '-' || b == '*' || b == '_') {
         let j = s
         let cnt: u64 = 0
-        while j < n && (text.byte(j) == b || text.byte(j) == ' ') {
-            if text.byte(j) == b { cnt += 1 }
+        while j < n && (tv.byte(j) == b || tv.byte(j) == ' ') {
+            if tv.byte(j) == b { cnt += 1 }
             j += 1
         }
         if j >= n && cnt >= 3 {
@@ -748,11 +769,11 @@ priv fn md_line(text: str) -> str {
             return out.finish()
         }
     }
-    let mark: u64 = if (b == '-' || b == '*' || b == '+') && s + 1 < n && text.byte(s + 1) == ' ' { s + 1 }
+    let mark: u64 = if (b == '-' || b == '*' || b == '+') && s + 1 < n && tv.byte(s + 1) == ' ' { s + 1 }
         else if is_digit(b) {
             let j = s
-            while j < n && is_digit(text.byte(j)) { j += 1 }
-            if j < n && text.byte(j) == '.' && j + 1 < n && text.byte(j + 1) == ' ' { j + 1 } else { 0 }
+            while j < n && is_digit(tv.byte(j)) { j += 1 }
+            if j < n && tv.byte(j) == '.' && j + 1 < n && tv.byte(j + 1) == ' ' { j + 1 } else { 0 }
         } else { 0 }
     if mark > s {
         if s > 0 { out.push_str_range(text, 0, s) }
@@ -764,9 +785,10 @@ priv fn md_line(text: str) -> str {
     out.finish()
 }
 
-priv fn diff_line(text: str) -> str {
+@overflow(wrap)
+priv fn diff_line(text: view str) -> str {
     let n = text.len()
-    if n == 0 { return text.clone() }
+    if n == 0 { return text.to_owned() }
     let b = text.byte(0)
     let paint: u8 = if b == '+' && !at_pat(text, 0, b"+++") { 20 }
         else if b == '-' && !at_pat(text, 0, b"---") { 21 }
@@ -775,52 +797,53 @@ priv fn diff_line(text: str) -> str {
         else if at_pat(text, 0, b"+++") || at_pat(text, 0, b"---") { 23 }
         else if at_pat(text, 0, b"diff ") || at_pat(text, 0, b"index ") || at_pat(text, 0, b"new file") || at_pat(text, 0, b"deleted file") || at_pat(text, 0, b"similarity") || at_pat(text, 0, b"rename") || at_pat(text, 0, b"Binary") { 12 }
         else { 0 }
-    if paint == 0 { return text.clone() }
+    if paint == 0 { return text.to_owned() }
     let out = std.text.Builder.with_capacity(n + 20)
     push_styled(mut out, paint, text, 0, n)
     out.finish()
 }
 
-@inline(never)
+@overflow(wrap)
 priv fn markup(mut out: std.text.Builder, text: str, start: u64, n: u64, jsx: bool, mut jx: u64) -> u64 {
+    let tv: view str = text
     let j0 = start + 1
-    if j0 < n && (text.byte(j0) == '!' || text.byte(j0) == '?') {
-        let close = find_plain(text, j0 + 1, b">")
+    if j0 < n && (tv.byte(j0) == '!' || tv.byte(j0) == '?') {
+        let close = find_plain(tv, j0 + 1, b">")
         let end = if close < n { close + 1 } else { n }
         push_styled(mut out, 12, text, start, end)
         return end
     }
-    let closing = j0 < n && text.byte(j0) == '/'
+    let closing = j0 < n && tv.byte(j0) == '/'
     let j = if closing { j0 + 1 } else { j0 }
     if start < j { out.push_str_range(text, start, j - start) }
     let ns = j
     while j < n {
-        let c = text.byte(j)
+        let c = tv.byte(j)
         if is_alpha(c) || is_digit(c) || c == '_' || c == '-' || c == ':' || c == '.' { j += 1 } else { break }
     }
     if j > ns { push_styled(mut out, 15, text, ns, j) }
     while j < n {
-        let c = text.byte(j)
+        let c = tv.byte(j)
         if c == '>' {
             out.push_str_range(text, j, 1)
             if jsx { jx = if closing { 0 } else { 1 } }
             return j + 1
         }
-        if c == '/' && j + 1 < n && text.byte(j + 1) == '>' {
+        if c == '/' && j + 1 < n && tv.byte(j + 1) == '>' {
             out.push_str_range(text, j, 2)
             if jsx { jx = 0 }
             return j + 2
         }
         if c == '"' || c == '\'' {
             let esc: u64 = if jsx { 1 } else { 0 }
-            let close = find_str(text, j + 1, c, esc)
+            let close = find_str(tv, j + 1, c, esc)
             let end = if close < n { close + 1 } else { n }
             emit_string(mut out, text, j, end, esc, 0, 6)
             j = end
             continue
         }
         if jsx && c == '{' {
-            let end = find_brace(text, j + 1, n)
+            let end = find_brace(tv, j + 1, n)
             push_styled(mut out, 8, text, j, end)
             j = end
             continue
@@ -828,20 +851,21 @@ priv fn markup(mut out: std.text.Builder, text: str, start: u64, n: u64, jsx: bo
         if is_alpha(c) || c == '_' || c == ':' || c == '@' {
             let ns2 = j
             while j < n {
-                let x = text.byte(j)
+                let x = tv.byte(j)
                 if is_alpha(x) || is_digit(x) || x == '_' || x == '-' || x == ':' || x == '.' || x == '@' { j += 1 } else { break }
             }
             push_styled(mut out, 16, text, ns2, j)
             continue
         }
-        let e = hl_step(text, j, n)
+        let e = hl_step(tv, j, n)
         out.push_str_range(text, j, e - j)
         j = e
     }
     n
 }
 
-priv fn jsx_ok(text: str, i: u64, n: u64) -> bool {
+@overflow(wrap)
+priv fn jsx_ok(text: view str, i: u64, n: u64) -> bool {
     if i + 1 >= n { return false }
     let n1 = text.byte(i + 1)
     if n1 == '/' { return true }
@@ -868,7 +892,8 @@ priv fn jsx_ok(text: str, i: u64, n: u64) -> bool {
     true
 }
 
-priv fn is_def_kw(text: str, s: u64, e: u64) -> bool {
+@overflow(wrap)
+priv fn is_def_kw(text: view str, s: u64, e: u64) -> bool {
     let m = e - s
     if m == 2 { return at_pat(text, s, b"fn") || at_pat(text, s, b"def") }
     if m == 3 { return at_pat(text, s, b"fun") || at_pat(text, s, b"sub") }
@@ -900,28 +925,31 @@ priv fn hl_clean(s: str) -> str {
     out.into_str_lossy()
 }
 
-@inline(never)
+@overflow(wrap)
 priv fn plain_state(mut out: std.text.Builder, text: str, run: u64, i: u64, n: u64, needle: [u8], paint: u8) -> (u64, bool) {
-    let close = find_plain(text, i, needle)
+    let tv: view str = text
+    let close = find_plain(tv, i, needle)
     let m: u64 = needle.len
     let end = if close < n { close + m } else { n }
     tok(mut out, text, run, i, end, paint)
     (end, close < n)
 }
 
-@inline(never)
+@overflow(wrap)
 priv fn triple_str(mut out: std.text.Builder, text: str, run: u64, start: u64, body: u64, n: u64, q: u8, esc: u64, im: u64) -> (u64, bool) {
+    let tv: view str = text
     let needle: [u8] = if q == '\'' { b"'''" } else { b"\"\"\"" }
-    let close = if esc == 0 { find_plain(text, body, needle) } else { find_unescaped(text, body, needle) }
+    let close = if esc == 0 { find_plain(tv, body, needle) } else { find_unescaped(tv, body, needle) }
     let end = if close + 3 <= n { close + 3 } else { n }
     if start > run { out.push_str_range(text, run, start - run) }
     emit_string(mut out, text, start, end, esc, im, 6)
     (end, close + 3 <= n)
 }
 
-@inline(never)
+@overflow(wrap)
 priv fn tick_str(mut out: std.text.Builder, text: str, run: u64, start: u64, body: u64, n: u64, esc: u64, im: u64) -> (u64, bool) {
-    let close = find_str(text, body, '`', esc)
+    let tv: view str = text
+    let close = find_str(tv, body, '`', esc)
     let end = if close < n { close + 1 } else { n }
     if start > run { out.push_str_range(text, run, start - run) }
     emit_string(mut out, text, start, end, esc, im, 6)
@@ -929,40 +957,22 @@ priv fn tick_str(mut out: std.text.Builder, text: str, run: u64, start: u64, bod
 }
 
 /// Colors one line. `state` carries an open block comment or string between lines; start with 0.
-@inline(never)
+@overflow(wrap)
 pub fn line(text: str, lang: str, mut state: u64) -> str {
     line_raw(hl_clean(text), lang, mut state)
 }
 
 @overflow(wrap)
 priv fn line_raw(text: str, lang: str, mut state: u64) -> str {
+    let tv: view str = text
     let id = lid(lang, 0, lang.len())
     if id == 0 { return text.clone() }
     let fl = FLAGS[id.to_u64()]
-    if (fl & F_DIFF) != 0 { state = 0; return diff_line(text) }
+    if (fl & F_DIFF) != 0 { state = 0; return diff_line(tv) }
     if (fl & F_MD) != 0 { state = 0; return md_line(text) }
-    let n = text.len()
+    let n = tv.len()
     let out = std.text.Builder.with_capacity(n * 4 + 64)
     let kmask = KM[id.to_u64()]
-    let fold = (fl & F_FOLD) != 0
-    let is_py = id == 16
-    let is_rb = id == 1 || id == 2
-    let is_ruby = id == 17
-    let is_php = id == 18
-    let is_shell = (fl & F_SHELL) != 0
-    let is_css = (fl & F_CSS) != 0
-    let is_sql = id == 30
-    let is_json = (fl & F_JSON) != 0
-    let is_yaml = (fl & F_YAML) != 0
-    let is_toml = (fl & F_TOML) != 0
-    let is_ini = (fl & F_INI) != 0
-    let is_proto = id == 40
-    let is_gql = id == 39
-    let is_docker = (fl & F_DOCKER) != 0
-    let is_make = (fl & F_MAKE) != 0
-    let is_html = (fl & F_HTML) != 0
-    let is_jsx = (fl & F_JSX) != 0
-    let is_sh = id >= 22 && id <= 25
     let i: u64 = 0
     let run: u64 = 0
     let after_fn: bool = false
@@ -1005,18 +1015,18 @@ priv fn line_raw(text: str, lang: str, mut state: u64) -> str {
                 let h = par & 0xffff
                 let dash = (par & 0x10000) != 0
                 let im = (par >> 17) & 255
-                let a = if dash { next_ns(text, 0, n) } else { 0 }
+                let a = if dash { next_ns(tv, 0, n) } else { 0 }
                 let b = n
-                let e = if b > 0 && text.byte(b - 1) == '\r' { b - 1 } else { b }
+                let e = if b > 0 && tv.byte(b - 1) == '\r' { b - 1 } else { b }
                 let k = a
-                while k < e && is_ident_continue(text.byte(k)) { k += 1 }
-                let ok = k > a && hash16(text, a, k) == h
+                while k < e && is_ident_continue(tv.byte(k)) { k += 1 }
+                let ok = k > a && hash16(tv, a, k) == h
                 let r = k
                 if ok {
-                    while r < e && (text.byte(r) == ' ' || text.byte(r) == '\t') { r += 1 }
-                    if is_php && r < e && text.byte(r) == ';' {
+                    while r < e && (tv.byte(r) == ' ' || tv.byte(r) == '\t') { r += 1 }
+                    if ((id == 18)) && r < e && tv.byte(r) == ';' {
                         r += 1
-                        while r < e && (text.byte(r) == ' ' || text.byte(r) == '\t') { r += 1 }
+                        while r < e && (tv.byte(r) == ' ' || tv.byte(r) == '\t') { r += 1 }
                     }
                 }
                 if ok && r != e { ok = false }
@@ -1047,12 +1057,12 @@ priv fn line_raw(text: str, lang: str, mut state: u64) -> str {
             }
         }
 
-        let b = text.byte(i)
+        let b = tv.byte(i)
         if b == ' ' || b == '\t' { i += 1; continue }
 
-        if is_jsx && jx != 0 {
+        if (((fl & F_JSX) != 0)) && jx != 0 {
             if b == '<' && i + 1 < n {
-                let nb = text.byte(i + 1)
+                let nb = tv.byte(i + 1)
                 if is_alpha(nb) || nb == '/' || nb == '>' {
                     if i > run { out.push_str_range(text, run, i - run) }
                     let end = markup(mut out, text, i, n, true, mut jx)
@@ -1063,7 +1073,7 @@ priv fn line_raw(text: str, lang: str, mut state: u64) -> str {
             }
             if b == '{' {
                 if i > run { out.push_str_range(text, run, i - run) }
-                let end = find_brace(text, i + 1, n)
+                let end = find_brace(tv, i + 1, n)
                 push_styled(mut out, 8, text, i, end)
                 i = end
                 run = i
@@ -1073,14 +1083,14 @@ priv fn line_raw(text: str, lang: str, mut state: u64) -> str {
             continue
         }
 
-        if is_css {
+        if (((fl & F_CSS) != 0)) {
             if b == '{' { css_depth += 1 }
             else if b == '}' && css_depth > 0 { css_depth -= 1 }
         }
 
-        if is_html {
-            if b == '<' && at_pat(text, i, b"<!--") {
-                let close = find_plain(text, i + 4, b"-->")
+        if (((fl & F_HTML) != 0)) {
+            if b == '<' && at_pat(tv, i, b"<!--") {
+                let close = find_plain(tv, i + 4, b"-->")
                 if close < n {
                     tok(mut out, text, run, i, close + 3, 10)
                     i = close + 3
@@ -1094,7 +1104,7 @@ priv fn line_raw(text: str, lang: str, mut state: u64) -> str {
                 break
             }
             if b == '<' && i + 1 < n {
-                let nb = text.byte(i + 1)
+                let nb = tv.byte(i + 1)
                 if is_alpha(nb) || nb == '/' || nb == '!' || nb == '?' {
                     if i > run { out.push_str_range(text, run, i - run) }
                     let end = markup(mut out, text, i, n, false, mut jx)
@@ -1105,8 +1115,8 @@ priv fn line_raw(text: str, lang: str, mut state: u64) -> str {
             }
             if b == '&' {
                 let j = i + 1
-                while j < n && j - i < 12 && (is_alpha(text.byte(j)) || is_digit(text.byte(j)) || text.byte(j) == '#') { j += 1 }
-                if j < n && text.byte(j) == ';' {
+                while j < n && j - i < 12 && (is_alpha(tv.byte(j)) || is_digit(tv.byte(j)) || tv.byte(j) == '#') { j += 1 }
+                if j < n && tv.byte(j) == ';' {
                     tok(mut out, text, run, i, j + 1, 2)
                     i = j + 1
                     run = i
@@ -1117,460 +1127,405 @@ priv fn line_raw(text: str, lang: str, mut state: u64) -> str {
             continue
         }
 
-        if is_php && b == '#' && i + 1 < n && text.byte(i + 1) == '[' {
-            let end = bracket_close(text, i + 1, n)
-            tok(mut out, text, run, i, end, 12)
-            i = end
-            run = i
-            continue
-        }
-        let slash_c = (fl & F_SLASH) != 0 && b == '/' && i + 1 < n && text.byte(i + 1) == '/'
-        let hash_c = ((fl & F_HASH) != 0 && b == '#')
-            || ((fl & F_HASH_WS) != 0 && b == '#' && (i == 0 || is_ws(text.byte(i - 1))))
-        let ini_c = is_ini && b == ';' && (i == 0 || is_ws(text.byte(i - 1)))
-        let dash_c = (fl & F_DASH) != 0 && b == '-' && i + 1 < n && text.byte(i + 1) == '-'
-        if slash_c || hash_c || ini_c || dash_c {
-            if dash_c && (fl & F_LUA) != 0 && i + 3 < n && at_pat(text, i, b"--[[") {
-                let close = find_plain(text, i + 4, b"]]")
-                if close < n {
-                    tok(mut out, text, run, i, close + 2, 10)
-                    i = close + 2
-                    run = i
-                    continue
-                }
-                tok(mut out, text, run, i, n, 10)
-                state = 9
-                i = n
-                run = n
-                break
-            }
-            let doc = if slash_c { i + 2 < n && (text.byte(i + 2) == '/' || text.byte(i + 2) == '!') }
-                else if dash_c { id == 21 && i + 2 < n && text.byte(i + 2) == '|' }
-                else { false }
-            let paint: u8 = if doc { 11 } else { 10 }
-            tok(mut out, text, run, i, n, paint)
-            i = n
-            run = n
-            break
-        }
-        let blk_c = (fl & F_BLOCK) != 0 && b == '/' && i + 1 < n && text.byte(i + 1) == '*'
-        let hblk_c = (fl & F_HBLOCK) != 0 && b == '{' && i + 1 < n && text.byte(i + 1) == '-'
-        if blk_c || hblk_c {
-            let c2 = if i + 2 < n { text.byte(i + 2) } else { 0 }
-            let doc = if blk_c { c2 == '*' || c2 == '!' } else { c2 == '|' }
-            let paint: u8 = if doc { 11 } else { 10 }
-            let needle: [u8] = if blk_c { b"*/" } else { b"-}" }
-            let close = find_plain(text, i + 2, needle)
-            if close < n {
-                tok(mut out, text, run, i, close + 2, paint)
-                i = close + 2
-                run = i
-                continue
-            }
-            tok(mut out, text, run, i, n, paint)
-            state = (if blk_c { 1 } else { 8 }) | (if doc { 16 } else { 0 })
-            i = n
-            run = n
-            break
-        }
+        let act: u8 = 0
+        let te: u64 = i
+        let tp: u8 = 0
+        let tesc: u64 = 0
+        let tim: u64 = 0
+        let cut = false
 
-        if (fl & F_LUA) != 0 && b == '[' && i + 1 < n && text.byte(i + 1) == '[' {
-            let close = find_plain(text, i + 2, b"]]")
-            if close < n {
-                tok(mut out, text, run, i, close + 2, 6)
-                i = close + 2
-                run = i
-                continue
-            }
-            tok(mut out, text, run, i, n, 6)
-            state = 10
-            i = n
-            run = n
-            break
-        }
-        if id == 7 && b == '[' && at_bol(text, i) && i + 1 < n && (is_alpha(text.byte(i + 1)) || text.byte(i + 1) == '_') {
-            let end = bracket_close(text, i, n)
-            tok(mut out, text, run, i, end, 12)
-            i = end
-            run = i
-            continue
-        }
-
-        if (fl & F_HASHBR) != 0 && b == '#' {
-            if (is_rb) && ((i + 1 < n && text.byte(i + 1) == '[') || (i + 2 < n && text.byte(i + 1) == '!' && text.byte(i + 2) == '[')) {
-                let j = i + 1
-                while j < n && text.byte(j) != '[' { j += 1 }
-                let mut_close = j
-                let depth: u64 = 0
-                while mut_close < n {
-                    let c = text.byte(mut_close)
-                    if c == '[' { depth += 1 }
-                    else if c == ']' { depth -= 1; if depth == 0 { mut_close += 1; break } }
-                    mut_close += 1
-                }
-                let end = if mut_close > j { mut_close } else { n }
-                tok(mut out, text, run, i, end, 12)
-                i = end
-                run = i
-                continue
-            }
-            if at_bol(text, i) {
-                let j = next_ns(text, i + 1, n)
-                let ds = j
-                while j < n && (is_alpha(text.byte(j)) || is_digit(text.byte(j)) || text.byte(j) == '_') { j += 1 }
-                if j > ds {
-                    tok(mut out, text, run, i, j, 12)
-                    i = j
-                    run = i
-                    continue
-                }
-            }
-        }
-
-        if b == '@' {
-            if is_ruby {
-                let j = i + 1
-                if j < n && text.byte(j) == '@' { j += 1 }
-                let vs = j
-                while j < n && is_ident_continue(text.byte(j)) { j += 1 }
-                if j > vs {
-                    tok(mut out, text, run, i, j, 17)
-                    i = j
-                    run = i
-                    continue
-                }
-            } else if (fl & F_ATTR) != 0 || is_css {
-                let j = i + 1
-                while j < n && is_ident_continue(text.byte(j)) { j += 1 }
-                if j > i + 1 {
-                    tok(mut out, text, run, i, j, 12)
-                    i = j
-                    run = i
-                    continue
-                }
-            }
-        }
-
-        if is_shell && b == '$' {
-            let j = var_end(text, i, n)
-            if j > i {
-                tok(mut out, text, run, i, j, 17)
-                i = j
-                run = i
-                continue
-            }
-        }
-        if b == '$' && (is_php || is_css || is_gql) && i + 1 < n && is_ident_start(text.byte(i + 1)) {
-            let j = i + 2
-            while j < n && is_ident_continue(text.byte(j)) { j += 1 }
-            tok(mut out, text, run, i, j, 17)
-            i = j
-            run = i
-            continue
-        }
-
-        if is_shell && b == '-' && i + 1 < n && (is_alpha(text.byte(i + 1)) || text.byte(i + 1) == '-') {
-            let j = i + 1
-            while j < n && (is_ident_continue(text.byte(j)) || text.byte(j) == '-') { j += 1 }
-            tok(mut out, text, run, i, j, 18)
-            i = j
-            run = i
-            continue
-        }
-        if is_shell && cmd && (b == '/' || b == '~' || (b == '.' && i + 1 < n && (text.byte(i + 1) == '/' || is_alpha(text.byte(i + 1))))) {
-            let j = i + 1
-            while j < n && (is_ident_continue(text.byte(j)) || text.byte(j) == '/' || text.byte(j) == '.' || text.byte(j) == '-' || text.byte(j) == '~' || text.byte(j) == ':') { j += 1 }
-            tok(mut out, text, run, i, j, 5)
-            i = j
-            run = i
-            cmd = false
-            continue
-        }
-
-        if (fl & F_HEREDOC) != 0 && b == '<' && i + 1 < n && text.byte(i + 1) == '<' {
-            let j = i + 2
-            let ok = if is_php {
-                if j < n && text.byte(j) == '<' { j += 1; true } else { false }
-            } else {
-                !(j < n && text.byte(j) == '<')
-            }
-            if ok {
-                let dash = j < n && (text.byte(j) == '-' || text.byte(j) == '~')
-                if dash { j += 1 }
-                let quote = if j < n && (text.byte(j) == '\'' || text.byte(j) == '"' || text.byte(j) == '`') { text.byte(j) } else { 0 }
-                if quote != 0 { j += 1 }
-                let ds = j
-                while j < n && is_ident_continue(text.byte(j)) { j += 1 }
-                if j > ds {
-                    let h = hash16(text, ds, j)
-                    if quote != 0 && j < n && text.byte(j) == quote { j += 1 }
-                    let im: u64 = if quote != 0 { 0 } else if is_ruby { 1 } else { 6 }
-                    tok(mut out, text, run, i, j, 14)
-                    state = 7 | (h << 4) | (if dash { 1 << 20 } else { 0 }) | (im << 21)
-                    i = j
-                    run = i
-                    i = n
-                    break
-                }
-            }
-        }
-
-        if (fl & F_YAML) != 0 || (fl & F_TOML) != 0 || (fl & F_INI) != 0 {
-            if (is_ini || is_toml) && b == '[' && at_bol(text, i) {
-                let close = find_plain(text, i + 1, b"]")
-                let end0 = if close < n { close + 1 } else { n }
-                let end = if is_toml { bracket_close(text, i, n) } else { end0 }
-                tok(mut out, text, run, i, end, 12)
-                i = end
-                run = i
-                continue
-            }
-            let ke = bare_key(text, i, n, fl)
-            if ke > i {
-                tok(mut out, text, run, i, ke, 13)
-                i = ke
-                run = i
-                continue
-            }
-        }
-
-        if is_css && b == '#' {
+        if (fl & F_RAW) != 0 && (id == 1 || id == 2) && b == 'r' && (i == 0 || !is_ident_continue(tv.byte(i - 1))) {
             let j = i + 1
             let hs = j
-            while j < n && (is_digit(text.byte(j)) || (lower(text.byte(j)) >= 'a' && lower(text.byte(j)) <= 'f')) { j += 1 }
-            if j - hs >= 3 && j - hs <= 8 && (j >= n || !is_ident_continue(text.byte(j))) {
-                tok(mut out, text, run, i, j, 2)
-                i = j
-                run = i
-                continue
-            }
-            while j < n && (is_ident_continue(text.byte(j)) || text.byte(j) == '-') { j += 1 }
-            if j > hs {
-                tok(mut out, text, run, i, j, 15)
-                i = j
-                run = i
-                continue
-            }
-        }
-
-        if is_jsx && b == '<' && jsx_ok(text, i, n) {
-            if i > run { out.push_str_range(text, run, i - run) }
-            let end = markup(mut out, text, i, n, true, mut jx)
-            i = end
-            run = i
-            continue
-        }
-
-        if (fl & F_RAW) != 0 && is_rb && b == 'r' && (i == 0 || !is_ident_continue(text.byte(i - 1))) {
-            let j = i + 1
-            let hashes_s = j
-            while j < n && text.byte(j) == '#' && j - hashes_s < 32 { j += 1 }
-            let hashes = j - hashes_s
-            if j < n && text.byte(j) == '"' {
-                let end = raw_close(text, j + 1, hashes)
+            while j < n && tv.byte(j) == '#' && j - hs < 32 { j += 1 }
+            let hashes = j - hs
+            if j < n && tv.byte(j) == '"' {
+                let end = raw_close(tv, j + 1, hashes)
+                act = 1
+                tp = 6
                 if end < n {
-                    tok(mut out, text, run, i, end, 6)
-                    i = end
-                    run = i
+                    te = end
                 } else {
-                    tok(mut out, text, run, i, n, 6)
+                    te = n
                     state = 6 | (hashes << 4)
-                    i = n
-                    run = n
-                    break
                 }
-                continue
             }
         }
 
-        if is_py && is_alpha(b) && (i == 0 || !is_ident_continue(text.byte(i - 1))) {
+        if act == 0 && id == 16 && is_alpha(b) && (i == 0 || !is_ident_continue(tv.byte(i - 1))) {
             let j = i
             let raw = false
             let fmt = false
             while j < n && j - i < 2 {
-                let c = lower(text.byte(j))
+                let c = lower(tv.byte(j))
                 if c == 'r' { raw = true; j += 1 }
                 else if c == 'f' { fmt = true; j += 1 }
                 else if c == 'b' || c == 'u' { j += 1 }
                 else { break }
             }
-            if j > i && j < n && (text.byte(j) == '"' || text.byte(j) == '\'') {
-                let q = text.byte(j)
-                let triple = j + 2 < n && text.byte(j + 1) == q && text.byte(j + 2) == q
+            if j > i && j < n && (tv.byte(j) == '"' || tv.byte(j) == '\'') {
+                let q = tv.byte(j)
+                let triple = j + 2 < n && tv.byte(j + 1) == q && tv.byte(j + 2) == q
                 let esc: u64 = if raw { 0 } else { 1 }
                 let im: u64 = if fmt { 8 } else { 0 }
                 if triple {
                     let (end, closed) = triple_str(mut out, text, run, i, j + 3, n, q, esc, im)
-                    i = end
-                    run = i
-                    if closed { continue }
-                    state = (if q == '\'' { 3 } else { 4 }) | ((im | (esc << 8)) << 4)
-                    i = n
-                    run = n
-                    break
+                    act = 3
+                    te = end
+                    if !closed { state = (if q == '\'' { 3 } else { 4 }) | ((im | (esc << 8)) << 4); te = n }
+                } else {
+                    let close = find_str(tv, j + 1, q, 1)
+                    act = 2
+                    te = if close < n { close + 1 } else { n }
+                    tesc = esc
+                    tim = im
                 }
-                let close = find_str(text, j + 1, q, 1)
-                let end = if close < n { close + 1 } else { n }
-                if i > run { out.push_str_range(text, run, i - run) }
-                emit_string(mut out, text, i, end, esc, im, 6)
-                i = end
-                run = i
-                continue
             }
         }
 
-        let tmpl_tick = (fl & F_TMPL) != 0
-        if (tmpl_tick || (fl & F_BTICK) != 0) && b == '`' {
-            let (end, closed) = tick_str(mut out, text, run, i, i + 1, n, if tmpl_tick { 1 } else { 0 }, if tmpl_tick { 2 } else { 0 })
-            i = end
-            run = i
-            if closed { continue }
-            state = 5
-            break
+        if act == 0 && (fl & F_HEREDOC) != 0 && b == '<' && i + 1 < n && tv.byte(i + 1) == '<' {
+            let j = i + 2
+            let ok = if ((id == 18)) {
+                if j < n && tv.byte(j) == '<' { j += 1; true } else { false }
+            } else {
+                !(j < n && tv.byte(j) == '<')
+            }
+            if ok {
+                let dash = j < n && (tv.byte(j) == '-' || tv.byte(j) == '~')
+                if dash { j += 1 }
+                let quote = if j < n && (tv.byte(j) == '\'' || tv.byte(j) == '"' || tv.byte(j) == '`') { tv.byte(j) } else { 0 }
+                if quote != 0 { j += 1 }
+                let ds = j
+                while j < n && is_ident_continue(tv.byte(j)) { j += 1 }
+                if j > ds {
+                    let h = hash16(tv, ds, j)
+                    if quote != 0 && j < n && tv.byte(j) == quote { j += 1 }
+                    let im: u64 = if quote != 0 { 0 } else if ((id == 17)) { 1 } else { 6 }
+                    act = 1
+                    te = j
+                    tp = 14
+                    cut = true
+                    state = 7 | (h << 4) | (if dash { 1 << 20 } else { 0 }) | (im << 21)
+                }
+            }
         }
 
-        if (fl & F_TRIPLE) != 0 && (b == '\'' || b == '"') && i + 2 < n && text.byte(i + 1) == b && text.byte(i + 2) == b {
-            let esc: u64 = if (is_toml && b == '\'') || id == 9 { 0 } else { 1 }
-            let im: u64 = if id == 20 || id == 34 { 1 } else if id == 9 { 6 } else if id == 10 { 16 } else { 0 }
-            let (end, closed) = triple_str(mut out, text, run, i, i + 3, n, b, esc, im)
-            i = end
-            run = i
-            if !closed { state = (if b == '\'' { 3 } else { 4 }) | ((im | (esc << 8)) << 4); break }
-            continue
+        if act == 0 && ((fl & F_YAML) != 0 || (fl & F_TOML) != 0 || (fl & F_INI) != 0) {
+            if ((((fl & F_INI) != 0)) || (((fl & F_TOML) != 0))) && b == '[' && at_bol(tv, i) {
+                let close = find_plain(tv, i + 1, b"]")
+                let end0 = if close < n { close + 1 } else { n }
+                let end = if (((fl & F_TOML) != 0)) { bracket_close(tv, i, n) } else { end0 }
+                act = 1
+                te = end
+                tp = 12
+            } else {
+                let ke = bare_key(tv, i, n, fl)
+                if ke > i { act = 1; te = ke; tp = 13 }
+            }
         }
-        if id == 7 && b == '$' && i + 1 < n && text.byte(i + 1) == '"' {
-            let close = find_str(text, i + 2, '"', 1)
-            let end = if close < n { close + 1 } else { n }
+
+        if act == 0 && (((fl & F_JSX) != 0)) && b == '<' && jsx_ok(tv, i, n) {
             if i > run { out.push_str_range(text, run, i - run) }
-            emit_string(mut out, text, i, end, 1, 8, 6)
-            i = end
-            run = i
-            continue
+            let end = markup(mut out, text, i, n, true, mut jx)
+            act = 3
+            te = end
         }
-        if (b == '"' && (fl & F_DQUOTE) != 0) || (b == '\'' && (fl & F_SQUOTE) != 0) {
-            let q = b
-            if q == '\'' && is_rb {
-                let j = i + 1
-                if j < n && is_ident_start(text.byte(j)) {
-                    let k = j + 1
-                    while k < n && is_ident_continue(text.byte(k)) { k += 1 }
-                    if k >= n || text.byte(k) != '\'' {
-                        tok(mut out, text, run, i, k, 3)
-                        i = k
-                        run = i
-                        continue
+
+        if act == 0 {
+            if ((id == 18)) && b == '#' && i + 1 < n && tv.byte(i + 1) == '[' {
+                let end = bracket_close(tv, i + 1, n)
+                act = 1
+                te = end
+                tp = 12
+            } else {
+                let slash_c = (fl & F_SLASH) != 0 && b == '/' && i + 1 < n && tv.byte(i + 1) == '/'
+                let hash_c = ((fl & F_HASH) != 0 && b == '#')
+                    || ((fl & F_HASH_WS) != 0 && b == '#' && (i == 0 || is_ws(tv.byte(i - 1))))
+                let ini_c = (((fl & F_INI) != 0)) && b == ';' && (i == 0 || is_ws(tv.byte(i - 1)))
+                let dash_c = (fl & F_DASH) != 0 && b == '-' && i + 1 < n && tv.byte(i + 1) == '-'
+                if slash_c || hash_c || ini_c || dash_c {
+                    if dash_c && (fl & F_LUA) != 0 && i + 3 < n && at_pat(tv, i, b"--[[") {
+                        let close = find_plain(tv, i + 4, b"]]")
+                        act = 1
+                        tp = 10
+                        if close < n { te = close + 2 } else { te = n; state = 9 }
+                    } else {
+                        let doc = if slash_c { i + 2 < n && (tv.byte(i + 2) == '/' || tv.byte(i + 2) == '!') }
+                            else if dash_c { id == 21 && i + 2 < n && tv.byte(i + 2) == '|' }
+                            else { false }
+                        act = 1
+                        te = n
+                        tp = if doc { 11 } else { 10 }
+                    }
+                } else if ((fl & F_BLOCK) != 0 && b == '/' && i + 1 < n && tv.byte(i + 1) == '*')
+                    || ((fl & F_HBLOCK) != 0 && b == '{' && i + 1 < n && tv.byte(i + 1) == '-') {
+                    let blk_c = (fl & F_BLOCK) != 0 && b == '/' && i + 1 < n && tv.byte(i + 1) == '*'
+                    let c2 = if i + 2 < n { tv.byte(i + 2) } else { 0 }
+                    let doc = if blk_c { c2 == '*' || c2 == '!' } else { c2 == '|' }
+                    let needle: [u8] = if blk_c { b"*/" } else { b"-}" }
+                    let close = find_plain(tv, i + 2, needle)
+                    act = 1
+                    tp = if doc { 11 } else { 10 }
+                    if close < n {
+                        te = close + 2
+                    } else {
+                        te = n
+                        state = (if blk_c { 1 } else { 8 }) | (if doc { 16 } else { 0 })
+                    }
+                } else if (fl & F_LUA) != 0 && b == '[' && i + 1 < n && tv.byte(i + 1) == '[' {
+                    let close = find_plain(tv, i + 2, b"]]")
+                    act = 1
+                    tp = 6
+                    if close < n { te = close + 2 } else { te = n; state = 10 }
+                } else if id == 7 && b == '[' && at_bol(tv, i) && i + 1 < n && (is_alpha(tv.byte(i + 1)) || tv.byte(i + 1) == '_') {
+                    act = 1
+                    te = bracket_close(tv, i, n)
+                    tp = 12
+                } else if (fl & F_HASHBR) != 0 && b == '#' {
+                    if (((id == 1 || id == 2))) && ((i + 1 < n && tv.byte(i + 1) == '[') || (i + 2 < n && tv.byte(i + 1) == '!' && tv.byte(i + 2) == '[')) {
+                        let j = i + 1
+                        while j < n && tv.byte(j) != '[' { j += 1 }
+                        let mc = j
+                        let depth: u64 = 0
+                        while mc < n {
+                            let c = tv.byte(mc)
+                            if c == '[' { depth += 1 }
+                            else if c == ']' { depth -= 1; if depth == 0 { mc += 1; break } }
+                            mc += 1
+                        }
+                        act = 1
+                        te = if mc > j { mc } else { n }
+                        tp = 12
+                    } else if at_bol(tv, i) {
+                        let j = next_ns(tv, i + 1, n)
+                        let ds = j
+                        while j < n && (is_alpha(tv.byte(j)) || is_digit(tv.byte(j)) || tv.byte(j) == '_') { j += 1 }
+                        if j > ds { act = 1; te = j; tp = 12 }
+                    }
+                    if act == 0 { te = i + 1; after_fn = false }
+                } else if b == '@' {
+                    if ((id == 17)) {
+                        let j = i + 1
+                        if j < n && tv.byte(j) == '@' { j += 1 }
+                        let vs = j
+                        while j < n && is_ident_continue(tv.byte(j)) { j += 1 }
+                        if j > vs { act = 1; te = j; tp = 17 }
+                    } else if (fl & F_ATTR) != 0 || (((fl & F_CSS) != 0)) {
+                        let j = i + 1
+                        while j < n && is_ident_continue(tv.byte(j)) { j += 1 }
+                        if j > i + 1 { act = 1; te = j; tp = 12 }
+                    }
+                    if act == 0 { te = i + 1; after_fn = false }
+                } else if (((fl & F_SHELL) != 0)) && b == '$' {
+                    let j = var_end(tv, i, n)
+                    if j > i { act = 1; te = j; tp = 17 }
+                } else if b == '$' && (((id == 18)) || (((fl & F_CSS) != 0)) || ((id == 39))) && i + 1 < n && is_ident_start(tv.byte(i + 1)) {
+                    let j = i + 2
+                    while j < n && is_ident_continue(tv.byte(j)) { j += 1 }
+                    act = 1
+                    te = j
+                    tp = 17
+                } else if (((fl & F_SHELL) != 0)) && b == '-' && i + 1 < n && (is_alpha(tv.byte(i + 1)) || tv.byte(i + 1) == '-') {
+                    let j = i + 1
+                    while j < n && (is_ident_continue(tv.byte(j)) || tv.byte(j) == '-') { j += 1 }
+                    act = 1
+                    te = j
+                    tp = 18
+                } else if (((fl & F_SHELL) != 0)) && cmd && (b == '/' || b == '~' || (b == '.' && i + 1 < n && (tv.byte(i + 1) == '/' || is_alpha(tv.byte(i + 1))))) {
+                    let j = i + 1
+                    while j < n && (is_ident_continue(tv.byte(j)) || tv.byte(j) == '/' || tv.byte(j) == '.' || tv.byte(j) == '-' || tv.byte(j) == '~' || tv.byte(j) == ':') { j += 1 }
+                    act = 1
+                    te = j
+                    tp = 5
+                    cmd = false
+                } else if (((fl & F_CSS) != 0)) && b == '#' {
+                    let j = i + 1
+                    let hs = j
+                    while j < n && (is_digit(tv.byte(j)) || (lower(tv.byte(j)) >= 'a' && lower(tv.byte(j)) <= 'f')) { j += 1 }
+                    if j - hs >= 3 && j - hs <= 8 && (j >= n || !is_ident_continue(tv.byte(j))) {
+                        act = 1
+                        te = j
+                        tp = 2
+                    } else {
+                        while j < n && (is_ident_continue(tv.byte(j)) || tv.byte(j) == '-') { j += 1 }
+                        if j > hs {
+                            act = 1
+                            te = j
+                            tp = 15
+                        } else {
+                            te = i + 1
+                            after_fn = false
+                        }
+                    }
+                } else {
+                    let tmpl_tick = (fl & F_TMPL) != 0
+                    if (tmpl_tick || (fl & F_BTICK) != 0) && b == '`' {
+                        let (end, closed) = tick_str(mut out, text, run, i, i + 1, n, if tmpl_tick { 1 } else { 0 }, if tmpl_tick { 2 } else { 0 })
+                        act = 3
+                        te = end
+                        if !closed { state = 5; te = n }
+                    } else if (fl & F_TRIPLE) != 0 && (b == '\'' || b == '"') && i + 2 < n && tv.byte(i + 1) == b && tv.byte(i + 2) == b {
+                        let esc: u64 = if ((((fl & F_TOML) != 0)) && b == '\'') || id == 9 { 0 } else { 1 }
+                        let im: u64 = if id == 20 || id == 34 { 1 } else if id == 9 { 6 } else if id == 10 { 16 } else { 0 }
+                        let (end, closed) = triple_str(mut out, text, run, i, i + 3, n, b, esc, im)
+                        act = 3
+                        te = end
+                        if !closed { state = (if b == '\'' { 3 } else { 4 }) | ((im | (esc << 8)) << 4); te = n }
+                    } else if id == 7 && b == '$' && i + 1 < n && tv.byte(i + 1) == '"' {
+                        let close = find_str(tv, i + 2, '"', 1)
+                        act = 2
+                        te = if close < n { close + 1 } else { n }
+                        tesc = 1
+                        tim = 8
+                    } else if (b == '"' && (fl & F_DQUOTE) != 0) || (b == '\'' && (fl & F_SQUOTE) != 0) {
+                        let q = b
+                        let done = false
+                        if q == '\'' && ((id == 1 || id == 2)) {
+                            let j = i + 1
+                            if j < n && is_ident_start(tv.byte(j)) {
+                                let k = j + 1
+                                while k < n && is_ident_continue(tv.byte(k)) { k += 1 }
+                                if k >= n || tv.byte(k) != '\'' {
+                                    act = 1
+                                    te = k
+                                    tp = 3
+                                    done = true
+                                }
+                            }
+                        }
+                        if !done {
+                            let esc: u64 = if ((id == 30)) || ((((fl & F_YAML) != 0)) && q == '\'') { 2 }
+                                else if q == '\'' && (((id >= 22 && id <= 25)) || (((fl & F_TOML) != 0))) { 0 }
+                                else { 1 }
+                            let close = find_str(tv, i + 1, q, esc)
+                            let end = if close < n { close + 1 } else { n }
+                            let im: u64 = if q == '"' {
+                                if ((id == 17)) || id == 20 || id == 34 { 1 }
+                                else if (((fl & F_SHELL) != 0)) || ((id == 18)) || id == 9 { 6 }
+                                else if id == 10 { 16 }
+                                else { 0 }
+                            } else { 0 }
+                            if ((((fl & F_JSON) != 0)) || (((fl & F_YAML) != 0)) || (((fl & F_TOML) != 0)) || (((fl & F_INI) != 0))) && key_string_after(tv, end, n, fl) {
+                                act = 1
+                                te = end
+                                tp = 13
+                            } else {
+                                act = 2
+                                te = end
+                                tesc = esc
+                                tim = im
+                            }
+                        }
+                    } else {
+                        let prev_ok = i == 0 || (!is_ident_continue(tv.byte(i - 1)) && tv.byte(i - 1) != ')')
+                        if (is_digit(b) || (b == '.' && i + 1 < n && is_digit(tv.byte(i + 1)) && prev_ok) || (b == '-' && i + 1 < n && is_digit(tv.byte(i + 1)) && prev_ok)) {
+                            act = 1
+                            te = scan_num(tv, i, n, (((fl & F_TOML) != 0)), (((fl & F_CSS) != 0)))
+                            tp = 9
+                        } else if is_ident_start(b) {
+                            let end = i + 1
+                            let hh: u64 = lower(b).to_u64()
+                            while end < n && is_ident_continue(tv.byte(end)) {
+                                hh = (hh * 31 + lower(tv.byte(end)).to_u64()) & 0xffffffff
+                                end += 1
+                            }
+                            if id == 21 {
+                                while end < n && tv.byte(end) == '\'' {
+                                    hh = (hh * 31 + 39) & 0xffffffff
+                                    end += 1
+                                }
+                            }
+                            let after = next_ns(tv, end, n)
+                            if (((fl & F_CSS) != 0)) && css_depth > 0 && after < n && tv.byte(after) == ':' && !(after + 1 < n && tv.byte(after + 1) == ':') {
+                                act = 1
+                                te = end
+                                tp = 13
+                            } else {
+                                let kp = if after_fn { 0 } else { kw_paint(tv, i, end, hh, kmask, (((fl & F_FOLD) != 0))) }
+                                if kp != 0 {
+                                    act = 1
+                                    te = end
+                                    tp = kp
+                                    if is_def_kw(tv, i, end) { after_fn = true }
+                                    if (((fl & F_DOCKER) != 0)) {
+                                        cmd = false
+                                    } else if (((fl & F_SHELL) != 0)) {
+                                        cmd = end - i <= 6 && shell_kw(tv, i)
+                                    }
+                                } else {
+                                    let paint: u8 = if (((fl & F_MAKE) != 0)) && after < n && (tv.byte(after) == ':' || tv.byte(after) == '=') {
+                                            if tv.byte(after) == '=' || (after + 1 < n && tv.byte(after + 1) == '=') { 13 } else { 5 }
+                                        }
+                                        else if (((fl & F_CSS) != 0)) && css_depth > 0 && after < n && tv.byte(after) == ':' && !(after + 1 < n && tv.byte(after + 1) == ':') { 13 }
+                                        else if ((id == 40)) && after < n && tv.byte(after) == '=' && !all_caps(tv, i, end) { 13 }
+                                        else if ((id == 39)) && after < n && tv.byte(after) == ':' { 13 }
+                                        else if after_fn || (after < n && tv.byte(after) == '(') { 5 }
+                                        else if (((fl & F_SHELL) != 0)) && end < n && tv.byte(end) == '=' { 17 }
+                                        else if (((fl & F_SHELL) != 0)) && cmd && b != '$' { 5 }
+                                        else if (b >= 'A' && b <= 'Z') || b == '_' {
+                                            if all_caps(tv, i, end) { 2 }
+                                            else if b >= 'A' && b <= 'Z' { 3 }
+                                            else { 0 }
+                                        }
+                                        else { 0 }
+                                    if paint != 0 {
+                                        act = 1
+                                        tp = paint
+                                    }
+                                    te = end
+                                    after_fn = false
+                                    if (((fl & F_SHELL) != 0)) && cmd && !(end < n && tv.byte(end) == '=') { cmd = false }
+                                }
+                            }
+                        } else if (((fl & F_SHELL) != 0)) && b == ';' {
+                            act = 1
+                            te = i + 1
+                            tp = 14
+                            cmd = true
+                        } else if is_op(b) {
+                            let j = i + 1
+                            while j < n && is_op(tv.byte(j)) { j += 1 }
+                            act = 1
+                            te = j
+                            tp = 14
+                            if (((fl & F_SHELL) != 0)) && (b == '|' || b == '&') { cmd = true }
+                        } else {
+                            if (((fl & F_SHELL) != 0)) && b == '(' { cmd = true }
+                            if after_fn && !is_ws(b) { after_fn = false }
+                            i += 1
+                        }
                     }
                 }
             }
-            let esc: u64 = if is_sql || (is_yaml && q == '\'') { 2 }
-                else if q == '\'' && (is_sh || is_toml) { 0 }
-                else { 1 }
-            let close = find_str(text, i + 1, q, esc)
-            let end = if close < n { close + 1 } else { n }
-            let im: u64 = if q == '"' {
-                if is_ruby || id == 20 || id == 34 { 1 }
-                else if is_shell || is_php || id == 9 { 6 }
-                else if id == 10 { 16 }
-                else { 0 }
-            } else { 0 }
-            if (is_json || is_yaml || is_toml || is_ini) && key_string_after(text, if close < n { close + 1 } else { n }, n, fl) {
-                tok(mut out, text, run, i, end, 13)
-                i = end
-                run = i
-                continue
+        }
+
+        if act == 1 {
+            tok(mut out, text, run, i, te, tp)
+            if cut {
+                run = te
+                i = n
+                break
             }
+            i = te
+            run = i
+            continue
+        }
+        if act == 2 {
             if i > run { out.push_str_range(text, run, i - run) }
-            emit_string(mut out, text, i, end, esc, im, 6)
-            i = end
+            emit_string(mut out, text, i, te, tesc, tim, 6)
+            i = te
             run = i
             continue
         }
-
-        let prev_ok = i == 0 || (!is_ident_continue(text.byte(i - 1)) && text.byte(i - 1) != ')')
-        if (is_digit(b) || (b == '.' && i + 1 < n && is_digit(text.byte(i + 1)) && prev_ok) || (b == '-' && i + 1 < n && is_digit(text.byte(i + 1)) && prev_ok)) {
-            let end = scan_num(text, i, n, is_toml, is_css)
-            if end > i {
-                tok(mut out, text, run, i, end, 9)
-                i = end
-                run = i
-                continue
-            }
-        }
-
-        if is_ident_start(b) {
-            let end = i + 1
-            let hh: u64 = lower(b).to_u64()
-            while end < n && is_ident_continue(text.byte(end)) {
-                hh = (hh * 31 + lower(text.byte(end)).to_u64()) & 0xffffffff
-                end += 1
-            }
-            if id == 21 {
-                while end < n && text.byte(end) == '\'' {
-                    hh = (hh * 31 + 39) & 0xffffffff
-                    end += 1
-                }
-            }
-            let after = next_ns(text, end, n)
-            if is_css && css_depth > 0 && after < n && text.byte(after) == ':' && !(after + 1 < n && text.byte(after + 1) == ':') {
-                tok(mut out, text, run, i, end, 13)
-                i = end
-                run = i
-                continue
-            }
-            let kp = if after_fn { 0 } else { kw_paint(text, i, end, hh, kmask, fold) }
-            if kp != 0 {
-                tok(mut out, text, run, i, end, kp)
-                if is_def_kw(text, i, end) { after_fn = true }
-                if is_docker {
-                    cmd = false
-                } else if is_shell {
-                    cmd = end - i <= 6 && shell_kw(text, i)
-                }
-                i = end
-                run = i
-                continue
-            }
-            let paint: u8 = if is_make && after < n && (text.byte(after) == ':' || text.byte(after) == '=') {
-                    if text.byte(after) == '=' || (after + 1 < n && text.byte(after + 1) == '=') { 13 } else { 5 }
-                }
-                else if is_css && css_depth > 0 && after < n && text.byte(after) == ':' && !(after + 1 < n && text.byte(after + 1) == ':') { 13 }
-                else if is_proto && after < n && text.byte(after) == '=' && !all_caps(text, i, end) { 13 }
-                else if is_gql && after < n && text.byte(after) == ':' { 13 }
-                else if after_fn || (after < n && text.byte(after) == '(') { 5 }
-                else if is_shell && end < n && text.byte(end) == '=' { 17 }
-                else if is_shell && cmd && b != '$' { 5 }
-                else if (b >= 'A' && b <= 'Z') || b == '_' {
-                    if all_caps(text, i, end) { 2 }
-                    else if b >= 'A' && b <= 'Z' { 3 }
-                    else { 0 }
-                }
-                else { 0 }
-            if paint != 0 { tok(mut out, text, run, i, end, paint); run = end }
-            after_fn = false
-            if is_shell && cmd && !(end < n && text.byte(end) == '=') { cmd = false }
-            i = end
-            continue
-        }
-
-        if is_shell && b == ';' {
-            tok(mut out, text, run, i, i + 1, 14)
-            i += 1
+        if act == 3 {
+            i = te
             run = i
-            cmd = true
             continue
         }
-        if is_op(b) {
-            let j = i + 1
-            while j < n && is_op(text.byte(j)) { j += 1 }
-            tok(mut out, text, run, i, j, 14)
-            i = j
-            run = i
-            if is_shell && (b == '|' || b == '&') { cmd = true }
+        if te > i {
+            i = te
             continue
         }
-        if is_shell && b == '(' { cmd = true }
-        if after_fn && !is_ws(b) { after_fn = false }
-        i += 1
     }
 
     if run < n { out.push_str_range(text, run, n - run) }
