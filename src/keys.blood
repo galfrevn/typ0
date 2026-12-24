@@ -56,52 +56,43 @@ priv fn key_num(x: u64, d: u64) -> u64 {
     if x > 1_000_000 { 1_000_000 } else { x * 10 + d }
 }
 
+priv const NO_SUB: u64 = 1_000_001
+
 priv struct KeyArgs {
-    p0: u64 = 0
-    p1: u64 = 0
-    p2: u64 = 0
-    sub: u64 = 1_000_001
+    p: [u64; 3]
+    sub: u64 = NO_SUB
     ok: bool = true
 }
 
 /// Parses numeric control-sequence parameters; subsequent fields are ignored.
 @overflow(wrap)
 priv fn key_args(ps: [u8]) -> KeyArgs {
-    let r = KeyArgs {}
+    let r = KeyArgs { p: [0; 3] }
     let f: u64 = 0
     let in_sub = false
-    let i: u64 = 0
-    while i < ps.len() {
-        let c = ps[i]
+    for c in ps {
         if c == ';' {
             f += 1
             in_sub = false
         } else if c == ':' {
             in_sub = true
-            if f == 1 && r.sub == 1_000_001 { r.sub = 0 }
+            if f == 1 && r.sub == NO_SUB { r.sub = 0 }
         } else if c >= '0' && c <= '9' {
             let d = (c - '0').to_u64()
             if in_sub {
                 if f == 1 { r.sub = key_num(r.sub, d) }
-            } else if f == 0 {
-                r.p0 = key_num(r.p0, d)
-            } else if f == 1 {
-                r.p1 = key_num(r.p1, d)
-            } else if f == 2 {
-                r.p2 = key_num(r.p2, d)
-            }
+            } else if f < 3 { r.p[f] = key_num(r.p[f], d) }
         } else {
             r.ok = false
             break
         }
-        i += 1
     }
     r
 }
 
 @overflow(wrap)
 priv fn key_event_ok(a: KeyArgs) -> bool {
-    a.ok && (a.sub == 1_000_001 || a.sub == 1 || a.sub == 2)
+    a.ok && (a.sub == NO_SUB || a.sub == 1 || a.sub == 2)
 }
 
 @overflow(wrap)
@@ -339,7 +330,7 @@ priv fn key_ss3(mut out: Vec<Key>, b: [u8]) -> u64 {
             let d = b[i]
             if d >= 0x40 && d <= 0x7e {
                 let a = key_args(b[2..i])
-                if key_event_ok(a) { key_nav(mut out, d, key_mods(a.p1)) }
+                if key_event_ok(a) { key_nav(mut out, d, key_mods(a.p[1])) }
                 return i + 1
             }
             if !(d >= '0' && d <= '9') && d != ';' && d != ':' { return i }
@@ -438,34 +429,26 @@ priv fn key_csi_done(mut p: Parser, mut out: Vec<Key>, b: [u8], end: u64) -> u64
     let a = key_args(b[2..end])
     if !key_event_ok(a) { return used }
     let last = b[end]
-    let mods = key_mods(a.p1)
+    let mods = key_mods(a.p[1])
     if last == 'I' { out.push(Key.FocusIn); return used }
     if last == 'O' { out.push(Key.FocusOut); return used }
     if last == 'u' {
-        key_kitty(mut out, a.p0, mods)
+        key_kitty(mut out, a.p[0], mods)
         return used
     }
     if last == '~' {
-        if a.p0 == 200 {
+        if a.p[0] == 200 {
             p.pasting = true
             p.scan = 0
             return used
         }
-        if a.p0 == 27 {
-            key_kitty(mut out, a.p2, mods)
+        if a.p[0] == 27 {
+            key_kitty(mut out, a.p[2], mods)
             return used
         }
-        if a.p0 == 1 || a.p0 == 7 {
-            out.push(Key.Home)
-        } else if a.p0 == 4 || a.p0 == 8 {
-            out.push(Key.End)
-        } else if a.p0 == 3 {
-            out.push(Key.Delete)
-        } else if a.p0 == 5 {
-            out.push(Key.PageUp)
-        } else if a.p0 == 6 {
-            out.push(Key.PageDown)
-        }
+        if a.p[0] == 3 { out.push(Key.Delete) }
+        // The rest by their letters in key_nav; `x` is none.
+        else if a.p[0] < 9 { key_nav(mut out, b"xHxxFUVHF"[a.p[0]], 0) }
         return used
     }
     if last == 'A' || last == 'B' || last == 'C' || last == 'D' || last == 'H' || last == 'F' || last == 'Z' {
@@ -474,40 +457,23 @@ priv fn key_csi_done(mut p: Parser, mut out: Vec<Key>, b: [u8], end: u64) -> u64
     used
 }
 
-// Key codes 57344..57454: e Esc, n Enter, t Tab, b Backspace, d Delete, x ignore, A..V nav, else text.
-const KITTY_MAP: str = "entbxdDCABUVHFxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx0123456789./*-+n=xDCABUVHFxdxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+// Key codes 57344..57454: the code of the same key without kitty's protocol, d Delete, x ignore, A..V nav.
+const KITTY_MAP: str = "\x1b\r\t\x7fxdDCABUVHFxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx0123456789./*-+\r=xDCABUVHFxdxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
 
 @overflow(wrap)
 priv fn key_kitty(mut out: Vec<Key>, raw: u64, mods: u64) {
     let c = raw
     if raw >= 57344 && raw <= 57454 {
         let a = KITTY_MAP.byte(raw - 57344)
-        if a == 'x' {
-            return
-        }
+        if a == 'x' { return }
+        if a == 'd' { out.push(Key.Delete); return }
         if a >= 'A' && a <= 'Z' {
             key_nav(mut out, a, mods)
             return
         }
-        if a >= 'a' {
-            if a == 'e' {
-                c = 27
-            } else if a == 'n' {
-                c = 13
-            } else if a == 't' {
-                c = 9
-            } else if a == 'b' {
-                c = 127
-            } else {
-                c = 57349
-            }
-        } else {
-            c = a.to_u64()
-        }
+        c = a.to_u64()
     }
-    if c == 57349 {
-        out.push(Key.Delete)
-    } else if c == 27 {
+    if c == 27 {
         out.push(Key.Esc)
     } else if c == 13 {
         if (mods & 2) != 0 { out.push(Key.AltEnter) }

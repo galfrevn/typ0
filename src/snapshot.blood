@@ -24,6 +24,7 @@ pub struct Watch {
     top: str = ""
     git: str = ""
     common: str = ""
+    program: str = ""
     /// Our folder for git.
     own: str = ""
     off: str = ""
@@ -283,7 +284,7 @@ priv fn Watch.list(w: Watch) -> Result<Vec<Entry>, str> needs { app.sys.C, std.s
 
 /// Runs git with `words` (parted by zero bytes) on the repository's objects and our copy of its index.
 priv fn Watch.run(w: Watch, words: str, input: str, mut out: Vec<u8>) -> i64 needs { app.sys.C } {
-    let args = "git\0-C\0${w.root}\0-c\0core.fsmonitor=false\0-c\0filter.lfs.clean=\0-c\0filter.lfs.process=\0-c\0filter.lfs.required=false\0$words"
+    let args = "${w.program}\0-C\0${w.root}\0-c\0core.fsmonitor=false\0-c\0filter.lfs.clean=\0-c\0filter.lfs.process=\0-c\0filter.lfs.required=false\0$words"
     let env = "GIT_DIR=${w.own}\0GIT_WORK_TREE=${w.top}\0GIT_INDEX_FILE=${w.own}/index\0GIT_OBJECT_DIRECTORY=${w.common}/objects\0GIT_ALTERNATE_OBJECT_DIRECTORIES=\0GIT_OPTIONAL_LOCKS=0\0GIT_TERMINAL_PROMPT=0"
     app.sys.C.run(args, env, input, mut out, WAIT_MS)
 }
@@ -308,20 +309,12 @@ priv fn find(cwd: str) -> Watch needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     let config = std.sys.Fs.read_text("${w.common}/config") ?? ""
     if config.contains("objectformat") || config.contains("objectFormat") || config.contains("refstorage") || config.contains("refStorage") {
         w.off = "this repository has a format that is not followed"
-    } else if !has_git() {
-        w.off = "git is not installed"
     }
+    w.program = app.sandbox.program("git", cwd)
+    // On a Mac without the developer tools /usr/bin/git only opens a window that offers them.
+    let stub = w.program == "/usr/bin/git" && std.os.target() is .MacOs && !(std.sys.Fs.exists("/var/db/xcode_select_link") ?? false) && !(std.sys.Fs.exists("/Library/Developer/CommandLineTools") ?? false)
+    if stub || w.program.is_empty() { w.off = "git is not installed" }
     w
-}
-
-/// On a Mac without the developer tools /usr/bin/git only opens a window that offers them.
-priv fn has_git() -> bool needs { std.sys.Fs, std.sys.Env } {
-    for dir in (std.sys.Env.var("PATH") ?? "").split(":") {
-        if !(std.sys.Fs.exists("$dir/git") ?? false) { continue }
-        if dir != "/usr/bin" || !(std.os.target() is .MacOs) { return true }
-        return (std.sys.Fs.exists("/var/db/xcode_select_link") ?? false) || (std.sys.Fs.exists("/Library/Developer/CommandLineTools") ?? false)
-    }
-    false
 }
 
 /// Our own folder for git, with a copy of the index as it is now. The copy keeps its date: git reads files that are as new as the index.
@@ -356,6 +349,6 @@ priv fn index_of(list: Vec<Kept>, path: str) -> u64 {
 
 /// git never lists such a path, but an index that a command wrote can hold anything.
 priv fn unsafe(path: str) -> bool {
-    for part in path.split("/") { if part.is_empty() || part == ".." || part == ".git" { return true } }
+    for part in path.split("/") { if part.is_empty() || part == ".." || std.text.ascii_lower_str(part) == ".git" { return true } }
     false
 }

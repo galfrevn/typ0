@@ -34,6 +34,9 @@ priv const MONTH_NS: i64 = 2_592_000_000_000_000
 priv const NET_MS: u64 = 10_000
 priv const TOOL_MS: u64 = 20_000
 
+/// Not the user's PATH: it can start with a folder of the workspace, where commands may have put programs.
+priv const PLACES: str = "PATH=/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin:/run/current-system/sw/bin\n"
+
 priv const SHRINK: str = r#"umask 077; cd "$HOME/.typ0/media" || exit
 fit() {
 if command -v sips; then
@@ -395,7 +398,7 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     let command = wanted(mut msgs, eyes, p.tried)
     p.tried = false
     if command.is_empty() { return false }
-    p.proc = app.sys.C.proc_spawn("$SHRINK$command", "")
+    p.proc = app.sys.C.proc_spawn("$PLACES$SHRINK$command", "")
     p.until = std.u64.saturating_add(now, TOOL_MS)
     p.tried = true
     if p.proc < 0 { let _ = wanted(mut msgs, eyes, true) }
@@ -672,11 +675,11 @@ pub fn unlabel(text: str, pics: Vec<app.types.Media>) -> str {
 
 /// Prints the path of a copied file, or of a new file with the picture on the clipboard. AppKit stays out of this process: it costs 10 MB.
 pub fn clipboard() -> str {
-    r#"umask 077; mkdir -p "$HOME/.typ0/media" && cd "$HOME/.typ0/media" || exit; f="$PWD/clipboard.png"; rm -f "$f"
+    std.text.concat(PLACES, r#"umask 077; mkdir -p "$HOME/.typ0/media" && cd "$HOME/.typ0/media" || exit; f="$PWD/clipboard.png"; rm -f "$f"
 { if command -v osascript; then
 p=$(osascript -e 'POSIX path of (the clipboard as «class furl»)') && [ -e "$p" ] && f="$p" || osascript -e 'set d to the clipboard as «class PNGf»' -e "set f to open for access POSIX file \"$f\" with write permission" -e 'write d to f' -e 'close access f'
 elif [ -n "$WAYLAND_DISPLAY" ]; then wl-paste -t image/png > "$f"
-else xclip -selection clipboard -t image/png -o > "$f"; fi; } >/dev/null 2>&1; [ -s "$f" ] && echo "$f""#
+else xclip -selection clipboard -t image/png -o > "$f"; fi; } >/dev/null 2>&1; [ -s "$f" ] && echo "$f""#)
 }
 
 /// Asks the terminal whether it draws pictures the way kitty does.
