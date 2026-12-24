@@ -160,6 +160,7 @@ priv struct App {
     /// The input as it is on disk, and when to save it next, 0 for not at all.
     draft: str = ""
     draft_due: u64 = 0
+    told_unsaved: bool = false
 }
 
 priv fn app_now_sub(a: u64, b: u64) -> u64 {
@@ -335,7 +336,7 @@ priv fn app_spinner_word(a: App, now: u64) -> str {
     if a.a.has_retry { return "Trying again in ${app.activity.time_text(app_now_sub(a.a.retry_deadline, now) + 999)}, esc stops" }
     match a.a.phase {
         .Waiting => "Working",
-        .Tools => "Running",
+        .Tools => if a.a.looking { "Keeping a way back for /undo" } else { "Running" },
         .Approval => "Running",
         .Question => "Waiting",
         .Compacting => "Working",
@@ -2706,6 +2707,10 @@ priv fn app_turn_end(mut ui: App, now: u64) needs { app.sys.C, std.sys.Env } {
             app.notify.done(title, body, mut ui.out)
         }
     }
+    if ui.a.unsaved && !ui.told_unsaved {
+        ui.told_unsaved = true
+        app_notice_block(mut ui, app.agent.UNSAVED, true)
+    }
     ui.draft_due = std.u64.saturating_add(now, DRAFT_MS)
     ui.turn_results.clear()
     ui.cancel_requested = false
@@ -2927,6 +2932,7 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
         }
         let events: Vec<app.agent.Event> = []
         ui.a.poll(mut events)
+        if ui.a.looking { ui.paint_dirty = true }
         if !events.is_empty() { app_handle_events(mut ui, move events, now2) }
         if app_should_paint(ui, now2) || ui.out.len() > 0 {
             app_draw(mut ui, now2)

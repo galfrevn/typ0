@@ -745,11 +745,9 @@ priv fn parse_stream_error(mut s: Scan, src: [u8], mut out: Vec<app.types.Stream
 pub fn error_text(who: str, status: i32, body: [u8]) -> str {
     let detail: str = plain(error_detail(body))
     let lead: str = if status == 429 && no_credit(detail) { "Out of credits" } else { status_lead(who, status) }
-    if detail.len() == 0 { return lead }
-    let out: str = std.text.with_capacity(lead.len() + detail.len() + 2)
-    out.push(lead)
-    out.push(": ")
-    out.push(detail)
+    let out = if detail.is_empty() { lead } else { "$lead: $detail" }
+    // The gateway's own words often have a better link.
+    if (status == 402 || status == 403) && who == app.providers.GATEWAY && !out.contains("https://") { out.push(". See https://vercel.com/ai-gateway, or choose another model") }
     out
 }
 
@@ -782,7 +780,11 @@ priv fn status_lead(who: str, status: i32) -> str {
 priv fn error_detail(body: [u8]) -> str {
     let found: Option<str> = extract_message(body)
     if found is .Some(msg) { return msg }
-    first_chars(body, 300)
+    let text = first_chars(body, 300)
+    if !text.trim_start().starts_with("<") { return text }
+    // A page: only its title says something.
+    let from = (text.find("<title>") ?? return "") + 7
+    text[from..text.find_from("</title>", from) ?? return ""].clone()
 }
 
 priv fn extract_message(src: [u8]) -> Option<str> {

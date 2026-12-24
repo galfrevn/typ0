@@ -3,12 +3,14 @@
 /// settings, hooks and filters never run, and nothing in it is written.
 namespace app.snapshot
 
-priv const WAIT_MS: u32 = 500
+/// How long a look may take, and how many files may have changed: usually, and for a command that can delete much.
+priv const WAIT_MS: [u64; 2] = [500, 3000]
+priv const MOST: [u64; 2] = [1000, 30_000]
 priv const SLOW_MS: u64 = 40
-priv const MAX_FILES: u64 = 1000
 priv const MAX_FILE: u64 = 8 * 1024 * 1024
 priv const MAX_BYTES: u64 = 64 * 1024 * 1024
-priv const LIST_BYTES: u64 = 512 * 1024
+/// Of a list, for each file.
+priv const ROW_BYTES: u64 = 512
 /// Clocks of file systems lag a little.
 priv const SLACK_NS: u64 = 10_000_000
 priv const UNKNOWN: str = "?"
@@ -30,7 +32,12 @@ pub struct Watch {
     off: str = ""
     slow: u64 = 0
     pub notice: str = ""
-    open: bool = false
+    pub open: bool = false
+    /// The command can delete or overwrite much.
+    pub wide: bool = false
+    /// The look must end by then, with at most so many files.
+    until: u64 = 0
+    most: u64 = 0
     command: str = ""
     start_ns: u64 = 0
     /// The length of git's log of HEAD.
@@ -47,45 +54,52 @@ priv struct Entry { path: str, tracked: bool, size: u64 = 0 }
 pub fn Watch.before(mut w: Watch, mut l: app.checkpoint.Log, command: str, cwd: str) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     if l.session.is_empty() || app.shell.read_only(command) { return }
     w.open = false
+    let line = app.command.first_line(command)
+    let end = line.floor_char_boundary(std.num.min(line.len(), 60))
     let dir = l.folder()
     if dir.is_empty() { return }
-    if w.cwd != cwd { w = find(cwd) }
+    if w.cwd != cwd { w = Watch { wide: w.wide, ..find(cwd) } }
+    // As the user reads it.
+    w.command = line[0..end].clone()
     w.own = "$dir/git${l.part}"
     if w.off.is_empty() && !own_git(w) { w.off = "the copy of git's index could not be written" }
     let at = app.sys.C.now_ms()
-    let why = w.off.clone()
+    let why = if w.off.is_empty() && !w.wide && w.slow > 2 { "this repository is too large" } else { w.off.clone() }
     if why.is_empty() {
+        let k: u64 = if w.wide { 1 } else { 0 }
+        w.until = at + WAIT_MS[k]
+        w.most = MOST[k]
         w.start_ns = app.sys.C.unix_ms() * 1_000_000
         w.head = facts_of("${w.git}/logs/HEAD")[1]
         match w.list() {
             .Ok(entries) => w.keep(mut l, entries),
             .Err(e) => { why = e },
         }
-        // The first look at a large repository may be slow, and only that one.
-        if !why.is_empty() || app.sys.C.now_ms() - at > SLOW_MS { w.slow += 1 } else { w.slow = 0 }
-        if w.slow > 2 {
-            w.off = if why.is_empty() { "this repository is too large" } else { why.clone() }
-            w.notice = "/undo now covers only files that a command names: ${w.off}"
+        // The first look at a large repository may be slow, and only that one. What can delete much is worth the wait each time.
+        if !w.wide {
+            if !why.is_empty() || app.sys.C.now_ms() - at > SLOW_MS { w.slow += 1 } else { w.slow = 0 }
+            if w.slow == 3 { w.notice = "/undo now covers only commands that can delete much, and files that a command names: this repository is too large" }
         }
     }
-    if !why.is_empty() {
-        l.miss(why, false)
-        return
-    }
-    w.command = command.clone()
-    w.open = true
+    if why.is_empty() { w.open = true } else if w.off.is_empty() { w.lose(mut l, why, false) } else { l.miss(why, false) }
+}
+
+/// Says that the changes of the command are not known, right away when they may be many.
+priv fn Watch.lose(mut w: Watch, mut l: app.checkpoint.Log, why: str, did: bool) needs { std.sys.Fs, std.sys.Env } {
+    let what = "`${w.command}`: $why"
+    l.miss(what, did)
+    if w.wide { w.notice = "/undo cannot take back $what" }
 }
 
 /// Writes down what the command changed.
 pub fn Watch.after(mut w: Watch, mut l: app.checkpoint.Log) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     if !w.open { return }
     w.open = false
-    let line: view str = w.command[0..w.command.find("\n") ?? w.command.len()]
-    let what = "`${line[0..line.floor_char_boundary(std.num.min(line.len(), 60))]}`"
+    w.until = app.sys.C.now_ms() + WAIT_MS[1]
     let entries = match w.list() {
         .Ok(v) => v,
         .Err(why) => {
-            l.miss("$what: $why", false)
+            w.lose(mut l, why, false)
             return
         },
     }
@@ -95,8 +109,9 @@ pub fn Watch.after(mut w: Watch, mut l: app.checkpoint.Log) needs { app.sys.C, s
     let sizes: Vec<u64> = []
     let clean = false
     let was: Vec<Kept> = std.mem.take(mut w.kept)
+    let i: u64 = 0
     for e in entries {
-        let i = index_of(was, e.path)
+        i = index_of(was, e.path, i)
         if i < was.len() || unsafe(e.path) { continue }
         let facts = facts_of("${w.root}/${e.path}")
         if facts[3] == 2 { continue }
@@ -106,7 +121,7 @@ pub fn Watch.after(mut w: Watch, mut l: app.checkpoint.Log) needs { app.sys.C, s
         sizes.push(if e.tracked { e.size + 1 } else { 0 })
     }
     if clean && !moved.is_empty() {
-        l.miss("$what: git went to another commit ($moved), and git reflog shows the way back", true)
+        w.lose(mut l, "git went to another commit ($moved), and git reflog shows the way back", true)
         changes.clear()
         sizes.clear()
         clean = false
@@ -116,8 +131,8 @@ pub fn Watch.after(mut w: Watch, mut l: app.checkpoint.Log) needs { app.sys.C, s
         changes.push(app.checkpoint.Change { path: k.path.clone(), old: k.name.clone(), old_mode: k.mode })
         sizes.push(0)
     }
-    if changes.len() > MAX_FILES {
-        l.miss("$what changed ${changes.len()} files, more than are kept", true)
+    if changes.len() > w.most {
+        w.lose(mut l, "it changed ${changes.len()} files, more than are kept", true)
         return
     }
     if clean { w.from_index(mut l, mut changes, sizes) }
@@ -137,7 +152,7 @@ pub fn Watch.after(mut w: Watch, mut l: app.checkpoint.Log) needs { app.sys.C, s
             .Err(e) => { why = e },
         }
         if bytes > MAX_BYTES {
-            l.miss("$what changed more than is kept", true)
+            w.lose(mut l, "it changed more than is kept", true)
             return
         }
         // The index knows only whether a file can be run.
@@ -156,15 +171,19 @@ pub fn Watch.after(mut w: Watch, mut l: app.checkpoint.Log) needs { app.sys.C, s
 priv fn Watch.keep(mut w: Watch, mut l: app.checkpoint.Log, entries: Vec<Entry>) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     let was = std.mem.take(mut w.kept)
     let bytes: u64 = 0
+    let i: u64 = 0
     for e in entries {
-        if unsafe(e.path) || index_of(w.kept, e.path) < w.kept.len() { continue }
+        // In a conflict git names a file several times in a row.
+        if unsafe(e.path) || (!w.kept.is_empty() && w.kept[w.kept.len() - 1].path == e.path) { continue }
         let path = "${w.root}/${e.path}"
         let facts = facts_of(path)
         if facts[3] == 2 { continue }
         let k = Kept { path: e.path.clone(), stamp: facts[0], name: if facts[0] == 0 { "" } else { UNKNOWN }, mode: facts[2] }
-        let i = index_of(was, e.path)
+        i = index_of(was, e.path, i)
         if i < was.len() && was[i].stamp == k.stamp {
             k.name = was[i].name.clone()
+        } else if w.wide && app.sys.C.now_ms() > w.until {
+            w.notice = "/undo cannot take back all that `${w.command}` changes: too many files here are new or changed"
         } else if facts[3] == 1 && facts[1] <= MAX_FILE && bytes + facts[1] <= MAX_BYTES {
             bytes += facts[1]
             if app.checkpoint.load(path, MAX_FILE) is .Ok(file) {
@@ -178,24 +197,29 @@ priv fn Watch.keep(mut w: Watch, mut l: app.checkpoint.Log, entries: Vec<Entry>)
 /// Fills in what the index has for the files that were unchanged: their old contents and whether they can be run (1) or not (2).
 priv fn Watch.from_index(w: Watch, mut l: app.checkpoint.Log, mut changes: Vec<app.checkpoint.Change>, sizes: Vec<u64>)
 needs { app.sys.C, std.sys.Fs, std.sys.Env } {
-    let list: Vec<u8> = std.Vec.zeroed_u8(LIST_BYTES)
+    let list: Vec<u8> = std.Vec.zeroed_u8(w.most * ROW_BYTES)
     let n = w.run("diff-files\0--raw\0-z\0--relative\0--no-renames\0--ignore-submodules=all", "", mut list)
     if n <= 0 { return }
     let ask = ""
     let asked: Vec<u64> = []
     let room: u64 = 0
+    let next: u64 = 0
     let words = std.text.from_utf8_lossy(list[0..n.to_u64()]).split("\0")
     for i in 0..words.len() / 2 {
         // ":100644 100644 <object> <zeros> M", then the path
         let facts = words[2 * i].split(" ")
         if facts.len() < 5 { continue }
-        for k in 0..changes.len() {
-            if sizes[k] == 0 || changes[k].path != words[2 * i + 1] || !indexed(mut changes[k], facts[0]) { continue }
-            if sizes[k] > MAX_FILE || room > MAX_BYTES { continue }
+        // Both lists have the same order.
+        for step in 0..changes.len() {
+            let k = (next + step) % changes.len()
+            if sizes[k] == 0 || changes[k].path != words[2 * i + 1] { continue }
+            next = k + 1
+            if !indexed(mut changes[k], facts[0]) || sizes[k] > MAX_FILE || room > MAX_BYTES { break }
             ask.push(facts[2])
             ask.push("\n")
             asked.push(k)
             room += sizes[k] + 128
+            break
         }
     }
     if asked.is_empty() { return }
@@ -253,7 +277,7 @@ priv fn Watch.moved(w: Watch) -> str needs { app.sys.C } {
 priv fn Watch.list(w: Watch) -> Result<Vec<Entry>, str> needs { app.sys.C, std.sys.Fs } {
     let words = "ls-files\0-z\0-t\0-m\0-o\0--debug\0--exclude-standard"
     if std.sys.Fs.exists("${w.common}/info/exclude") ?? false { words.push("\0--exclude-from=${w.common}/info/exclude") }
-    let buf: Vec<u8> = std.Vec.zeroed_u8(LIST_BYTES)
+    let buf: Vec<u8> = std.Vec.zeroed_u8(w.most * ROW_BYTES)
     let n = w.run(words, "", mut buf)
     if n == 0 - std.os.EFBIG.to_i64() { return .Err("too many files here are new or changed") }
     if n == 0 - std.os.ETIMEDOUT.to_i64() { return .Err("git takes too long to list the files here") }
@@ -283,7 +307,7 @@ priv fn Watch.list(w: Watch) -> Result<Vec<Entry>, str> needs { app.sys.C, std.s
         }
         if e.path.is_empty() || e.path.ends_with("/") { continue }
         out.push(e)
-        if out.len() > MAX_FILES { return .Err("too many files here are new or changed") }
+        if out.len() > w.most { return .Err("too many files here are new or changed") }
     }
     .Ok(out)
 }
@@ -292,7 +316,7 @@ priv fn Watch.list(w: Watch) -> Result<Vec<Entry>, str> needs { app.sys.C, std.s
 priv fn Watch.run(w: Watch, words: str, input: str, mut out: Vec<u8>) -> i64 needs { app.sys.C } {
     let args = "${w.program}\0-C\0${w.root}\0-c\0core.fsmonitor=false\0-c\0filter.lfs.clean=\0-c\0filter.lfs.process=\0-c\0filter.lfs.required=false\0$words"
     let env = "GIT_DIR=${w.own}\0GIT_WORK_TREE=${w.top}\0GIT_INDEX_FILE=${w.own}/index\0GIT_OBJECT_DIRECTORY=${w.common}/objects\0GIT_ALTERNATE_OBJECT_DIRECTORIES=\0GIT_OPTIONAL_LOCKS=0\0GIT_TERMINAL_PROMPT=0"
-    app.sys.C.run(args, env, input, mut out, WAIT_MS)
+    app.sys.C.run(args, env, input, mut out, std.num.max(w.until.saturating_sub(app.sys.C.now_ms()), 1).to_u32())
 }
 
 /// The repository around the workspace. Its files are read, but no program of it runs.
@@ -353,9 +377,11 @@ priv fn facts_of(path: str) -> [u64; 6] needs { app.sys.C } {
     out
 }
 
-priv fn index_of(list: Vec<Kept>, path: str) -> u64 {
-    for i in 0..list.len() { if list[i].path == path { return i } }
-    list.len()
+/// The search begins at `from`: both lists have the same order.
+priv fn index_of(list: Vec<Kept>, path: str, from: u64) -> u64 {
+    let n = list.len()
+    for i in 0..n { if list[(from + i) % n].path == path { return (from + i) % n } }
+    n
 }
 
 /// git never lists such a path, but an index that a command wrote can hold anything.
