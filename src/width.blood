@@ -243,80 +243,83 @@ pub fn pad(s: str, n: u64) -> str {
     out.into_str() ?? ""
 }
 
+// What `wrap` has so far. `sgr` and `link` hold the escapes of the styles open now, `row_sgr` and `row_link` of those open at the start of the row.
+priv struct Wrapped {
+    rows: Vec<str> = []
+    first: str
+    rest: str
+    first_cells: u64
+    rest_cells: u64
+    row: std.bytes.Bytes
+    row_cells: u64 = 0
+    row_sgr: std.bytes.Bytes
+    row_link: std.bytes.Bytes
+    sgr: std.bytes.Bytes
+    link: std.bytes.Bytes
+}
+
 @overflow(wrap)
-priv fn apply_esc(s: str, at: u64, e: u64, mut sgr: std.bytes.Bytes, mut link: std.bytes.Bytes) {
+priv fn Wrapped.fits(w: Wrapped, more: u64) -> bool {
+    w.row_cells + more <= if w.rows.len() == 0 { w.first_cells } else { w.rest_cells }
+}
+
+@overflow(wrap)
+priv fn Wrapped.escape(mut w: Wrapped, s: str, at: u64, e: u64) {
+    w.row.push_str_range(s, at, e - at)
     if at + 1 >= e { return }
     if s.byte(at + 1) == '[' && e > at + 2 && s.byte(e - 1) == 'm' {
-        if sgr_reset(s, at + 2, e - 1) { sgr.clear() } else { sgr.push_str_range(s, at, e - at) }
-        return
-    }
-    if s.byte(at + 1) == ']' && e > at + 4 && s.byte(at + 2) == '8' && s.byte(at + 3) == ';' {
-        if osc8_open(s, at, e) {
-            link.clear()
-            link.push_str_range(s, at, e - at)
-        } else {
-            link.clear()
-        }
+        if sgr_reset(s, at + 2, e - 1) { w.sgr.clear() } else { w.sgr.push_str_range(s, at, e - at) }
+    } else if s.byte(at + 1) == ']' && e > at + 4 && s.byte(at + 2) == '8' && s.byte(at + 3) == ';' {
+        w.link.clear()
+        if osc8_open(s, at, e) { w.link.push_str_range(s, at, e - at) }
     }
 }
 
 @overflow(wrap)
-priv fn wrap_flush(mut out: Vec<str>, mut row: std.bytes.Bytes, mut start_sgr: std.bytes.Bytes, mut start_link: std.bytes.Bytes, end_sgr: std.bytes.Bytes, end_link: std.bytes.Bytes, first: str, rest: str) {
-    let tmp = std.bytes.Bytes.new()
-    if out.len() == 0 {
-        tmp.push_str(first)
+priv fn Wrapped.end_row(mut w: Wrapped) {
+    let out = std.bytes.Bytes.new()
+    if w.rows.len() == 0 {
+        out.push_str(w.first)
     } else {
-        tmp.push_str(rest)
-        if start_link.len() > 0 { tmp.push_bytes(start_link.view_of()) }
-        if start_sgr.len() > 0 { tmp.push_bytes(start_sgr.view_of()) }
+        out.push_str(w.rest)
+        out.push_bytes(w.row_link.view_of())
+        out.push_bytes(w.row_sgr.view_of())
     }
-    tmp.push_bytes(row.view_of())
-    if end_link.len() > 0 { tmp.push_str(LINK_CLOSE) }
-    if end_sgr.len() > 0 { tmp.push_str(RESET) }
-    out.push(tmp.into_str() ?? "")
-    row.clear()
-    start_sgr.clear()
-    start_sgr.push_bytes(end_sgr.view_of())
-    start_link.clear()
-    start_link.push_bytes(end_link.view_of())
+    out.push_bytes(w.row.view_of())
+    append_close(mut out, w.sgr.len() > 0, w.link.len() > 0)
+    w.rows.push(out.into_str() ?? "")
+    w.row.clear()
+    w.row_cells = 0
+    w.row_sgr.clear()
+    w.row_sgr.push_bytes(w.sgr.view_of())
+    w.row_link.clear()
+    w.row_link.push_bytes(w.link.view_of())
 }
 
 @overflow(wrap)
-priv fn wrap_space(mut out: Vec<str>, mut row: std.bytes.Bytes, mut start_sgr: std.bytes.Bytes, mut start_link: std.bytes.Bytes, end_sgr: std.bytes.Bytes, end_link: std.bytes.Bytes, row_w: u64, first_budget: u64, rest_budget: u64, first: str, rest: str) -> u64 {
-    let budget: u64 = if out.len() == 0 { first_budget } else { rest_budget }
-    if row_w + 1 > budget && row_w > 0 {
-        wrap_flush(mut out, mut row, mut start_sgr, mut start_link, end_sgr, end_link, first, rest)
-        row.push_byte(' ')
-        return 1
-    }
-    row.push_byte(' ')
-    row_w + 1
+priv fn Wrapped.put(mut w: Wrapped, s: str, at: u64, len: u64, cells: u64) {
+    if cells > 0 && w.row_cells > 0 && !w.fits(cells) { w.end_row() }
+    w.row.push_str_range(s, at, len)
+    w.row_cells += cells
 }
 
 @overflow(wrap)
-priv fn wrap_word(mut out: Vec<str>, mut row: std.bytes.Bytes, mut start_sgr: std.bytes.Bytes, mut start_link: std.bytes.Bytes, mut end_sgr: std.bytes.Bytes, mut end_link: std.bytes.Bytes, word: str, row_w: u64, first_budget: u64, rest_budget: u64, first: str, rest: str) -> u64 {
-    let mut_rw: u64 = row_w
-    let n: u64 = word.len()
-    loop (at: u64 = 0) {
-        if at >= n { break mut_rw }
-        let b: u8 = word.byte(at)
+priv fn Wrapped.spaces(mut w: Wrapped, n: u64) { for _ in 0..n { w.put(" ", 0, 1, 1) } }
+
+@overflow(wrap)
+priv fn Wrapped.word(mut w: Wrapped, s: str, from: u64, end: u64) {
+    let at = from
+    while at < end {
+        let b = s.byte(at)
         if b == ESC {
-            let e: u64 = esc_end(word, at)
-            row.push_str_range(word, at, e - at)
-            apply_esc(word, at, e, mut end_sgr, mut end_link)
-            continue(e)
+            let e = esc_end(s, at)
+            w.escape(s, at, e)
+            at = e
+        } else {
+            let st = glyph(s, at, end, b)
+            w.put(s, at, st.0, st.1)
+            at += st.0
         }
-        let st = glyph(word, at, n, b)
-        let mut_len: u64 = st.0
-        let mut_c: u64 = st.1
-        let budget: u64 = if out.len() == 0 { first_budget } else { rest_budget }
-        if mut_c > 0 && mut_rw + mut_c > budget && mut_rw > 0 {
-            wrap_flush(mut out, mut row, mut start_sgr, mut start_link, end_sgr, end_link, first, rest)
-            mut_rw = 0
-        }
-        row.push_str_range(word, at, mut_len)
-        mut_rw += mut_c
-        continue(at + mut_len)
     }
 }
 
@@ -324,75 +327,50 @@ priv fn wrap_word(mut out: Vec<str>, mut row: std.bytes.Bytes, mut start_sgr: st
 /// `max` are split. `first` starts row one and `rest` every other row; both count toward `max`.
 @overflow(wrap)
 pub fn wrap(s: str, max: u64, first: str, rest: str) -> Vec<str> {
-    let fw: u64 = cells(first)
-    let rw: u64 = cells(rest)
-    let first_budget: u64 = if fw >= max { 0 } else { max - fw }
-    let rest_budget: u64 = if rw >= max { 0 } else { max - rw }
-    let out: Vec<str> = []
-    let row = std.bytes.Bytes.new()
-    let start_sgr = std.bytes.Bytes.new()
-    let start_link = std.bytes.Bytes.new()
-    let end_sgr = std.bytes.Bytes.new()
-    let end_link = std.bytes.Bytes.new()
-    let gap = std.bytes.Bytes.new()
-    let word = std.bytes.Bytes.new()
-    let n: u64 = s.len()
-    loop (i: u64 = 0, mut_rw: u64 = 0, mut_ww: u64 = 0, mut_ls: bool = true) {
-        let at_end = i >= n
-        let b: u8 = if at_end { '\n' } else { s.byte(i) }
-        if b == ESC {
-            let e: u64 = esc_end(s, i)
-            word.push_str_range(s, i, e - i)
-            continue(e, mut_rw, mut_ww, mut_ls)
-        }
-        if b == ' ' || b == '\n' {
-            if word.len() > 0 {
-                if gap.len() > 0 {
-                    let budget: u64 = if out.len() == 0 { first_budget } else { rest_budget }
-                    if mut_rw + gap.len() + mut_ww <= budget {
-                        row.push_bytes(gap.view_of())
-                        mut_rw += gap.len()
-                        gap.clear()
-                    } else {
-                        gap.clear()
-                        if mut_rw > 0 {
-                            wrap_flush(mut out, mut row, mut start_sgr, mut start_link, end_sgr, end_link, first, rest)
-                            mut_rw = 0
-                        }
-                    }
-                }
-                let ws: str = word.to_str() ?? ""
-                mut_rw = wrap_word(mut out, mut row, mut start_sgr, mut start_link, mut end_sgr, mut end_link, ws, mut_rw, first_budget, rest_budget, first, rest)
-                word.clear()
-                mut_ww = 0
-            }
-            if b == '\n' {
-                for _ in 0..gap.len() {
-                    mut_rw = wrap_space(mut out, mut row, mut start_sgr, mut start_link, end_sgr, end_link, mut_rw, first_budget, rest_budget, first, rest)
-                }
-                gap.clear()
-                wrap_flush(mut out, mut row, mut start_sgr, mut start_link, end_sgr, end_link, first, rest)
-                if at_end { break (mut_rw, mut_ww, mut_ls) }
-                continue(i + 1, 0, 0, true)
-            }
-            if mut_ls {
-                mut_rw = wrap_space(mut out, mut row, mut start_sgr, mut start_link, end_sgr, end_link, mut_rw, first_budget, rest_budget, first, rest)
-            } else {
-                gap.push_byte(' ')
-            }
-            continue(i + 1, mut_rw, mut_ww, mut_ls)
-        }
-        // Plain ASCII goes in whole runs.
-        let run: u64 = loop (j: u64 = i) {
-            if j >= n || s.byte(j) <= ' ' || s.byte(j) >= 0x7f { break j - i }
-            continue(j + 1)
-        }
-        let st = if run > 0 { (run, run) } else { glyph(s, i, n, b) }
-        let mut_len: u64 = st.0
-        let mut_c: u64 = st.1
-        word.push_str_range(s, i, mut_len)
-        let ls2: bool = if mut_c > 0 { false } else { mut_ls }
-        continue(i + mut_len, mut_rw, mut_ww + mut_c, ls2)
+    let w = Wrapped {
+        first: first.clone(), rest: rest.clone(),
+        first_cells: std.u64.saturating_sub(max, cells(first)), rest_cells: std.u64.saturating_sub(max, cells(rest)),
+        row: std.bytes.Bytes.new(), row_sgr: std.bytes.Bytes.new(), row_link: std.bytes.Bytes.new(), sgr: std.bytes.Bytes.new(), link: std.bytes.Bytes.new(),
     }
-    out
+    let n: u64 = s.len()
+    let i: u64 = 0
+    // The word that ends at `i`, its cells, and how many spaces wait before it.
+    let from: u64 = 0
+    let word_cells: u64 = 0
+    let gap: u64 = 0
+    // Spaces at the start of a line stay.
+    let indent = true
+    while i <= n {
+        let b: u8 = if i < n { s.byte(i) } else { '\n' }
+        if b == ESC {
+            i = esc_end(s, i)
+            continue
+        }
+        if b != ' ' && b != '\n' {
+            // Plain ASCII goes in whole runs.
+            let j = i
+            while j < n && s.byte(j) > ' ' && s.byte(j) < 0x7f { j += 1 }
+            let st = if j > i { (j - i, j - i) } else { glyph(s, i, n, b) }
+            i += st.0
+            word_cells += st.1
+            if st.1 > 0 { indent = false }
+            continue
+        }
+        if i > from {
+            if gap > 0 && w.fits(gap + word_cells) { w.spaces(gap) }
+            else if gap > 0 && w.row_cells > 0 { w.end_row() }
+            gap = 0
+            w.word(s, from, i)
+            word_cells = 0
+        }
+        if b == '\n' {
+            w.spaces(gap)
+            gap = 0
+            w.end_row()
+            indent = true
+        } else if indent { w.spaces(1) } else { gap += 1 }
+        i += 1
+        from = i
+    }
+    w.rows
 }
