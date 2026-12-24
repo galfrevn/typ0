@@ -44,6 +44,8 @@ priv struct Session {
     agent: app.agent.Agent
     /// The ids of the unanswered `session/prompt` requests, as JSON.
     prompts: Vec<str> = []
+    /// How many of them, the newest, came during a turn and are not part of it yet.
+    late: u64 = 0
     text: std.bytes.Bytes = std.bytes.Bytes.new()
     thought: bool = false
     message: u64 = 0
@@ -544,6 +546,7 @@ priv fn prompt(mut c: Client, mut x: Session, id: str, params: str) needs { app.
                 if skill.value == word { words = "Use the skill `$word`. ${pair.1}" }
             }
         }
+        if x.agent.phase != .Idle { x.late += 1 }
         x.agent.submit(words)
     }
 }
@@ -812,18 +815,14 @@ priv fn drive(mut c: Client, mut x: Session) needs { app.sys.C, std.sys.Fs, std.
             .StepEnd => send_usage(mut c, x),
             .NeedApproval(call) => {
                 end_message(mut c, mut x)
-                // A search is judged as a fetch, which does not say what it looks for.
-                let shown = call.clone()
-                for k in x.agent.calls {
-                    if k.id == call.id && k.name == "search_web" { shown = app.types.ToolCall { id: k.id.clone(), name: k.name.clone(), args: k.args.clone() } }
-                }
-                ask_permission(mut c, mut x, shown)
+                ask_permission(mut c, mut x, call)
             }
             .Question(q) => ask_questions(mut c, mut x, move q),
             .Failed(why) => { x.failed = if why.is_empty() { "The turn failed" } else { why } }
             .Compacted => {
                 if x.compacting { compacted(mut c, mut x, "Compacted the conversation.") }
             }
+            .Joined(n) => { x.late = std.u64.saturating_sub(x.late, n) }
             .TurnEnd => end_turn(mut c, mut x),
         }
     }
@@ -864,6 +863,7 @@ priv fn end_message(mut c: Client, mut x: Session) {
 
 priv fn compacted(mut c: Client, mut x: Session, text: str) needs { app.sys.C } {
     say(mut c, mut x, false, text)
+    x.agent.ended = x.agent.used
     end_turn(mut c, mut x)
 }
 
@@ -874,16 +874,18 @@ priv fn end_turn(mut c: Client, mut x: Session) needs { app.sys.C } {
         if !x.open[at].id.is_empty() { finish_call(mut c, mut x, at, false, "", "") }
     }
     x.open.clear()
+    // The next turn may have begun, and counts for itself.
+    x.cost += x.agent.ended.cost
+    if x.agent.phase == .Idle { x.agent.used.cost = 0 }
     send_usage(mut c, x)
-    x.cost += x.agent.used.cost
-    x.agent.used.cost = 0
     if !x.titled { send_title(mut c, mut x) }
     let failed = std.mem.take(mut x.failed)
     let done = std.mem.take(mut x.prompts)
-    // A prompt that came too late for this turn has begun the next one.
-    let next = x.agent.phase != .Idle && done.len() > 1
+    if x.cancelled { x.late = 0 }
+    // A prompt sent during the turn ends with it, unless it came too late to join: then it begins the next one.
+    let ended = std.u64.saturating_sub(done.len(), x.late)
     for n in 0..done.len() {
-        if next && n > 0 { x.prompts.push(done[n].clone()) }
+        if n >= ended { x.prompts.push(done[n].clone()) }
         else if x.cancelled { reply(mut c, done[n], "{\"stopReason\":\"cancelled\"}") }
         else if failed.is_empty() { reply(mut c, done[n], "{\"stopReason\":\"end_turn\"}") }
         else if x.agent.step >= app.agent.MAX_STEPS { reply(mut c, done[n], "{\"stopReason\":\"max_turn_requests\"}") }
@@ -928,7 +930,7 @@ priv fn kind_of(name: str) -> str {
 
 /// What a call does: the fields after its id, up to its status.
 priv fn put_call(mut c: Client, call: app.types.ToolCall, path: str, status: str) {
-    let command = if call.name == "bash" { string(call.args, "command") } else { "" }
+    let command = if call.name == "bash" || call.name == "job" { string(call.args, "command") } else { "" }
     let kind = kind_of(call.name)
     put_plain(mut c, "\",\"title\":", if command.is_empty() { app.tools.doing(call) } else { command })
     put_text(mut c, ",\"name\":", call.name)
@@ -1131,10 +1133,7 @@ priv fn ask_permission(mut c: Client, mut x: Session, call: app.types.ToolCall) 
     let path = path_of(x, call)
     let change = kind_of(call.name) == "edit"
     let servers = call.id == "mcp"
-    let always = if servers { "Start these MCP servers of the folder" }
-        else if call.name == "bash" { "Allow this exact command for the session" }
-        else if change { "Allow file changes for the session" }
-        else { "Allow ${call.name} for the session" }
+    let always = if servers { "Start these MCP servers of the folder" } else { "Always allow ${app.permit.grant(call, x.agent.cwd).what} in this session" }
     ask(mut c, mut x, .Permission, "session/request_permission")
     put_number(mut c, ",\"toolCall\":{\"toolCallId\":\"call_", x.calls)
     put_call(mut c, call, path, "pending")

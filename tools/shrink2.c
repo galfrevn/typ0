@@ -53,6 +53,17 @@ static u64 hash(Str s) {
     return h ^ h >> 29;
 }
 
+// The same for a list of parameters, without the names of types: they change with the program's own types.
+static u64 hash_params(Str s) {
+    u64 h = 1469598103934665603u;
+    for (size_t i = 0; i < s.len; i++) {
+        h = (h ^ (unsigned char)s.at[i]) * 1099511628211u;
+        if (s.at[i] == '%' && i + 2 < s.len && s.at[i + 1] >= 'A' && s.at[i + 1] <= 'Z' && s.at[i + 2] == '_')
+            while (i + 1 < s.len && s.at[i + 1] != ')' && s.at[i + 1] != ' ' && s.at[i + 1] != ',') i++;
+    }
+    return h ^ h >> 29;
+}
+
 static int *look(Map *m, Str key, bool add) {
     if (m->count * 2 >= m->size) {
         Map next = {room(m->size * 2 + 64, sizeof(Str)), room(m->size * 2 + 64, sizeof(int)), m->size * 2 + 64, 0};
@@ -477,7 +488,7 @@ static void graft_std(void) {
         grafts[g].used = true;
         // the hash of a generic function changes with the program's own types
         bool generic = label.len > grafts[g].label.len + 33 && !ends_in_digits(grafts[g].label);
-        digest += hash(generic ? grafts[g].label : label) ^ hash(h.params) * 3 ^ hash(result_of(h.before)) * 7;
+        digest += hash(generic ? grafts[g].label : label) ^ hash_params(h.params) * 3 ^ hash(result_of(h.before)) * 7;
         while (!starts(lines[++i], S("}"))) {}
         fputs("}\n", out);
     }
