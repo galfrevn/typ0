@@ -265,7 +265,8 @@ priv fn app_clear_transcript(mut ui: App) {
     ui.commit.clear()
     ui.has_committed = false
     ui.gap_above = false
-    ui.out.push_str("\x1b[0m\x1b[2J\x1b[3J\x1b[H")
+    // What stands on the screen moves up into the scrollback: nothing there is ours to erase.
+    ui.out.push_str("\x1b[0m\x1b[${ui.scr.rows};1H${std.text.repeat("\n", ui.scr.rows)}\x1b[H")
     let header: Vec<str> = [app.activity.header(app.VERSION)]
     app_commit_block(mut ui, header)
     ui.force_paint = true
@@ -1384,7 +1385,7 @@ priv fn app_wait_for_user(mut ui: App, what: str, now: u64) {
 }
 
 @inline(never)
-priv fn app_show_approval(mut ui: App) needs { std.sys.Fs, std.sys.Env } {
+priv fn app_show_approval(mut ui: App) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     let preview = app.files.preview(ui.approval_call.name, ui.approval_call.args, ui.cwd, app_now_sub(ui.scr.cols, 2))
     ui.panel = app.permit.describe(ui.approval_call, ui.cwd, preview)
     ui.paint_dirty = true
@@ -1568,6 +1569,25 @@ priv fn app_cmd_status(mut ui: App) {
     ui.paint_dirty = true
 }
 
+/// Takes back the last turns' file changes, or brings them back, and lets the model know with the next prompt.
+@inline(never)
+priv fn app_cmd_undo(mut ui: App, rest: str, redo: bool) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    if ui.a.phase != .Idle {
+        app_notice_block(mut ui, "Stop the turn first (esc)", true)
+        return
+    }
+    let now = app.sys.C.unix_ms()
+    let did = if redo { ui.a.undo.log.redo(ui.cwd, now) } else { ui.a.undo.log.undo(std.text.parse_u64(rest) ?? 1, ui.cwd, now) }
+    match did {
+        .Ok(text) => {
+            app_notice_block(mut ui, if redo { text } else { "$text\n/redo brings it back" }, false)
+            let now_as = if redo { "/redo\nThese files are again as you left them:" } else { "/undo\nThese files are no longer as you left them:" }
+            ui.bang_notes.push("<user-command>\n$now_as\n$text\n</user-command>\n")
+        },
+        .Err(why) => app_notice_block(mut ui, why, true),
+    }
+}
+
 @inline(never)
 priv fn app_cmd_type(mut ui: App) {
     let rows = app.bloodtype.card(ui.a.blood_kind(), ui.scr.cols)
@@ -1660,11 +1680,9 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env } {
             }
         }
         .Undo => {
-            match app.files.Undo.pop(mut ui.a.undo) {
-                .Some(line) => app_notice_block(mut ui, line, false)
-                .None => app_notice_block(mut ui, "Nothing to undo", false)
-            }
+            app_cmd_undo(mut ui, rest, false)
         }
+        .Redo => { app_cmd_undo(mut ui, rest, true) }
         .Copy => { app_cmd_copy(mut ui, now) }
         .Compact => {
             if ui.a.phase != .Idle {
