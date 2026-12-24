@@ -1,5 +1,6 @@
 import { cp, mkdir, rm } from "node:fs/promises"
 import { resolve } from "node:path"
+import { check } from "./wasm/check"
 
 const out = "./dist", server = "./node_modules/.prerender"
 await rm(out, { recursive: true, force: true })
@@ -32,6 +33,7 @@ const data = {
 }
 await Bun.write("src/data.json", JSON.stringify(data, null, 2) + "\n")
 
+check(await Bun.file("public/typ0.wasm").bytes())
 await cp("public", out, { recursive: true })
 await cp("../tools/install.sh", out + "/install.sh")
 await cp("src/blood/LICENSE", out + "/licenses/blood.txt")

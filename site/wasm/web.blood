@@ -1,9 +1,18 @@
 /// The terminal on the landing page: the real program on an in-memory disk. JavaScript is the terminal, the clock,
-/// the network and the shell (site/src/term/host.ts).
+/// the network and the shell (site/src/term/host.ts). The functions here stand in for the C ones that need the disk.
 namespace app.web
 
 priv const FILE_MAX: u64 = 262_144
 priv const FILES_MAX: u64 = 400
+priv const PRIVATE: u32 = 384
+/// rw-r--r--: the disk in memory has no modes.
+priv const MODE: u64 = 420
+priv const CHANGED: i32 = -1
+priv const HOME: str = "/home/you"
+pub const PROJECT: str = "/home/you/paperboy"
+/// The project as it was first, for /diff: there is no git.
+priv const FIRST: str = "/home/you/.typ0/first"
+priv const DIFF_ROWS: u64 = 200
 
 priv fn web_text(bytes: [u8]) -> str {
     let out = std.bytes.Bytes.with_capacity(bytes.len())
@@ -11,38 +20,40 @@ priv fn web_text(bytes: [u8]) -> str {
     out.into_str_lossy()
 }
 
-/// Copies the project to JavaScript before a command runs.
+/// Copies a folder to JavaScript before a command runs.
 priv fn push_tree(dir: str, mut left: u64) needs { std.sys.Fs, app.sys.J } {
+    app.sys.J.web_dir(dir)
     let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir) ?? []
     for e in entries {
         if left == 0 || e.name == ".git" { continue }
         let path = "${dir}/${e.name}"
         if e.kind == std.sys.FileKind.Dir {
-            app.sys.J.web_dir(path)
             push_tree(path, mut left)
         } else {
             let data = std.sys.Fs.read_text(path) ?? continue
-            app.sys.J.web_put(path, data)
+            app.sys.J.web_put(path, data, changed_ms(path))
             left -= 1
         }
     }
 }
 
-/// Applies what the command changed. Kinds: 1 file, 2 folder, 3 removed.
-priv fn pull_changes() needs { std.sys.Fs, app.sys.J } {
+/// Applies what the command changed, unless `dry`, and names it. Kinds: 1 file, 2 folder, 3 removed.
+priv fn pull_changes(dry: bool) -> Vec<str> needs { std.sys.Fs, app.sys.J } {
+    let out: Vec<str> = []
     let name = std.bytes.Bytes.zeroed(4096u64)
     let data = std.bytes.Bytes.zeroed(FILE_MAX)
     loop {
         let kind = app.sys.J.web_kind()
-        if kind == 0 { return }
+        if kind == 0 { return out }
         let np: [u8] = name.slice_mut(0, 4096u64)
         let n = app.sys.J.web_name(mut np)
         let dp: [u8] = data.slice_mut(0, FILE_MAX)
         let d = app.sys.J.web_data(mut dp)
         let path = web_text(name.view_of()[0..n.to_u64()])
+        out.push(path.clone())
+        if dry { continue }
         if kind == 1 {
-            let text = web_text(data.view_of()[0..d.to_u64()])
-            let _ = app.config.write_private(path, text)
+            let _ = put(path, data.view_of()[0..d.to_u64()], app.sys.J.web_time())
         } else if kind == 2 {
             std.sys.Fs.make_dir_all(path) ?? ()
         } else {
@@ -52,14 +63,124 @@ priv fn pull_changes() needs { std.sys.Fs, app.sys.J } {
 }
 
 /// The sample project and the settings come from JavaScript, the same way a command's changes do.
-pub fn seed() needs { std.sys.Fs, app.sys.J } { pull_changes() }
+pub fn seed() needs { std.sys.Fs, app.sys.J } {
+    let _ = pull_changes(false)
+    if std.sys.Fs.exists(FIRST) ?? false { return }
+    for rel in app.search.index(PROJECT, 0) { let _ = put("$FIRST/$rel", std.sys.Fs.read("$PROJECT/$rel") ?? [], 0) }
+}
 
-pub fn spawn(cmd: [u8], cwd: [u8]) -> i32 needs { std.sys.Fs, app.sys.J } {
-    let root = web_text(cwd)
-    let left = FILES_MAX
-    app.sys.J.web_begin()
-    push_tree(root, mut left)
-    let h = app.sys.J.proc_spawn(cmd, cwd)
-    pull_changes()
+/// What is different from the start, as rows.
+pub fn diff(cols: u64) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let files = app.search.index(PROJECT, 0)
+    for rel in move app.search.index(FIRST, 0) { if !files.contains(rel) { files.push(move rel) } }
+    for rel in files {
+        let old = std.sys.Fs.read_text("$FIRST/$rel") ?? ""
+        let now = std.sys.Fs.read_text("$PROJECT/$rel") ?? ""
+        if old == now { continue }
+        out.push(app.width.fit(app.style.paint(app.style.BOLD, rel), cols))
+        out.append_move(app.diff.rows(old, now, cols, DIFF_ROWS))
+    }
+    out
+}
+
+/// The page itself is the fence of a command: it changes nothing but the disk in memory.
+pub fn proc_spawn_in(cmd: [u8], cwd: [u8], _fence: [u8]) -> i32 needs { std.sys.Fs, app.sys.J } { proc_spawn(cmd, cwd) }
+
+pub fn proc_spawn(cmd: [u8], cwd: [u8]) -> i32 needs { std.sys.Fs, app.sys.J } {
+    let h = start(cmd, cwd)
+    let _ = pull_changes(false)
     h
 }
+
+/// The command runs to its end in here, on a copy of the folder.
+priv fn start(cmd: [u8], cwd: [u8]) -> i32 needs { std.sys.Fs, app.sys.J } {
+    let left = FILES_MAX
+    app.sys.J.web_begin()
+    push_tree(web_text(cwd), mut left)
+    app.sys.J.proc_spawn(cmd, cwd)
+}
+
+/// Every file that a command is going to change, for /undo: it runs once more for that, and changes nothing.
+pub fn touched(command: str, cwd: str) -> Vec<str> needs { std.sys.Fs, app.sys.J } {
+    app.sys.J.proc_close(start(command, cwd))
+    let out: Vec<str> = []
+    for path in pull_changes(true) {
+        let inner = app.search.index(path, 0)
+        if inner.is_empty() { inner.push("") }
+        for rel in inner {
+            let file = if rel.is_empty() { path.clone() } else { "$path/$rel" }
+            if !out.contains(file) { out.push(file) }
+        }
+    }
+    out
+}
+
+/// The next start on this page goes on with the same files, settings and sessions.
+pub fn term_exit(text: [u8], code: i32) needs { std.sys.Fs, app.sys.J } {
+    let left = FILES_MAX
+    app.sys.J.web_begin()
+    push_tree(HOME, mut left)
+    app.sys.J.term_exit(text, code)
+}
+
+priv fn changed_ms(path: str) -> u64 needs { std.sys.Fs } {
+    std.num.max((std.sys.Fs.lstat(path) ?? return 0).modified.ns, 0).to_u64() / 1_000_000
+}
+
+priv fn put(path: str, data: [u8], ms: u64) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/") ?? ()
+    app.config.write_private(path, data) && date(path, ms * 1_000_000)
+}
+
+priv fn date(path: str, ns: u64) -> bool needs { std.sys.Fs } {
+    let at = std.time.Timestamp { ns: ns.to_i64() }
+    (try std.sys.Fs.set_times(path, .At(at), .At(at))).is_ok()
+}
+
+/// A file that is saved anew gets another inode, and one that grows another size.
+priv fn stamp_at(path: str) -> u64 needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(path) ?? return 0
+    std.hash.wyhash("${st.inode} ${st.len} ${st.modified.ns}", 0) | 1
+}
+
+pub fn file_look(path: [u8], mut out: [u64]) -> i32 needs { std.sys.Fs } {
+    for i in 0..out.len() { out[i] = 0 }
+    let name = web_text(path)
+    let st = std.sys.Fs.lstat(name) ?? return std.os.ENOENT
+    if out.len() < 6 { return std.os.EINVAL }
+    let ns = std.num.max(st.modified.ns, 0).to_u64()
+    out[0] = stamp_at(name)
+    out[1] = st.len
+    out[2] = MODE
+    out[3] = if st.kind is .File { 1 } else if st.kind is .Dir { 2 } else { 3 }
+    out[4] = ns
+    out[5] = ns
+    0
+}
+
+pub fn file_read(path: [u8], mut out: [u8]) -> i64 needs { std.sys.Fs } {
+    let data = std.sys.Fs.read(web_text(path)) ?? return 0 - std.os.ENOENT.to_i64()
+    let n = std.num.min(data.len(), out.len())
+    std.slice.copy_bytes(mut out, data.view_of()[0..n]).to_i64()
+}
+
+pub fn file_save(path: [u8], data: [u8], _mode: u32, stamp: u64) -> i32 needs { std.sys.Fs, app.sys.J } {
+    let name = web_text(path)
+    if stamp_at(name) != stamp { return CHANGED }
+    if put(name, data, app.sys.J.unix_ms()) { 0 } else { std.os.EIO }
+}
+
+pub fn file_remove(path: [u8], stamp: u64, keep: u64) -> i32 needs { std.sys.Fs } {
+    let name = web_text(path)
+    if stamp != 0 && stamp_at(name) != stamp { return CHANGED }
+    std.sys.Fs.remove(name) ?? return std.os.ENOENT
+    loop {
+        name = std.path.parent(name) ?? return 0
+        if name.len() <= keep || name.len() < 2 { return 0 }
+        // Fails for a folder that is not empty.
+        std.sys.Fs.remove(name) ?? return 0
+    }
+}
+
+pub fn file_date(path: [u8], ns: u64) -> i32 needs { std.sys.Fs } { if date(web_text(path), ns) { 0 } else { std.os.ENOENT } }

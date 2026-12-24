@@ -4,7 +4,7 @@ import type { Change } from "./shell"
 const HOME = "/home/you", DIR = `${HOME}/paperboy`
 
 export const seed = (): Change[] => [
-  { kind: 2, path: `${HOME}/.typ0`, data: "" },
+  { kind: 1, path: `${HOME}/.typ0/config.json`, data: '{"sandbox":"off"}\n' }, // the page is one
   { kind: 2, path: DIR, data: "" },
   { kind: 1, path: `${DIR}/README.md`, data: `# paperboy
 
