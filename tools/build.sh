@@ -65,6 +65,11 @@ else
     fi
     "$cc" "${target[@]}" -o "$out" "$work"/{bind,small}.o "${link[@]}" "$order$work/order.txt"
     if [ "$(uname -s)" = Darwin ]; then
+        if [ -n "${RECORD:-}" ]; then
+            tools/pack/hot.sh list "$out" > "$work/hot.txt"
+            mv "$work/hot.txt" tools/pack/hot.txt
+            exit
+        fi
         pages="$(tools/pack/hot.sh pages "$out")"
         strip "$out" 2>/dev/null
     fi

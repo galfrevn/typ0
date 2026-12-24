@@ -18,6 +18,11 @@
 #define MAX_IMPORTS 256
 #define HELPERS 2
 #define CALL(type, name) ((type)find(name))
+#ifdef RECORD
+#define RECORD_ROOM 0x10000u
+#else
+#define RECORD_ROOM 0
+#endif
 
 extern const struct pack pack __asm("section$start$__TEXT$__payload");
 
@@ -131,12 +136,19 @@ static void *help(void *group) {
     return NULL;
 }
 
+#ifdef RECORD
+#include "record.h"
+#endif
+
 /* Runs with all signals blocked, for the same reason. */
 static void on_fault(int sig, siginfo_t *info, void *context) {
     (void)info;
     int saved = errno;
     const _STRUCT_MCONTEXT64 *cpu = ((const ucontext_t *)context)->uc_mcontext;
     uint64_t at = cpu->__es.__far - (uint64_t)image;
+#ifdef RECORD
+    if (record_hit(at, context)) return;
+#endif
     /* 0x20: an instruction could not be fetched. The report can be about an older fault, and then the pc is another one. */
     if (cpu->__es.__esr >> 26 == 0x20 && cpu->__es.__far == cpu->__ss.__pc && at < pack.blocks[SHARED].at) {
         uint32_t i = CODE;
@@ -189,7 +201,7 @@ int main(int argc, char **argv, char **envp) {
     send = CALL(int (*)(int), "raise");
     process = CALL(pid_t (*)(void), "getpid");
     owner = process();
-    image = CALL(void *(*)(void *, size_t, int, int, int, off_t), "mmap")(NULL, pack.size, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    image = CALL(void *(*)(void *, size_t, int, int, int, off_t), "mmap")(NULL, pack.size + RECORD_ROOM, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (image == MAP_FAILED) return 127;
     uint32_t shared = pack.blocks[SHARED].at;
     protect(image + shared, pack.size - shared, PROT_READ | PROT_WRITE);
@@ -211,6 +223,10 @@ int main(int argc, char **argv, char **envp) {
     struct sigaction ours = {.sa_mask = ~0u, .sa_flags = SA_SIGINFO};
     ours.sa_sigaction = on_fault;
     set_action(SIGBUS, &ours, NULL);
+#ifdef RECORD
+    for (uint32_t i = CODE; i < pack.nblocks; i++) load(i);
+    record_start();
+#endif
     for (uint32_t i = 0; i < pack.inits_size; i += 4) ((void (*)(void))(image + *(uint32_t *)(image + pack.inits + i)))();
     return ((int (*)(int, char **, char **))(image + pack.entry))(argc, argv, envp);
 }
