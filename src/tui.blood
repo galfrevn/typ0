@@ -91,6 +91,7 @@ priv struct App {
     theme_prev: u64 = 0
     theme_chosen_prev: bool = false
     truecolor: bool = false
+    colors: bool = true
     tint: std.bytes.Bytes = std.bytes.Bytes.new()
     focused: bool = true
     /// The user's own process: /diff, or a line that starts with "!".
@@ -2250,10 +2251,10 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env } {
 }
 
 priv fn app_flush_out(mut ui: App, last: bool) needs { app.sys.C } {
-    let themed = ui.theme != 0 && ui.truecolor
+    let themed = !ui.colors || (ui.theme != 0 && ui.truecolor)
     if themed {
         ui.tint.clear()
-        app.theme.recolor(ui.theme, ui.out.view_of(), mut ui.tint)
+        if ui.colors { app.theme.recolor(ui.theme, ui.out.view_of(), mut ui.tint) } else { app.theme.uncolor(ui.out.view_of(), mut ui.tint) }
     }
     let text: [u8] = if themed { ui.tint.view_of() } else { ui.out.view_of() }
     if last { app.sys.C.term_exit(text, ui.exit_code.to_i32()) } else { let _ = app.sys.C.stdout_write(text) }
@@ -2289,6 +2290,7 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     let scr = app.screen.Screen { cols: size.0, rows: size.1 }
     let ui = App { a: agent, cwd: cwd.clone(), scr: scr }
     ui.truecolor = app.theme.truecolor()
+    ui.colors = app.style.colors()
     ui.branch = app_branch(ui.cwd)
     match app.theme.find(ui.a.cfg.theme) {
         .Some(i) => {

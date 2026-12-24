@@ -220,6 +220,11 @@ int32_t sys_stdout_write(const uint8_t *data, size_t len) {
     return 0;
 }
 
+int32_t sys_stdin_ready(int32_t timeout_ms) {
+    struct pollfd p = {STDIN_FILENO, POLLIN, 0};
+    return poll(&p, 1, timeout_ms) > 0;
+}
+
 uint32_t sys_wait(int32_t timeout_ms) {
     enum { IN, NET, WAKE, CHILD };
     uint64_t deadline = timeout_ms < 0 ? 0 : sys_now_ms() + (uint64_t)timeout_ms;

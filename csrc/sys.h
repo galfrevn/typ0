@@ -14,6 +14,7 @@ void sys_watch_children(void);   // call before the first child: from then on sy
 // Blocks until something is ready or timeout_ms passes (-1 = forever). Returns a bit set of SYS_EV_*.
 uint32_t sys_wait(int32_t timeout_ms);
 int64_t sys_stdin_read(uint8_t *buf, size_t cap);            // >0 bytes, 0 nothing now, -1 end of input
+int32_t sys_stdin_ready(int32_t timeout_ms);                 // 1 when a read would not block: data, or the end
 int32_t sys_stdout_write(const uint8_t *data, size_t len);   // writes everything, retries EINTR/EAGAIN; 0 ok
 uint64_t sys_now_ms(void);       // monotonic
 uint64_t sys_unix_ms(void);      // wall clock
