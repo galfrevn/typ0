@@ -2,6 +2,7 @@
 namespace app.ask
 
 priv const DEFAULT_BASE: str = "https://ai-gateway.vercel.sh/v1"
+priv const NOT_APPROVED: str = "Not run: this call needs the user's approval, and nobody is here to give it. Reach the goal in a way that needs none, or say in your answer what is left to do."
 
 priv const FAILED: u8 = 1
 priv const USAGE: u8 = 2
@@ -24,6 +25,7 @@ priv struct Report {
     value: str = ""
     steps: u64 = 0
     used: app.types.Usage = app.types.Usage {}
+    meter: app.agent.Meter = app.agent.Meter {}
     results: Vec<app.types.ToolResult> = []
     duration: u64 = 0
 }
@@ -138,7 +140,7 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
                     pending.push(done)
                 }
                 .StepEnd => { flush_pending(mut pending, agent.msgs, mut out, styled) }
-                .NeedApproval(_) => { agent.answer(2) }
+                .NeedApproval(_) => { agent.refuse(NOT_APPROVED, "") }
                 .Question(_) => {
                     let none = app.types.ToolResult { ok: false, output: "No person can answer ask_user here. Decide what to do yourself and continue.", act: .Other, label: "No user to ask" }
                     agent.question_done(move none)
@@ -203,6 +205,11 @@ priv fn count_turn(mut r: Report, a: app.agent.Agent) {
     r.used.output += a.used.output
     r.used.cached += a.used.cached
     r.used.cost += a.used.cost
+    r.meter.missed += a.meter.missed
+    r.meter.calls += a.meter.calls
+    r.meter.failed += a.meter.failed
+    r.meter.edits += a.meter.edits
+    r.meter.first_try += a.meter.first_try
     for x in a.results { r.results.push(x.clone()) }
 }
 
@@ -361,6 +368,17 @@ priv fn decline_line(name: view str) needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln(line)
 }
 
+/// `part` of `whole` as a number with three decimals.
+priv fn push_rate(mut out: std.bytes.Bytes, part: u64, whole: u64) {
+    if whole == 0 || part >= whole {
+        out.push_byte(if part > 0 { '1' } else { '0' })
+        return
+    }
+    let digits = part * 1000 / whole
+    out.push_str(if digits < 10 { "0.00" } else if digits < 100 { "0.0" } else { "0." })
+    out.push_u64(digits)
+}
+
 priv fn json_result(r: Report) -> str {
     let out = std.bytes.Bytes.with_capacity(1024)
     out.push_str("{\"type\":\"result\",\"session_id\":")
@@ -378,7 +396,9 @@ priv fn json_result(r: Report) -> str {
     out.push_str(",\"steps\":${r.steps},\"usage\":{\"input\":${r.used.input},\"output\":${r.used.output},\"cached\":${r.used.cached},\"cost\":${r.used.cost}}")
     // The same cost in dollars, for people.
     let part = "${r.used.cost % 1_000_000}"
-    out.push_str(",\"cost_usd\":${r.used.cost / 1_000_000}.${std.text.repeat("0", 6 - part.len())}$part,\"tool_calls\":[")
+    out.push_str(",\"cost_usd\":${r.used.cost / 1_000_000}.${std.text.repeat("0", 6 - part.len())}$part,\"cache\":{\"hit_rate\":")
+    push_rate(mut out, r.used.cached, r.used.input)
+    out.push_str(",\"missed\":${r.meter.missed}},\"calls\":{\"total\":${r.meter.calls},\"failed\":${r.meter.failed}},\"edits\":{\"total\":${r.meter.edits},\"first_try\":${r.meter.first_try}},\"tool_calls\":[")
     let paths: Vec<str> = []
     for i in 0..r.results.len() {
         out.push_str(if i > 0 { ",{" } else { "{" })

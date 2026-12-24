@@ -75,6 +75,17 @@ priv struct FetchJob {
     args: str = ""
 }
 
+/// How well a turn went, apart from what it used.
+@derive(Copy) pub struct Meter {
+    /// Tokens of the request before that the cache did not give back.
+    pub missed: u64 = 0
+    pub calls: u64 = 0
+    pub failed: u64 = 0
+    /// Edits, without those that try a failed one again, and how many of them worked.
+    pub edits: u64 = 0
+    pub first_try: u64 = 0
+}
+
 pub struct Agent {
     pub cfg: app.config.Config
     pub cwd: str
@@ -85,6 +96,7 @@ pub struct Agent {
     /// Totals of the running turn.
     pub used: app.types.Usage = app.types.Usage {}
     pub results: Vec<app.types.ToolResult> = []
+    pub meter: Meter = Meter {}
     pub started_ms: u64 = 0
     /// Context window of the current model, 0 when unknown.
     pub context: u64 = 0
@@ -123,7 +135,10 @@ pub struct Agent {
     queued: Vec<str> = []
     saved: u64 = 0
     session_synced: bool = false
+    /// Keys of `app.permit.grant`.
     session_allowed: Vec<str> = []
+    refusal: str = ""
+    refusal_words: str = ""
     approval_pos: i64 = -1
     ask_pos: i64 = -1
     ask_result: Option<app.types.ToolResult> = .None
@@ -133,6 +148,9 @@ pub struct Agent {
     fail_count: u64 = 0
     pending_fail: str = ""
     seen_paths: Vec<str> = []
+    /// Files whose latest edit failed.
+    unedited: Vec<str> = []
+    last_input: u64 = 0
     last_req_ms: u64 = 0
     script: Option<app.script.Script> = .None
     script_outer: u64 = 0
@@ -202,66 +220,38 @@ pub fn Agent.poll(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, std.sys.
     }
 }
 
-/// 0 yes, 1 yes for this session, 2 no.
+/// 0 yes, 1 yes and no more questions about what `app.permit.grant` says, 2 no.
 pub fn Agent.answer(mut a: Agent, choice: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
-    if a.phase != .Approval || a.approval_pos < 0 {
-        return
-    }
-    if a.script_approval {
-        if choice == 0 {
-            a.script_approved = true
-        } else if choice == 1 {
-            let key = agent_approval_key(a.script_call.clone())
-            if !a.session_allowed.contains(key) {
-                a.session_allowed.push(key)
-            }
-            a.script_approved = true
-        } else if choice == 2 {
-            a.script_declined = true
-        } else {
-            return
-        }
-        a.script_approval = false
-        a.approval_pos = -1
-        a.phase = .Tools
-        return
-    }
-    if a.mcp_approval {
-        let mpos = a.approval_pos.to_u64()
-        if choice == 0 || choice == 1 {
-            a.mcp_trusted = true
-        } else if choice == 2 {
-            if mpos < a.calls.len() { a.calls[mpos].declined = true }
-        } else {
-            return
-        }
-        a.mcp_approval = false
-        a.approval_pos = -1
-        a.phase = .Tools
-        return
-    }
+    if a.phase != .Approval || a.approval_pos < 0 || choice > 2 { return }
     let pos = a.approval_pos.to_u64()
-    if pos >= a.calls.len() {
-        a.approval_pos = -1
-        a.phase = .Tools
-        return
-    }
-    if choice == 0 {
-        a.calls[pos].approved = true
-    } else if choice == 1 {
-        let call = agent_call_of(a.calls[pos])
-        let key = agent_approval_key(call)
-        if !a.session_allowed.contains(key) {
-            a.session_allowed.push(key)
+    let yes = choice < 2
+    if a.mcp_approval && yes {
+        a.mcp_trusted = true
+    } else if a.script_approval || pos < a.calls.len() {
+        if choice == 1 {
+            let call = if a.script_approval { a.script_call.clone() } else { agent_call_of(a.calls[pos]) }
+            a.session_allowed.push(app.permit.grant(call, a.cwd).key.clone())
         }
-        a.calls[pos].approved = true
-    } else if choice == 2 {
-        a.calls[pos].declined = true
-    } else {
-        return
+        if a.script_approval {
+            a.script_approved = yes
+            a.script_declined = !yes
+        } else {
+            a.calls[pos].approved = yes
+            a.calls[pos].declined = !yes
+        }
     }
+    a.script_approval = false
+    a.mcp_approval = false
     a.approval_pos = -1
     a.phase = .Tools
+}
+
+/// No, with a reason: `output` goes to the model, `words` to the transcript.
+pub fn Agent.refuse(mut a: Agent, output: str, words: str) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    if a.phase != .Approval { return }
+    a.refusal = output.clone()
+    a.refusal_words = words.clone()
+    a.answer(2)
 }
 
 pub fn Agent.question_done(mut a: Agent, move r: app.types.ToolResult) {
@@ -482,6 +472,8 @@ priv fn agent_prepare_turn(mut a: Agent) needs { app.sys.C, std.sys.Fs, std.sys.
     a.step = 0
     a.limit = .None
     a.used = app.types.Usage {}
+    a.meter = Meter {}
+    a.unedited.clear()
     a.results.clear()
     a.started_ms = app.sys.C.now_ms()
     a.fail_key = ""
@@ -546,6 +538,8 @@ priv fn agent_kill_jobs(mut a: Agent) needs { app.sys.C } {
 }
 
 priv fn agent_reset_attempt(mut a: Agent) {
+    a.refusal = ""
+    a.refusal_words = ""
     a.stream_text.clear()
     a.stream_reason.clear()
     a.stream_finish = false
@@ -868,8 +862,12 @@ priv fn agent_interrupted_result(call: app.types.ToolCall) -> app.types.ToolResu
     agent_failed(agent_act_of(call.name), "Interrupted by the user", "Interrupted")
 }
 
-priv fn agent_declined_result(call: app.types.ToolCall) -> app.types.ToolResult {
-    agent_failed(agent_act_of(call.name), "The user declined this call", std.text.concat("Declined ", call.name))
+priv fn agent_declined_result(mut a: Agent, call: app.types.ToolCall) -> app.types.ToolResult {
+    let output = std.mem.take(mut a.refusal)
+    let words = std.mem.take(mut a.refusal_words)
+    let label = "Declined ${call.name}"
+    if !words.is_empty() { label.push(": $words") }
+    agent_failed(agent_act_of(call.name), if output.is_empty() { "The user declined this call" } else { output }, label)
 }
 
 @inline(never)
@@ -904,56 +902,18 @@ priv fn agent_needs_async(call: app.types.ToolCall) -> bool {
     return call.name == "bash" || call.name == "fetch" || call.name == "search_web"
 }
 
-priv fn agent_gate_call(call: app.types.ToolCall) -> app.types.ToolCall {
-    if call.name == "search_web" {
-        return app.types.ToolCall { id: call.id.clone(), name: "fetch", args: "{}".clone() }
-    }
-    if call.name == "job" {
-        let act = app.json.text_at(call.args, "action") ?? ""
-        if act == "start" {
-            let cmd = app.json.text_at(call.args, "command") ?? ""
-            let b = std.bytes.Bytes.with_capacity(cmd.len() + 24)
-            b.push_str("{\"command\":")
-            app.json.quote(mut b, cmd)
-            b.push_byte('}')
-            return app.types.ToolCall { id: call.id.clone(), name: "bash", args: b.into_str() ?? "" }
-        }
-        return app.types.ToolCall { id: call.id.clone(), name: "read", args: "{}".clone() }
-    }
-    call.clone()
-}
-
-priv fn agent_approval_key(call: app.types.ToolCall) -> str {
-    if call.name == "job" {
-        return agent_approval_key(agent_gate_call(call))
-    }
-    if call.name == "bash" {
-        let parsed = app.shell.parse(call.args)
-        if parsed is .Some(spec) {
-            let progs = app.shell.programs(spec.command)
-            if progs.len() > 0 {
-                let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(call.name.len() + 1 + progs[0].len())
-                b.push_str(call.name)
-                b.push_byte(' ')
-                b.push_str(progs[0])
-                return b.into_str() ?? ""
-            }
-        }
-    }
-    call.name.clone()
+/// Whether the call runs without a question.
+priv fn agent_allowed(a: Agent, call: app.types.ToolCall) -> bool needs { std.sys.Fs, std.sys.Env } {
+    // A tool that does not exist can do nothing, and the model must hear so.
+    if call.name == "ask_user" || !app.tools.known(call.name) { return true }
+    if app.permit.check(a.cfg.mode, call, a.cwd) == .Run { return true }
+    a.session_allowed.len() > 0 && a.session_allowed.contains(app.permit.grant(call, a.cwd).key)
 }
 
 priv fn agent_may_run(mut a: Agent, pos: u64, call: app.types.ToolCall) -> bool needs { std.sys.Fs, std.sys.Env } {
     if pos >= a.calls.len() { return false }
-    if call.name == "ask_user" { a.calls[pos].approved = true; return true }
-    if a.calls[pos].approved { return true }
-    let key = agent_approval_key(call.clone())
-    let gate = agent_gate_call(call)
-    let ok = a.session_allowed.contains(key) || app.permit.check(a.cfg.mode, gate, a.cwd) == .Run
-    if ok {
-        a.calls[pos].approved = true
-    }
-    return ok
+    if !a.calls[pos].approved { a.calls[pos].approved = agent_allowed(a, call) }
+    a.calls[pos].approved
 }
 
 priv fn agent_note_failure(mut a: Agent, name: str, args: str, mut r: app.types.ToolResult) {
@@ -982,11 +942,26 @@ priv fn agent_note_failure(mut a: Agent, name: str, args: str, mut r: app.types.
     }
 }
 
+priv fn agent_measure(mut a: Agent, call: app.types.ToolCall, r: app.types.ToolResult) {
+    a.meter.calls += 1
+    if !r.ok { a.meter.failed += 1 }
+    if r.act != .Edit { return }
+    let path = app.json.text_at(call.args, "path") ?? ""
+    let again = a.unedited.contains(path)
+    if !again {
+        a.meter.edits += 1
+        if r.ok { a.meter.first_try += 1 } else { a.unedited.push(path) }
+    } else if r.ok {
+        a.unedited.retain { p => p != path }
+    }
+}
+
 priv fn agent_record_result(mut a: Agent, pos: u64, mut r: app.types.ToolResult, mut out: Vec<Event>)
 needs { std.sys.Fs, std.sys.Env } {
     if pos >= a.calls.len() { return }
     let call = agent_call_of(a.calls[pos])
     agent_began(mut a, pos, call, mut out)
+    agent_measure(mut a, call, r)
     agent_note_failure(mut a, call.name, call.args, mut r)
     let n = call.name
     let hinted = n == "grep" || n == "glob" || n == "list" || n == "read" ||
@@ -1032,6 +1007,8 @@ priv fn agent_retry_ready(mut a: Agent) -> bool needs { app.sys.C } {
 }
 
 priv fn agent_id_used(a: Agent, id: str) -> bool {
+    // This one stands for the question about the project's MCP servers.
+    if id == "mcp" { return true }
     for c in a.calls {
         if c.id == id { return true }
     }
@@ -1097,7 +1074,7 @@ priv fn agent_process_events(mut a: Agent, mut out: Vec<Event>) needs { app.sys.
                         out.push(.TextEnd)
                     }
                     let cid = agent_unique_id(a, move id)
-                    agent_push_call(mut a, CallItem { index: index, id: cid, name: name })
+                    agent_push_call(mut a, CallItem { index: index, id: cid, name: app.tools.canonical(name) })
                 }
             }
             .CallArgs { index, part } => {
@@ -1121,6 +1098,10 @@ priv fn agent_process_events(mut a: Agent, mut out: Vec<Event>) needs { app.sys.
                 }
             }
             .Used(u) => {
+                if chat && u.input > 0 {
+                    a.meter.missed += std.u64.saturating_sub(a.last_input, u.cached)
+                    a.last_input = u.input
+                }
                 agent_add_usage(mut a, u)
             }
             .Failed(m) => {
@@ -1430,7 +1411,9 @@ priv fn agent_script_next(mut a: Agent) -> Option<app.types.ToolCall> {
 }
 
 priv fn agent_script_deliver(mut a: Agent, mut r: app.types.ToolResult, mut out: Vec<Event>) {
-    r.tool = a.script_call.name.clone()
+    let call = a.script_call.clone()
+    r.tool = call.name.clone()
+    agent_measure(mut a, call, r)
     agent_script_clear(mut a)
     out.push(.CallDone(r.clone()))
     let s_opt = std.mem.take(mut a.script)
@@ -1485,20 +1468,16 @@ priv fn agent_script_advance(mut a: Agent, mut out: Vec<Event>) needs { app.sys.
                 a.script_started = true
                 out.push(.CallBegan(call.clone()))
             }
-            let r = agent_declined_result(call)
+            let r = agent_declined_result(mut a, call)
             agent_script_deliver(mut a, mut r, mut out)
             continue
         }
         if !a.script_approved {
-            let key = agent_approval_key(call.clone())
-            let gate = agent_gate_call(call.clone())
-            let allowed = call.name == "ask_user" || a.session_allowed.contains(key) ||
-                app.permit.check(a.cfg.mode, gate.clone(), a.cwd) == .Run
-            if !allowed {
+            if !agent_allowed(a, call) {
                 a.script_approval = true
                 a.approval_pos = a.script_outer.to_i64()
                 a.phase = .Approval
-                out.push(.NeedApproval(gate))
+                out.push(.NeedApproval(call))
                 return
             }
             a.script_approved = true
@@ -1543,7 +1522,7 @@ priv fn agent_poll_tools(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, s
         if !a.calls[pos].complete { break }
         let call = agent_call_of(a.calls[pos])
         if a.calls[pos].declined {
-            let r = agent_declined_result(call)
+            let r = agent_declined_result(mut a, call)
             agent_record_result(mut a, pos, mut r, mut out)
             a.tool_cursor += 1
             continue
@@ -1557,7 +1536,7 @@ priv fn agent_poll_tools(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, s
             if !agent_may_run(mut a, pos, call.clone()) {
                 a.approval_pos = pos.to_i64()
                 a.phase = .Approval
-                out.push(.NeedApproval(agent_gate_call(call)))
+                out.push(.NeedApproval(call))
                 return
             }
         }

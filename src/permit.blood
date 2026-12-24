@@ -17,6 +17,14 @@ pub fn check(mode: app.types.Mode, call: app.types.ToolCall, workspace: str) -> 
 
 priv fn decide(call: app.types.ToolCall, ws: str, ask: bool) -> Verdict needs { std.sys.Fs, std.sys.Env } {
     let nb: [u8] = call.name
+    // A script's steps are checked one by one, and loading an installed skill only reads.
+    if b_eq(nb, b"skill") || b_eq(nb, b"script") {
+        return .Run
+    }
+    // Every call of a subagent is checked, but in ask mode nobody would see the question.
+    if b_eq(nb, b"task") || b_eq(nb, b"search_web") {
+        return if ask { .Ask } else { .Run }
+    }
     if is_read_tool(nb) {
         return if path_tool_blocked(call, ws) {
             .Ask
@@ -24,7 +32,11 @@ priv fn decide(call: app.types.ToolCall, ws: str, ask: bool) -> Verdict needs { 
             .Run
         }
     }
-    if b_eq(nb, b"bash") {
+    let job = b_eq(nb, b"job")
+    if job && targ(call.args, "action") != "start" {
+        return .Run
+    }
+    if job || b_eq(nb, b"bash") {
         let cmd = targ(call.args, "command")
         if cmd != "" && !command_risky(cmd, ws, 0) && (!ask || app.shell.read_only(cmd)) {
             return .Run
@@ -322,51 +334,30 @@ priv fn host_local(h: [u8]) -> bool {
     a == 127 || a == 0 || a == 10 || (a == 192 && b == 168) || (a == 172 && b >= 16 && b <= 31) || (a == 169 && b == 254) || (a == 100 && b >= 64 && b <= 127)
 }
 
-priv fn local_url(url: str) -> bool {
+/// "host" or "host:port" of an http URL, or "" when it is none.
+priv fn url_host(url: str) -> str {
     let ub: [u8] = url
-    let start = if b_ci_prefix(ub, b"http://") {
+    let start: u64 = if b_ci_prefix(ub, b"http://") {
         7
     } else if b_ci_prefix(ub, b"https://") {
         8
     } else {
-        return false
+        return ""
     }
-    let n = ub.len()
-    let end = n
-    let scanning = true
     let i = start
-    while i < n && scanning {
-        let c = ub[i]
-        if c == '/' || c == '?' || c == '#' {
-            end = i
-            scanning = false
-        }
+    while i < ub.len() && ub[i] != '/' && ub[i] != '?' && ub[i] != '#' {
+        if ub[i] == '@' { start = i + 1 }
         i += 1
     }
-    let hs = start
-    let j = start
-    while j < end {
-        if ub[j] == '@' {
-            hs = j + 1
-        }
-        j += 1
-    }
-    if hs >= end {
-        return false
-    }
-    if ub[hs] == '[' {
-        return true
-    }
-    let he = end
-    let k = hs
-    while k < end {
-        if ub[k] == ':' {
-            he = k
-            break
-        }
-        k += 1
-    }
-    host_local(ub[hs..he])
+    std.text.from_utf8_lossy(ub[start..i])
+}
+
+priv fn local_url(url: str) -> bool {
+    let host = url_host(url)
+    let hb: [u8] = host
+    if hb.len() == 0 { return false }
+    if hb[0] == '[' { return true }
+    host_local(hb[0..std.bytes.find_byte(hb, 0, hb.len(), ':')])
 }
 
 priv fn b_path_ok(b: [u8], ws: str) -> bool {
@@ -479,133 +470,175 @@ priv fn under_workspace(raw: str, workspace: str) -> bool {
     false
 }
 
-pub fn panel(call: app.types.ToolCall, preview: Vec<str>, at: u64, cols: u64) -> Vec<str> {
-  let rows: Vec<str> = []
-  panel_add(mut rows, panel_rule(cols), cols)
-  if call.name == "bash" {
-    panel_add(mut rows, panel_split("  \x1b[1mPermission needed · Choose one\x1b[0m", "\x1b[38;5;245mCommand\x1b[0m", cols), cols)
-    panel_add(mut rows, "  \x1b[1mWould you like to run the following command?\x1b[0m", cols)
-    panel_add(mut rows, "", cols)
-    panel_add(mut rows, "\x1b[38;5;255m\x1b[1m  $ # runs in your shell (/bin/zsh)\x1b[0m", cols)
-    for line in targ(call.args, "command").lines() {
-      panel_add(mut rows, panel_cmd(line), cols)
+/// What "don't ask again" covers: later calls with the same `key`. `what` says the same to the user.
+pub struct Grant { pub key: str, pub what: str }
+
+pub fn grant(call: app.types.ToolCall, ws: str) -> Grant needs { std.sys.Fs, std.sys.Env } {
+    let name = call.name
+    let command = targ(call.args, "command")
+    if (name == "bash" || name == "job") && !command.is_empty() {
+        return Grant { key: "$name\0$command", what: "this exact command" }
     }
-    panel_add(mut rows, panel_pick(at, 0, "1. Yes"), cols)
-    panel_add(mut rows, panel_pick(at, 1, "2. Yes, and don't ask again for this exact command"), cols)
-    panel_add(mut rows, panel_pick(at, 2, "3. No"), cols)
-    panel_add(mut rows, panel_rule(cols), cols)
-    panel_add(mut rows, "\x1b[38;5;245m1–3 choose now    ↑↓ options    tab amend    enter confirm    esc cancel\x1b[0m", cols)
-    return rows
-  }
-  let added: u64 = 0
-  let removed: u64 = 0
-  for raw in preview {
-    if raw.contains(app.style.RED) { removed += 1 }
-    if raw.contains(app.style.GREEN) { added += 1 }
-    panel_add(mut rows, panel_preview(raw), cols)
-  }
-  if preview.len() > 0 { panel_add(mut rows, panel_dash(cols), cols) }
-  let kind = if call.name == "write" { "Write" } else { "Edit" }
-  panel_add(mut rows, panel_split("  \x1b[1mPermission needed · Review change\x1b[0m", panel_stats(kind, added, removed), cols), cols)
-  panel_add(mut rows, "", cols)
-  let ask = "  "
-  ask.push(panel_bold(targ(call.args, "path")))
-  ask.push("  ·  Apply this change?")
-  panel_add(mut rows, ask, cols)
-  panel_add(mut rows, "", cols)
-  panel_add(mut rows, panel_file_pick(at, 0, "1", "Apply once"), cols)
-  panel_add(mut rows, panel_file_pick(at, 1, "2", "Apply + allow workspace file access for this session"), cols)
-  panel_add(mut rows, panel_file_pick(at, 2, "3", "Don't apply"), cols)
-  panel_add(mut rows, "", cols)
-  panel_add(mut rows, panel_rule(cols), cols)
-  panel_add(mut rows, "  \x1b[38;5;245m1–3 choose now    ↑↓ options    tab amend    wheel scroll    enter confirm    esc cancel\x1b[0m", cols)
-  rows
+    let path = targ(call.args, "path")
+    if (name == "write" || name == "edit" || name == "read") && !path.is_empty() {
+        // The real file, so that a link which changes later is asked about again.
+        let place = app.files.resolve(path, ws)
+        let real = std.sys.Fs.resolve(place) ?? place
+        let doing = if name == "read" { "reading" } else { "changes to" }
+        return Grant { key: "$doing\0$real", what: "$doing ${visible(path)}" }
+    }
+    let host = url_host(targ(call.args, "url"))
+    if name == "fetch" && !host.is_empty() {
+        return Grant { key: "fetch\0$host", what: visible(host) }
+    }
+    if name == "search_web" { return Grant { key: "search_web", what: "web searches" } }
+    let tool = targ(call.args, "tool")
+    if name == "mcp" && !tool.is_empty() {
+        let server = targ(call.args, "server")
+        return Grant { key: "mcp\0$server\0$tool", what: "${visible(server)} ${visible(tool)}" }
+    }
+    Grant { key: "$name\0${call.args}", what: "this exact call" }
 }
 
-priv fn panel_add(mut out: Vec<str>, text: str, cols: u64) {
-  out.push(app.width.fit(text, cols))
+/// The question about one call, ready to be drawn at any width.
+pub struct Panel {
+    tag: str = ""
+    question: str = ""
+    /// Why it asks, when the call itself does not show it.
+    note: str = ""
+    body: Vec<str> = []
+    pub options: Vec<str> = []
 }
 
-priv fn panel_bold(s: str) -> str {
-  let out = "\x1b[1m"
-  out.push(s)
-  out.push("\x1b[0m")
-  out
+/// `preview` holds the diff rows of a change.
+pub fn describe(call: app.types.ToolCall, ws: str, preview: Vec<str>) -> Panel needs { std.sys.Fs, std.sys.Env } {
+    let name = call.name
+    let p = Panel { tag: "Tool", question: "Run this tool?" }
+    let trust = call.id == "mcp"
+    if trust {
+        p.tag = "MCP servers"
+        p.question = "Start the MCP servers of this project?"
+    } else if name == "bash" {
+        p.tag = "Command"
+        p.question = "Run this command?"
+    } else if name == "job" {
+        p.tag = "Background job"
+        p.question = "Run this command in the background?"
+    } else if name == "write" || name == "edit" {
+        p.tag = if name == "write" { "Write" } else { "Edit" }
+        p.question = "Apply this change?"
+    } else if is_read_tool(name) {
+        p.tag = "Read"
+        p.question = "Read this?"
+    } else if name == "fetch" {
+        p.tag = "Fetch"
+        p.question = "Fetch this address?"
+    } else if name == "search_web" {
+        p.tag = "Web search"
+        p.question = "Search the web?"
+    } else if name == "mcp" {
+        p.tag = "MCP"
+        p.question = "Send this to the MCP server?"
+    } else if name == "task" {
+        p.tag = "Agents"
+        p.question = "Start these agents?"
+    }
+    let command = targ(call.args, "command")
+    let path = targ(call.args, "path")
+    if !command.is_empty() {
+        for line in command.split("\n") {
+            p.body.push(app.style.paint(app.style.BOLD, "${if p.body.is_empty() && !trust { "$ " } else { "  " }}${visible(line)}"))
+        }
+    } else if p.question == "Apply this change?" {
+        p.body.push(app.style.paint(app.style.BOLD, visible(path)))
+        for row in preview { p.body.push(row.clone()) }
+    } else if name == "task" {
+        for title in app.subagent.titles(call.args) { p.body.push("- ${visible(title)}") }
+    } else {
+        fields_of(call.args, mut p.body)
+    }
+    if !path.is_empty() && !under_workspace(path, ws) {
+        p.note = "outside the workspace"
+    } else if path_secret(path) {
+        p.note = "may hold secrets or settings"
+    }
+    if trust {
+        p.options = ["1. Yes, for this session", "2. No"]
+    } else {
+        p.options = ["1. Yes", "2. Yes, and don't ask again for ${grant(call, ws).what}", "3. No"]
+    }
+    p
 }
 
-priv fn panel_split(left: str, right: str, cols: u64) -> str {
-  let lw = app.width.cells(left)
-  let rw = app.width.cells(right)
-  let inner = if cols > 2 { cols - 2 } else { cols }
-  let gap = if inner > std.u64.saturating_add(lw, rw) { inner - lw - rw } else { 1 }
-  let out = left.clone()
-  out.push(std.text.repeat(" ", gap))
-  out.push(right)
-  out
+/// One "name: value" line for each argument.
+priv fn fields_of(args: str, mut out: Vec<str>) {
+    let bytes: [u8] = args
+    let at: u64 = 0
+    while app.json.next_field(bytes, at) is .Some(step) {
+        let .Some(f) = step.0 else { return }
+        at = step.1
+        let key = app.json.string_span(bytes, f.key_start, f.key_end) ?? ""
+        let value = app.json.string_span(bytes, f.val_start, f.val_end) ?? std.text.from_utf8_lossy(bytes[f.val_start..f.val_end])
+        out.push("${visible(key)}: ${visible(value)}")
+    }
 }
 
-priv fn panel_cmd(line: str) -> str {
-  let out = "\x1b[38;5;255m\x1b[1m    "
-  out.push(line)
-  out.push("\x1b[0m")
-  out
+/// All rows of what the call does.
+pub fn Panel.rows(p: Panel, cols: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in p.body { std.Vec.append_move(mut out, app.width.wrap(line, cols, "  ", "    ")) }
+    out
 }
 
-priv fn panel_pick(at: u64, i: u64, label: str) -> str {
-  if at != i {
-    let out = "    "
-    out.push(label)
-    return out
-  }
-  let out = "  ❯ "
-  out.push("\x1b[38;5;255m\x1b[1m")
-  out.push(label)
-  out.push("\x1b[0m")
-  out
+/// `at` is the option under the cursor; at first there is none. The panel takes about `room` rows.
+pub fn Panel.view(p: Panel, at: u64, cols: u64, room: u64) -> Vec<str> {
+    let rows: Vec<str> = [app.style.paint(app.style.RULE, std.text.repeat("─", std.num.min(cols, 400)))]
+    let left = "  \x1b[1m${p.question}\x1b[0m"
+    if !p.note.is_empty() { left.push(app.style.paint(app.style.YELLOW, "  ${p.note}")) }
+    let used = app.width.cells(left) + app.width.cells(p.tag) + 2
+    if used < cols { left.push(std.text.repeat(" ", cols - used)) }
+    left.push(" ${app.style.paint(app.style.DIM, p.tag)}")
+    rows.push(app.width.fit(left, cols))
+    rows.push("")
+    let body = p.rows(cols)
+    let most = std.num.max(3u64, room.saturating_sub(9))
+    let shown = if body.len() > most { most - 1 } else { body.len() }
+    for i in 0..shown { rows.push(body[i].clone()) }
+    if shown < body.len() {
+        rows.push(app.width.fit(app.style.paint(app.style.YELLOW, "  … ${body.len() - shown} more rows, ctrl+o shows them"), cols))
+    }
+    rows.push("")
+    for i in 0..p.options.len() {
+        let row = if i == at { "  ❯ ${app.style.paint(app.style.BOLD, p.options[i])}" } else { "    ${p.options[i]}" }
+        rows.push(app.width.fit(row, cols))
+    }
+    rows
 }
 
-priv fn panel_file_pick(at: u64, i: u64, num: str, label: str) -> str {
-  let out = "    "
-  if at == i {
-    out = "  \x1b[38;5;255m\x1b[1m❯ "
-    out.push(num)
-    out.push("  ")
-    out.push(label)
-    out.push("\x1b[0m")
-    return out
-  }
-  out.push("\x1b[38;5;245m")
-  out.push(num)
-  out.push("\x1b[0m  ")
-  out.push(label)
-  out
-}
-
-priv fn panel_preview(raw: str) -> str {
-  let out = "    "
-  out.push(raw)
-  out
-}
-
-priv fn panel_stats(kind: str, added: u64, removed: u64) -> str {
-  let out = "\x1b[38;5;245m"
-  out.push(kind)
-  out.push("\x1b[0m · \x1b[38;5;252m+")
-  std.text.push_u64(mut out, added)
-  out.push("\x1b[0m  \x1b[38;5;252m-")
-  std.text.push_u64(mut out, removed)
-  out.push("\x1b[0m")
-  out
-}
-
-priv fn panel_dash(cols: u64) -> str {
-  let n = if cols > 400 { 400 } else { cols }
-  app.style.paint(app.style.RULE, std.text.repeat("┄", n))
-}
-
-priv fn panel_rule(cols: u64) -> str {
-  let n = if cols > 400 { 400 } else { cols }
-  app.style.paint(app.style.RULE, std.text.repeat("─", n))
+/// Text of a call as one line that cannot lie: control, invisible and direction characters show as their number.
+pub fn visible(text: str) -> str {
+    let out = std.text.with_capacity(text.len())
+    let at: u64 = 0
+    while at < text.len() {
+        let d = std.text.decode_char(text, at)
+        let n = std.num.max(d.len, 1u64)
+        let c: u32 = d.c
+        if c == '\t' {
+            out.push("  ")
+        } else if c < 0x20 || (c >= 0x7f && c < 0xa0) || (c >= 0x200b && c <= 0x200f) || (c >= 0x2028 && c <= 0x202e) ||
+            (c >= 0x2060 && c <= 0x206f) || c == 0xfeff || (c >= 0xe0000 && c <= 0xe007f) {
+            out.push("<U+")
+            for shift in [12u32, 8, 4, 0] {
+                let digit = ((c >> shift) & 15).to_u8()
+                out.push_byte(if digit < 10 { '0' + digit } else { 'A' + digit - 10 })
+            }
+            out.push(">")
+        } else {
+            out.push(text[at..at + n])
+        }
+        at += n
+    }
+    out
 }
 
 priv const SHELLS: [u8; 25] = b"sh bash zsh dash ksh fish"
