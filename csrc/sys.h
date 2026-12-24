@@ -42,6 +42,7 @@ int32_t sys_net_wake_fd(void);   // used by sys_wait; -1 until started
 struct pollfd;
 int32_t sys_net_poll(struct pollfd *p, int32_t ms);  // poll for sys_wait's first three in one cheaper call, -2 when it cannot
 void sys_net_wake_drain(void);
+int sys_spare_low(int fd);  // the same file under a high number when many are open
 
 // ---- proc.c: shell commands in their own process group, stdout and stderr merged
 int32_t sys_proc_spawn(const uint8_t *cmd, size_t cmd_len, const uint8_t *cwd, size_t cwd_len);  // handle or -1
@@ -53,6 +54,10 @@ int32_t sys_proc_fds(int32_t *fds, int32_t cap);  // open read ends, used by sys
 void sys_proc_tick(void);            // reaps, escalates kills, finalizes grace
 int32_t sys_proc_timeout_ms(void);   // ms until next proc timer, -1 when none
 void sys_mcp_watch(int32_t delta);   // number of MCP calls waiting on server fds
+
+// ---- fleet.c: for many agents at once
+void sys_fleet_room(int32_t agents);  // enough file descriptors for that many
+int32_t sys_clone(const uint8_t *from, size_t from_len, const uint8_t *to, size_t to_len);  // copy-on-write copy of a folder, -1 when this system has none
 
 // ---- search.c: parallel literal prefilter for the grep tool
 // rels is NUL-separated paths relative to root; hits is filled with 1 per rel. 0 ok, -1 fallback.

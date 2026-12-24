@@ -4,7 +4,10 @@ namespace app.shell
 priv const DEFAULT_TIMEOUT_MS: u64 = 120000
 priv const MAX_TIMEOUT_MS: u64 = 600000
 priv const HEAD_CAP: u64 = 12288
-priv const TAIL_CAP: u64 = 28672
+priv const TAIL_CAP: u64 = 1024 * 1024
+/// What the model gets of a long text: its start and its end.
+priv const HEADS: [u64; 3] = [3 * 1024, 12 * 1024, 16 * 1024]
+priv const TAILS: [u64; 3] = [6 * 1024, 28 * 1024, 0]
 
 pub struct Spec { pub command: str, pub timeout_ms: u64 }
 
@@ -87,7 +90,7 @@ priv fn emit_bytes(mut o: Output, xs: [u8]) {
     if from < xs.len() {
         if o.tail.is_empty() { o.tail_boundary = o.last_nl }
         o.tail.push_bytes(xs[from..])
-        if o.tail.len() > TAIL_CAP + 4096 {
+        if o.tail.len() > TAIL_CAP * 2 {
             let cut = o.tail.len() - TAIL_CAP
             o.tail_boundary = o.tail.byte(cut - 1) == '\n'
             o.tail.consume(cut)
@@ -120,7 +123,7 @@ priv fn line_push_byte(mut o: Output, b: u8) {
         }
     }
     o.lt.push_byte(b)
-    if o.lt.len() > TAIL_CAP + 4096 {
+    if o.lt.len() > TAIL_CAP * 2 {
         let over = o.lt.len() - TAIL_CAP
         o.lt.consume(over)
         o.lmid += over
@@ -263,6 +266,36 @@ pub fn finish(move o: Output, command: str, code: i32, why: str) -> app.types.To
     }
     let label = result_label(command, code, why)
     app.types.ToolResult { ok: code == 0, output: body.into_str_lossy(), act: .Run, label: label }
+}
+
+/// Cuts the middle out of a long result. The whole text goes to a file that `read` and `grep` can open.
+@overflow(wrap)
+pub fn shorten(mut r: app.types.ToolResult, command: str, session: str, name: str) needs { std.sys.Fs, std.sys.Env } {
+    // More of files and diffs, which the model asked to see, than of a build log.
+    let kind: u64 = if r.act == .Fetch { 2 } else if read_only(command) { 1 } else { 0 }
+    let head = HEADS[kind]
+    let tail = TAILS[kind]
+    let n = r.output.len()
+    if n <= head + tail { return }
+    let b: [u8] = r.output
+    // Whole lines, unless they are very long.
+    let from = r.output.floor_char_boundary(head)
+    let i = from
+    while i > from / 2 && b[i - 1] != '\n' { i -= 1 }
+    if i > from / 2 { from = i }
+    let to = r.output.floor_char_boundary(n - tail)
+    let j = to
+    while j < n - tail / 2 && b[j - 1] != '\n' { j += 1 }
+    if j < n - tail / 2 { to = j }
+    let path = app.spill.save(session, name, b)
+    let out = std.text.with_capacity(head + tail + 256)
+    out.push(r.output[0..from])
+    if !out.ends_with("\n") { out.push("\n") }
+    out.push("[... ${to - from} bytes left out")
+    if path.len() > 0 { out.push("; the whole output is in $path, grep or read it there") }
+    out.push("]\n")
+    out.push(r.output[to..])
+    r.output = out
 }
 
 @overflow(wrap)

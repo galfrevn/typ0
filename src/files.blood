@@ -13,6 +13,8 @@ const OUTLINE_ROWS: u64 = 80
 
 const OUTLINE_LINES: u64 = 80
 
+const BINARY: str = "it is a binary file"
+
 const LOAD_MAX: u64 = 64 * 1024 * 1024
 
 priv struct Edit {
@@ -76,7 +78,8 @@ pub fn read(args: str, cwd: str, u: Undo) -> app.types.ToolResult needs {
     let path: str = resolve(raw_path, cwd)
     let rel: str = display_path(path, cwd)
     let label: str = std.text.concat("Read ", rel)
-    if denied("read", args, cwd) {
+    let kept: str = app.images.behind(raw_path)
+    if kept.is_empty() && denied("read", args, cwd) {
         return cant( .Read, label, rel, "it is not safe to read")
     }
     let offset_raw: u64 = app.json.num_at(args, "offset") ?? 1
@@ -91,22 +94,32 @@ pub fn read(args: str, cwd: str, u: Undo) -> app.types.ToolResult needs {
     } else {
         limit_raw
     }
-    let target: str = match real_target(path, cwd) {
-        .Ok(t) => t,
-        .Err(why) => {
-            if !app.spill.owns(path) { return cant( .Read, label, rel, why) }
-            path.clone()
-        },
+    let target: str = if !kept.is_empty() {
+        kept
+    } else {
+        match real_target(path, cwd) {
+            .Ok(t) => t,
+            .Err(why) => {
+                if !app.spill.owns(path) { return cant( .Read, label, rel, why) }
+                path.clone()
+            },
+        }
     }
     let text: str = match current_text(target, u) {
         .Ok( .Some(t)) => t,
         .Ok( .None) => return failure( .Read, move label, missing_message(rel, target)),
-        .Err(why) => return cant( .Read, label, rel, why),
+        .Err(why) => return if why == BINARY { picture(target, rel) } else { cant( .Read, label, rel, why) },
+    }
+    if text.starts_with("%PDF-") {
+        return picture(target, rel)
     }
     let body: str = if has_bom(text) {
         text[3..].clone()
     } else {
         text
+    }
+    if path.ends_with(".ipynb") && (app.json.bool_at(args, "outline") ?? true) {
+        body = app.images.notebook(body)
     }
     let total: u64 = count_lines(body)
     if total == 0 {
@@ -210,6 +223,22 @@ pub fn read(args: str, cwd: str, u: Undo) -> app.types.ToolResult needs {
     }
     app.types.ToolResult {
         ok: true, output: out, act: .Read, label: final_label
+    }
+}
+
+/// Pictures and PDFs go to the model as they are.
+priv fn picture(target: str, rel: str) -> app.types.ToolResult needs {
+    std.sys.Fs, std.sys.Env
+} {
+    match app.images.open(target, rel) {
+        .Ok(m) => app.types.ToolResult {
+            ok: true,
+            output: "$rel: ${app.images.about(m)}",
+            act: .Read,
+            label: "Read $rel (${app.images.shape(m)})",
+            media: [m]
+        },
+        .Err(why) => cant( .Read, std.text.concat("Read ", rel), rel, "$BINARY, and $why"),
     }
 }
 
@@ -484,7 +513,7 @@ priv fn to_crlf(s: str) -> str {
     s.replace("\n", "\r\n")
 }
 
-priv fn inside(path: str, cwd: str) -> bool {
+pub fn inside(path: str, cwd: str) -> bool {
     let w: str = std.path.normalize(cwd)
     if w == "/" {
         return path.starts_with("/")
@@ -564,10 +593,10 @@ priv fn load_text(path: str) -> Result<Option<str>, str> needs {
         std.Malformed {
             ..
         } =>
-        return .Err("it is a binary file"),
+        return .Err(BINARY),
     }
     if text.contains("\u{0}") {
-        return .Err("it is a binary file")
+        return .Err(BINARY)
     }
     .Ok( .Some(text))
 }

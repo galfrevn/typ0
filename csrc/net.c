@@ -31,7 +31,7 @@
 // Every request runs in a libcurl thread, which writes the response into a pipe that the main thread reads. The pipe carries
 // numbers of four bytes: the HTTP status (above its ten bits the seconds of Retry-After), then the length of each piece followed by its bytes, then 0 at the end. In place of
 // any of them comes -1 when the transfer failed, and after it the reason.
-#define CONN_COUNT 16
+#define CONN_COUNT 512
 typedef struct Conn {
     struct Job *job;  // while it runs, under g_mu
     int used, fd, dry, ended, done;
@@ -39,10 +39,17 @@ typedef struct Conn {
     size_t at, have;
     uint8_t in[16384];
 } Conn;
-static Conn g_conns[CONN_COUNT];
+static Conn *g_conns[CONN_COUNT];  // each is made when it is first needed and then stays
 static int g_events = -1;  // the kqueue or epoll that sys_wait polls
 
 static void keep_private(int fd) { fcntl(fd, F_SETFD, FD_CLOEXEC); }
+// libcurl on macOS waits with select(), which only knows the numbers below 1024. With many requests they belong to it.
+int sys_spare_low(int fd) {
+    int high = fd < 128 ? -1 : fcntl(fd, F_DUPFD_CLOEXEC, 1024);
+    if (high < 0) return fd;
+    close(fd);
+    return high;
+}
 static int prefix_ci(const char *s, const char *p) {
     for (; *p; s++, p++) {
         unsigned char a = (unsigned char)*s;
@@ -363,7 +370,7 @@ static int number(Conn *c, int32_t *out) {
     if (*out < 0) { c->status = -1; c->done = 1; }
     return 1;
 }
-static Conn *conn_of(int32_t h) { return h >= 0 && h < CONN_COUNT && g_conns[h].used ? &g_conns[h] : NULL; }
+static Conn *conn_of(int32_t h) { return h >= 0 && h < CONN_COUNT && g_conns[h] && g_conns[h]->used ? g_conns[h] : NULL; }
 
 void sys_net_warm(const uint8_t *u, size_t n) {
     if (n) { lib_start(NULL, -1, u, n, NULL, 0, NULL, 0); return; }
@@ -372,16 +379,20 @@ void sys_net_warm(const uint8_t *u, size_t n) {
     pthread_mutex_unlock(&g_mu);
 }
 int32_t sys_net_open(const uint8_t *u, size_t un, const uint8_t *h, size_t hn, const uint8_t *b, size_t bn) {
-    Conn *c = g_conns;
+    int32_t slot = 0;
     int p[2];
 #ifdef __APPLE__
     if (g_events < 0) g_events = kqueue();
 #else
     if (g_events < 0) g_events = epoll_create1(EPOLL_CLOEXEC);
 #endif
-    while (c->used) if (++c == g_conns + CONN_COUNT) return -1;
+    while (g_conns[slot] && g_conns[slot]->used) if (++slot == CONN_COUNT) return -1;
+    Conn *c = g_conns[slot] ? g_conns[slot] : (g_conns[slot] = malloc(sizeof(Conn)));
+    if (!c) return -1;
+    c->used = 0;
     if (g_events < 0 || pipe(p)) return -1;
     keep_private(p[0]); keep_private(p[1]);
+    p[0] = sys_spare_low(p[0]); p[1] = sys_spare_low(p[1]);
     fcntl(p[0], F_SETFL, O_NONBLOCK);
 #ifdef __APPLE__
     fcntl(p[1], F_SETNOSIGPIPE, 1);  // here the signal goes to the process, not to the thread that blocks it
@@ -397,7 +408,7 @@ int32_t sys_net_open(const uint8_t *u, size_t un, const uint8_t *h, size_t hn, c
     struct epoll_event ev = {EPOLLIN | EPOLLET, {.ptr = c}};
     epoll_ctl(g_events, EPOLL_CTL_ADD, p[0], &ev);
 #endif
-    return (int32_t)(c - g_conns);
+    return slot;
 }
 int32_t sys_net_status(int32_t h) {
     Conn *c = conn_of(h);

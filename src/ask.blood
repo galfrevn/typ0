@@ -2,7 +2,7 @@
 namespace app.ask
 
 priv const DEFAULT_BASE: str = "https://ai-gateway.vercel.sh/v1"
-priv const NOT_APPROVED: str = "Not run: this call needs the user's approval, and nobody is here to give it. Reach the goal in a way that needs none, or say in your answer what is left to do."
+pub const NOT_APPROVED: str = "Not run: this call needs the user's approval, and nobody is here to give it. Reach the goal in a way that needs none, or say in your answer what is left to do."
 
 priv const FAILED: u8 = 1
 priv const USAGE: u8 = 2
@@ -62,10 +62,14 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     }
     let model = cfg.model.clone()
     let agent = app.agent.Agent.new(move cfg, cwd, sid.clone())
+    agent.single = true
     agent.save = args.save
     if resuming {
         match app.session.load(sid) {
-            .Some(loaded) => { agent.msgs = loaded }
+            .Some(loaded) => {
+                agent.pics = app.images.labelled(loaded)
+                agent.msgs = loaded
+            }
             .None => {
                 std.sys.Stdio.eprintln("no such conversation: $sid")
                 return FAILED
@@ -74,7 +78,18 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     }
     // libcurl loads while the request is put together.
     app.sys.C.net_warm("")
-    let prompt = match app.input.prompt(args.prompt, args.wait_input, sid) {
+    // Before the piped text joins: that names no files.
+    let asked = app.images.mentions(args.prompt, cwd, mut agent.pics)
+    for path in args.images {
+        match app.images.attach(mut agent.pics, app.files.resolve(path, cwd)) {
+            .Ok(label) => { asked = if asked.is_empty() { label } else { "$asked\n$label" } }
+            .Err(why) => {
+                std.sys.Stdio.eprintln(why)
+                return USAGE
+            }
+        }
+    }
+    let prompt = match app.input.prompt(asked, args.wait_input, sid) {
         .Ok(text) => text,
         .Err(why) => {
             std.sys.Stdio.eprintln(why)
