@@ -529,7 +529,7 @@ priv fn prompt(mut c: Client, mut x: Session, id: str, params: str) needs { app.
             let name = place(string(file, "uri"), x.agent.cwd)
             text.push_str(name)
             if raw(file, "text").is_empty() { continue }
-            context.push_str("\n\n<context path=\"$name\">\n${string(file, "text")}\n</context>")
+            context.push_str("\n\n<context path=\"$name\">\n${string(file, "text").replace("</context", "<\\/context")}\n</context>")
         } else {
             refuse(mut c, id, BAD_PARAMS, "Prompts cannot have content of the type $kind")
             return
@@ -932,7 +932,8 @@ priv fn kind_of(name: str) -> str {
 priv fn put_call(mut c: Client, call: app.types.ToolCall, path: str, status: str) {
     let command = if call.name == "bash" || call.name == "job" { string(call.args, "command") } else { "" }
     let kind = kind_of(call.name)
-    put_plain(mut c, "\",\"title\":", if command.is_empty() { app.tools.doing(call) } else { command })
+    // A question about it must show all of it.
+    put_text(mut c, "\",\"title\":", app.ask.safe(if command.is_empty() { app.tools.doing(call) } else { command }))
     put_text(mut c, ",\"name\":", call.name)
     put_text(mut c, ",\"kind\":", kind)
     put_text(mut c, ",\"status\":", status)
@@ -1140,7 +1141,8 @@ priv fn ask_permission(mut c: Client, mut x: Session, call: app.types.ToolCall) 
     if change { put_planned(mut c, call, path) }
     put(mut c, "},\"options\":[")
     if !servers {
-        put_answer(mut c, "once", "Allow once", "allow_once")
+        let where = string(call.args, "place")
+        put_answer(mut c, "once", if where.is_empty() { "Allow once" } else { "Allow once, $where" }, "allow_once")
         put(mut c, ",")
     }
     put_answer(mut c, "always", always, "allow_always")
