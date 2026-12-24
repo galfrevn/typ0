@@ -1505,7 +1505,8 @@ priv fn agent_poll_net(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, std
         }
         return
     }
-    if agent_drain(mut a.buf, h, mut a.http_body, READ_BUF) {
+    // Some servers say no and keep the connection open.
+    if agent_drain(mut a.buf, h, mut a.http_body, READ_BUF) || (status < 429 && app.json.is_object(std.text.from_utf8_lossy(a.http_body.view_of()))) {
         a.retry_after_ms = app.sys.C.net_retry_after(h).to_u64() * 1000
         agent_close_net(mut a)
         agent_handle_status_error(mut a, mut out, status)
@@ -1529,7 +1530,7 @@ priv fn agent_reply_ended(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, 
     }
     if a.stream_finish.is_empty() {
         if agent_outgrown(mut a, mut out, why) { return }
-        if !lost && app.stream.no_credit(why) {
+        if !lost && app.stream.hopeless(why) {
             agent_fail_turn(mut a, mut out, why)
             return
         }
@@ -1673,7 +1674,7 @@ priv fn agent_handle_status_error(mut a: Agent, mut out: Vec<Event>, status: i32
         agent_reopen_job(mut a, mut out, job)
         return
     }
-    if status == 408 || status == 409 || (status == 429 && !app.stream.no_credit(text)) || status >= 500 {
+    if status == 408 || status == 409 || (status == 429 && !app.stream.hopeless(text)) || status >= 500 {
         agent_try_again(mut a, mut out, text, false)
     } else {
         agent_fail_turn(mut a, mut out, text)
