@@ -30,17 +30,20 @@ pub enum Event {
 
 const RETRY_WAITS: [u64; 4] = [500, 1000, 2000, 4000]
 const READ_BUF: u64 = 8192
-const FETCH_TEXT_MAX: u64 = 40 * 1024
-const FETCH_RAW_MAX: u64 = 512 * 1024
+const FETCH_TEXT_MAX: u64 = 512 * 1024
+const FETCH_RAW_MAX: u64 = 1024 * 1024
 const FETCH_TIMEOUT_MS: u64 = 20_000
 const DEFAULT_BASH_TIMEOUT_MS: u64 = 120_000
+/// How long servers remember a conversation at least: Anthropic, then the others.
+const CACHE_MS: [u64; 2] = [300_000, 3_600_000]
+const CATALOG_MAX: u64 = 8 * 1024 * 1024
+/// Taken for the window of a model that the catalog does not know.
+const SMALL_WINDOW: u64 = 128_000
 const MAX_PARALLEL: u64 = 8
 const POLL_SOON_MS: u64 = 50
-/// Providers forget a prompt after five minutes.
-const COLD_MS: u64 = 300_000
 const SCRIPT_SLOT: u64 = std.u64.MAX
 
-@derive(Copy, Eq) priv enum Job { None, Chat, Compact }
+@derive(Copy, Eq) priv enum Job { None, Chat, Compact, Window }
 
 @derive(Copy, Eq) priv enum AfterCompact { Idle, NextStep, RetryStep, EndTurn }
 
@@ -54,6 +57,8 @@ priv struct CallItem {
     pub done: bool = false
     pub approved: bool = false
     pub declined: bool = false
+    /// The command that an edit named in `then`: its result joins the result of the edit.
+    pub follows: bool = false
     pub result: Option<app.types.ToolResult> = .None
 }
 
@@ -109,6 +114,8 @@ pub struct Agent {
     /// Pictures the user attached; a prompt sends those whose label it holds.
     pub pics: Vec<app.types.Media> = []
     pub eyes: app.images.Eyes = app.images.Eyes {}
+    /// No other turn follows, so nothing is tidied up at the end of this one.
+    pub single: bool = false
     /// Requests per turn, and millionths of a dollar per turn (0 is no limit).
     pub max_steps: u64 = 200
     pub max_cost: u64 = 0
@@ -128,6 +135,11 @@ pub struct Agent {
     body: std.bytes.Bytes = std.bytes.Bytes.new()
     stream_text: std.bytes.Bytes = std.bytes.Bytes.new()
     stream_reason: std.bytes.Bytes = std.bytes.Bytes.new()
+    stream_sealed: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// How much of `stream_reason` is sealed.
+    sealed_to: u64 = 0
+    /// Who sealed the reasoning in `msgs`.
+    sealer: str = ""
     stream_finish: bool = false
     stream_truncated: bool = false
     stream_shown: bool = false
@@ -582,6 +594,8 @@ priv fn agent_reset_attempt(mut a: Agent) {
     a.refusal_words = ""
     a.stream_text.clear()
     a.stream_reason.clear()
+    a.stream_sealed.clear()
+    a.sealed_to = 0
     a.stream_finish = false
     a.stream_truncated = false
     a.stream_shown = false
@@ -653,14 +667,16 @@ priv fn agent_open_net(mut a: Agent, job: Job) -> str needs { app.sys.C, std.sys
     if job == .Chat {
         let idle = if a.last_req_ms > 0 && now > a.last_req_ms { now - a.last_req_ms } else { 0 }
         let context = a.context
-        let _ = app.prune.run(mut a.msgs, context, idle)
+        let cold = idle > CACHE_MS[if a.cfg.model.starts_with("anthropic/") { 0 } else { 1 }]
+        let _ = app.prune.run(mut a.msgs, context, cold)
         if app.images.any(a.msgs) {
-            app.images.forget(mut a.msgs, a.last_req_ms == 0 || idle > COLD_MS || a.sent_model != a.cfg.model)
+            app.images.forget(mut a.msgs, a.last_req_ms == 0 || cold || a.sent_model != a.cfg.model)
             if a.prep.start(mut a.msgs, mut a.eyes, a.cfg) { return "" }
         }
         a.sent_model = a.cfg.model.clone()
     }
     a.last_req_ms = now
+    agent_unseal(mut a)
     if job == .Chat && a.hub.is_empty() {
         a.hub.push(app.mcp.Hub.new(a.cwd))
     }
@@ -778,7 +794,7 @@ priv fn agent_merge_assistant(mut a: Agent, calls: Vec<app.types.ToolCall>) -> b
     for c in calls {
         merged.push(c.clone())
     }
-    let msg = app.types.Msg { role: .Assistant, text: text, reasoning: reasoning, calls: merged }
+    let msg = app.types.Msg { role: .Assistant, text: text, reasoning: reasoning, sealed: a.stream_sealed.to_str() ?? "", calls: merged }
     try {
         std.Vec.set(mut a.msgs, n - 1u64, move msg)?
     } catch {
@@ -794,6 +810,7 @@ priv fn agent_push_assistant(mut a: Agent, calls: Vec<app.types.ToolCall>) {
         role: .Assistant,
         text: a.stream_text.to_str() ?? "",
         reasoning: a.stream_reason.to_str() ?? "",
+        sealed: a.stream_sealed.to_str() ?? "",
         calls: calls.clone(),
     })
 }
@@ -847,6 +864,36 @@ priv fn agent_mark_interrupted(mut a: Agent) {
     }
 }
 
+/// Puts the `then` command of each edit behind it, as a call that passes the same checks as any other.
+priv fn agent_with_follow_ups(move calls: Vec<CallItem>) -> Vec<CallItem> {
+    let out: Vec<CallItem> = Vec.with_capacity(calls.len())
+    for c in move calls {
+        let next: Option<CallItem> = .None
+        if c.name == "edit" || c.name == "write" {
+            let command = app.json.text_at(c.args, "then") ?? ""
+            if !std.text.trim_view(command).is_empty() {
+                let args = std.bytes.Bytes.with_capacity(command.len() + 16)
+                args.push_str("{\"command\":")
+                app.json.quote(mut args, command)
+                args.push_byte('}')
+                next = .Some(CallItem { id: "${c.id}-then", name: "bash", args: args.into_str() ?? "", complete: true, follows: true })
+            }
+        }
+        out.push(move c)
+        if next is .Some(n) { out.push(move n) }
+    }
+    out
+}
+
+/// True when an edit or write before `pos` failed in this step: a check of half the change says nothing.
+priv fn agent_change_failed(a: Agent, pos: u64) -> bool {
+    for i in 0..pos {
+        if a.calls[i].name != "edit" && a.calls[i].name != "write" { continue }
+        if a.calls[i].result is .Some(r) { if !r.ok { return true } }
+    }
+    false
+}
+
 priv fn agent_append_tool_results(mut a: Agent) {
     for i in 0..a.calls.len() {
         let res = std.mem.take(mut a.calls[i].result)
@@ -856,6 +903,15 @@ priv fn agent_append_tool_results(mut a: Agent) {
             agent_model_output(r)
         } else {
             "Interrupted by the user".clone()
+        }
+        if a.calls[i].follows {
+            let command = app.json.text_at(a.calls[i].args, "command") ?? ""
+            let at = a.msgs.len() - 1
+            let text = std.mem.take(mut a.msgs[at].text)
+            if !text.ends_with("\n") { text.push("\n") }
+            text.push("$$ $command\n$output")
+            a.msgs[at].text = text
+            continue
         }
         a.msgs.push(app.types.Msg {
             role: .Tool,
@@ -1129,6 +1185,7 @@ priv fn agent_process_events(mut a: Agent, mut out: Vec<Event>) needs { app.sys.
                     out.push(.Reasoning(s))
                 }
             }
+            .Sealed { signed, fields } => agent_seal(mut a, signed, fields)
             .CallStart { index, id, name } => {
                 if chat {
                     if a.calls.len() == 0 && !a.text_end_sent {
@@ -1171,6 +1228,29 @@ priv fn agent_process_events(mut a: Agent, mut out: Vec<Event>) needs { app.sys.
             }
         }
     }
+}
+
+priv fn agent_seal(mut a: Agent, signed: bool, fields: str) {
+    if a.stream_sealed.len() > 0 { a.stream_sealed.push_byte(',') }
+    a.stream_sealed.push_byte('{')
+    if signed {
+        let text = a.stream_reason.to_str() ?? ""
+        a.stream_sealed.push_str("\"text\":")
+        app.json.quote(mut a.stream_sealed, text[std.num.min(a.sealed_to, text.len())..])
+        a.stream_sealed.push_byte(',')
+        a.sealed_to = text.len()
+    }
+    a.stream_sealed.push_str(fields)
+    a.stream_sealed.push_byte('}')
+}
+
+/// No model can open what another one has sealed.
+priv fn agent_unseal(mut a: Agent) {
+    if a.sealer == a.cfg.model { return }
+    if !a.sealer.is_empty() {
+        for i in 0..a.msgs.len() { a.msgs[i].sealed = "" }
+    }
+    a.sealer = a.cfg.model.clone()
 }
 
 priv fn agent_add_usage(mut a: Agent, u: app.types.Usage) {
@@ -1261,6 +1341,10 @@ priv fn agent_poll_net(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, std
     let status = app.sys.C.net_status(h)
     if status == 0 { return }
     agent_need_buf(mut a)
+    if job == .Window {
+        if status < 0 || agent_drain(mut a.buf, h, mut a.http_body, CATALOG_MAX) { agent_take_window(mut a) }
+        return
+    }
     if status < 0 {
         let msg = agent_error_msg(mut a, h, "Network error")
         agent_handle_transport_error(mut a, mut out, msg)
@@ -1354,7 +1438,7 @@ priv fn agent_handle_chat_eof(mut a: Agent, mut out: Vec<Event>) needs { app.sys
             agent_save_new(mut a)
         }
         agent_reset_attempt(mut a)
-        if app.compact.needed(a.msgs, a.context) {
+        if a.context > 0 && !a.single && app.compact.needed(a.msgs, a.context) {
             agent_begin_job(mut a, .Compact, .EndTurn)
         } else {
             agent_finish_turn(mut a, mut out)
@@ -1363,7 +1447,7 @@ priv fn agent_handle_chat_eof(mut a: Agent, mut out: Vec<Event>) needs { app.sys
     }
     let saved = std.mem.take(mut a.calls)
     agent_reset_attempt(mut a)
-    a.calls = saved
+    a.calls = agent_with_follow_ups(move saved)
     a.phase = .Tools
     a.tool_cursor = 0
     agent_poll_tools(mut a, mut out)
@@ -1618,6 +1702,11 @@ priv fn agent_poll_tools(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, s
         }
         if !a.calls[pos].complete { break }
         let call = agent_call_of(a.calls[pos])
+        if a.calls[pos].follows && agent_change_failed(a, pos) {
+            a.calls[pos].result = .Some(agent_failed(.Run, "Not run, because a change in this step failed.", "Not run"))
+            a.calls[pos].done = true
+            continue
+        }
         if a.calls[pos].declined {
             let r = agent_declined_result(mut a, call)
             agent_record_result(mut a, pos, mut r, mut out)
@@ -1881,6 +1970,7 @@ priv fn agent_poll_procs(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, s
             app.sys.C.proc_close(h)
             let why = if j.timed_out { "timed out" } else { "" }
             let r = app.shell.finish(move j.output, j.command, code, why)
+            if slot != SCRIPT_SLOT { app.shell.shorten(mut r, j.command, a.session, "bash-${a.step}") }
             agent_job_result(mut a, slot, mut r, mut out)
         } else {
             j.eof = eof || code != -1
@@ -1919,6 +2009,7 @@ priv fn agent_poll_fetches(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C,
             agent_failed(.Fetch, msg, if j.search { what } else { std.text.concat("Could not fetch ", j.host) })
         }
         app.sys.C.net_close(h)
+        if j.slot != SCRIPT_SLOT { app.shell.shorten(mut r, "", a.session, "fetch-${a.step}") }
         agent_job_result(mut a, j.slot, mut r, mut out)
     }
     a.fetch_jobs = keep
@@ -1946,11 +2037,36 @@ priv fn agent_finish_tool_step(mut a: Agent, mut out: Vec<Event>) needs { app.sy
     agent_reset_attempt(mut a)
     agent_append_queued(mut a, mut out)
     agent_save_new(mut a)
-    if app.compact.needed(a.msgs, a.context) {
-        agent_begin_job(mut a, .Compact, .NextStep)
-    } else {
+    agent_next_step(mut a)
+}
+
+priv fn agent_next_step(mut a: Agent) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    if !app.compact.needed(a.msgs, a.context) {
         agent_begin_job(mut a, .Chat, .Idle)
+    } else if a.context == 0 {
+        agent_ask_window(mut a)
+    } else {
+        agent_begin_job(mut a, .Compact, .NextStep)
     }
+}
+
+/// Only a long conversation needs to know the model's window, so nobody waits for the catalog before.
+priv fn agent_ask_window(mut a: Agent) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    a.job = .Window
+    a.phase = .Waiting
+    a.net_h = app.sys.C.net_open(std.text.concat(a.cfg.base, "/models"), app.request.headers(a.cfg.key), "")
+    if a.net_h < 0 { agent_take_window(mut a) }
+}
+
+/// Reads the window out of the catalog in `http_body` and goes on.
+priv fn agent_take_window(mut a: Agent) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    agent_close_net(mut a)
+    a.context = SMALL_WINDOW
+    for m in app.models.parse(a.http_body.view_of()) {
+        if m.id == a.cfg.model && m.context > 0 { a.context = m.context }
+    }
+    a.http_body = std.bytes.Bytes.new()
+    agent_next_step(mut a)
 }
 
 priv fn agent_mcp_trust_call(call: app.types.ToolCall, servers: Vec<str>) -> app.types.ToolCall {
