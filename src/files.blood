@@ -102,9 +102,12 @@ pub fn Undo.before(mut u: Undo, command: str, cwd: str) needs { app.sys.C, std.s
 
 pub fn Undo.after(mut u: Undo) needs { app.sys.C, std.sys.Fs, std.sys.Env } { u.watch.after(mut u.log) }
 
+/// Never 0, not even for an empty text: that means something else in Seen.
+priv fn sum_of(text: str) -> u64 { std.hash.wyhash(text, 0) | 1 }
+
 priv fn Undo.saw(mut u: Undo, path: str, text: str) {
     u.seen.retain { s => s.path != path }
-    u.seen.push(Seen { path: path.clone(), sum: std.hash.wyhash(text, 0), lines: app.diff.digest(text) })
+    u.seen.push(Seen { path: path.clone(), sum: sum_of(text), lines: app.diff.digest(text) })
 }
 
 /// The lines that somebody else changed since the model last read or wrote the file; "" when that is all we know. None when it is the
@@ -113,7 +116,7 @@ priv fn Undo.news(u: Undo, path: str, file: app.checkpoint.File, text: str) -> O
     for s in u.seen {
         if s.path != path { continue }
         if s.sum == 0 { return if file.at > s.at { .Some("") } else { .None } }
-        if s.sum == std.hash.wyhash(text, 0) { return .None }
+        if s.sum == sum_of(text) { return .None }
         return .Some(app.diff.since(s.lines, text, NEWS_LINES))
     }
     .None
