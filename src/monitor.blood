@@ -20,6 +20,7 @@ priv struct Job {
     deadline: u64 = 0u64
     kind: app.sandbox.Kind = .Open
     cwd: str = ""
+    look: app.sandbox.Look = app.sandbox.Look {}
 }
 
 pub struct Jobs {
@@ -88,7 +89,7 @@ priv fn output_text(job: Job, from: u64, to: u64) -> str {
     std.text.from_utf8_lossy(view[start - base..end - base])
 }
 
-pub fn Jobs.start(mut j: Jobs, args: str, cwd: str, kind: app.sandbox.Kind, fence: str) -> app.types.ToolResult needs { app.sys.C } {
+pub fn Jobs.start(mut j: Jobs, args: str, cwd: str, kind: app.sandbox.Kind, fence: str, move look: app.sandbox.Look) -> app.types.ToolResult needs { app.sys.C } {
     if !app.json.is_object(args) { return job_error("bad job args") }
     let slot: u64 = MAX_JOBS
     for k in 0..MAX_JOBS {
@@ -120,6 +121,7 @@ pub fn Jobs.start(mut j: Jobs, args: str, cwd: str, kind: app.sandbox.Kind, fenc
         deadline: deadline,
         kind: kind,
         cwd: cwd.clone(),
+        look: look,
     }
     tool_result(true, tagged(id, j.jobs[slot].name, " started"), .Run, "Started ${job_tag(id, app.picker.clean(j.jobs[slot].name))}")
 }
@@ -136,17 +138,18 @@ pub fn Jobs.log(j: Jobs, id: u64) -> app.types.ToolResult {
     r
 }
 
-priv fn stop_job(mut jobs: Jobs, slot: u64) -> app.types.ToolResult needs { app.sys.C } {
+priv fn stop_job(mut jobs: Jobs, slot: u64) -> app.types.ToolResult needs { app.sys.C, std.sys.Fs } {
     let out: str = job_tag(jobs.jobs[slot].id, jobs.jobs[slot].name)
     let label = "Stopped ${app.picker.clean(out)}"
     out.push(" stopped")
     app.sys.C.proc_kill(jobs.jobs[slot].handle)
     app.sys.C.proc_close(jobs.jobs[slot].handle)
+    out.push(jobs.jobs[slot].look.mend(true))
     jobs.jobs[slot] = Job{}
     tool_result(true, out, .Run, label)
 }
 
-pub fn Jobs.call(mut j: Jobs, args: str) -> app.types.ToolResult needs { app.sys.C } {
+pub fn Jobs.call(mut j: Jobs, args: str) -> app.types.ToolResult needs { app.sys.C, std.sys.Fs } {
     if !app.json.is_object(args) { return job_error("bad job args") }
     let action: str = app.json.text_at(args, "action") ?? ""
     if action == "list" {
@@ -180,7 +183,7 @@ pub fn Jobs.call(mut j: Jobs, args: str) -> app.types.ToolResult needs { app.sys
     job_error("bad job action")
 }
 
-pub fn Jobs.poll(mut j: Jobs) -> Vec<str> needs { app.sys.C } {
+pub fn Jobs.poll(mut j: Jobs) -> Vec<str> needs { app.sys.C, std.sys.Fs } {
     let notes: Vec<str> = []
     if j.count() == 0 { return notes }
     let now: u64 = app.sys.C.now_ms()
@@ -219,6 +222,7 @@ pub fn Jobs.poll(mut j: Jobs) -> Vec<str> needs { app.sys.C } {
                 out.push(output)
                 out.push(app.sandbox.note(j.jobs[k].kind, false, output, true, j.jobs[k].cwd))
             }
+            out.push(j.jobs[k].look.mend(true))
             notes.push(out)
             app.sys.C.proc_close(handle)
             j.jobs[k] = Job{}
@@ -227,12 +231,15 @@ pub fn Jobs.poll(mut j: Jobs) -> Vec<str> needs { app.sys.C } {
     notes
 }
 
-pub fn Jobs.stop_all(mut j: Jobs) needs { app.sys.C } {
+/// Answers what the user should know about what they did.
+pub fn Jobs.stop_all(mut j: Jobs) -> str needs { app.sys.C, std.sys.Fs } {
+    let told = ""
     for k in 0..MAX_JOBS {
-        if j.jobs[k].handle >= 0 {
-            let _ = stop_job(mut j, k)
-        }
+        if j.jobs[k].handle < 0 { continue }
+        told.push(j.jobs[k].look.mend(true))
+        let _ = stop_job(mut j, k)
     }
+    told
 }
 
 pub fn Jobs.rows(j: Jobs, cols: u64) -> Vec<str> {

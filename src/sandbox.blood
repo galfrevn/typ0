@@ -37,7 +37,7 @@ priv const CACHES: str = ".npm:.cache:.cargo/registry:.cargo/git:.cargo/.package
 // What shells load from .cache when they start.
 priv const SHELL_CACHES: str = "zsh:p10k:gitstatus:starship:oh-my:antidote:zinit:fish:bash"
 // git runs what these name, on commands as harmless as `git status`.
-priv const GIT_RUNS: str = "config:hooks:commondir:gitdir"
+priv const GIT_RUNS: str = "config:config.worktree:hooks:commondir:gitdir"
 
 /// The fence for a command of this kind, "" for none.
 pub fn fence(cfg: app.config.Config, kind: Kind, cwd: str) -> str needs { std.sys.Fs, std.sys.Env } {
@@ -79,17 +79,32 @@ pub fn known_programs(command: str, cwd: str) -> bool needs { std.sys.Fs, std.sy
     true
 }
 
-/// The path of a program that typ0 itself runs outside: PATH can start with folders of the workspace, where commands may have put another one.
-pub fn program(name: str, cwd: str) -> str needs { std.sys.Fs, std.sys.Env } {
+/// PATH for what typ0 itself runs outside. The user's can start with folders of the project, where commands may have put other programs.
+pub fn path(cwd: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<str> = []
     for dir in (std.sys.Env.var("PATH") ?? "").split(":") {
-        let path = std.path.join(dir, name)
-        if dir.starts_with("/") && exists(path) && !open_folder(dir, cwd) { return path }
+        if dir.starts_with("/") && !open_folder(dir, cwd) { out.push(dir.clone()) }
+    }
+    // An empty one stands for the working folder.
+    if out.is_empty() { "/usr/bin:/bin" } else { std.text.join(out, ":") }
+}
+
+/// The start of a shell line with that PATH.
+pub fn path_line(cwd: str) -> str needs { std.sys.Fs, std.sys.Env } { "PATH=${app.command.word(path(cwd))}\n" }
+
+/// Where that PATH has a program, "" for nowhere.
+pub fn program(name: str, cwd: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    for dir in path(cwd).split(":") {
+        let file = std.path.join(dir, name)
+        if exists(file) { return file }
     }
     ""
 }
 
+/// `cwd` counts with the whole project around it: a session in another folder of it could write there.
 priv fn open_folder(dir: str, cwd: str) -> bool needs { std.sys.Fs } {
     let ws = std.path.resolve(cwd) ?? cwd.clone()
+    ws = ws[0..app.clone.project_end(ws)].clone()
     let real = std.path.resolve(dir) ?? ""
     real.is_empty() || real == ws || real.starts_with("$ws/") || open_place(real, ws) || real.contains("/.cache/") || real.contains("/Caches/")
 }
@@ -105,7 +120,8 @@ pub struct Box {
 pub fn Box.new(cfg: app.config.Config, cwd: str) -> Box needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     let b = Box {
         work: fence(cfg, .Work, cwd),
-        strict: if cfg.mode == .Auto { fence(cfg, .Strict, cwd) } else { "" },
+        // On Linux it takes a look at the whole workspace, so it waits until a command needs it.
+        strict: if cfg.mode == .Auto && std.os.target() is .MacOs { fence(cfg, .Strict, cwd) } else { "" },
         mode: cfg.mode,
         level: cfg.sandbox,
     }
@@ -142,7 +158,80 @@ pub fn describe(cfg: app.config.Config, cwd: str) -> str needs { app.sys.C, std.
     if kept == 0 { return "not available on this system: commands run as you" }
     let out = level_name(cfg.sandbox)
     out.push(if cfg.sandbox == .Offline { ", no network" } else { ", with network" })
-    if kept == 1 { out.push(", but this system leaves .git/config, Docker and the services of the session open") }
+    if kept == 1 { out.push(", but this system leaves Docker and the services of the session open, and .git/config until a command ends") }
+    if std.os.target() is .Linux { out.push("; a job that goes on after the session can add settings and hooks to .git") }
+    out
+}
+
+// ---- what git runs. macOS knows it by name. Linux cannot forbid a name that is not there yet, nor, without namespaces, one that is.
+
+/// What git reads to find programs, as it was before a command.
+pub struct Look {
+    dirs: Vec<str> = []
+    there: Vec<str> = []
+    /// Contents, when nothing else keeps them.
+    files: Vec<app.checkpoint.Named> = []
+}
+
+/// `guard` as from `guard`.
+pub fn look(kind: Kind, cwd: str, guard: i32) -> Look needs { app.sys.C, std.sys.Fs } {
+    if kind != .Work || std.os.target() is .MacOs { return Look {} }
+    let ws = std.path.resolve(cwd) ?? cwd.clone()
+    let l = Look { dirs: with_inner(git_folders(ws)) }
+    l.dirs.push(ws)
+    l.there = [path.clone() for path in git_parts(l.dirs) if is_there(path)]
+    if guard < 2 { l.files = app.checkpoint.keep(l.there, 1_048_576) }
+    l
+}
+
+/// After the command: takes back what it made or changed there, or with `only_tell`, for a job during which the user may have worked
+/// there too, names it. "" when there is nothing.
+pub fn Look.mend(l: Look, only_tell: bool) -> str needs { app.sys.C, std.sys.Fs } {
+    let names = ""
+    let failed = ""
+    for path in git_parts(l.dirs) {
+        if l.there.contains(path) || !is_there(path) { continue }
+        names.push(" $path")
+        if !only_tell && !aside(path) { failed.push(" $path") }
+    }
+    for f in l.files {
+        if f.same() { continue }
+        names.push(" ${f.path}")
+        if !only_tell && !(aside(f.path) && f.back()) { failed.push(" ${f.path}") }
+    }
+    if names.is_empty() { return "" }
+    let what = if only_tell { "Look at them before git is used here." } else if failed.is_empty() { "They have a new ending now, and what was there before is back. `git init` alone in one command works." } else { "These could not be taken back, so do not use git here before the user has looked at them:$failed" }
+    "\n[Sandbox: git runs programs that these files name, and they were made or changed while the command ran:$names. $what]"
+}
+
+/// Moves it to a name that means nothing to git.
+priv fn aside(path: str) -> bool needs { app.sys.C, std.sys.Fs } {
+    std.sys.Fs.rename(path, "$path.${app.session.new_id(app.sys.C.unix_ms())}") ?? ()
+    !is_there(path)
+}
+
+priv fn is_there(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.lstat(path)).is_ok() }
+
+/// Every path in these folders that leads git to programs, there or not. The last folder is the workspace.
+priv fn git_parts(dirs: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let last = dirs.len().saturating_sub(1)
+    for i in 0..last {
+        for name in GIT_RUNS.split(":") { out.push("${dirs[i]}/$name") }
+        for name in names("${dirs[i]}/hooks") { if !name.ends_with(".sample") { out.push("${dirs[i]}/hooks/$name") } }
+    }
+    if !dirs.is_empty() { out.push("${dirs[last]}/.git") }
+    out
+}
+
+/// And the folders of the submodules and worktrees in them.
+priv fn with_inner(dirs: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    let out = dirs.clone()
+    for dir in dirs {
+        for kind in ["modules", "worktrees"] {
+            for name in names("$dir/$kind") { out.push("$dir/$kind/$name") }
+        }
+    }
     out
 }
 
@@ -531,6 +620,28 @@ priv fn read_tool(mut out: std.bytes.Bytes, home: str, rel: str) needs { std.sys
     }
 }
 
+/// Folders with the code of others, which are too large to look through: they open whole. So does .git, which has no such files.
+priv const UNREAD: str = ":.git:node_modules:site-packages:target:"
+
+/// Opens `dir` without the secrets in it: nothing takes a right back below a folder, so one that holds a secret opens entry by entry.
+/// Links open nothing, wherever they lead, and after `left` names the rest stays closed. True when all of `dir` can open instead.
+priv fn read_tree(mut out: std.bytes.Bytes, dir: str, mut left: u64) -> bool needs { std.sys.Fs } {
+    let parts = std.bytes.Bytes.new()
+    let whole = true
+    for e in std.sys.Fs.list(dir) ?? [] {
+        left = left.saturating_sub(1)
+        if left == 0 || app.permit.secret_name(e.name) {
+            whole = false
+            continue
+        }
+        let path = std.path.join(dir, e.name)
+        if e.kind is .Symlink { continue }
+        if e.kind is .Dir && !UNREAD.contains(":${e.name}:") && !read_tree(mut parts, path, mut left) { whole = false } else { entry(mut parts, 'r', path) }
+    }
+    if !whole { out.push_bytes(parts.view_of()) }
+    whole
+}
+
 priv fn installed(name: str) -> bool needs { std.sys.Fs, std.sys.Env } {
     for dir in (std.sys.Env.var("PATH") ?? "").split(":") {
         if dir.starts_with("/") && exists(std.path.join(dir, name)) { return true }
@@ -598,10 +709,8 @@ priv fn landlock(mut out: std.bytes.Bytes, p: Plan) needs { std.sys.Fs, std.sys.
     entry(mut out, 'w', "/tmp/typ0box-$uid")
     for path in "/tmp:/var/tmp".split(":") { entry(mut out, 'w', path) }
     if p.strict {
-        // Nothing takes a right back below a folder, so the workspace opens entry by entry, without its secrets.
-        for name in names(p.ws) {
-            if !app.permit.secret_name(name) { entry(mut out, 'r', std.path.join(p.ws, name)) }
-        }
+        let left: u64 = 20_000
+        if !p.holds_home && read_tree(mut out, p.ws, mut left) { entry(mut out, 'r', p.ws) }
         for dir in p.git { entry(mut out, 'r', dir) }
         entry(mut out, 'n', "")
         return
@@ -612,7 +721,9 @@ priv fn landlock(mut out: std.bytes.Bytes, p: Plan) needs { std.sys.Fs, std.sys.
     for dir in p.git {
         entry(mut out, 'w', dir)
         entry(mut out, 'q', dir)
-        for name in GIT_RUNS.split(":") { entry(mut out, 'p', std.path.join(dir, name)) }
+    }
+    for dir in with_inner(p.git) {
+        for name in GIT_RUNS.split(":") { entry(mut out, 'p', "$dir/$name") }
     }
     if p.git.len() > 0 && !p.git.contains(std.path.join(p.ws, ".git")) { entry(mut out, 'p', std.path.join(p.ws, ".git")) }
     for rel in ABSENT.split(":") { entry(mut out, 'h', std.path.join(p.home, rel)) }
