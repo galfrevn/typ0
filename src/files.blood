@@ -125,13 +125,6 @@ pub fn Undo.knows(u: Undo, path: str) -> bool {
     false
 }
 
-/// The real path to work on. Without the permission check's word only a harmless one in the workspace will do.
-priv fn Undo.target(u: Undo, name: str, args: str, path: str, cwd: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Env } {
-    if !u.given.is_empty() && u.given == args { return .Ok(u.real.clone()) }
-    if denied(name, args, cwd) { return .Err("it is not safe to $name") }
-    real_target(path, cwd)
-}
-
 /// Resolves a tool path against `cwd`; "~" is the home folder.
 pub fn resolve(path: str, cwd: str) -> str needs {
     std.sys.Env
@@ -149,345 +142,263 @@ pub fn resolve(path: str, cwd: str) -> str needs {
     std.path.normalize(p)
 }
 
-pub fn read(args: str, cwd: str, mut u: Undo) -> app.types.ToolResult needs {
-    app.sys.C, std.sys.Fs, std.sys.Env
-} {
-    let .Some(raw_path) = app.json.text_at(args, "path") else {
-        return failure( .Read, "Read", "read requires a string path")
+pub fn read(args: str, cwd: str, mut u: Undo) -> app.types.ToolResult needs { app.sys.C, std.sys.Fs, std.sys.Env } { u.run(.Read, args, cwd) }
+
+pub fn write(args: str, cwd: str, mut u: Undo) -> app.types.ToolResult needs { app.sys.C, std.sys.Fs, std.sys.Env } { u.run(.Write, args, cwd) }
+
+pub fn edit(args: str, cwd: str, mut u: Undo) -> app.types.ToolResult needs { app.sys.C, std.sys.Fs, std.sys.Env } { u.run(.Edit, args, cwd) }
+
+/// What a call works on.
+priv struct Job {
+    act: app.types.Act
+    args: str
+    /// The path as the call names it, then in full, as the model and the user see it, and without links.
+    raw: str = ""
+    path: str = ""
+    rel: str = ""
+    target: str = ""
+    label: str
+    file: app.checkpoint.File = app.checkpoint.File {}
+    /// `write` has a content and `edit` edits; `old` becomes `next`.
+    content: str = ""
+    edits: Vec<app.edits.Edit> = []
+    old: str = ""
+    next: str = ""
+    /// What to tell the model first.
+    note: str = ""
+}
+
+priv fn verb(act: app.types.Act) -> str { if act == .Read { "read" } else if act == .Write { "write" } else { "edit" } }
+
+priv fn Undo.run(mut u: Undo, act: app.types.Act, args: str, cwd: str) -> app.types.ToolResult needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    let j = Job { act: act, args: args.clone(), label: if act == .Read { "Read" } else if act == .Write { "Write" } else { "Edit" } }
+    let why = j.name(cwd)
+    if why.is_empty() && act == .Read {
+        let kept = app.images.behind(j.raw)
+        if !kept.is_empty() { return j.picture(app.images.open(kept, j.rel), "") }
     }
-    if raw_path.len() == 0 {
-        return failure( .Read, "Read", "read requires a non-empty path")
+    if why.is_empty() { why = u.reach(mut j, cwd) }
+    if !why.is_empty() { return j.failed(why) }
+    if act == .Read { u.show(j) } else { u.change(mut j) }
+}
+
+/// Takes the arguments apart. This and the two steps below return why the call fails, or "".
+priv fn Job.name(mut j: Job, cwd: str) -> str needs { std.sys.Env } {
+    let word = verb(j.act)
+    let path = app.json.text_at(j.args, "path")
+    if path is .None { return "$word requires a string path" }
+    j.raw = path ?? ""
+    if j.act == .Write {
+        let content = app.json.text_at(j.args, "content")
+        if content is .None { return "write requires a string content" }
+        j.content = content ?? ""
     }
-    let path: str = resolve(raw_path, cwd)
-    let rel: str = display_path(path, cwd)
-    let label: str = std.text.concat("Read ", rel)
-    let kept: str = app.images.behind(raw_path)
-    if !kept.is_empty() {
-        return match app.images.open(kept, rel) {
-            .Ok(m) => picture(rel, m),
-            .Err(why) => cant( .Read, label, rel, why),
+    if j.raw.is_empty() { return "$word requires a non-empty path" }
+    if j.content.len() > LOAD_MAX { return "write content is too large" }
+    j.path = resolve(j.raw, cwd)
+    j.rel = display_path(j.path, cwd)
+    j.label = "${j.label} ${j.rel}"
+    if j.act == .Edit {
+        match app.edits.parse(j.args) {
+            .Ok(v) => { j.edits = v },
+            .Err(why) => return why,
         }
     }
-    let offset_raw: u64 = app.json.num_at(args, "offset") ?? 1
-    let offset: u64 = if offset_raw == 0 {
-        1
-    } else {
-        offset_raw
+    ""
+}
+
+/// Goes to the file. Without the permission check's word only a harmless one in the workspace will do.
+priv fn Undo.reach(mut u: Undo, mut j: Job, cwd: str) -> str needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    if !u.given.is_empty() && u.given == j.args { j.target = u.real.clone() }
+    else if denied(verb(j.act), j.args, cwd) { return j.cannot("it is not safe to ${verb(j.act)}") }
+    else {
+        match real_target(j.path, cwd) {
+            .Ok(t) => { j.target = t },
+            .Err(why) => return j.cannot(why),
+        }
     }
-    let limit_raw: u64 = app.json.num_at(args, "limit") ?? READ_MAX_LINES
-    let limit: u64 = if limit_raw == 0 || limit_raw > READ_MAX_LINES {
-        READ_MAX_LINES
-    } else {
-        limit_raw
+    match app.checkpoint.load(j.target, LOAD_MAX) {
+        .Ok(f) => { j.file = f },
+        .Err(why) => return j.cannot(why),
     }
-    let spans: Vec<(u64, u64)> = parts_of(app.json.text_at(args, "ranges") ?? "")
+    if j.act != .Write && j.file.stamp == 0 && u.editor.text is .None { return missing_message(j.raw, cwd) }
+    ""
+}
+
+priv fn Undo.show(mut u: Undo, j: Job) -> app.types.ToolResult needs { std.sys.Fs, std.sys.Env } {
+    let args = j.args
+    let text = u.current(j.file) ?? ""
+    if text.starts_with("%PDF-") || (text.is_empty() && !j.file.data.is_empty() && u.editor.text is .None) {
+        return j.picture(app.images.of_bytes(j.file.data, j.rel), "$BINARY, and ")
+    }
+    u.saw(j.target, text)
+    let body = if has_bom(text) { text[3..].clone() } else { text }
+    if j.path.ends_with(".ipynb") && (app.json.bool_at(args, "outline") ?? true) { body = app.images.notebook(body) }
+    let offset = std.num.max(app.json.num_at(args, "offset") ?? 1, 1)
+    let limit = app.json.num_at(args, "limit") ?? 0
+    if limit == 0 || limit > READ_MAX_LINES { limit = READ_MAX_LINES }
+    let spans = parts_of(app.json.text_at(args, "ranges") ?? "")
     if spans.len() > 0 {
-        offset = spans[0].0
-        for part in spans {
-            offset = std.num.min(offset, part.0)
-        }
+        offset = std.u64.MAX
+        for part in spans { offset = std.num.min(offset, part.0) }
         limit = READ_MAX_LINES
     }
-    let target: str = match u.target("read", args, path, cwd) {
-        .Ok(t) => t,
-        .Err(why) => return cant( .Read, label, rel, why),
-    }
-    let file = match app.checkpoint.load(target, LOAD_MAX) {
-        .Ok(f) => f,
-        .Err(why) => return cant( .Read, label, rel, why),
-    }
-    if file.stamp == 0 && u.editor.text is .None { return failure( .Read, move label, missing_message(raw_path, cwd)) }
-    let text: str = u.current(file) ?? ""
-    if text.starts_with("%PDF-") || (text.is_empty() && !file.data.is_empty() && u.editor.text is .None) {
-        return match app.images.of_bytes(file.data, rel) {
-            .Ok(m) => picture(rel, m),
-            .Err(why) => cant( .Read, label, rel, "$BINARY, and $why"),
-        }
-    }
-    u.saw(target, text)
-    let body: str = if has_bom(text) {
-        text[3..].clone()
-    } else {
-        text
-    }
-    if path.ends_with(".ipynb") && (app.json.bool_at(args, "outline") ?? true) {
-        body = app.images.notebook(body)
-    }
-    let total: u64 = count_lines(body)
-    if total == 0 {
-        if offset > 1 {
-            return failure( .Read, move label, past_end(rel, offset, 0))
-        }
-        return app.types.ToolResult {
-            ok: true, output: "(empty file)", act: .Read, label: label
-        }
-    }
-    if offset > total {
-        return failure( .Read, move label, past_end(rel, offset, total))
-    }
-    let outline_rows: str = ""
-    if spans.len() == 0 && want_outline(args, path, body) {
-        outline_rows = app.outline.of(path, body, OUTLINE_ROWS)
-        if outline_rows.len() > 0 {
+    let total = count_lines(body)
+    if offset > std.num.max(total, 1) { return j.failed("offset $offset is past the end of ${j.rel} ($total lines)") }
+    if total == 0 { return j.done("(empty file)", j.label.clone()) }
+    let out = std.text.with_capacity(4096)
+    if spans.is_empty() && want_outline(args, j.path, body) {
+        let rows = app.outline.of(j.path, body, OUTLINE_ROWS)
+        if !rows.is_empty() {
             offset = 1
             limit = OUTLINE_LINES
+            out.push("[outline]\n")
+            out.push(rows)
+            out.push("[first 80 lines]\n")
         }
-    }
-    let out: str = buf(4096)
-    if outline_rows.len() > 0 {
-        put(mut out, "[outline]\n")
-        put(mut out, outline_rows)
-        put(mut out, "[first 80 lines]\n")
     }
     let pos: u64 = 0
-    let line_no: u64 = 1
+    let line: u64 = 0
     let shown: u64 = 0
-    let first_shown: u64 = 0
-    let last_shown: u64 = 0
-    let more: bool = false
-    while pos < body.len() {
-        let nl_opt: Option<u64> = line_end_from(body, pos)
-        let raw_end: u64 = nl_opt ?? body.len()
-        let content_end: u64 = raw_end
-        if nl_opt is .Some(_) && content_end > pos && body.byte(content_end - 1) == '\r' {
-            content_end -= 1
-        }
-        if line_no >= offset && !more && in_parts(spans, line_no) {
-            if shown >= limit {
-                more = true
-            } else {
-                let line_len: u64 = content_end - pos
-                let approx: u64 = 24 + line_len
-                if shown > 0 && out.len() + approx > READ_MAX_BYTES {
-                    more = true
-                } else {
-                    if shown > 0 && line_no != last_shown + 1 {
-                        put(mut out, "...\n")
-                    }
-                    putn(mut out, line_no)
-                    putc(mut out, 9u8)
-                    let room: u64 = if READ_MAX_BYTES > out.len() + 16 {
-                        READ_MAX_BYTES - out.len() - 16
-                    } else {
-                        0
-                    }
-                    if line_len > room {
-                        let cut: u64 = body.floor_char_boundary(pos + room)
-                        let c: u64 = if cut < pos {
-                            pos
-                        } else {
-                            cut
-                        }
-                        put(mut out, body[pos..c])
-                        put(mut out, " [line truncated]")
-                        more = true
-                    } else {
-                        put(mut out, body[pos..content_end])
-                    }
-                    putc(mut out, 10u8)
-                    shown += 1
-                    if first_shown == 0 {
-                        first_shown = line_no
-                    }
-                    last_shown = line_no
-                }
-            }
-        }
-        if nl_opt is .Some(x) {
-            pos = x + 1
-        } else {
-            break
-        }
-        line_no += 1
+    let first: u64 = 0
+    let last: u64 = 0
+    // Whether there was no room for all that was asked for.
+    let more = false
+    while pos < body.len() && !more {
+        let from = pos
+        let end = std.text.find_byte_in(body, pos, body.len(), '\n')
+        pos = end + 1
+        line += 1
+        if line < offset || !in_parts(spans, line) { continue }
+        if end < body.len() && end > from && body.byte(end - 1) == '\r' { end -= 1 }
+        more = shown == limit || (shown > 0 && out.len() + 24 + end - from > READ_MAX_BYTES)
+        if more { break }
+        if shown > 0 && line != last + 1 { out.push("...\n") }
+        out.push_u64(line)
+        out.push_byte('\t')
+        let room = std.u64.saturating_sub(READ_MAX_BYTES, out.len() + 16)
+        more = end - from > room
+        if more { end = body.floor_char_boundary(from + room) }
+        out.push(body[from..end])
+        out.push(if more { " [line truncated]\n" } else { "\n" })
+        shown += 1
+        if first == 0 { first = line }
+        last = line
     }
     if spans.len() > 0 && !more {
-        put(mut out, "[${total} lines total]\n")
-    } else if last_shown < total {
-        put(mut out, "[")
-        putn(mut out, total)
-        put(mut out, " lines total; showing ")
-        putn(mut out, first_shown)
-        put(mut out, "-")
-        putn(mut out, last_shown)
-        put(mut out, ". Read on with offset=")
-        putn(mut out, last_shown + 1)
-        put(mut out, ".]\n")
+        out.push("[$total lines total]\n")
+    } else if last < total {
+        out.push("[$total lines total; showing $first-$last. Read on with offset=${last + 1}.]\n")
     }
-    let final_label: str = if spans.len() > 1 {
-        let shown_parts: Vec<str> = []
-        for part in spans {
-            if part.0 <= total { shown_parts.push("${part.0}-${std.num.min(part.1, total)}") }
+    let label = j.label.clone()
+    if spans.len() > 1 {
+        let parts: Vec<str> = []
+        for part in spans { if part.0 <= total { parts.push("${part.0}-${std.num.min(part.1, total)}") } }
+        label = "$label:${std.text.join(parts, ",")}"
+    } else if first != 1 || last != total { label = "$label:$first-$last" }
+    j.done(out, label)
+}
+
+priv fn Job.done(j: Job, move output: str, move label: str) -> app.types.ToolResult {
+    app.types.ToolResult { ok: true, output: output, act: j.act, label: label }
+}
+
+priv fn Job.failed(j: Job, move why: str) -> app.types.ToolResult {
+    app.types.ToolResult { ok: false, output: why, act: j.act, label: j.label.clone() }
+}
+
+priv fn Job.cannot(j: Job, why: str) -> str { "Cannot ${verb(j.act)} ${j.rel}: $why" }
+
+/// Pictures and PDFs go to the model as they are. `before` comes before the reason why one cannot.
+priv fn Job.picture(j: Job, move got: Result<app.types.Media, str>, before: str) -> app.types.ToolResult {
+    match move got {
+        .Ok(m) => app.types.ToolResult { ok: true, output: "${j.rel}: ${app.images.about(m)}", act: .Read, label: "Read ${j.rel} (${app.images.shape(m)})", media: [m] },
+        .Err(why) => j.failed(j.cannot("$before$why")),
+    }
+}
+
+/// What the file becomes.
+priv fn Undo.plan(mut u: Undo, mut j: Job) -> str {
+    let writes = j.act == .Write
+    let old = u.current(j.file)
+    if old is .None { return j.cannot(BINARY) }
+    j.old = old ?? ""
+    let existed = j.file.stamp != 0 || u.editor.text is .Some(_)
+    let news: Option<str> = if existed { u.news(j.target, j.file, j.old) } else { .None }
+    let stale = news is .Some(_)
+    if news is .Some(lines) { j.note = "${j.rel} changed since you last read it, and not through you${if lines.is_empty() { ". Read it again." } else { ":\n" }}${lines.trim_end()}\n" }
+    if !writes {
+        // Text that is there word for word can be replaced without touching what somebody else changed; a likeness is not enough then.
+        match app.edits.apply(j.old, j.edits, j.rel, stale) {
+            .Ok(t) => { j.next = t },
+            .Err(why) => {
+                if !stale { return why }
+                u.saw(j.target, j.old)
+                return "${j.note}Nothing was edited, because $why\nRepeat the edit on the new text."
+            },
         }
-        "$label:${std.text.join(shown_parts, ",")}"
-    } else if first_shown == 1 && last_shown == total {
-        label
+    } else if stale {
+        u.saw(j.target, j.old)
+        return "${j.note}Nothing was written. Keep these changes: write again with them in your text."
+    } else if !existed {
+        j.next = j.content.clone()
     } else {
-        read_range_label(rel, first_shown, last_shown)
-    }
-    app.types.ToolResult {
-        ok: true, output: out, act: .Read, label: final_label
-    }
-}
-
-/// Pictures and PDFs go to the model as they are.
-priv fn picture(rel: str, move m: app.types.Media) -> app.types.ToolResult {
-    app.types.ToolResult {
-        ok: true,
-        output: "$rel: ${app.images.about(m)}",
-        act: .Read,
-        label: "Read $rel (${app.images.shape(m)})",
-        media: [m]
-    }
-}
-
-pub fn write(args: str, cwd: str, mut u: Undo) -> app.types.ToolResult needs {
-    app.sys.C, std.sys.Fs, std.sys.Env
-} {
-    let .Some(raw_path) = app.json.text_at(args, "path") else {
-        return failure( .Write, "Write", "write requires a string path")
-    }
-    let .Some(content) = app.json.text_at(args, "content") else {
-        return failure( .Write, "Write", "write requires a string content")
-    }
-    if raw_path.len() == 0 {
-        return failure( .Write, "Write", "write requires a non-empty path")
-    }
-    if content.len() > LOAD_MAX {
-        return failure( .Write, "Write", "write content is too large")
-    }
-    let path: str = resolve(raw_path, cwd)
-    let rel: str = display_path(path, cwd)
-    let label: str = "Write $rel"
-    let target: str = match u.target("write", args, path, cwd) {
-        .Ok(t) => t,
-        .Err(why) => return cant( .Write, label, rel, why),
-    }
-    let file = match app.checkpoint.load(target, LOAD_MAX) {
-        .Ok(f) => f,
-        .Err(why) => return cant( .Write, label, rel, why),
-    }
-    let old: str = match u.current(file) {
-        .Some(t) => t,
-        .None => return cant( .Write, label, rel, BINARY),
-    }
-    let existed = file.stamp != 0 || u.editor.text is .Some(_)
-    let note = ""
-    if existed {
-        if u.news(target, file, old) is .Some(news) {
-            u.saw(target, old)
-            return failure( .Write, move label, "${changed_text(rel, news)}\nNothing was written. Keep these changes: write again with them in your text.")
-        }
-        content = like_before(old, move content)
-        if content == old {
-            u.saw(target, old)
-            return app.types.ToolResult { ok: true, output: "$rel has exactly this text already", act: .Write, label: "$label: no change" }
-        }
-        if !u.knows(target) && old.trim().len() > 0 {
-            note = "Note: $rel existed already, with ${count_lines(old)} lines that you had not read. They are gone now; the user can bring them back with /undo.\n"
+        j.next = like_before(j.old, j.content.clone())
+        if !u.knows(j.target) && j.old.trim().len() > 0 {
+            j.note = "Note: ${j.rel} existed already, with ${count_lines(j.old)} lines that you had not read. They are gone now; the user can bring them back with /undo.\n"
         }
     }
-    if u.store(target, path, file, old, content) is .Some(why) { return cant( .Write, label, rel, why) }
-    let stat: app.diff.Stat = app.diff.stat(old, content)
-    let diff: str = app.diff.unified(old, content, rel)
-    let warn: str = app.syntax.quick(rel, old, content)
-    app.types.ToolResult {
-        ok: true,
-        output: with_warning("${note}Wrote $rel\n$diff", warn),
-        act: .Write,
-        label: write_label_text(rel, stat.added, stat.removed, existed),
-        added: stat.added,
-        removed: stat.removed,
-        path: target,
-    }
+    ""
 }
 
-pub fn edit(args: str, cwd: str, mut u: Undo) -> app.types.ToolResult needs {
-    app.sys.C, std.sys.Fs, std.sys.Env
-} {
-    let .Some(raw_path) = app.json.text_at(args, "path") else {
-        return failure( .Edit, "Edit", "edit requires a string path")
+priv fn Undo.change(mut u: Undo, mut j: Job) -> app.types.ToolResult needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    let writes = j.act == .Write
+    let existed = j.file.stamp != 0 || u.editor.text is .Some(_)
+    let why = u.plan(mut j)
+    if why.is_empty() && writes && existed && j.next == j.old {
+        u.saw(j.target, j.old)
+        return j.done("${j.rel} has exactly this text already", "${j.label}: no change")
     }
-    if raw_path.len() == 0 {
-        return failure( .Edit, "Edit", "edit requires a non-empty path")
-    }
-    let path: str = resolve(raw_path, cwd)
-    let rel: str = display_path(path, cwd)
-    let label: str = "Edit $rel"
-    let edits: Vec<app.edits.Edit> = match app.edits.parse(args) {
-        .Ok(v) => v,
-        .Err(msg) => return failure( .Edit, move label, msg),
-    }
-    let target: str = match u.target("edit", args, path, cwd) {
-        .Ok(t) => t,
-        .Err(why) => return cant( .Edit, label, rel, why),
-    }
-    let file = match app.checkpoint.load(target, LOAD_MAX) {
-        .Ok(f) => f,
-        .Err(why) => return cant( .Edit, label, rel, why),
-    }
-    if file.stamp == 0 && u.editor.text is .None { return failure( .Edit, move label, missing_message(raw_path, cwd)) }
-    let old: str = match u.current(file) {
-        .Some(t) => t,
-        .None => return cant( .Edit, label, rel, BINARY),
-    }
-    // Text that is there word for word can be replaced without touching what somebody else changed; a likeness is not enough then.
-    let news = u.news(target, file, old)
-    let updated = match app.edits.apply(old, edits, rel, news is .Some(_)) {
-        .Ok(t) => t,
-        .Err(why) => {
-            let .Some(lines) = news else { return failure( .Edit, move label, why) }
-            u.saw(target, old)
-            return failure( .Edit, move label, "${changed_text(rel, lines)}\nNothing was edited, because $why\nRepeat the edit on the new text.")
-        },
-    }
-    if u.store(target, path, file, old, updated) is .Some(why) { return cant( .Edit, label, rel, why) }
-    let stat: app.diff.Stat = app.diff.stat(old, updated)
-    let head = "Edited $rel\n${app.diff.unified(old, updated, rel)}"
-    if news is .Some(lines) { head = "$head${changed_text(rel, lines)}\nThe edit is done, these changes are kept.\n" }
-    let warn: str = app.syntax.quick(rel, old, updated)
-    app.types.ToolResult {
-        ok: true,
-        output: with_warning(head, warn),
-        act: .Edit,
-        label: edit_label_text(rel, stat.added, stat.removed),
-        added: stat.added,
-        removed: stat.removed,
-        path: target,
-    }
-}
-
-priv fn changed_text(rel: str, news: str) -> str {
-    if news.is_empty() { return "$rel changed since you last read it, and not through you. Read it again." }
-    "$rel changed since you last read it, and not through you:\n${news.trim_end()}"
+    if why.is_empty() { why = u.store(j) }
+    if !why.is_empty() { return j.failed(why) }
+    let stat = app.diff.stat(j.old, j.next)
+    let label = "${if writes { "Wrote" } else { "Edited" }} ${j.rel}"
+    let out = "${if writes { j.note } else { "" }}$label\n${app.diff.unified(j.old, j.next, j.rel)}"
+    if !writes && !j.note.is_empty() { out = "$out${j.note}The edit is done, these changes are kept.\n" }
+    let warning = app.syntax.quick(j.rel, j.old, j.next)
+    if !warning.is_empty() { out = "$out${if out.ends_with("\n") { "" } else { "\n" }}$warning\n" }
+    label = if existed { "$label +${stat.added}/-${stat.removed}" } else { "$label +${stat.added}" }
+    app.types.ToolResult { ok: true, output: out, act: j.act, label: label, added: stat.added, removed: stat.removed, path: j.target.clone() }
 }
 
 /// `text` with the byte order mark and the line ends of the file it replaces: `read` does not show them, so the model cannot know.
 priv fn like_before(old: str, move text: str) -> str {
-    if !text.contains("\r") && old.contains("\r\n") && std.text.count(old, "\n") == std.text.count(old, "\r\n") { text = to_crlf(text) }
-    if has_bom(old) && !has_bom(text) { with_bom(text) } else { text }
+    if !text.contains("\r") && old.contains("\r\n") && std.text.count(old, "\n") == std.text.count(old, "\r\n") { text = text.replace("\n", "\r\n") }
+    if has_bom(old) && !has_bom(text) { "\u{feff}$text" } else { text }
 }
 
-/// Saves `text` over `file`, when that is still what is there, and writes a checkpoint. Returns why it could not. An editor that saves
-/// by itself gets the text instead, for `path`.
-priv fn Undo.store(mut u: Undo, target: str, path: str, file: app.checkpoint.File, old: str, text: str) -> Option<str>
-needs { app.sys.C, std.sys.Fs, std.sys.Env } {
-    let near = std.path.parent(target) ?? "/"
+/// Saves the new text over the file, when the old one is still what is there, and writes a checkpoint. An editor that saves by itself gets
+/// the text instead.
+priv fn Undo.store(mut u: Undo, j: Job) -> str needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    let near = std.path.parent(j.target) ?? "/"
     while near.len() > 1 && !(std.sys.Fs.exists(near) ?? true) { near = std.path.parent(near) ?? "/" }
-    let raw = encoded(file.data.view_of(), text) ?? return .Some("it is not UTF-8, and its encoding has no place for some of these characters")
-    let was: [u8] = if u.editor.text is .Some(_) { old } else { file.data.view_of() }
-    let before = if file.stamp != 0 { u.log.put(target, was) } else { "" }
+    let file = j.file.data.view_of()
+    let encoding = encoded(file, j.next)
+    if encoding is .None { return j.cannot("it is not UTF-8, and its encoding has no place for some of these characters") }
+    let raw = encoding ?? []
+    let before = if j.file.stamp != 0 { u.log.put(j.target, if u.editor.text is .Some(_) { j.old } else { file }) } else { "" }
     if u.editor.writes {
-        u.editor.path = path.clone()
-        u.editor.unsaved = .Some(text.clone())
+        u.editor.path = j.path.clone()
+        u.editor.unsaved = .Some(j.next.clone())
         u.editor.known = u.seen.clone()
     } else {
-        let code = app.sys.C.file_save(target, raw.view_of(), file.mode.to_u32(), file.stamp)
-        if code != 0 { return .Some(app.checkpoint.reason(code)) }
+        let code = app.sys.C.file_save(j.target, raw.view_of(), j.file.mode.to_u32(), j.file.stamp)
+        if code != 0 { return j.cannot(app.checkpoint.reason(code)) }
     }
-    let fresh = u.log.put(target, raw.view_of())
-    u.log.add([app.checkpoint.Change { path: target.clone(), old: before, fresh: fresh, old_mode: file.mode, mode: file.mode, keep: near.len() }])
-    u.saw(target, text)
-    .None
+    let fresh = u.log.put(j.target, raw.view_of())
+    u.log.add([app.checkpoint.Change { path: j.target.clone(), old: before, fresh: fresh, old_mode: j.file.mode, mode: j.file.mode, keep: near.len() }])
+    u.saw(j.target, j.next)
+    ""
 }
 
 /// The file as the editor has it, else as it is on disk; None when that is no text.
@@ -571,51 +482,8 @@ priv fn display_path(path: str, cwd: str) -> str {
     }
 }
 
-priv fn failure(act: app.types.Act, move label: str, move msg: str) -> app.types.ToolResult {
-    app.types.ToolResult {
-        ok: false, output: msg, act: act, label: label
-    }
-}
-
-priv fn buf(cap: u64) -> str {
-    std.text.with_capacity(cap)
-}
-
-priv fn put(mut out: str, s: str) {
-    out.push(s)
-}
-
-priv fn putn(mut out: str, n: u64) {
-    out.push_u64(n)
-}
-
-priv fn putc(mut out: str, c: u8) {
-    out.push_byte(c)
-}
-
-priv fn cant(act: app.types.Act, move label: str, rel: str, why: str) -> app.types.ToolResult {
-    let verb: str = match act {
-        .Read => "read",
-        .Write => "write",
-        .Edit => "edit",
-        _ => "use",
-    }
-    let msg: str = ""
-    put(mut msg, "Cannot ")
-    put(mut msg, verb)
-    put(mut msg, " ")
-    put(mut msg, rel)
-    put(mut msg, ": ")
-    put(mut msg, why)
-    failure(act, move label, msg)
-}
-
 priv fn has_bom(s: str) -> bool {
     s.starts_with("\u{feff}")
-}
-
-priv fn to_crlf(s: str) -> str {
-    s.replace("\n", "\r\n")
 }
 
 pub fn inside(path: str, cwd: str) -> bool {
@@ -699,44 +567,6 @@ priv fn count_lines(s: str) -> u64 {
     }
 }
 
-priv fn line_end_from(s: str, from: u64) -> Option<u64> {
-    if from >= s.len() {
-        return .None
-    }
-    try {
-        .Some(std.text.find_from(s, "\n", from)?)
-    }
-    catch {
-        std.NotFound {
-            ..
-        } => .
-        None,
-    }
-}
-
-priv fn past_end(rel: str, offset: u64, total: u64) -> str {
-    let msg: str = ""
-    put(mut msg, "offset ")
-    putn(mut msg, offset)
-    put(mut msg, " is past the end of ")
-    put(mut msg, rel)
-    put(mut msg, " (")
-    putn(mut msg, total)
-    put(mut msg, " lines)")
-    msg
-}
-
-priv fn read_range_label(rel: str, first: u64, last: u64) -> str {
-    let msg: str = ""
-    put(mut msg, "Read ")
-    put(mut msg, rel)
-    put(mut msg, ":")
-    putn(mut msg, first)
-    put(mut msg, "-")
-    putn(mut msg, last)
-    msg
-}
-
 /// "30-110,200-270" as pairs of first and last line.
 priv fn parts_of(text: str) -> Vec<(u64, u64)> {
     let out: Vec<(u64, u64)> = []
@@ -771,45 +601,3 @@ priv fn want_outline(args: str, path: str, body: str) -> bool {
     }
 }
 
-priv fn with_bom(s: str) -> str {
-    let out: str = buf(s.len() + 3)
-    put(mut out, "\u{feff}")
-    put(mut out, s)
-    out
-}
-
-priv fn write_label_text(rel: str, added: u64, removed: u64, existed: bool) -> str {
-    let msg: str = ""
-    put(mut msg, "Wrote ")
-    put(mut msg, rel)
-    put(mut msg, " +")
-    putn(mut msg, added)
-    if existed {
-        put(mut msg, "/-")
-        putn(mut msg, removed)
-    }
-    msg
-}
-
-priv fn edit_label_text(rel: str, added: u64, removed: u64) -> str {
-    let msg: str = ""
-    put(mut msg, "Edited ")
-    put(mut msg, rel)
-    put(mut msg, " +")
-    putn(mut msg, added)
-    put(mut msg, "/-")
-    putn(mut msg, removed)
-    msg
-}
-
-priv fn with_warning(head: str, warn: str) -> str {
-    let out: str = head.clone()
-    if warn.len() > 0 {
-        if out.len() > 0 && out.byte(out.len() - 1) != '\n' {
-            putc(mut out, '\n')
-        }
-        put(mut out, warn)
-        putc(mut out, 10u8)
-    }
-    out
-}
