@@ -155,6 +155,10 @@ priv fn push_function(mut out: str, header: str, body: str, copy_text: str) fail
             }
 
             """)
+    } else if makes_inline_text(body) {
+        let name = capture(header, "define *@*(") ?? []
+        let missing = "@\"$NO_FUNCTION${if name.len() == 2 { name[1].replace("\"", "") } else { "?" }}\""
+        out.push("  call void $missing()\n  unreachable\n}\ndeclare void $missing()\n")
     } else {
         share_pushes(without_messages(body), mut out)?
         if move next_match(header, 0, header.len(), "define weak_odr hidden nonnull ptr @__blood_buf_cow_t_*(ptr nonnull captures(none) %p, ") is .Some(copy) {
@@ -220,6 +224,40 @@ priv fn push_top_level(mut out: str, declaration: str) {
         }
     }
     out.push(small.replace("= { ", "= { minsize optsize "))
+}
+
+/// A text of up to 23 bytes can lie inside its header, with its length plus 128 in the top byte of the capacity. All tests for that are gone, so
+/// such a text would be read as an address, and nothing in the program may make one. Before the optimizer each function that does becomes a
+/// call of a function that does not exist: it goes when nobody reaches it, and stops the build when somebody does. That has to happen so early
+/// because the optimizer drops a capacity that nobody reads, and with it the traces. What is left is searched once more afterwards.
+const NO_FUNCTION: str = "makes a text inside its header: "
+
+/// Whoever makes one names a capacity of that kind, or moves the length up by 56 bits.
+priv fn makes_inline_text(code: str) -> bool {
+    let at: u64 = 0
+    while std.text.find_sub_in(code, at, code.len(), "-") is .Some(minus) {
+        at = std.text.skip_bytes(code, minus + 1) { c => std.text.is_ascii_digit(c) }
+        if at - minus == 20 {
+            let size = (try std.text.parse_u64(code[minus + 1..at])).ok() ?? 0
+            if size > 6917529027641081856 && size < 9223372036854775808 && size % 72057594037927936 == 0 { return true }
+        }
+    }
+    at = 0
+    while std.text.find_sub_in(code, at, code.len(), " = shl ") is .Some(shift) {
+        at = line_end(code, shift)
+        let by: view str = code[shift + 7..at]
+        if by.ends_with(" 56") || by.contains(" 56,") || by.contains(" 56>") { return true }
+        // Blood writes `x << 56` as a shift by 56 & 63, a value of its own.
+        let amount: view str = by[(std.text.rfind(by, " ") ?? 0)..].trim()
+        if amount.starts_with("%") && definition(code, amount, "and i64 56, 63") is .Some(_) { return true }
+    }
+    false
+}
+
+priv fn inline_text(code: str) -> Unknown {
+    let found = find(code, NO_FUNCTION, 0)
+    let line = if found == code.len() { 0 } else { (std.text.rfind(code[..found], "\n") ?? 0) + 1 }
+    Unknown { what: "something still makes a text inside its header, and csrc/std.c does not replace it:\n${code[line..line_end(code, line)].trim()}" }
 }
 
 /// Drops the source places that traps would print, and the aliasing hints that keep values alive and block the rewrites below. The
@@ -471,7 +509,6 @@ priv fn push_shared_slot(mut out: str, slot: u64, runtime: str, sizes: str) {
 // ---- after the optimizer
 
 priv fn late(ir: str) -> str fails { Unknown } {
-    no_inline_text(ir)?
     let out = std.text.with_capacity(ir.len() + 65536)
     let at: u64 = 0
     while at < ir.len() {
@@ -479,11 +516,13 @@ priv fn late(ir: str) -> str fails { Unknown } {
         if std.text.matches_at(ir, at, "define ") {
             end = function_end(ir, at)
             let body: view str = ir[at..end]
+            if body.contains(NO_FUNCTION) || makes_inline_text(body) { fail inline_text(body) }
             let edits: Vec<Edit> = []
             skip_tests(body, mut edits)
             share_boundaries(body, mut edits)
             push_edited(mut out, body, mut edits)
         } else {
+            if makes_inline_text(ir[at..end]) { fail inline_text(ir[at..end]) }
             out.push(ir[at..end])
         }
         at = end
@@ -594,25 +633,5 @@ priv fn share_boundaries(body: str, mut edits: Vec<Edit>) {
         let here = label_before(body, branch.from)
         if here.is_empty() || !same_values(body, good, here, "uchk_${branch.parts[2]}") { continue }
         replace_line(mut edits, branch, "  call preserve_mostcc void @typ0_boundary(ptr $text, i64 $place, i64 $len)\n  br label %$good\n")
-    }
-}
-
-/// Without tests for a text inside its header, nothing may make one. Its capacity has the length and the highest bit in the top byte.
-priv fn no_inline_text(ir: str) fails { Unknown } {
-    let at: u64 = 0
-    while at < ir.len() {
-        let end = line_end(ir, at)
-        let line: view str = ir[at..end]
-        if line.contains(" = shl ") && line.ends_with(", 56") { fail Unknown { what: "this may put a text into its header:$line" } }
-        let number = std.text.find_sub_in(ir, at, end, "i64 -")
-        while number is .Some(from) {
-            let digits_end = std.text.skip_bytes(ir, from + 5) { c => std.text.is_ascii_digit(c) }
-            let size = (try std.text.parse_u64(ir[from + 5..digits_end])).ok() ?? 0
-            if size > 6917529027641081856 && size < 9223372036854775808 && size % 72057594037927936 == 0 {
-                fail Unknown { what: "a text inside its header:$line" }
-            }
-            number = std.text.find_sub_in(ir, digits_end, end, "i64 -")
-        }
-        at = end + 1
     }
 }
