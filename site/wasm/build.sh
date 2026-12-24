@@ -28,6 +28,7 @@ P
 bun site/wasm/adapt.ts "$work/src"
 cd "$work"
 BLOOD_WASM_LD="$work/ld.sh" blood build app.main --target wasm32-unknown-unknown --release --opt z -o typ0.wasm
+bun "$root/site/wasm/check.ts" typ0.wasm
 mkdir -p "$root/site/public"
 cp typ0.wasm "$root/site/public/typ0.wasm"
 printf '%s bytes, %s gzipped\n' "$(wc -c <typ0.wasm | tr -d ' ')" "$(gzip -9c typ0.wasm | wc -c | tr -d ' ')"

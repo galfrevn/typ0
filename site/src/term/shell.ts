@@ -1,6 +1,6 @@
 // A few commands over the files the program pushed before it ran one. Everything else is "not found":
 // a browser has no processes.
-export type Change = { kind: 1 | 2 | 3; path: string; data: string }
+export type Change = { kind: 1 | 2 | 3; path: string; data: string; time?: number }
 export type Disk = { files: Map<string, string>; dirs: Set<string> }
 type Out = { out: string; code: number }
 
