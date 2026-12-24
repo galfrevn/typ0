@@ -1,0 +1,24 @@
+/// ~/.typ0, where this program keeps its files, for the user alone.
+namespace app.home
+
+/// The path of `name` in ~/.typ0, "" without a home.
+pub fn path(name: str) -> str needs { std.sys.Env } {
+    if std.sys.home_dir() is .Some(home) { "$home/.${app.NAME}/$name" } else { "" }
+}
+
+/// The same for a folder, which is made when it is missing; "" when that fails.
+pub fn folder(name: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let base = path("")
+    let dir = "$base$name"
+    std.sys.Fs.create_dir_mode(base, 448) ?? ()
+    std.sys.Fs.create_dir_mode(dir, 448) ?? ()
+    if std.sys.Fs.exists(dir) ?? false { dir } else { "" }
+}
+
+/// Waits until no other window writes; close it to let the next one in.
+pub fn lock(name: str) -> Option<std.os.Fd> needs { std.sys.Fs, std.sys.Env } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path(name)), .ReadWriteCreate, 384) ?? return .None
+    if (try std.sys.Fs.lock(fd, .Exclusive)).is_ok() { return .Some(fd) }
+    std.sys.Fs.close_quiet(move fd)
+    .None
+}
