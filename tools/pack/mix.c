@@ -5,7 +5,7 @@ void mix_unpack(const struct mix_work *work) {
     struct mixer *m = work->memory;
     mix_start(m);
     if (work->text) {
-        mix_unpack_bytes(m, work->src, work->text, work->known, work->from, work->to);
+        mix_unpack_bytes(m, work->src, work->known_text, work->known, work->text, work->n);
         return;
     }
     mix_read_classes(m, work->classes, work->classes_end);

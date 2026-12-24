@@ -5,7 +5,7 @@
 # costs some time at its first call. A name that the program does not have is an error, unless it ends in a hash, which changes with types.
 # usage: hot.sh record             makes the list again, after changes to the code: builds typ0, starts it in many ways, writes hot.txt
 #        hot.sh order ORDER_FILE    prints the order file by groups, with a # where new constants start: for a first prompt, and for the features
-#        hot.sh pages PROGRAM       prints the pages where the groups end and, after slashes, where those constants start and where mix_unpack is, for the
+#        hot.sh pages PROGRAM       prints the addresses where the groups end and, after slashes, where those constants start and where mix_unpack is, for the
 #                                   packer
 #        hot.sh list PROGRAM        prints the list that `record` writes
 set -eu
@@ -58,12 +58,14 @@ elif [ "$1" = list ]; then
         }' "$work/ran" | LC_ALL=C sort | awk 'last && last != $1 { print "" } { print $2; last = $1 }'
     exit
 fi
-if [ "$1" = order ]; then cat "$2"; else nm -n "$2" | awk 'NF == 3 && ($2 ~ /[tT]/ || /typ0_constants_/) { print $3, $1 }'; fi | awk -v mode="$1" -v features="$features" "$names"'
+if [ "$1" = order ]; then cat "$2"; else nm -n "$2" | awk 'NF == 3 && $3 !~ /^(_init|_fini|frame_dummy|_start)$|_tm_clones$|_global_dtors_aux$/ && ($2 ~ /[tT]/ || /typ0_constants_/) { print $3, $1 }'; fi | awk -v mode="$1" -v features="$features" "$names"'
     BEGIN {
         count = split(features, lists, "|")
         for (i = 1; i <= count; i++) for (k = split(lists[i], modules, " "); k; k--) feature[modules[k]] = i
     }
     # The shared starts and ends of functions run with whatever runs first.
+    # In ELF files names have no underscore in front.
+    function key(name) { return elf ? "_" name : name }
     function group(name, short) {
         if (name ~ /^_OUTLINED_FUNCTION_/) return 1
         if (name ~ /^_?mix_/) return 3 # it unpacks what comes later
@@ -79,25 +81,25 @@ if [ "$1" = order ]; then cat "$2"; else nm -n "$2" | awk 'NF == 3 && ($2 ~ /[tT
         for (i = length(hex) - 7; i <= length(hex); i++) n = n * 16 + index("123456789abcdef", substr(hex, i, 1))
         return n
     }
-    function page(address) { return int((address + 16383) / 16384) }
     NR == FNR { if ($0 == "") groups++; else { of[$0] = groups; listed[++n] = $0 }; next }
-    $1 ~ /^_?typ0_constants_/ { constants = constants (constants ? "," : "/") page(offset($2)); next }
+    !lines_seen++ { elf = $1 !~ /^_/ }
+    $1 ~ /^_?typ0_constants_/ { constants = constants (constants ? "," : "/") offset($2); next }
     $1 ~ /^_?mix_unpack$/ { mixer = "/" offset($2) }
-    { found[$1] = found[plain($1)] = 1; k = group($1) }
+    { name = key($1); found[name] = found[plain(name)] = 1; k = group(name) }
     mode == "order" { lines[k] = lines[k] $1 "\n"; next }
     { if (last) end[last] = offset($2); last = k }
     END {
         for (i = 1; i <= n; i++) if (!(listed[i] in found)) {
             # The order file does not have the functions of the C files.
-            if (mode == "order") lines[of[listed[i]]] = lines[of[listed[i]]] listed[i] "\n"
-            else if (!hashed(listed[i]) && listed[i] !~ /\$/) { print "hot.txt: the program has no " listed[i] > "/dev/stderr"; bad = 1 }
+            if (mode == "order") lines[of[listed[i]]] = lines[of[listed[i]]] substr(listed[i], 1 + elf) "\n"
+            else if (!elf && !hashed(listed[i]) && listed[i] !~ /\$/) { print "hot.txt: the program has no " listed[i] > "/dev/stderr"; bad = 1 }
         }
         if (bad) exit 1
         for (k = 1; k <= groups + count + 1; k++) {
             if (mode == "order") printf "%s%s", (k == 4 || k == groups + 1 ? "#\n" : ""), lines[k]
             else if (k <= groups + count) {
                 if (!(k in end)) end[k] = end[k - 1]
-                printf "%d%s", page(end[k]), (k < groups + count ? "," : constants mixer "\n")
+                printf "%d%s", end[k], (k < groups + count ? "," : constants mixer "\n")
             }
         }
     }' groups=1 "$hot" -

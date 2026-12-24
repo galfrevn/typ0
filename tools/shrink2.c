@@ -1220,8 +1220,13 @@ static void put_constant(Str line, const char *section) {
     next_name(&rest, '@');
     const char *end = 0;
     if (!next_name(&rest, '@').len) for (const char *at = line.at; (at = memmem(at, line.at + line.len - at, align.at, align.len)); at++) end = at;
-    if (end) fprintf(out, "%.*s, section \"%s\"%.*s\n", (int)(end - line.at), line.at, section, (int)(line.at + line.len - end), end);
-    else fprintf(out, "%.*s\n", (int)line.len, line.at);
+    const char *merged = find(line, S(" unnamed_addr constant "));
+    if (end) {
+        // Without unnamed_addr, or ELF linkers would sort the texts to merge their ends.
+        size_t kept = merged && merged < end ? merged - line.at : 0;
+        const char *from = kept ? merged + strlen(" unnamed_addr") : line.at;
+        fprintf(out, "%.*s%.*s, section \"%s\"%.*s\n", (int)kept, line.at, (int)(end - from), from, section, (int)(line.at + line.len - end), end);
+    } else fprintf(out, "%.*s\n", (int)line.len, line.at);
 }
 
 // The order file has one symbol per line, on macOS after an underscore. A line that starts with # starts a new part.

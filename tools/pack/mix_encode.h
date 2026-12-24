@@ -4,6 +4,7 @@
 
 enum {
     MOST_CLASSES = 250,
+    MOST_OPERATIONS = 200, /* that are classes, which leaves some for patterns */
     RARE = 4,         /* operations that come less often have no class */
     WORTH_FIXING = 100, /* the bits that a class with fixed numbers has to save, not for the size but for the time */
 };
@@ -58,11 +59,13 @@ static bytes choose_patterns(const uint32_t *w, int n) {
     uint32_t *own = need(sizeof *own * (size_t)n), *common = need(sizeof *own * (size_t)n);
     uint8_t *spared = need((size_t)n);
     for (int i = 0; i < n; i++) counts[w[i] >> 21]++;
-    for (int i = 0; i < 2048; i++) if (counts[i] >= RARE) {
-        if (count == MOST_CLASSES - 1) die("too many operations");
-        list[count++] = (mix_pattern){0x7ffu << 21, (uint32_t)i << 21, 0};
+    for (int common_ones = 1, rare = RARE; common_ones; rare++) {
+        common_ones = -MOST_OPERATIONS;
+        for (int i = 0; i < 2048; i++) if (counts[i] < rare) counts[i] = 0; else common_ones++;
+        common_ones = common_ones > 0;
     }
-    for (int i = 0; i < n; i++) if (counts[w[i] >> 21] >= RARE) common[kept++] = w[i];
+    for (int i = 0; i < 2048; i++) if (counts[i]) list[count++] = (mix_pattern){0x7ffu << 21, (uint32_t)i << 21, 0};
+    for (int i = 0; i < n; i++) if (counts[w[i] >> 21]) common[kept++] = w[i];
     while (count < MOST_CLASSES - 1) {
         double best = WORTH_FIXING;
         mix_pattern chosen = {0};
@@ -138,22 +141,23 @@ static bytes mix_instructions(const bytes *classes, const uint32_t *before, uint
     return out;
 }
 
-/* The same for the bytes from `from` up to `to`. */
-static bytes mix_bytes(const uint8_t *p, uint32_t known, uint32_t from, uint32_t to) {
+/* The same for bytes. */
+static bytes mix_bytes(const uint8_t *before, uint32_t known, const uint8_t *text, uint32_t n) {
     bytes out = {0};
-    uint8_t *all = need(to);
+    uint8_t *known_text = need(known), *copy = need(n);
     uint32_t word = 0;
     struct mixer *m = new_mixer();
-    memcpy(all, p, to);
+    memcpy(known_text, before, known);
+    memcpy(copy, text, n);
     m->out = &out;
     m->range = ~0ull;
-    for (uint32_t i = 0; i < known; i++) mix_byte(m, PRIME, all, i, &word);
-    for (uint32_t i = from; i < to; i++) mix_byte(m, ENCODE, all, i, &word);
+    for (uint32_t i = 0; i < known; i++) mix_byte(m, PRIME, known_text, i, &word);
+    for (uint32_t i = word = 0; i < n; i++) mix_byte(m, ENCODE, copy, i, &word);
     close_mixed(m);
     free(m);
-    memset(all + from, 0, to - from);
-    mix_unpack_bytes(m = new_mixer(), out.p, all, known, from, to);
-    if (memcmp(all, p, to)) die("a mixed text does not read back");
-    free(m); free(all);
+    memset(copy, 0, n);
+    mix_unpack_bytes(m = new_mixer(), out.p, known_text, known, copy, n);
+    if (memcmp(copy, text, n)) die("a mixed text does not read back");
+    free(m); free(known_text); free(copy);
     return out;
 }

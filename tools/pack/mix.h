@@ -332,15 +332,15 @@ static __attribute__((noinline)) void mix_prime(struct mixer *m, uint32_t *w, ui
 /* The list of classes for mix_read_classes takes no more than this. */
 struct mix_list { uint8_t bytes[SYMBOLS * 7]; };
 
-/* What the launcher wants unpacked: n instructions behind the `known` ones at `words`, or the bytes of `text` from `from` up to `to`. */
+/* What the launcher wants unpacked: n instructions behind the `known` ones at `words`, or n bytes to `text`, after learning from known ones. */
 struct mix_work {
     struct mixer *memory; /* zeros */
     const uint8_t *src;
     const uint8_t *classes, *classes_end;
-    uint32_t *words; /* after four zeros */
+    uint32_t *words;   /* after four zeros */
     uint8_t *class_of; /* room for the class of each word, after four zeros too */
-    uint8_t *text;   /* or none */
-    uint32_t known, n, from, to;
+    uint8_t *known_text, *text; /* or none */
+    uint32_t known, n;
 };
 
 INLINE void mix_open(struct mixer *m, const uint8_t *src) {
@@ -354,10 +354,10 @@ static __attribute__((noinline)) void mix_unpack_instructions(struct mixer *m, c
     for (uint32_t i = 0; i < n; i++) mix_instruction(m, DECODE, w + i, c + i);
 }
 
-/* The bytes of p from `from` up to `to`, after learning from the first `known`. */
-static __attribute__((noinline)) void mix_unpack_bytes(struct mixer *m, const uint8_t *src, uint8_t *p, uint32_t known, uint32_t from, uint32_t to) {
+static __attribute__((noinline)) void mix_unpack_bytes(struct mixer *m, const uint8_t *src, uint8_t *known_text, uint32_t known, uint8_t *text,
+                                                       uint32_t n) {
     uint32_t word = 0;
-    for (uint32_t i = 0; i < known; i++) mix_byte(m, PRIME, p, i, &word);
+    for (uint32_t i = 0; i < known; i++) mix_byte(m, PRIME, known_text, i, &word);
     mix_open(m, src);
-    for (uint32_t i = from; i < to; i++) mix_byte(m, DECODE, p, i, &word);
+    for (uint32_t i = word = 0; i < n; i++) mix_byte(m, DECODE, text, i, &word);
 }
