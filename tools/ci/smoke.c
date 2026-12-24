@@ -1270,7 +1270,7 @@ static void connect_server(void) {
     check(shows(fd, "API key for work", 5), "then for a key", seen);
     type(fd, "\33[200~wk-a-key-of-the-smoke-test\33[201~\r");
     check(shows(fd, "work/house-model", 10) && strstr(seen, "1 model") && !strstr(seen, "wk-a-key"), "then it lists the models that can chat", seen);
-    usleep(300000);
+    usleep(500000); /* an enter right after it would be one for the question */
     type(fd, "\r");
     check(shows(fd, "Model set to house-model", 5), "enter takes one", seen);
     type(fd, "hi\r");

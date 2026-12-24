@@ -39,7 +39,13 @@ else
         # ARM64 addresses in one instruction and a nop pack worse than all of them in two.
         [ "$(uname -m)" = x86_64 ] || link+=(-Wl,--no-relax)
     fi
-    if [ "$(uname -m)" = x86_64 ]; then plain+=(-x86-cmov-converter=false -disable-x86-lea-opt); else plain+=(-homogeneous-prolog-epilog -frame-helper-size-threshold=6); fi
+    optimizer=(-inline-threshold=0)
+    if [ "$(uname -m)" = x86_64 ]; then
+        plain+=(-x86-cmov-converter=false -disable-x86-lea-opt -disable-block-placement -disable-constant-hoisting -terminal-rule=false -tail-merge-size=2)
+        optimizer=(-inline-threshold=5 -bonus-inst-threshold=0)
+    else
+        plain+=(-homogeneous-prolog-epilog -frame-helper-size-threshold=6)
+    fi
     codegen=(-mllvm -disable-lsr -mllvm -enable-machine-outliner=never)
     for flag in "${plain[@]}"; do codegen+=(-mllvm "$flag"); done
     work="$(mktemp -d)"
@@ -56,7 +62,7 @@ else
     "$llvm/llvm-link" "$work"/ir/*.ll "$work"/{term,net,wire,proc,fence,mcp,search,fleet,files,std}.ll -S -o "$work/linked.ll" 2>/dev/null
     "$work/shrink2" std "$work/linked.ll" "$work/all.ll"
     tool shrink early "$work/all.ll" "$work/early.ll"
-    "$llvm/opt" -internalize-public-api-list=main -disable-licm-promotion -inline-threshold=0 \
+    "$llvm/opt" -internalize-public-api-list=main -disable-licm-promotion "${optimizer[@]}" \
         -passes="$passes" "$work/early.ll" -S -o "$work/opt.ll"
     tool shrink late "$work/opt.ll" "$work/late.ll"
     "$llvm/opt" -passes='function(simplifycfg,dce,adce,simplifycfg),mergefunc,globaldce,function(instnamer)' "$work/late.ll" -S -o "$work/named.ll"
