@@ -11,6 +11,8 @@
 set -eu
 here="$(dirname "$0")"
 hot="$here/hot.txt"
+# What long conversations use sooner or later goes with the tools: a block that unpacks late does so when the program is at its largest.
+with_tools='ask prune compact spill'
 features='fleet subagent race activity detached clone|mcp websearch html schema acp|commit upgrade images|tui picker menu'
 names='
     # The name without the hashes and numbers that change with the code.
@@ -60,10 +62,10 @@ elif [ "$1" = list ]; then
 fi
 elf=1
 if [ "$1" = order ]; then cat "$2"; else nm "$2"; fi | grep -c '^_blood\$app\| _blood\$app' > /dev/null && elf=0
-if [ "$1" = order ]; then cat "$2"; else nm -n "$2" | awk 'NF == 3 && $3 !~ /^(_init|_fini|frame_dummy|_start)$|_tm_clones$|_global_dtors_aux$/ && $2 ~ /[tT]/ { print $3, $1 }'; fi | awk -v mode="$1" -v features="$features" -v elf="$elf" "$names"'
+if [ "$1" = order ]; then cat "$2"; else nm -n "$2" | awk 'NF == 3 && $3 !~ /^(_init|_fini|frame_dummy|_start)$|_tm_clones$|_global_dtors_aux$/ && $2 ~ /[tT]/ { print $3, $1 }'; fi | awk -v mode="$1" -v features="$with_tools|$features" -v elf="$elf" "$names"'
     BEGIN {
-        count = split(features, lists, "|")
-        for (i = 1; i <= count; i++) for (k = split(lists[i], modules, " "); k; k--) feature[modules[k]] = i
+        count = split(features, lists, "|") - 1
+        for (i = 1; i <= count + 1; i++) for (k = split(lists[i], modules, " "); k; k--) feature[modules[k]] = i - 1
     }
     # The shared starts and ends of functions run with whatever runs first.
     # In ELF files names have no underscore in front.

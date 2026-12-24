@@ -178,7 +178,7 @@ static void find_uses(const program *p, uint32_t from, uint32_t to, uint32_t whe
             continue;
         }
         if (base && (w & 0xffc00000) == 0x91000000) add_use(l, base - 1 + offset, when);
-        if (base && (w & 0x3b000000) == 0x39000000) add_use(l, base - 1 + (offset << (w >> 30)), when);
+        if (base && (w & 0x3b000000) == 0x39000000) add_use(l, base - 1 + (offset << ((w & 0x04800000) == 0x04800000 ? 4 : w >> 30)), when);
         if (w >> 26 == 0x25) memset(page, 0, 18 * sizeof *page);
         else if (w >> 26 == 5 || (w & 0xfffffc1f) == 0xd65f0000) memset(page, 0, sizeof page);
         else if ((w & 0x3b400000) != 0x39000000 && (w & 0x3a400000) != 0x28000000) page[w & 31] = 0;

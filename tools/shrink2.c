@@ -1237,7 +1237,7 @@ typedef struct { Str name; int line, align; } Placed;
 static void put_placed(const Placed *list, int count) {
     for (int i = 0; i < count; i++) {
         if (list[i].line) for (int k = list[i].line; k == list[i].line || !starts(lines[k - 1], S("}")); k++) fprintf(out, "%.*s\n", (int)lines[k].len, lines[k].at);
-        else fprintf(out, "define void @%.*s() minsize optsize noinline nounwind align %d {\n  ret void\n}\n", (int)list[i].name.len, list[i].name.at, list[i].align);
+        else fprintf(out, "define i32 @%.*s() minsize optsize noinline nounwind align %d {\n  ret i32 %d\n}\n", (int)list[i].name.len, list[i].name.at, list[i].align, i); // no two alike, or linkers would make one of them
     }
 }
 
