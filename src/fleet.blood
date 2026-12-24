@@ -212,6 +212,7 @@ priv const EACH_OPTIONS: str = "each -j 32 'add type hints to {}' --check 'mypy 
 
 In the prompt and the check {} stands for the line, {/} for its file name, {.} for the line without extension,
 {//} for its folder and {#} for its number. A prompt without any of them gets the line at its end.
+Keep them out of sh -c '...' in a check: that second shell would read a file name as code.
 
   -j, --jobs <n>          agents at the same time (8)
       --isolated          a copy of the project for each agent; what passes comes back as a patch
@@ -269,8 +270,9 @@ priv fn read_items(mut f: Fleet, text: str) {
 priv const HOLES: [str; 5] = ["{}", "{/}", "{.}", "{//}", "{#}"]
 priv const VARIABLES: [str; 5] = ["_item", "_name", "_stem", "_folder", "_line"]
 
-/// Puts the line of an item into the prompt or the check; a race has none. In a command variables stand for it: no name of a file is
-/// read as shell code, also in "$$(...)" and heredocs.
+/// Puts the line of an item into the prompt or the check; a race has none. In a command variables stand for it, so the shell that runs
+/// it reads no name of a file as code, also in "$$(...)" and heredocs. A second shell that the user starts in there does: in
+/// `sh -c '... {}'` the name becomes a part of its program.
 @overflow(wrap)
 priv fn fill(f: Fleet, text: str, n: u64, command: bool) -> str {
     if f.o.race { return text.clone() }
@@ -1136,13 +1138,15 @@ priv fn show(f: Fleet, patch: str, painted: bool) needs { app.sys.C } {
 
 priv fn remove(path: str) needs { std.sys.Fs } { std.sys.Fs.remove(path) ?? () }
 
+/// Only a line that Return ends can be a yes: Ctrl+D and Esc end it too, and mean no.
 priv fn confirm(question: str) -> bool needs { app.sys.C, std.sys.Stdio } {
-    app.sys.C.forget_typed()
+    app.sys.C.question(1)
     std.sys.Stdio.write_err_bytes(question) ?? ()
     let answer: [u8; 64] = [0; 64]
-    loop {
-        let n = app.sys.C.stdin_read(mut answer)
-        if n > 0 { return answer[0] == 'y' || answer[0] == 'Y' }
-        if n < 0 || (app.sys.C.wait(0) & app.sys.EV_QUIT) != 0 { return false }
-    }
+    let n: i64 = 0
+    while n == 0 && (app.sys.C.wait(0) & app.sys.EV_QUIT) == 0 { n = app.sys.C.stdin_read(mut answer) }
+    app.sys.C.question(0)
+    let whole = n > 0 && answer[(n - 1).to_u64()] == '\n'
+    if !whole { std.sys.Stdio.eprintln("") }
+    whole && (answer[0] == 'y' || answer[0] == 'Y')
 }

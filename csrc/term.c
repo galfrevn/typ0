@@ -212,7 +212,7 @@ int64_t sys_stdin_read(uint8_t *buf, size_t cap) {
     if (n > 0) return (int64_t)n;
     if (n == 0) {
         if (g_stdin_tty < 0) g_stdin_tty = isatty(STDIN_FILENO) == 1 ? 1 : 0;
-        if (g_stdin_tty && !g_stdin_hup) return 0;
+        if (g_stdin_tty && !g_stdin_hup) return g_raw_on ? 0 : -1;  // Ctrl+D, while the terminal edits the lines
         g_stdin_eof = 1;
         return -1;
     }
