@@ -2,7 +2,7 @@
   <a href="https://typ0.sh"><img src=".github/assets/og.png" alt="typ0: a tiny coding agent written in Blood" width="100%"></a>
 </p>
 
-typ0 is a coding agent for your terminal. It reads your project, edits files, runs commands and checks its work, and it all fits in one 214 KB file. It is written in [Blood](https://blood-lang.org), with a little C where it talks to the system.
+typ0 is a coding agent for your terminal. It reads your project, edits files, runs commands and checks its work, and it all fits in one file of under 300 KB. It is written in [Blood](https://blood-lang.org), with a little C where it talks to the system.
 
 <p align="center">
   <a href=".github/assets/typ0.mp4"><img src=".github/assets/typ0.gif" alt="typ0 next to fx in the benchmarks, then rewriting a small app" width="100%"></a>
