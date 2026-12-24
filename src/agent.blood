@@ -111,6 +111,11 @@ pub struct Agent {
     body: std.bytes.Bytes = std.bytes.Bytes.new()
     stream_text: std.bytes.Bytes = std.bytes.Bytes.new()
     stream_reason: std.bytes.Bytes = std.bytes.Bytes.new()
+    stream_sealed: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// How much of `stream_reason` is sealed.
+    sealed_to: u64 = 0
+    /// Who sealed the reasoning in `msgs`.
+    sealer: str = ""
     stream_finish: bool = false
     stream_truncated: bool = false
     stream_shown: bool = false
@@ -545,6 +550,8 @@ priv fn agent_reset_attempt(mut a: Agent) {
     a.refusal_words = ""
     a.stream_text.clear()
     a.stream_reason.clear()
+    a.stream_sealed.clear()
+    a.sealed_to = 0
     a.stream_finish = false
     a.stream_truncated = false
     a.stream_shown = false
@@ -615,6 +622,7 @@ priv fn agent_open_net(mut a: Agent, job: Job) -> str needs { app.sys.C, std.sys
         let _ = app.prune.run(mut a.msgs, context, idle)
     }
     a.last_req_ms = now
+    agent_unseal(mut a)
     if job == .Chat && a.hub.is_empty() {
         a.hub.push(app.mcp.Hub.new(a.cwd))
     }
@@ -730,7 +738,7 @@ priv fn agent_merge_assistant(mut a: Agent, calls: Vec<app.types.ToolCall>) -> b
     for c in calls {
         merged.push(c.clone())
     }
-    let msg = app.types.Msg { role: .Assistant, text: text, reasoning: reasoning, calls: merged }
+    let msg = app.types.Msg { role: .Assistant, text: text, reasoning: reasoning, sealed: a.stream_sealed.to_str() ?? "", calls: merged }
     try {
         std.Vec.set(mut a.msgs, n - 1u64, move msg)?
     } catch {
@@ -746,6 +754,7 @@ priv fn agent_push_assistant(mut a: Agent, calls: Vec<app.types.ToolCall>) {
         role: .Assistant,
         text: a.stream_text.to_str() ?? "",
         reasoning: a.stream_reason.to_str() ?? "",
+        sealed: a.stream_sealed.to_str() ?? "",
         calls: calls.clone(),
     })
 }
@@ -1071,6 +1080,7 @@ priv fn agent_process_events(mut a: Agent, mut out: Vec<Event>) needs { app.sys.
                     out.push(.Reasoning(s))
                 }
             }
+            .Sealed { signed, fields } => agent_seal(mut a, signed, fields)
             .CallStart { index, id, name } => {
                 if chat {
                     if a.calls.len() == 0 && !a.text_end_sent {
@@ -1113,6 +1123,29 @@ priv fn agent_process_events(mut a: Agent, mut out: Vec<Event>) needs { app.sys.
             }
         }
     }
+}
+
+priv fn agent_seal(mut a: Agent, signed: bool, fields: str) {
+    if a.stream_sealed.len() > 0 { a.stream_sealed.push_byte(',') }
+    a.stream_sealed.push_byte('{')
+    if signed {
+        let text = a.stream_reason.to_str() ?? ""
+        a.stream_sealed.push_str("\"text\":")
+        app.json.quote(mut a.stream_sealed, text[std.num.min(a.sealed_to, text.len())..])
+        a.stream_sealed.push_byte(',')
+        a.sealed_to = text.len()
+    }
+    a.stream_sealed.push_str(fields)
+    a.stream_sealed.push_byte('}')
+}
+
+/// No model can open what another one has sealed.
+priv fn agent_unseal(mut a: Agent) {
+    if a.sealer == a.cfg.model { return }
+    if !a.sealer.is_empty() {
+        for i in 0..a.msgs.len() { a.msgs[i].sealed = "" }
+    }
+    a.sealer = a.cfg.model.clone()
 }
 
 priv fn agent_add_usage(mut a: Agent, u: app.types.Usage) {
