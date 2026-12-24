@@ -63,9 +63,9 @@ fi
 if [ "$(uname -s)" = Darwin ]; then
     tools/pack/pack.sh macos "$out" build/typ0 "${pages:-}"
 else
-    [ -x "$llvm/ld.lld" ] && export LD_LLD="$llvm/ld.lld"
-    cc="$llvm/clang"
+    cc="$llvm/clang" lld="$llvm/ld.lld"
     [ -x "$cc" ] || cc=clang
-    CC="$cc" python3 tools/pack/pack.py --arch "$(uname -m | sed 's/aarch64/arm64/')" --in "$out" --out build/typ0 >&2
+    [ -x "$lld" ] || lld=ld.lld
+    CC="$cc" LD_LLD="$lld" tools/pack/pack.sh "linux-$(uname -m | sed 's/aarch64/arm64/')" "$out" build/typ0
 fi
 printf '%s bytes\n' "$(wc -c < build/typ0 | tr -d '[:space:]')"
