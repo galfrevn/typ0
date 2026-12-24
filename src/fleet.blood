@@ -122,27 +122,23 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     let parsed = parse(argv, mut cfg)
     let o = match move parsed {
         .Ok(o) => o,
-        .Err(why) => {
-            std.sys.Stdio.eprintln("${app.NAME} ${argv[0]}: $why")
-            return 2
-        },
+        .Err(why) => return refuse(argv[0], why),
     }
     if o.help {
         std.sys.Stdio.write_out(help_text(o.race)) ?? ()
         return 0
     }
-    if !o.race && std.sys.Stdio.is_tty(0) {
-        std.sys.Stdio.eprintln("${app.NAME} each: no lines. Pipe them in: git ls-files | ${app.NAME} each \"...\"")
-        return 2
-    }
+    if !o.race && std.sys.Stdio.is_tty(0) { return refuse(argv[0], "no lines. Pipe them in, like: git ls-files | ${app.NAME} each \"...\"") }
     if cfg.key.is_empty() && cfg.base == (app.config.Config {}).base {
-        std.sys.Stdio.eprintln("no key. Run `${app.NAME} login` or set AI_GATEWAY_API_KEY")
+        let _ = refuse(argv[0], "no key. Run `${app.NAME} login` or set AI_GATEWAY_API_KEY")
         return 1
     }
     let f = Fleet { o: move o, cfg: move cfg, cwd: cwd.clone(), buf: std.Vec.zeroed_u8(8192) }
     if f.o.race {
         for n in 0..f.o.jobs {
-            f.items.push(if f.o.models.is_empty() { "try ${n + 1}" } else { "try ${n + 1} · ${f.o.models[n % f.o.models.len()]}" })
+            let name = "try ${n + 1}"
+            if !f.o.models.is_empty() { name.push(" · ${f.o.models[n % f.o.models.len()]}") }
+            f.items.push(name)
             f.lines.push(n + 1)
         }
     } else {
@@ -153,10 +149,7 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     if f.o.isolated {
         match app.clone.open(f.cwd) {
             .Ok(run) => f.run.push(run),
-            .Err(why) => {
-                std.sys.Stdio.eprintln("${app.NAME} ${argv[0]}: $why")
-                return 2
-            },
+            .Err(why) => return refuse(argv[0], why),
         }
     } else {
         f.system = app.prompt.system(f.cwd, f.cfg.model)
@@ -171,6 +164,11 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     if f.o.race && code != 130 { code = crown(mut f, code) }
     for run in f.run { run.close() }
     code
+}
+
+priv fn refuse(command: str, why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("${app.NAME} $command: $why")
+    2
 }
 
 priv const TOGETHER: str = "\n# One of many\n\nYou are one of several agents that work in this folder at the same time, each on one item of a list. Change only what your item needs. Do not format, build or repair other files, and run no git command that changes files, the index or history. Nobody can answer questions. End with one short sentence about the result.\n"
@@ -508,7 +506,7 @@ priv fn work(mut f: Fleet) -> u8 needs { app.sys.C, std.sys.Fs, std.sys.Env, std
     app.sys.C.fleet_room(agents.to_i32())
     f.started = app.sys.C.now_ms()
     measure_screen(mut f)
-    for _ in 0..agents { f.team.push(Worker { agent: app.agent.Agent.new(f.cfg.clone(), f.cwd, "") }) }
+    for _ in 0..agents { f.team.push(nobody(f)) }
     let interrupted = false
     loop {
         let now = app.sys.C.now_ms()
@@ -547,6 +545,10 @@ priv fn work(mut f: Fleet) -> u8 needs { app.sys.C, std.sys.Fs, std.sys.Env, std
     if f.bad > 0 { 1 } else { 0 }
 }
 
+/// A free place in the team.
+@inline(never)
+priv fn nobody(f: Fleet) -> Worker { Worker { agent: app.agent.Agent.new(f.cfg.clone(), f.cwd, ""), cwd: f.cwd.clone() } }
+
 priv fn may_start(f: Fleet, busy: u64, now: u64) -> bool {
     if f.next >= f.items.len() || !f.stop.is_empty() || now < f.turn { return false }
     if f.o.max_cost == 0 || busy == 0 { return true }
@@ -560,7 +562,9 @@ priv fn begin(mut f: Fleet, i: u64, now: u64) needs { app.sys.C, std.sys.Fs, std
     let item = f.next
     f.next += 1
     f.turn = now + std.num.max(f.gap, START_MS)
-    f.team[i] = Worker { agent: app.agent.Agent.new(f.cfg.clone(), f.cwd, ""), item: item, cwd: f.cwd.clone(), since: now, until: std.u64.saturating_add(now, f.o.agent_ms) }
+    f.team[i].item = item
+    f.team[i].since = now
+    f.team[i].until = std.u64.saturating_add(now, f.o.agent_ms)
     if f.run.is_empty() {
         start_agent(mut f, i)
         return
@@ -834,7 +838,7 @@ priv fn dismiss(mut f: Fleet, i: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env
         if h.last == item { h.holder = .None }
     }
     for run in f.run { run.drop(item) }
-    f.team[i] = Worker { agent: app.agent.Agent.new(f.cfg.clone(), f.cwd, "") }
+    f.team[i] = nobody(f)
 }
 
 priv fn finish(mut f: Fleet, i: u64, ok: bool, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
