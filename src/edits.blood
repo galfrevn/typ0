@@ -47,12 +47,12 @@ pub fn apply(text: str, edits: Vec<Edit>, rel: str, strict: bool) -> Result<str,
         .Ok(next) => return .Ok(next),
         .Err(e) => e,
     }
+    if edits.len() < 2 { return .Err(why) }
     // Perhaps each edit was written for the text that the ones before it leave.
     let next = text.clone()
     for i in 0..edits.len() {
-        if edits.len() < 2 { return .Err(why) }
-        next = match together(next, edits, i, i + 1, rel, strict) {
-            .Ok(t) => t,
+        match together(next, edits, i, i + 1, rel, strict) {
+            .Ok(t) => { next = t },
             .Err(_) => return .Err(why),
         }
     }
@@ -232,28 +232,31 @@ priv fn rebuild(file: str, old: str, fresh: str, text: str) -> str {
     let units = (unit("$old\n$fresh"), unit(text))
     let pairs = app.diff.same_lines(old, fresh)
     pairs.push((was.len(), next.len()))
-    let out: Vec<str> = []
+    let out = std.bytes.Bytes.new()
     let i: u64 = 0
     let j: u64 = 0
     for p in pairs {
         let paired = p.0 - i == p.1 - j
         while j < p.1 {
-            let line = next[j]
+            let line: view str = next[j]
             let body = line.trim()
-            if body.is_empty() {
-                out.push("")
-            } else {
+            if !body.is_empty() {
                 if paired && i < have.len() { body = mend(have[i].trim(), was[i].trim(), body) }
-                out.push("${shift(indent(line), indents, units)}$body${line[line.trim_end().len()..]}")
+                out.push_str("${shift(indent(line), indents, units)}$body${line[line.trim_end_view().len()..]}")
             }
+            out.push_byte('\n')
             i += 1
             j += 1
         }
         i = p.0 + 1
         j = p.1 + 1
-        if p.0 < have.len() { out.push(have[p.0].clone()) }
+        if p.0 < have.len() {
+            out.push_str(have[p.0])
+            out.push_byte('\n')
+        }
     }
-    std.text.join(out, "\n")
+    out.truncate(out.len() - 1)
+    out.into_str_lossy()
 }
 
 /// The change from `old` to `fresh` made in `file`, when those two differ only in marks.

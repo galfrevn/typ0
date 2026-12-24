@@ -246,15 +246,13 @@ priv fn Undo.show(mut u: Undo, j: Job) -> app.types.ToolResult needs { std.sys.F
     let total = count_lines(body)
     if offset > std.num.max(total, 1) { return j.failed("offset $offset is past the end of ${j.rel} ($total lines)") }
     if total == 0 { return j.done("(empty file)", j.label.clone()) }
-    let out = std.text.with_capacity(4096)
+    let out = std.bytes.Bytes.with_capacity(4096)
     if spans.is_empty() && want_outline(args, j.path, body) {
         let rows = app.outline.of(j.path, body, OUTLINE_ROWS)
         if !rows.is_empty() {
             offset = 1
             limit = OUTLINE_LINES
-            out.push("[outline]\n")
-            out.push(rows)
-            out.push("[first 80 lines]\n")
+            out.push_str("[outline]\n${rows}[first 80 lines]\n")
         }
     }
     let pos: u64 = 0
@@ -273,22 +271,22 @@ priv fn Undo.show(mut u: Undo, j: Job) -> app.types.ToolResult needs { std.sys.F
         if end < body.len() && end > from && body.byte(end - 1) == '\r' { end -= 1 }
         more = shown == limit || (shown > 0 && out.len() + 24 + end - from > READ_MAX_BYTES)
         if more { break }
-        if shown > 0 && line != last + 1 { out.push("...\n") }
+        if shown > 0 && line != last + 1 { out.push_str("...\n") }
         out.push_u64(line)
         out.push_byte('\t')
         let room = std.u64.saturating_sub(READ_MAX_BYTES, out.len() + 16)
         more = end - from > room
         if more { end = body.floor_char_boundary(from + room) }
-        out.push(body[from..end])
-        out.push(if more { " [line truncated]\n" } else { "\n" })
+        out.push_str_range(body, from, end - from)
+        out.push_str(if more { " [line truncated]\n" } else { "\n" })
         shown += 1
         if first == 0 { first = line }
         last = line
     }
     if spans.len() > 0 && !more {
-        out.push("[$total lines total]\n")
+        out.push_str("[$total lines total]\n")
     } else if last < total {
-        out.push("[$total lines total; showing $first-$last. Read on with offset=${last + 1}.]\n")
+        out.push_str("[$total lines total; showing $first-$last. Read on with offset=${last + 1}.]\n")
     }
     let label = j.label.clone()
     if spans.len() > 1 {
@@ -296,7 +294,7 @@ priv fn Undo.show(mut u: Undo, j: Job) -> app.types.ToolResult needs { std.sys.F
         for part in spans { if part.0 <= total { parts.push("${part.0}-${std.num.min(part.1, total)}") } }
         label = "$label:${std.text.join(parts, ",")}"
     } else if first != 1 || last != total { label = "$label:$first-$last" }
-    j.done(out, label)
+    j.done(out.into_str_lossy(), label)
 }
 
 priv fn Job.done(j: Job, move output: str, move label: str) -> app.types.ToolResult {
@@ -534,32 +532,27 @@ priv fn real_target(path: str, cwd: str) -> Result<str, str> needs {
 
 /// Says that the file is not there, and names up to three files of the workspace that may be meant.
 priv fn missing_message(rel: str, cwd: str) -> str needs { std.sys.Fs } {
-    let leaf = std.path.file_name(rel) ?? ""
-    let names: Vec<str> = ["", "", ""]
-    let scores: [u64; 3] = [0; 3]
-    for path in move app.search.index(cwd, SEARCHED_FILES) {
-        let same = app.edits.likeness(std.text.ascii_lower_str(std.path.file_name(path) ?? ""), std.text.ascii_lower_str(leaf))
-        if same < 55 { continue }
-        let score = same * 100 + app.edits.likeness(path, rel)
-        // Into the place that its score earns; the last one drops out.
-        for i in 0..3 {
-            if score > scores[i] {
-                let worse = std.mem.replace(mut names[i], path.clone())
-                path = worse
-                let less = scores[i]
-                scores[i] = score
-                score = less
+    let leaf = std.text.ascii_lower_str(std.path.file_name(rel) ?? "")
+    let files = app.search.index(cwd, SEARCHED_FILES)
+    let out = "File not found: $rel"
+    let end = ""
+    for _ in 0..3 {
+        let best: u64 = 0
+        let at: u64 = 0
+        for k in 0..files.len() {
+            let same = app.edits.likeness(std.text.ascii_lower_str(std.path.file_name(files[k]) ?? ""), leaf)
+            let score = same * 100 + app.edits.likeness(files[k], rel)
+            if same >= 55 && score > best {
+                best = score
+                at = k
             }
         }
+        if best == 0 { break }
+        out = "$out${if end.is_empty() { ". Did you mean " } else { " or " }}${files[at]}"
+        end = "?"
+        files[at] = ""
     }
-    let out = "File not found: $rel"
-    for i in 0..3 {
-        if scores[i] == 0 { break }
-        out.push(if i == 0 { ". Did you mean " } else { " or " })
-        out.push(names[i])
-    }
-    if scores[0] > 0 { out.push("?") }
-    out
+    "$out$end"
 }
 
 priv fn count_lines(s: str) -> u64 {
