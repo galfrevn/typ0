@@ -2,7 +2,20 @@
 
 - **Blood** (https://github.com/anomalyco/blood): the released files hold compiled parts of its standard library, under the license below.
   The landing page uses components, type and sounds of Blood's own page; see `site/src/blood/LICENSE`.
-- **fx** (https://github.com/vercel-labs/fx, Apache-2.0): the layout of the terminal, its wording and the default palette follow fx.
+- **fx** (https://github.com/vercel-labs/fx, Apache-2.0): the layout of the terminal, its wording and part of the default palette follow fx.
+- The colors of these themes come from their projects; colors too pale to read on their own background are darker or lighter here:
+  - Catppuccin (https://github.com/catppuccin/palette, MIT)
+  - Dracula (https://github.com/dracula/dracula-theme, MIT)
+  - Everforest (https://github.com/sainnhe/everforest, MIT)
+  - GitHub (https://github.com/primer/primitives, MIT)
+  - Gruvbox (https://github.com/morhetz/gruvbox, MIT/X11)
+  - Kanagawa (https://github.com/rebelot/kanagawa.nvim, MIT)
+  - Monokai, by Wimer Hazenberg, as in Visual Studio Code (https://github.com/microsoft/vscode, MIT)
+  - Nord (https://github.com/nordtheme/nord, MIT)
+  - One Dark (https://github.com/atom/atom, MIT)
+  - Rosé Pine (https://github.com/rose-pine/palette, MIT)
+  - Solarized (https://github.com/altercation/solarized, MIT)
+  - Tokyo Night (https://github.com/folke/tokyonight.nvim, Apache-2.0)
 - The fonts of the landing page are under the OFL; see `site/public/fonts/*-OFL.txt`.
 
 libcurl is not part of the file. typ0 loads the one of the system.
