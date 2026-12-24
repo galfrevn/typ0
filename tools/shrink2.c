@@ -52,6 +52,18 @@ static u64 hash(Str s) {
     for (size_t i = 0; i < s.len; i++) h = (h ^ (unsigned char)s.at[i]) * 1099511628211u;
     return h ^ h >> 29;
 }
+// The same without the names of types: they come from the program's own types.
+static u64 shape_hash(Str s) {
+    char *kept = malloc(s.len + 1);
+    size_t n = 0;
+    for (size_t i = 0; i < s.len; i++) {
+        kept[n++] = s.at[i];
+        if (s.at[i] == '%') while (i + 1 < s.len && (isalnum((unsigned char)s.at[i + 1]) || strchr("_.$", s.at[i + 1]))) i++;
+    }
+    u64 h = hash((Str){kept, n});
+    free(kept);
+    return h;
+}
 
 static int *look(Map *m, Str key, bool add) {
     if (m->count * 2 >= m->size) {
@@ -477,7 +489,7 @@ static void graft_std(void) {
         grafts[g].used = true;
         // the hash of a generic function changes with the program's own types
         bool generic = label.len > grafts[g].label.len + 33 && !ends_in_digits(grafts[g].label);
-        digest += hash(generic ? grafts[g].label : label) ^ hash(h.params) * 3 ^ hash(result_of(h.before)) * 7;
+        digest += hash(generic ? grafts[g].label : label) ^ shape_hash(h.params) * 3 ^ shape_hash(result_of(h.before)) * 7;
         while (!starts(lines[++i], S("}"))) {}
         fputs("}\n", out);
     }
