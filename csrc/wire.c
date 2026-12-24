@@ -753,8 +753,8 @@ int64_t sys_wire_unzip(int32_t h, const uint8_t *in, size_t n, uint8_t *out, siz
     Unzip *z = w->zip;
     z->in = in; z->in_left = (unsigned)n; z->out = out; z->out_left = (unsigned)cap;
     int r = zip.go(z, 0);
-    // -5 is no error: there was nothing to do.
-    if ((r && r != 1 && r != -5) || z->out_total > UNZIP_MAX) return -1;
+    // -5 is no error: there was nothing to do. A server can send without end what unpacks to nothing, and nobody would get to see the clock.
+    if ((r && r != 1 && r != -5) || z->out_total > UNZIP_MAX || z->in_total > UNZIP_MAX) return -1;
     return (int64_t)(n - z->in_left) << 32 | (int64_t)(cap - z->out_left) << 1 | (r == 1);
 }
 
