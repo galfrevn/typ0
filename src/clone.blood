@@ -15,42 +15,46 @@ pub struct Run {
 
 /// Makes the folder of a run. Of runs that crashed it stops the commands and removes the folders.
 pub fn open(cwd: str, copies: bool) -> Result<Run, str> needs { app.sys.C, std.sys.Fs, std.sys.Env } {
-    let home = std.sys.home_dir() ?? return .Err("no home folder")
+    let home = std.sys.Fs.resolve(std.sys.home_dir() ?? "") ?? return .Err("no home folder")
     let real = std.sys.Fs.resolve(cwd) ?? return .Err("cannot read $cwd")
-    let root = real.clone()
-    while !(std.sys.Fs.exists("$root/.git") ?? false) {
-        root = std.path.parent(root) ?? "/"
-        if root == "/" || root == "." {
-            root = real.clone()
-            break
-        }
-    }
     let state = "$home/.local/state/${app.NAME}"
-    if copies && (root == "/" || "$state/".starts_with("$root/") || "${std.sys.Fs.resolve(home) ?? home.clone()}/".starts_with("$root/")) {
+    let root = project_of(real)
+    if copies && "$state/".starts_with(if root == "/" { root.clone() } else { "$root/" }) {
         return .Err("$root is too large to copy; start in the folder of a project")
     }
     let runs = "$state/runs"
-    let id = app.session.new_id(app.sys.C.unix_ms())
-    let run = Run { dir: "$runs/$id", id: id, root: root.clone(), sub: real[root.len()..].clone(), patches: "$state/patches" }
     std.sys.Fs.make_dir_all(runs) ?? ()
-    std.sys.Fs.make_dir_all(run.patches) ?? ()
-    for old in std.sys.Fs.list(runs) ?? [] {
-        // The lock of a process that is gone is free.
-        if app.sys.C.hold("$runs/${old.name}/lock") != 0 { continue }
-        for row in (std.sys.Fs.read_text("$runs/${old.name}/commands") ?? "").split("\n") {
-            let cells = row.split(" ")
-            if cells.len() != 2 { continue }
-            let pid = (std.text.parse_u64(cells[0]) ?? 0).to_i32()
-            let born = std.text.parse_u64(cells[1]) ?? 0
-            if app.sys.C.proc_stop(pid, born) == 0 { let _ = app.sys.C.proc_stop(pid, born) }
-        }
-        app.sys.C.remove_run(runs, old.name)
+    for old in std.sys.Fs.list(runs) ?? [] { clean_up(runs, old.name) }
+    let id = app.session.new_id(app.sys.C.unix_ms())
+    let dir = "$runs/$id"
+    std.sys.Fs.create_dir_mode(dir, 448) ?? ()
+    // It fails too when another one that starts now takes the new folder for a leftover.
+    if app.sys.C.hold("$dir/lock") != 0 { return .Err("cannot use $dir") }
+    app.sys.C.proc_log("$dir/commands")
+    .Ok(Run { dir: dir, id: id, sub: real[root.len()..].clone(), root: root, patches: "$state/patches" })
+}
+
+/// The folder with .git at or above `dir`, else `dir`.
+priv fn project_of(dir: str) -> str needs { std.sys.Fs } {
+    let at = dir.clone()
+    while !(std.sys.Fs.exists("$at/.git") ?? false) {
+        at = std.path.parent(at) ?? return dir.clone()
+        if at.len() < 2 { return dir.clone() }
     }
-    std.sys.Fs.create_dir_mode(run.dir, 448) ?? return .Err("cannot write to $state")
-    // Another one that starts now may have taken it for a leftover.
-    if app.sys.C.hold("${run.dir}/lock") != 0 { return .Err("another run is cleaning up; start again") }
-    app.sys.C.proc_log("${run.dir}/commands")
-    .Ok(run)
+    at
+}
+
+/// Nobody holds the lock of a process that is gone.
+priv fn clean_up(runs: str, name: str) needs { app.sys.C, std.sys.Fs } {
+    if app.sys.C.hold("$runs/$name/lock") != 0 { return }
+    for row in (std.sys.Fs.read_text("$runs/$name/commands") ?? "").split("\n") {
+        let cells = row.split(" ")
+        if cells.len() != 2 { continue }
+        let pid = (std.text.parse_u64(cells[0]) ?? 0).to_i32()
+        let born = std.text.parse_u64(cells[1]) ?? 0
+        if app.sys.C.proc_stop(pid, born) == 0 { let _ = app.sys.C.proc_stop(pid, born) }
+    }
+    app.sys.C.remove_run(runs, name)
 }
 
 pub fn Run.close(r: Run) needs { app.sys.C } { app.sys.C.remove_run(std.path.parent(r.dir) ?? "", r.id) }
@@ -122,6 +126,7 @@ pub fn Run.files(r: Run, n: u64) -> str { "${r.dir}/$n/git/files" }
 
 /// Moves the patch to where it outlives the copy, and says where.
 pub fn Run.keep(r: Run, n: u64) -> str needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all(r.patches) ?? ()
     std.sys.Fs.rename("${r.dir}/$n/git/patch", r.patch(n)) ?? ()
     r.patch(n)
 }

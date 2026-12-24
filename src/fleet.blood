@@ -322,15 +322,9 @@ priv fn push_word(mut out: std.bytes.Bytes, value: str, quote: u8) {
 
 /// Takes the lines out that are done when the run goes on. A new run keeps the old journal until its first line ends.
 priv fn open_journal(mut f: Fleet) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
-    let .Some(home) = std.sys.home_dir() else { return }
-    let hash: u64 = 0xcbf29ce484222325
-    for part in [f.cwd.clone(), f.o.prompt.clone(), f.o.check.clone()] {
-        for i in 0..part.len() { hash = (hash ^ part.byte(i).to_u64()).wrapping_mul(0x100000001b3) }
-        hash = hash.wrapping_mul(0x100000001b3)
-    }
-    let dir = "$home/.${app.NAME}/each"
-    std.sys.Fs.make_dir_all(dir) ?? ()
-    f.journal = "$dir/$hash.jsonl"
+    let dir = app.home.folder("each")
+    if dir.is_empty() { return }
+    f.journal = "$dir/${std.hash.wyhash("${f.cwd}\n${f.o.prompt}\n${f.o.check}", 0)}.jsonl"
     let done: Vec<str> = []
     for row in (std.sys.Fs.read_text(f.journal) ?? "").split("\n") {
         if app.json.bool_at(row, "ok") ?? false { done.push(app.json.text_at(row, "item") ?? "") }
@@ -368,15 +362,12 @@ priv fn take_done(mut done: Vec<str>, mut from: u64, item: str) -> bool {
 
 priv fn write_journal(mut f: Fleet, item: str, ok: bool) needs { std.sys.Fs } {
     if f.journal.is_empty() { return }
-    let row = std.bytes.Bytes.with_capacity(item.len() + 32)
-    row.push_str(if ok { "{\"ok\":true,\"item\":" } else { "{\"ok\":false,\"item\":" })
-    app.json.quote(mut row, item)
+    if !f.journal_open { std.sys.Fs.remove(f.journal) ?? () }
+    f.journal_open = true
+    let row = app.record.open()
+    app.record.flag(mut row, "ok", ok)
+    app.record.text(mut row, "item", item)
     row.push_str("}\n")
-    if !f.journal_open {
-        f.journal_open = true
-        let _ = app.config.write_private(f.journal, row.view_of())
-        return
-    }
     let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(f.journal), .ReadWriteCreate, 384) ?? return
     defer std.sys.Fs.close_quiet(move fd)
     let st = std.sys.Fs.stat_fd(fd) ?? return
@@ -447,16 +438,16 @@ priv fn begin(mut f: Fleet, i: u64, now: u64) needs { app.sys.C, std.sys.Fs, std
     let item = f.next
     f.next += 1
     f.turn = now + std.num.max(f.gap, START_MS)
-    f.team[i].item = item
-    f.team[i].since = now
-    f.team[i].until = std.u64.saturating_add(now, f.o.agent_ms)
-    if !f.o.isolated {
-        start_agent(mut f, i)
-        return
+    let w = nobody(f)
+    w.item = item
+    w.since = now
+    w.until = std.u64.saturating_add(now, f.o.agent_ms)
+    if f.o.isolated {
+        w.cwd = "${f.run[0].folder(item)}${f.run[0].sub}"
+        w.start(.Preparing, f.run[0].prepare(item), "Copying the project", "/", "")
     }
-    f.team[i].cwd = "${f.run[0].folder(item)}${f.run[0].sub}"
-    let command = f.run[0].prepare(item)
-    start_shell(mut f, i, .Preparing, command, "Copying the project", "")
+    f.team[i] = move w
+    if !f.o.isolated { start_agent(mut f, i) }
 }
 
 priv fn start_agent(mut f: Fleet, i: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
@@ -469,20 +460,28 @@ priv fn start_agent(mut f: Fleet, i: u64) needs { app.sys.C, std.sys.Fs, std.sys
     agent.retry_budget_ms = 0
     agent.gate_writes = !f.o.isolated && f.o.jobs > 1
     agent.msgs.push(app.types.Msg { role: .System, text: system })
-    agent.submit(if f.o.race { f.o.prompt.clone() } else { fill(f.o.prompt, f.items[item], f.lines[item], false) })
     f.team[i].agent = move agent
-    f.team[i].stage = .Working
-    f.team[i].doing = ""
+    f.team[i].work(if f.o.race { f.o.prompt.clone() } else { fill(f.o.prompt, f.items[item], f.lines[item], false) })
 }
 
-/// Runs a command for the agent's line; `shell_done` hears of its end. With `place`, a folder, it may write only there and in caches.
-priv fn start_shell(mut f: Fleet, i: u64, stage: Stage, command: str, doing: str, place: str) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
-    f.team[i].stage = stage
-    f.team[i].command = command.clone()
-    f.team[i].doing = doing.clone()
-    let fence = if place.is_empty() { "" } else { app.sandbox.fence(f.cfg, .Work, place) }
-    if !fence.is_empty() && app.sys.C.fence_ready(fence) == 0 { fence = "" }
-    f.team[i].shell = app.sys.C.proc_spawn_in(command, if stage == .Checking { f.team[i].cwd.clone() } else { "/" }, fence)
+priv fn Worker.work(mut w: Worker, prompt: str) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    w.stage = .Working
+    w.doing = ""
+    w.agent.submit(prompt)
+}
+
+/// Runs a command for its line; `shell_done` hears of the end.
+priv fn Worker.start(mut w: Worker, stage: Stage, command: str, doing: str, cwd: str, fence: str) needs { app.sys.C } {
+    w.stage = stage
+    w.command = command.clone()
+    w.doing = doing.clone()
+    w.shell = app.sys.C.proc_spawn_in(command, cwd, fence)
+}
+
+/// For commands that meet what an agent wrote: they may do no more than the agent, and write only in its place and in caches.
+priv fn fence_of(f: Fleet, item: u64) -> str needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    let fence = app.sandbox.fence(f.cfg, .Work, if f.o.isolated { f.run[0].place(item) } else { f.cwd.clone() })
+    if fence.is_empty() || app.sys.C.fence_ready(fence) == 0 { "" } else { fence }
 }
 
 /// How long nothing can change without an event.
@@ -540,7 +539,7 @@ priv fn serve(mut f: Fleet, i: u64, now: u64) needs { app.sys.C, std.sys.Fs, std
     if f.team[i].stage == .Ready && !f.applying {
         f.applying = true
         let command = f.run[0].apply(f.team[i].item)
-        start_shell(mut f, i, .Applying, command, "Applying the patch", "")
+        f.team[i].start(.Applying, command, "Applying the patch", "/", "")
     }
     if f.team[i].stage != .Working {
         if f.team[i].stage != .Ready { serve_shell(mut f, i, now) }
@@ -589,70 +588,79 @@ priv fn turn_done(mut f: Fleet, i: u64, now: u64) needs { app.sys.C, std.sys.Fs,
     } else {
         let item = f.team[i].item
         let command = if f.o.race { f.o.check.clone() } else { fill(f.o.check, f.items[item], f.lines[item], true) }
-        // It runs what the agent wrote, so it may do no more than the agent.
-        let place = if f.o.isolated { f.run[0].place(item) } else { f.cwd.clone() }
-        start_shell(mut f, i, .Checking, command, "Checking", place)
+        let fence = fence_of(f, item)
+        let cwd = f.team[i].cwd.clone()
+        f.team[i].start(.Checking, command, "Checking", cwd, fence)
     }
 }
 
 priv fn serve_shell(mut f: Fleet, i: u64, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
-    let h = f.team[i].shell
-    let code: i32 = 127
-    if h >= 0 {
-        let n: i64 = 1
-        while n > 0 {
-            n = app.sys.C.proc_read(h, mut f.buf)
-            if n > 0 { f.team[i].out.push(f.buf[0..n.to_u64()]) }
-        }
-        code = app.sys.C.proc_exit(h)
-        if n == 0 || code < 0 { return }
-        app.sys.C.proc_close(h)
-        f.team[i].shell = -1
-    }
-    let out = std.mem.replace(mut f.team[i].out, app.shell.Output.new())
-    let text = app.shell.finish(move out, f.team[i].command, code, "").output.clone()
-    shell_done(mut f, i, code == 0, text, now)
-}
-
-priv fn shell_done(mut f: Fleet, i: u64, ok: bool, text: str, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     let item = f.team[i].item
     let stage = f.team[i].stage
-    if stage == .Preparing {
-        if ok {
-            start_agent(mut f, i)
-            return
-        }
-        f.team[i].why = "could not copy the project${last_line(text)}"
+    let .Some(end) = f.team[i].ended(mut f.buf) else { return }
+    let why = last_line(end.output)
+    if stage == .Checking {
+        check_done(mut f, i, end.ok, end.output, now)
+    } else if stage == .Preparing && end.ok {
+        start_agent(mut f, i)
+    } else if stage == .Preparing {
+        f.team[i].why = "could not copy the project$why"
         finish(mut f, i, false, now)
-    } else if stage == .Checking {
-        check_done(mut f, i, ok, text, now)
     } else if stage == .Collecting {
-        for row in (std.sys.Fs.read_text(f.run[0].files(item)) ?? "").split("\n") {
-            let cells = row.split("\t")
-            if cells.len() != 3 { continue }
-            f.team[i].added += std.text.parse_u64(cells[0]) ?? 0
-            f.team[i].removed += std.text.parse_u64(cells[1]) ?? 0
-            f.team[i].paths.push(cells[2].clone())
+        if end.ok {
+            f.team[i].count(std.sys.Fs.read_text(f.run[0].files(item)) ?? "")
+        } else {
+            f.team[i].passed = false
+            f.team[i].why = "could not write the patch$why"
         }
-        let passed = ok && f.team[i].passed
-        if !ok { f.team[i].why = "could not write the patch${last_line(text)}" }
-        if ok && !f.team[i].paths.is_empty() {
+        if !f.team[i].paths.is_empty() {
             f.team[i].patch = f.run[0].keep(item)
-            if passed && !f.o.race {
+            if f.team[i].passed && !f.o.race {
                 f.team[i].stage = .Ready
                 return
             }
         }
-        finish(mut f, i, passed, now)
+        finish(mut f, i, f.team[i].passed, now)
     } else {
         f.applying = false
-        if ok {
+        if end.ok {
             f.team[i].patch = ""
             std.sys.Fs.remove(f.run[0].patch(item)) ?? ()
         } else {
-            f.team[i].why = "the patch does not fit any more, because the same lines have changed${last_line(text)}"
+            f.team[i].why = "the patch does not fit any more, because the same lines have changed$why"
         }
-        finish(mut f, i, ok, now)
+        finish(mut f, i, end.ok, now)
+    }
+}
+
+/// The result of its command, once that has ended.
+priv fn Worker.ended(mut w: Worker, mut buf: Vec<u8>) -> Option<app.types.ToolResult> needs { app.sys.C } {
+    let code: i32 = 127
+    if w.shell >= 0 {
+        let n: i64 = 1
+        while n > 0 {
+            n = app.sys.C.proc_read(w.shell, mut buf)
+            if n > 0 { w.out.push(buf[0..n.to_u64()]) }
+        }
+        code = app.sys.C.proc_exit(w.shell)
+        if n == 0 || code < 0 { return .None }
+        app.sys.C.proc_close(w.shell)
+        w.shell = -1
+    }
+    .Some(app.shell.finish(std.mem.replace(mut w.out, app.shell.Output.new()), w.command, code, ""))
+}
+
+/// Takes the files of its patch from the lines of `git diff-tree --numstat`.
+priv fn Worker.count(mut w: Worker, text: str) {
+    w.paths = []
+    w.added = 0
+    w.removed = 0
+    for row in text.split("\n") {
+        let cells = row.split("\t")
+        if cells.len() != 3 { continue }
+        w.added += std.text.parse_u64(cells[0]) ?? 0
+        w.removed += std.text.parse_u64(cells[1]) ?? 0
+        w.paths.push(cells[2].clone())
     }
 }
 
@@ -669,9 +677,8 @@ priv fn check_done(mut f: Fleet, i: u64, ok: bool, text: str, now: u64) needs { 
     }
     if f.team[i].tries <= f.o.retries {
         f.team[i].tries += 1
-        f.team[i].stage = .Working
-        f.team[i].doing = ""
-        f.team[i].agent.submit("The check failed. Find the cause and repair it; do not weaken the check.\n\n$$ ${f.team[i].command}\n$end")
+        let command = f.team[i].command.clone()
+        f.team[i].work("The check failed. Find the cause and repair it; do not weaken the check.\n\n$$ $command\n$end")
         return
     }
     f.team[i].why = "the check failed${last_line(end)}\n$end"
@@ -694,27 +701,28 @@ priv fn verdict(mut f: Fleet, i: u64, ok: bool, now: u64) needs { app.sys.C, std
         finish(mut f, i, ok, now)
         return
     }
+    let item = f.team[i].item
+    // The agent may have changed the settings of repositories in its copy, and git runs programs that they name.
+    let fence = fence_of(f, item)
     f.team[i].passed = ok
     f.team[i].paths = []
-    f.team[i].added = 0
-    f.team[i].removed = 0
-    let command = f.run[0].collect(f.team[i].item)
-    // The agent may have changed the settings of repositories in its copy, and git runs programs that they name.
-    let place = f.run[0].place(f.team[i].item)
-    start_shell(mut f, i, .Collecting, command, "Writing the patch", place)
+    f.team[i].start(.Collecting, f.run[0].collect(item), "Writing the patch", "/", fence)
 }
 
 /// Books what the last turn used and changed.
 priv fn bank(mut f: Fleet, i: u64) {
     let u = f.team[i].agent.used
-    f.team[i].agent.used = app.types.Usage {}
-    add_usage(mut f.team[i].used, u)
+    f.team[i].bank(u)
     add_usage(mut f.spent, u)
-    let results = std.mem.take(mut f.team[i].agent.results)
-    for r in results {
-        f.team[i].added += r.added
-        f.team[i].removed += r.removed
-        if !r.path.is_empty() && !f.team[i].paths.contains(r.path) { f.team[i].paths.push(r.path.clone()) }
+}
+
+priv fn Worker.bank(mut w: Worker, u: app.types.Usage) {
+    w.agent.used = app.types.Usage {}
+    add_usage(mut w.used, u)
+    for r in std.mem.take(mut w.agent.results) {
+        w.added += r.added
+        w.removed += r.removed
+        if !r.path.is_empty() && !w.paths.contains(r.path) { w.paths.push(r.path.clone()) }
     }
 }
 
@@ -770,21 +778,29 @@ priv fn finish(mut f: Fleet, i: u64, ok: bool, now: u64) needs { app.sys.C, std.
 }
 
 priv fn result_json(f: Fleet, w: Worker, ok: bool, now: u64) -> std.bytes.Bytes {
-    let out = std.bytes.Bytes.with_capacity(512)
-    out.push_str("{\"item\":")
-    app.json.quote(mut out, f.items[w.item])
-    out.push_str(",\"line\":${f.lines[w.item]},\"ok\":$ok,\"error\":")
-    app.json.quote(mut out, w.why)
-    out.push_str(",\"final_output\":")
-    app.json.quote(mut out, last_words(w.agent))
-    out.push_str(",\"tries\":${w.tries},\"steps\":${w.steps},\"usage\":{\"input\":${w.used.input},\"output\":${w.used.output},\"cached\":${w.used.cached},\"cost\":${w.used.cost}},\"files_changed\":[")
+    let out = app.record.open()
+    app.record.text(mut out, "item", f.items[w.item])
+    app.record.number(mut out, "line", f.lines[w.item])
+    app.record.flag(mut out, "ok", ok)
+    app.record.text(mut out, "error", w.why)
+    app.record.text(mut out, "final_output", last_words(w.agent))
+    app.record.number(mut out, "tries", w.tries)
+    app.record.number(mut out, "steps", w.steps)
+    app.record.raw(mut out, "usage", "{")
+    app.record.number(mut out, "input", w.used.input)
+    app.record.number(mut out, "output", w.used.output)
+    app.record.number(mut out, "cached", w.used.cached)
+    app.record.number(mut out, "cost", w.used.cost)
+    out.push_byte('}')
+    app.record.raw(mut out, "files_changed", "[")
     for k in 0..w.paths.len() {
         if k > 0 { out.push_byte(',') }
         app.json.quote(mut out, w.paths[k])
     }
-    out.push_str("],\"patch\":")
-    app.json.quote(mut out, w.patch)
-    out.push_str(",\"duration_ms\":${now.saturating_sub(w.since)}}\n")
+    out.push_byte(']')
+    app.record.text(mut out, "patch", w.patch)
+    app.record.number(mut out, "duration_ms", now.saturating_sub(w.since))
+    out.push_str("}\n")
     out
 }
 
