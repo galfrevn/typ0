@@ -1,0 +1,480 @@
+/// The matching of the edit tool: where an old text stands in a file, word for word or in another way that is certain, and what stands
+/// there afterwards. Everything outside of the found places stays as it is, byte for byte.
+namespace app.edits
+
+pub struct Edit { pub old: str, pub fresh: str, pub all: bool = false }
+
+/// Bytes `from..to` become `text`. `owner` is the number of the edit.
+priv struct Rep { from: u64, to: u64, text: str, owner: u64 = 0 }
+
+/// The indents of a line as the model wrote it and as the file has it.
+priv struct Indent { old: str, file: str }
+
+const REPORT_LINES: u64 = 24
+
+/// The edits of a call: old_text and new_text, or a list of them in `edits`.
+pub fn parse(args: str) -> Result<Vec<Edit>, str> {
+    if !app.json.is_object(args) { return .Err("arguments must be a JSON object") }
+    if one(args) is .Some(e) { return .Ok([e]) }
+    let bytes: [u8] = args
+    let out: Vec<Edit> = []
+    let list = ""
+    let pos: u64 = 0
+    loop {
+        let .Some(step) = app.json.next_field(bytes, pos) else { break }
+        let .Some(f) = step.0 else { break }
+        pos = step.1
+        if app.json.key_is(bytes, f.key_start, f.key_end, "edits") {
+            // Some models send the list as a string.
+            list = app.json.string_span(bytes, f.val_start, f.val_end) ?? args[f.val_start..f.val_end].clone()
+        }
+    }
+    for item in app.json.array_items(list, 0, list.len()) ?? [] {
+        let .Some(e) = one(list[item.0..item.1].clone()) else { return .Err("edits[${out.len()}] needs the strings old_text and new_text") }
+        out.push(e)
+    }
+    if out.is_empty() { return .Err("edit needs old_text and new_text, or edits: a list of {old_text, new_text}") }
+    .Ok(out)
+}
+
+priv fn one(args: str) -> Option<Edit> {
+    .Some(Edit { old: app.json.text_at(args, "old_text")?, fresh: app.json.text_at(args, "new_text")?, all: app.json.bool_at(args, "all") ?? false })
+}
+
+/// The text after the edits. `strict` takes nothing that is merely alike.
+pub fn apply(text: str, edits: Vec<Edit>, rel: str, strict: bool) -> Result<str, str> {
+    let why = match together(text, edits, 0, edits.len(), rel, strict) {
+        .Ok(next) => return .Ok(next),
+        .Err(e) => e,
+    }
+    // Perhaps each edit was written for the text that the ones before it leave.
+    let next = text.clone()
+    for i in 0..edits.len() {
+        if edits.len() < 2 { return .Err(why) }
+        next = match together(next, edits, i, i + 1, rel, strict) {
+            .Ok(t) => t,
+            .Err(_) => return .Err(why),
+        }
+    }
+    .Ok(next)
+}
+
+/// All edits from..to on the same text.
+priv fn together(raw: str, edits: Vec<Edit>, from: u64, to: u64, rel: str, strict: bool) -> Result<str, str> {
+    let text = raw.replace("\r\n", "\n")
+    let reps: Vec<Rep> = []
+    for i in from..to {
+        let found = match places(text, edits[i], rel, strict) {
+            .Ok(v) => v,
+            .Err(why) => return .Err(if edits.len() > 1 { "edit ${i + 1}: $why" } else { why }),
+        }
+        for r in move found {
+            r.owner = i + 1
+            let at = reps.len()
+            reps.push(r)
+            while at > 0 && reps[at].from < reps[at - 1].from {
+                reps.swap(at, at - 1)
+                at -= 1
+            }
+        }
+    }
+    for i in 1..std.num.max(reps.len(), 1) {
+        if reps[i].from < reps[i - 1].to {
+            return .Err("edit ${std.num.min(reps[i].owner, reps[i - 1].owner)} overlaps edit ${std.num.max(reps[i].owner, reps[i - 1].owner)}; make one edit of them")
+        }
+    }
+    let next = splice(raw, reps)
+    if next == raw { .Err("No change: the edit leaves $rel the same") } else { .Ok(next) }
+}
+
+/// Puts the new texts into `raw`. Their places count a line end as one byte, and they get the line ends of their surroundings.
+@inline(never)
+priv fn splice(raw: str, reps: Vec<Rep>) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 64)
+    let at: u64 = 0
+    let seen: u64 = 0
+    for r in reps {
+        let from = after(raw, at, r.from - seen)
+        let to = after(raw, from, r.to - r.from)
+        seen = r.to
+        out.push_str(raw[at..from])
+        at = to
+        let end = raw.find_from("\n", from) ?? raw.find("\n") ?? 0
+        if end > 0 && raw.byte(end - 1) == '\r' { out.push_str(r.text.replace("\n", "\r\n")) } else { out.push_str(r.text) }
+    }
+    out.push_str(raw[at..])
+    out.into_str_lossy()
+}
+
+/// `n` bytes after `from`, where "\r\n" counts as one.
+priv fn after(raw: str, from: u64, n: u64) -> u64 {
+    let at = from
+    for _ in 0..n { at += if at + 1 < raw.len() && raw.byte(at) == '\r' && raw.byte(at + 1) == '\n' { 2 } else { 1 } }
+    std.num.min(at, raw.len())
+}
+
+/// Where the edit applies and what it leaves there: once, or everywhere with `all`.
+@inline(never)
+priv fn places(text: str, e: Edit, rel: str, strict: bool) -> Result<Vec<Rep>, str> {
+    let old = e.old.replace("\r\n", "\n")
+    let fresh = e.fresh.replace("\r\n", "\n")
+    if old.is_empty() { return .Err("old_text must not be empty") }
+    if old == fresh { return .Err("No change: old_text and new_text are identical") }
+    let found = exact(text, old, fresh)
+    if !strict && inside_indent(text, old, found) {
+        let lines = alike(text, old, fresh)
+        if !lines.is_empty() { found = lines }
+    }
+    if found.is_empty() && strict { return .Err("old_text is not there word for word.") }
+    if found.is_empty() { found = alike(text, old, fresh) }
+    let bare = numberless(old)
+    if found.is_empty() && !bare.0.is_empty() {
+        let bare_new = numberless(fresh)
+        let next = if bare_new.0.is_empty() { fresh.clone() } else { bare_new.0.clone() }
+        found = exact(text, bare.0, next)
+        if found.is_empty() { found = alike(text, bare.0, next) }
+        // The copied number says which one is meant.
+        if found.len() > 1 { found.retain { r => line_of(text, r.from) == bare.1 } }
+    }
+    if found.is_empty() && old.contains("\\") {
+        // Escaped once too often.
+        found = exact(text, unescape(old), unescape(fresh))
+    }
+    if found.is_empty() { return .Err(closest(text, old, rel)) }
+    if found.len() == 1 || e.all { return .Ok(found) }
+    let lines = ""
+    for i in 0..std.num.min(found.len(), 8) { lines.push("${if i > 0 { ", " } else { "" }}${line_of(text, found[i].from)}") }
+    .Err("old_text is in $rel ${found.len()} times, at lines $lines. Add lines around it until it is unique, or pass all=true.")
+}
+
+/// Whether a place starts in the middle of an indent: then the model has the line, but with too few spaces.
+priv fn inside_indent(text: str, old: str, found: Vec<Rep>) -> bool {
+    if !old.starts_with(" ") && !old.starts_with("\t") { return false }
+    for r in found { if r.from > 0 && (text.byte(r.from - 1) == ' ' || text.byte(r.from - 1) == '\t') { return true } }
+    false
+}
+
+priv fn exact(text: str, old: str, fresh: str) -> Vec<Rep> {
+    let out: Vec<Rep> = []
+    let at: u64 = 0
+    loop {
+        let from = text.find_from(old, at) ?? break
+        at = from + old.len()
+        out.push(Rep { from: from, to: at, text: fresh.clone() })
+    }
+    out
+}
+
+/// Places that differ from `old` only in typographic marks, or that are the same lines but for their spaces and tabs.
+priv fn alike(text: str, old: str, fresh: str) -> Vec<Rep> {
+    let smooth = plain(text)
+    let out = exact(smooth, plain(old), "")
+    if !out.is_empty() && !inside_indent(smooth, old, out) {
+        let at: u64 = 0
+        let seen: u64 = 0
+        for r in mut out {
+            // From the plain text back to the real one.
+            at = real_at(text, at, r.from - seen)
+            seen = r.from
+            let to = real_at(text, at, r.to - r.from)
+            r.from = at
+            r.to = to
+            r.text = rebuild(text[at..to].clone(), old, fresh, text)
+        }
+        return out
+    }
+    out.clear()
+    let want = old.split("\n")
+    let first: u64 = 0
+    while first < want.len() && want[first].trim().is_empty() { first += 1 }
+    let last = want.len()
+    while last > first && want[last - 1].trim().is_empty() { last -= 1 }
+    if first == last { return out }
+    let keys: Vec<str> = []
+    for i in first..last { keys.push(key(want[i])) }
+    let starts: Vec<u64> = [0]
+    let have: Vec<str> = []
+    for line in text.split("\n") {
+        have.push(key(line))
+        starts.push(starts[starts.len() - 1] + line.len() + 1)
+    }
+    let whole = old.ends_with("\n")
+    let core = cut_blank(fresh)
+    let i: u64 = 0
+    while i + keys.len() <= have.len() {
+        let same = for k in 0..keys.len() { if have[i + k] != keys[k] { break false } } else { true }
+        if !same {
+            i += 1
+            continue
+        }
+        let from = starts[i]
+        if from == 0 && text.starts_with("\u{feff}") { from = 3 }
+        i += keys.len()
+        let to = starts[i] - 1
+        let next = ""
+        if !core.is_empty() { next = rebuild(text[from..to].clone(), std.text.join(want.view_of()[first..last].to_vec(), "\n"), core, text) }
+        // Lines that go take their line end along.
+        if core.is_empty() && whole && to < text.len() { to += 1 }
+        out.push(Rep { from: from, to: to, text: next })
+    }
+    out
+}
+
+/// `fresh` as it belongs in place of `file`, which is alike to `old` line by line. Lines that the model did not change stay as the file has
+/// them, and changed lines keep the file's way to indent and its typographic marks.
+priv fn rebuild(file: str, old: str, fresh: str, text: str) -> str {
+    let have = file.split("\n")
+    let was = old.split("\n")
+    let next = fresh.split("\n")
+    let indents: Vec<Indent> = []
+    for i in 0..std.num.min(have.len(), was.len()) {
+        if !was[i].trim().is_empty() { indents.push(Indent { old: indent(was[i]), file: indent(have[i]) }) }
+    }
+    let units = (unit("$old\n$fresh"), unit(text))
+    let pairs = app.diff.same_lines(old, fresh)
+    pairs.push((was.len(), next.len()))
+    let out: Vec<str> = []
+    let i: u64 = 0
+    let j: u64 = 0
+    for p in pairs {
+        let paired = p.0 - i == p.1 - j
+        while j < p.1 {
+            let line = next[j]
+            let body = line.trim()
+            if body.is_empty() {
+                out.push("")
+            } else {
+                if paired && i < have.len() { body = mend(have[i].trim(), was[i].trim(), body) }
+                out.push("${shift(indent(line), indents, units)}$body${line[line.trim_end().len()..]}")
+            }
+            i += 1
+            j += 1
+        }
+        i = p.0 + 1
+        j = p.1 + 1
+        if p.0 < have.len() { out.push(have[p.0].clone()) }
+    }
+    std.text.join(out, "\n")
+}
+
+/// The change from `old` to `fresh` made in `file`, when those two differ only in marks.
+priv fn mend(file: str, old: str, fresh: str) -> str {
+    if file == old || plain(file) != plain(old) { return fresh.clone() }
+    let a = chars(old)
+    let b = chars(fresh)
+    let f = chars(file)
+    let least = std.num.min(a.len(), b.len())
+    if f.len() != a.len() { return fresh.clone() }
+    let p: u64 = 0
+    while p < least && a[p] == b[p] { p += 1 }
+    let s: u64 = 0
+    while s < least - p && a[a.len() - 1 - s] == b[b.len() - 1 - s] { s += 1 }
+    let out = ""
+    for i in 0..p { out.push(f[i]) }
+    for i in p..b.len() - s { out.push(b[i]) }
+    for i in f.len() - s..f.len() { out.push(f[i]) }
+    out
+}
+
+/// The file's indent for a line that the model indented with `mine`. `units` are one level for the model and one for the file.
+@inline(never)
+priv fn shift(mine: str, indents: Vec<Indent>, units: (str, str)) -> str {
+    let best = Indent { old: "", file: "" }
+    let any = false
+    let more = false
+    for p in indents {
+        if p.old == mine { return p.file.clone() }
+        if mine.starts_with(p.old) && (!any || more || p.old.len() > best.old.len()) {
+            best = p.clone()
+            more = false
+            any = true
+        } else if p.old.starts_with(mine) && (!any || (more && p.old.len() < best.old.len())) {
+            best = p.clone()
+            more = true
+            any = true
+        }
+    }
+    // Where the model has the file's indents, a new one is meant as it stands.
+    if !any || (best.old == best.file && !best.old.is_empty()) { return mine.clone() }
+    let from = std.num.min(mine.len(), best.old.len())
+    let rest = if more { best.old[from..].clone() } else { mine[from..].clone() }
+    let step = rest.clone()
+    if !units.0.is_empty() && !units.1.is_empty() && rest.replace(units.0, "").is_empty() { step = rest.replace(units.0, units.1) }
+    if !more { return "${best.file}$step" }
+    best.file[0..best.file.len() - std.num.min(step.len(), best.file.len())].clone()
+}
+
+/// One level of indentation: a tab, some spaces, or "" when no line shows it.
+priv fn unit(text: str) -> str {
+    let counts: [u64; 10] = [0; 10]
+    let last: u64 = 0
+    for line in text.split("\n") {
+        let own = indent(line)
+        if own.len() == line.len() { continue }
+        let step = if own.len() > last { own.len() - last } else { last - own.len() }
+        // Going deeper is one level; coming back can be more, so it counts less.
+        if own.contains("\t") { counts[9] += 8 } else if step > 0 && step < 9 { counts[step] += if own.len() > last { 4 } else { 1 } }
+        last = own.len()
+    }
+    let best: u64 = 0
+    for i in 1..10 { if counts[i] > 0 && (best == 0 || counts[i] > counts[best]) { best = i } }
+    if best == 9 { "\t" } else { std.text.repeat(" ", best) }
+}
+
+/// The lines without the numbers that `read` or grep put before them, and the first number; ("", 0) when a line has none or they do not
+/// count up. Lines of a new text may lack theirs.
+priv fn numberless(text: str) -> (str, u64) {
+    let out: Vec<str> = []
+    let first: u64 = 0
+    let last: u64 = 0
+    let lines = text.split("\n")
+    for i in 0..lines.len() {
+        let line = lines[i]
+        if line.is_empty() && i + 1 == lines.len() {
+            out.push("")
+            break
+        }
+        let body = line.trim_start()
+        let n: u64 = 0
+        while n < body.len() && n < 9 && body.byte(n) >= '0' && body.byte(n) <= '9' { n += 1 }
+        let number = std.text.parse_u64(body[0..n]) ?? 0
+        let rest = body[n..].clone()
+        if number == 0 || (last > 0 && number != last + 1) { return ("", 0) }
+        if first == 0 { first = number }
+        last = number
+        let mark = for m in ["\t", "→", "| ", "|", ":"] { if rest.starts_with(m) { break m.len() } } else { 0 }
+        if mark == 0 { return ("", 0) }
+        out.push(rest[mark..].clone())
+    }
+    (std.text.join(out, "\n"), first)
+}
+
+priv fn unescape(text: str) -> str {
+    text.replace("\\n", "\n").replace("\\t", "\t").replace("\\\"", "\"").replace("\\\\", "\\")
+}
+
+/// Says that `old` is not there, and shows the place that is most like it with the differences.
+@inline(never)
+priv fn closest(text: str, old: str, rel: str) -> str {
+    let want = cut_blank(old).split("\n")
+    let have = text.split("\n")
+    let keys: Vec<str> = []
+    for line in want { keys.push(key(line)) }
+    let best: u64 = 0
+    let at: u64 = 0
+    for i in 0..have.len() {
+        let k = key(have[i])
+        if k.is_empty() { continue }
+        for n in 0..keys.len() {
+            // Every line that is there speaks for the place where the first one would be; so does the likeness of the first line.
+            if i < n || (n > 0 && keys[n] != k) || keys[n].is_empty() { continue }
+            let score: u64 = if n > 0 { 0 } else { likeness(k, keys[0]) }
+            if keys[n] == k { for m in 0..keys.len() - n { if i + m < have.len() && key(have[i + m]) == keys[n + m] { score += 100 } } }
+            if score > best {
+                best = score
+                at = i - n
+            }
+            break
+        }
+    }
+    let none = "old_text is not in $rel, also when spaces do not count."
+    if best < 50 { return "$none Nothing there is much like it; read the file again." }
+    let place: Vec<str> = have.view_of()[at..std.num.min(at + want.len(), have.len())].to_vec()
+    let diff = app.diff.unified("${std.text.join(want, "\n")}\n", "${std.text.join(place, "\n")}\n", "").split("\n")
+    let out = "$none The closest place starts at line ${at + 1}. Your text (-) and the file (+) differ there:"
+    for i in 3..std.num.min(diff.len(), REPORT_LINES + 3) { out.push("\n${diff[i]}") }
+    out
+}
+
+/// 0 to 99: how much of the longer text is the same at the start and at the end.
+pub fn likeness(a: str, b: str) -> u64 {
+    let least = std.num.min(a.len(), b.len())
+    let p: u64 = 0
+    while p < least && a.byte(p) == b.byte(p) { p += 1 }
+    let s: u64 = 0
+    while s < least - p && a.byte(a.len() - 1 - s) == b.byte(b.len() - 1 - s) { s += 1 }
+    (p + s) * 99 / std.num.max(std.num.max(a.len(), b.len()), 1)
+}
+
+priv fn line_of(text: str, at: u64) -> u64 { std.text.count(text[0..at], "\n") + 1 }
+
+priv fn indent(line: str) -> str { line[0..line.len() - line.trim_start().len()].clone() }
+
+/// Without empty lines at both ends.
+priv fn cut_blank(text: str) -> str {
+    let end = text.trim_end().len()
+    let from: u64 = 0
+    loop {
+        let line = text.find_from("\n", from) ?? break
+        if line >= end || !text[from..line].trim().is_empty() { break }
+        from = line + 1
+    }
+    if from >= end { "" } else { text[from..end].clone() }
+}
+
+/// The line without the spaces that mean nothing: a space counts only between two words.
+priv fn key(line: str) -> str {
+    let raw = plain(line.replace("\u{feff}", ""))
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let gap = false
+    for i in 0..raw.len() {
+        let c = raw.byte(i)
+        if c == ' ' || c == '\t' || c == '\r' {
+            gap = true
+            continue
+        }
+        if gap && is_word(c) && out.len() > 0 && is_word(out.byte(out.len() - 1)) { out.push_byte(' ') }
+        gap = false
+        out.push_byte(c)
+    }
+    out.into_str_lossy()
+}
+
+priv fn is_word(c: u8) -> bool { std.text.is_ascii_alnum(c) || c == '_' || c >= 128 }
+
+/// The text with plain marks in place of typographic ones: quotes, dashes and spaces that a model writes as ASCII, and the other way round.
+priv fn plain(text: str) -> str {
+    let bytes: [u8] = text
+    let odd = for b in bytes { if b >= 128 { break true } } else { false }
+    if !odd { return text.clone() }
+    let out = std.text.with_capacity(text.len())
+    let at: u64 = 0
+    while at < text.len() {
+        let c = std.text.decode_char(text, at)
+        let mark = mark_of(c.c)
+        if mark != 0 { out.push_byte(mark) } else { out.push(text[at..at + c.len]) }
+        at += c.len
+    }
+    out
+}
+
+priv fn mark_of(c: u32) -> u8 {
+    if c == 0x2018 || c == 0x2019 || c == 0x201a || c == 0x2032 { return '\'' }
+    if c == 0x201c || c == 0x201d || c == 0x201e || c == 0x2033 { return '"' }
+    if c >= 0x2010 && c <= 0x2015 || c == 0x2212 { return '-' }
+    if c == 0xa0 || c >= 0x2000 && c <= 0x200a || c == 0x202f || c == 0x3000 { return ' ' }
+    0
+}
+
+/// The place in `text`, counted from `from`, that lies `n` bytes further in its plain form.
+priv fn real_at(text: str, from: u64, n: u64) -> u64 {
+    let at = from
+    let left = n
+    while left > 0 && at < text.len() {
+        let c = std.text.decode_char(text, at)
+        left = std.u64.saturating_sub(left, if mark_of(c.c) != 0 { 1 } else { c.len })
+        at += c.len
+    }
+    at
+}
+
+priv fn chars(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let n = std.text.decode_char(text, at).len
+        out.push(text[at..at + n].clone())
+        at += n
+    }
+    out
+}

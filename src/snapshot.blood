@@ -1,0 +1,361 @@
+/// What commands change in a git repository. Before a command the index is copied and the files that differ from it are kept; after it
+/// the same question to git shows what the command did. git runs with a folder of its own and only lists and prints: the repository's
+/// settings, hooks and filters never run, and nothing in it is written.
+namespace app.snapshot
+
+priv const WAIT_MS: u32 = 500
+priv const SLOW_MS: u64 = 150
+priv const MAX_FILES: u64 = 1000
+priv const MAX_FILE: u64 = 8 * 1024 * 1024
+priv const MAX_BYTES: u64 = 64 * 1024 * 1024
+priv const LIST_BYTES: u64 = 512 * 1024
+/// Clocks of file systems lag a little.
+priv const SLACK_NS: u64 = 10_000_000
+priv const UNKNOWN: str = "?"
+/// rwxr-xr-x, and the x of all three
+priv const PROGRAM: u64 = 493
+priv const RUN: u64 = 73
+
+/// Follows the commands of one agent. `off` says why it does not.
+pub struct Watch {
+    cwd: str = ""
+    /// The real folder of the workspace, of the repository's files, of the index, and of the objects.
+    root: str = ""
+    top: str = ""
+    git: str = ""
+    common: str = ""
+    /// Our folder for git.
+    own: str = ""
+    off: str = ""
+    slow: u64 = 0
+    open: bool = false
+    command: str = ""
+    start_ns: u64 = 0
+    /// The length of git's log of HEAD.
+    head: u64 = 0
+    kept: Vec<Kept> = []
+}
+
+/// A file that differed from the index before the command. `name` is that of its contents, "" for no file.
+priv struct Kept { path: str, stamp: u64, name: str = "", mode: u64 = 0 }
+
+/// A file that git lists: it differs from the index, or is not in it. `size` is the one that the index remembers.
+priv struct Entry { path: str, tracked: bool, size: u64 = 0 }
+
+pub fn Watch.before(mut w: Watch, mut l: app.checkpoint.Log, command: str, cwd: str) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    w.open = false
+    if l.session.is_empty() || app.shell.read_only(command) { return }
+    let dir = l.folder()
+    if dir.is_empty() { return }
+    if w.cwd != cwd { w = find(cwd) }
+    w.own = "$dir/git${l.part}"
+    if w.off.is_empty() && !own_git(w) { w.off = "the copy of git's index could not be written" }
+    let at = app.sys.C.now_ms()
+    if w.off.is_empty() {
+        w.start_ns = app.sys.C.unix_ms() * 1_000_000
+        w.head = facts_of("${w.git}/logs/HEAD")[1]
+        match w.list() {
+            .Ok(entries) => w.keep(mut l, entries),
+            .Err(why) => { w.off = why },
+        }
+    }
+    if !w.off.is_empty() {
+        l.miss(w.off, false)
+        return
+    }
+    if app.sys.C.now_ms() - at > SLOW_MS { w.slow += 1 } else { w.slow = 0 }
+    if w.slow > 2 { w.off = "the repository is too large to look through at every command" }
+    w.command = command.clone()
+    w.open = true
+}
+
+/// Writes down what the command changed.
+pub fn Watch.after(mut w: Watch, mut l: app.checkpoint.Log) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    if !w.open { return }
+    w.open = false
+    let line: view str = w.command[0..w.command.find("\n") ?? w.command.len()]
+    let what = "`${line[0..line.floor_char_boundary(std.num.min(line.len(), 60))]}`"
+    let entries = match w.list() {
+        .Ok(v) => v,
+        .Err(why) => {
+            l.miss("$what: $why", false)
+            return
+        },
+    }
+    let moved = w.moved()
+    let changes: Vec<app.checkpoint.Change> = []
+    // For files that were as in the index: the size they had, or 0.
+    let sizes: Vec<u64> = []
+    let clean = false
+    let was: Vec<Kept> = std.mem.take(mut w.kept)
+    for e in entries {
+        let i = index_of(was, e.path)
+        if i < was.len() || unsafe(e.path) { continue }
+        let facts = facts_of("${w.root}/${e.path}")
+        if facts[3] == 2 { continue }
+        if !e.tracked && facts[5] + SLACK_NS < w.start_ns { continue }
+        if e.tracked { clean = true }
+        changes.push(app.checkpoint.Change { path: e.path.clone(), old: if e.tracked { UNKNOWN } else { "" } })
+        sizes.push(if e.tracked { e.size + 1 } else { 0 })
+    }
+    if clean && !moved.is_empty() {
+        l.miss("$what: git went to another commit ($moved), and git reflog shows the way back", true)
+        changes.clear()
+        sizes.clear()
+        clean = false
+    }
+    for k in was {
+        if facts_of("${w.root}/${k.path}")[0] == k.stamp { continue }
+        changes.push(app.checkpoint.Change { path: k.path.clone(), old: k.name.clone(), old_mode: k.mode })
+        sizes.push(0)
+    }
+    if changes.len() > MAX_FILES {
+        l.miss("$what changed ${changes.len()} files, more than are kept", true)
+        return
+    }
+    if clean { w.from_index(mut l, mut changes, sizes) }
+    let done: Vec<app.checkpoint.Change> = []
+    let bytes: u64 = 0
+    for c in changes {
+        let path = "${w.root}/${c.path}"
+        let why = if !c.why.is_empty() { c.why.clone() } else if c.old == UNKNOWN { "it was not kept before the command" } else { moved.clone() }
+        let fresh = ""
+        let mode: u64 = 0
+        match app.checkpoint.load(path, MAX_FILE) {
+            .Ok(file) => {
+                bytes += file.data.len()
+                mode = file.mode
+                if file.stamp != 0 { fresh = l.put(path, file.data) }
+            },
+            .Err(e) => { why = e },
+        }
+        if bytes > MAX_BYTES {
+            l.miss("$what changed more than is kept", true)
+            return
+        }
+        // The index knows only whether a file can be run.
+        let old_mode = if c.old_mode == 1 { mode | RUN } else if c.old_mode == 2 { mode - (mode & RUN) } else { c.old_mode }
+        if c.old_mode == 1 && mode == 0 { old_mode = PROGRAM }
+        if c.old == fresh && (old_mode == mode || fresh.is_empty()) && why.is_empty() { continue }
+        done.push(app.checkpoint.Change {
+            path: path, old: if c.old == UNKNOWN { "" } else { c.old.clone() }, fresh: fresh, old_mode: old_mode, mode: mode,
+            keep: (std.path.parent(path) ?? "/").len(), why: why,
+        })
+    }
+    l.add(done)
+}
+
+/// Keeps the files that differ from the index, for the case that the command changes them.
+priv fn Watch.keep(mut w: Watch, mut l: app.checkpoint.Log, entries: Vec<Entry>) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    let was = std.mem.take(mut w.kept)
+    let bytes: u64 = 0
+    for e in entries {
+        if unsafe(e.path) || index_of(w.kept, e.path) < w.kept.len() { continue }
+        let path = "${w.root}/${e.path}"
+        let facts = facts_of(path)
+        if facts[3] == 2 { continue }
+        let k = Kept { path: e.path.clone(), stamp: facts[0], name: if facts[0] == 0 { "" } else { UNKNOWN }, mode: facts[2] }
+        let i = index_of(was, e.path)
+        if i < was.len() && was[i].stamp == k.stamp {
+            k.name = was[i].name.clone()
+        } else if facts[3] == 1 && facts[1] <= MAX_FILE && bytes + facts[1] <= MAX_BYTES {
+            bytes += facts[1]
+            if app.checkpoint.load(path, MAX_FILE) is .Ok(file) {
+                if file.stamp == k.stamp { k.name = l.hold(path, file.data) }
+            }
+        }
+        w.kept.push(k)
+    }
+}
+
+/// Fills in what the index has for the files that were unchanged: their old contents and whether they can be run (1) or not (2).
+priv fn Watch.from_index(w: Watch, mut l: app.checkpoint.Log, mut changes: Vec<app.checkpoint.Change>, sizes: Vec<u64>)
+needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    let list: Vec<u8> = std.Vec.zeroed_u8(LIST_BYTES)
+    let n = w.run("diff-files\0--raw\0-z\0--relative\0--no-renames\0--ignore-submodules=all", "", mut list)
+    if n <= 0 { return }
+    let ask = ""
+    let asked: Vec<u64> = []
+    let room: u64 = 0
+    let words = std.text.from_utf8_lossy(list[0..n.to_u64()]).split("\0")
+    for i in 0..words.len() / 2 {
+        // ":100644 100644 <object> <zeros> M", then the path
+        let facts = words[2 * i].split(" ")
+        if facts.len() < 5 { continue }
+        for k in 0..changes.len() {
+            if sizes[k] == 0 || changes[k].path != words[2 * i + 1] || !indexed(mut changes[k], facts[0]) { continue }
+            if sizes[k] > MAX_FILE || room > MAX_BYTES { continue }
+            ask.push(facts[2])
+            ask.push("\n")
+            asked.push(k)
+            room += sizes[k] + 128
+        }
+    }
+    if asked.is_empty() { return }
+    let out: Vec<u8> = std.Vec.zeroed_u8(room)
+    let got = w.run("cat-file\0--batch", ask, mut out)
+    let at: u64 = 0
+    for k in asked {
+        // "<object> blob <size>\n<contents>\n"
+        let end = at
+        while end.to_i64() < got && out[end] != '\n' { end += 1 }
+        if end.to_i64() >= got { return }
+        let head = std.text.from_utf8_lossy(out[at..end]).split(" ")
+        at = end + 1
+        if head.len() != 3 { continue }
+        let size = std.text.parse_u64(head[2]) ?? return
+        if (at + size).to_i64() > got { return }
+        blob(mut l, mut changes[k], out[at..at + size], sizes[k] - 1)
+        at += size + 1
+    }
+}
+
+/// Takes the contents that git has, when they are what the file had: `want` bytes.
+priv fn blob(mut l: app.checkpoint.Log, mut c: app.checkpoint.Change, data: [u8], want: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    if data.len() == want {
+        c.old = l.put(c.path, data)
+        return
+    }
+    // git keeps line ends as LF where the file has CRLF. Any other difference is a filter, as for large files.
+    let text = (std.text.from_utf8_slice(data) ?? "").replace("\n", "\r\n")
+    if text.len() == want { c.old = l.put(c.path, text) } else { c.why = "git stores it in another form (LFS?): git checkout brings it back" }
+}
+
+/// Notes whether the index has the file as a program. False when it has something else.
+priv fn indexed(mut c: app.checkpoint.Change, mode: str) -> bool {
+    if mode == ":120000" { c.why = "it was a symbolic link" }
+    c.old_mode = if mode == ":100755" { 1 } else { 2 }
+    mode == ":100644" || mode == ":100755"
+}
+
+/// How HEAD came to another commit during the command, other than by committing; "" when it did not.
+priv fn Watch.moved(w: Watch) -> str needs { app.sys.C } {
+    let path = "${w.git}/logs/HEAD"
+    if facts_of(path)[1] <= w.head { return "" }
+    let .Ok(file) = app.checkpoint.load(path, MAX_BYTES) else { return "" }
+    if file.data.len() <= w.head { return "" }
+    for line in std.text.from_utf8_lossy(file.data.view_of()[w.head..]).split("\n") {
+        let ids = line.split(" ")
+        let tab = line.find("\t") ?? continue
+        if ids.len() > 2 && ids[0] != ids[1] && !line[tab + 1..].starts_with("commit") { return line[tab + 1..].clone() }
+    }
+    ""
+}
+
+/// The files under the workspace that differ from the copied index or are not in it. Ignored files are not listed.
+priv fn Watch.list(w: Watch) -> Result<Vec<Entry>, str> needs { app.sys.C, std.sys.Fs } {
+    let words = "ls-files\0-z\0-t\0-m\0-o\0--debug\0--exclude-standard"
+    if std.sys.Fs.exists("${w.common}/info/exclude") ?? false { words.push("\0--exclude-from=${w.common}/info/exclude") }
+    let buf: Vec<u8> = std.Vec.zeroed_u8(LIST_BYTES)
+    let n = w.run(words, "", mut buf)
+    if n == 0 - std.os.EFBIG.to_i64() { return .Err("too many files here are new or changed") }
+    if n == 0 - std.os.ETIMEDOUT.to_i64() { return .Err("git takes too long to list the files here") }
+    if n < 0 { return .Err("git could not list the files here") }
+    let out: Vec<Entry> = []
+    let end = n.to_u64()
+    let at: u64 = 0
+    while at + 2 < end {
+        let from = at + 2
+        let tracked = buf[at] != '?'
+        at = from
+        while at < end && buf[at] != 0 { at += 1 }
+        let e = Entry { path: std.text.from_utf8_slice(buf[from..at]) ?? "", tracked: tracked }
+        at += 1
+        if tracked && at + 1 < end && buf[at] == ' ' && buf[at + 1] == ' ' {
+            // Five lines of what the index remembers; "  size: N\tflags: F" is the last.
+            let start = at
+            let lines: u64 = 0
+            while at < end && lines < 5 {
+                if buf[at] == '\n' { lines += 1 }
+                at += 1
+            }
+            let facts = std.text.from_utf8_lossy(buf[start..at])
+            let key = "  size: "
+            let digits = (facts.find(key) ?? 0) + key.len()
+            e.size = std.text.parse_u64(facts[digits..facts.find_from("\t", digits) ?? digits]) ?? 0
+        }
+        if e.path.is_empty() || e.path.ends_with("/") { continue }
+        out.push(e)
+        if out.len() > MAX_FILES { return .Err("too many files here are new or changed") }
+    }
+    .Ok(out)
+}
+
+/// Runs git with `words` (parted by zero bytes) on the repository's objects and our copy of its index.
+priv fn Watch.run(w: Watch, words: str, input: str, mut out: Vec<u8>) -> i64 needs { app.sys.C } {
+    let args = "git\0-C\0${w.root}\0-c\0core.fsmonitor=false\0-c\0filter.lfs.clean=\0-c\0filter.lfs.process=\0-c\0filter.lfs.required=false\0$words"
+    let env = "GIT_DIR=${w.own}\0GIT_WORK_TREE=${w.top}\0GIT_INDEX_FILE=${w.own}/index\0GIT_OBJECT_DIRECTORY=${w.common}/objects\0GIT_ALTERNATE_OBJECT_DIRECTORIES=\0GIT_OPTIONAL_LOCKS=0\0GIT_TERMINAL_PROMPT=0"
+    app.sys.C.run(args, env, input, mut out, WAIT_MS)
+}
+
+/// The repository around the workspace. Its files are read, but no program of it runs.
+priv fn find(cwd: str) -> Watch needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    let root = std.sys.Fs.resolve(cwd) ?? cwd.clone()
+    let w = Watch { cwd: cwd.clone(), root: root.clone(), top: root }
+    while !(std.sys.Fs.exists("${w.top}/.git") ?? false) {
+        if w.top.len() < 2 {
+            w.off = "this folder is not in a git repository"
+            return w
+        }
+        w.top = std.path.parent(w.top) ?? "/"
+    }
+    w.git = "${w.top}/.git"
+    // A worktree or a submodule has a file that names the folder.
+    let link = std.sys.Fs.read_text(w.git) ?? ""
+    if link.starts_with("gitdir: ") { w.git = std.sys.Fs.resolve(std.path.join(w.top, link[8..].trim())) ?? "" }
+    let shared = std.sys.Fs.read_text("${w.git}/commondir") ?? ""
+    w.common = if shared.is_empty() { w.git.clone() } else { std.sys.Fs.resolve(std.path.join(w.git, shared.trim())) ?? "" }
+    let config = std.sys.Fs.read_text("${w.common}/config") ?? ""
+    if config.contains("objectformat") || config.contains("objectFormat") || config.contains("refstorage") || config.contains("refStorage") {
+        w.off = "this repository has a format that is not followed"
+    } else if !has_git() {
+        w.off = "git is not installed"
+    }
+    w
+}
+
+/// On a Mac without the developer tools /usr/bin/git only opens a window that offers them.
+priv fn has_git() -> bool needs { std.sys.Fs, std.sys.Env } {
+    for dir in (std.sys.Env.var("PATH") ?? "").split(":") {
+        if !(std.sys.Fs.exists("$dir/git") ?? false) { continue }
+        if dir != "/usr/bin" || !(std.os.target() is .MacOs) { return true }
+        return (std.sys.Fs.exists("/var/db/xcode_select_link") ?? false) || (std.sys.Fs.exists("/Library/Developer/CommandLineTools") ?? false)
+    }
+    false
+}
+
+/// Our own folder for git, with a copy of the index as it is now. The copy keeps its date: git reads files that are as new as the index.
+priv fn own_git(w: Watch) -> bool needs { app.sys.C } {
+    let own = w.own
+    if facts_of("$own/HEAD")[0] == 0 {
+        if app.sys.C.file_save("$own/refs/none", "", 384, 0) != 0 || app.sys.C.file_save("$own/HEAD", "ref: refs/heads/none\n", 384, 0) != 0 { return false }
+    }
+    let copy = facts_of("$own/index")
+    let now = facts_of("${w.git}/index")
+    if copy[0] != 0 && copy[4] == now[4] && copy[1] == now[1] { return true }
+    let index = match app.checkpoint.load("${w.git}/index", MAX_BYTES) {
+        .Ok(f) => f,
+        .Err(_) => return false,
+    }
+    // A new repository has none.
+    if index.stamp == 0 { return copy[0] == 0 || app.sys.C.file_remove("$own/index", 0, own.len()) == 0 }
+    app.sys.C.file_save("$own/index", index.data, 384, copy[0]) == 0 && app.sys.C.file_date("$own/index", index.at) == 0
+}
+
+/// What `file_look` says; zeros for no file.
+priv fn facts_of(path: str) -> [u64; 6] needs { app.sys.C } {
+    let out: [u64; 6] = [0; 6]
+    let _ = app.sys.C.file_look(path, mut out)
+    out
+}
+
+priv fn index_of(list: Vec<Kept>, path: str) -> u64 {
+    for i in 0..list.len() { if list[i].path == path { return i } }
+    list.len()
+}
+
+/// git never lists such a path, but an index that a command wrote can hold anything.
+priv fn unsafe(path: str) -> bool {
+    for part in path.split("/") { if part.is_empty() || part == ".." || part == ".git" { return true } }
+    false
+}

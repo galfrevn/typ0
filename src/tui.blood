@@ -32,6 +32,7 @@ priv const MENU_HELP: u8 = 7
 priv const MENU_PROMPTS: u8 = 8
 priv const MENU_THEME: u8 = 9
 priv const MENU_JOBS: u8 = 10
+priv const MENU_UNDO: u8 = 14
 priv const MENU_SANDBOX: u8 = 11
 priv const MENU_HISTORY: u8 = 12
 
@@ -920,6 +921,22 @@ priv fn app_open_prompt_menu(mut ui: App) {
     app_show_menu(mut ui, "fork", move items, "↑↓ navigate     enter fork     esc close", 5, MENU_PROMPTS)
 }
 
+/// The turns that changed files; picking one takes back everything from there on.
+@inline(never)
+priv fn app_open_undo_menu(mut ui: App) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    let now = app.sys.C.unix_ms()
+    let items: Vec<app.menu.Item> = []
+    for t in ui.a.undo.log.turns() {
+        let files = if t.files == 1 { "1 file" } else { "${t.files} files" }
+        items.push(app.menu.Item { name: t.title.clone(), about: files, tail: app.session.ago(t.id, now), value: "${items.len() + 1}" })
+    }
+    if items.is_empty() {
+        app_notice_block(mut ui, "Nothing to undo in this session", false)
+        return
+    }
+    app_show_menu(mut ui, "undo", move items, "↑↓ navigate     enter back to before this turn     esc close", 8, MENU_UNDO)
+}
+
 priv fn app_start_get(ui: App, path: str, mut buf: std.bytes.Bytes) -> i32 needs { app.sys.C } {
     let url = ui.a.cfg.base.clone()
     url.push(path)
@@ -1266,6 +1283,7 @@ priv fn app_replace_agent(mut ui: App, sid: str, move msgs: Vec<app.types.Msg>) 
     next.context = ui.a.context
     ui.stuck = false
     app.agent.Agent.move_jobs_to(mut ui.a, mut next)
+    ui.a.undo.log.close()
     ui.a = next
     ui.live = app.markdown.Live.new()
     ui.stream_block = false
@@ -1363,6 +1381,7 @@ priv fn app_load_session(mut ui: App, id: str) needs { app.sys.C, std.sys.Fs, st
             let moved = !cwd.is_empty() && cwd != ui.cwd
             app_enter_folder(mut ui, cwd)
             app_replace_agent(mut ui, id, msgs)
+            app_recall_files(mut ui)
             app_recall(mut ui, id, true)
             app_clear_transcript(mut ui)
             app_replay_msgs(mut ui)
@@ -1512,6 +1531,7 @@ priv fn app_menu_accept(mut ui: App, now: u64) needs { app.sys.C, std.sys.Fs, st
         }
         MENU_HISTORY => ui.comp.set(value),
         MENU_PROMPTS => { app_fork_prompt(mut ui, value, now) }
+        MENU_UNDO => { app_cmd_undo(mut ui, value, false) }
         MENU_JOBS => {
             ui.job_log = [ui.a.job_log(std.text.parse_u64(value) ?? 0)]
             app_fill_detail(mut ui)
@@ -1602,6 +1622,14 @@ priv fn app_cmd_status(mut ui: App) needs { app.sys.C, std.sys.Fs, std.sys.Env }
     let rows = app.activity.notice(text, false, ui.scr.cols)
     app_commit_block(mut ui, rows)
     ui.paint_dirty = true
+}
+
+/// After a resume: what the model knew of the files, and an /undo that no prompt followed.
+priv fn app_recall_files(mut ui: App) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    let saved = app.session.saved_at(ui.a.session)
+    ui.a.undo.recall(ui.a.msgs, saved, ui.cwd)
+    let untold = ui.a.undo.log.untold(saved / 1_000_000)
+    if !untold.is_empty() { ui.bang_notes = "<user-command>\n$untold</user-command>\n" }
 }
 
 /// Takes back the last turns' file changes, or brings them back, and lets the model know with the next prompt.
@@ -1714,7 +1742,7 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
             }
         }
         .Undo => {
-            app_cmd_undo(mut ui, rest, false)
+            if rest == "list" { app_open_undo_menu(mut ui) } else { app_cmd_undo(mut ui, rest, false) }
         }
         .Redo => { app_cmd_undo(mut ui, rest, true) }
         .Copy => { app_cmd_copy(mut ui, now) }
@@ -2214,6 +2242,13 @@ priv fn app_save_draft(mut ui: App) needs { app.sys.C, std.sys.Fs, std.sys.Env }
 /// The race of the command line, while the interface steps aside.
 @inline(never)
 priv fn app_race(mut ui: App, rest: str, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let argv: Vec<str> = ["race"]
+    argv.append_move(app.fleet.words(rest))
+    let args = app.cli.parse(argv)
+    if args.action is .Bad(why) {
+        app_notice_block(mut ui, why, true)
+        return
+    }
     if rest.is_empty() || app_busy(ui) {
         app_notice_block(mut ui, if rest.is_empty() { "Several tries at once, the first that passes wins: /race -n 3 --check \"npm test\" fix the login test" } else { "Wait until the reply is there" }, true)
         return
@@ -2226,9 +2261,7 @@ priv fn app_race(mut ui: App, rest: str, now: u64) needs { app.sys.C, std.sys.Fs
     app_flush_out(mut ui, false)
     ui.out.clear()
     app.sys.C.term_cooked()
-    let argv: Vec<str> = ["race"]
-    argv.append_move(app.fleet.words(rest))
-    let _ = app.fleet.run(argv, ui.a.cfg.clone(), ui.cwd)
+    let _ = app.fleet.run(args, ui.a.cfg.clone(), ui.cwd)
     let _ = app.sys.C.term_raw()
     let _ = app.sys.C.stdout_write("\x1b[?2004h\x1b[>1u\x1b[?7l")
     ui.force_live = true
@@ -2628,6 +2661,7 @@ priv fn app_resume_at_start(mut ui: App, id: str, with_model: bool) needs { app.
     }
     if app.session.info(id) is .Some(i) { app_enter_folder(mut ui, i.cwd) }
     app_replace_agent(mut ui, id, msgs)
+    app_recall_files(mut ui)
     app_recall(mut ui, id, with_model)
     app_replay_msgs(mut ui)
     ui.paint_dirty = true
@@ -2827,6 +2861,7 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
         ui.a.cancel()
     }
     ui.a.jobs_stop_all()
+    ui.a.undo.log.close()
     let had_messages = ui.a.msgs.len() > 0 && !ui.a.session.is_empty()
     let session_id = ui.a.session.clone()
     ui.out.clear()

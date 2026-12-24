@@ -186,41 +186,29 @@ priv fn key_is(src: [u8], start: u64, end: u64, want: str) -> bool {
     true
 }
 
+/// Nothing more can be read.
+priv fn Scan.give_up(mut s: Scan) {
+    s.bad = true
+    s.at = s.src.len()
+}
+
 priv fn Scan.next_key(mut s: Scan) -> Option<(u64, u64)> {
     let src: [u8] = s.src
     let n: u64 = src.len()
-    let at: u64 = ws_at(src, s.at)
-    if at >= n {
-        s.bad = true
-        s.at = n
+    let i: u64 = ws_at(src, s.at)
+    if i < n && src[i] == '}' {
+        s.at = i + 1
         return .None
     }
-    let first: u8 = src[at]
-    if first == '}' {
-        s.at = at + 1
+    if i < n && src[i] == ',' { i = ws_at(src, i + 1) }
+    let end: u64 = if i < n && src[i] == '"' { quote_end(src, i + 1, n) } else { n }
+    let colon: u64 = if end < n { ws_at(src, end + 1) } else { n }
+    if colon >= n || src[colon] != ':' {
+        s.give_up()
         return .None
     }
-    let i: u64 = if first == ',' { ws_at(src, at + 1) } else { at }
-    if i >= n || src[i] != '"' {
-        s.bad = true
-        s.at = n
-        return .None
-    }
-    let ks: u64 = i + 1
-    let ke: u64 = quote_end(src, ks, n)
-    if ke >= n {
-        s.bad = true
-        s.at = n
-        return .None
-    }
-    let v: u64 = ws_at(src, ke + 1)
-    if v >= n || src[v] != ':' {
-        s.bad = true
-        s.at = n
-        return .None
-    }
-    s.at = ws_at(src, v + 1)
-    .Some((ks, ke))
+    s.at = ws_at(src, colon + 1)
+    .Some((i + 1, end))
 }
 
 priv fn Scan.enter(mut s: Scan, open: u8) -> bool {
@@ -234,72 +222,32 @@ priv fn Scan.enter(mut s: Scan, open: u8) -> bool {
 
 priv fn Scan.skip(mut s: Scan) {
     let src: [u8] = s.src
-    let n: u64 = src.len()
-    if s.at >= n { return }
-    let c: u8 = src[s.at]
-    if c == '"' {
-        let end: u64 = quote_end(src, s.at + 1, n)
-        if end >= n { s.bad = true }
-        s.at = if end < n { end + 1 } else { n }
-        return
-    }
-    if c != '{' && c != '[' {
-        let i: u64 = s.at
-        while i < n {
-            let x: u8 = src[i]
-            if is_ws(x) || x == ',' || x == '}' || x == ']' { break }
-            i += 1
-        }
-        s.at = i
-        return
-    }
-    let i: u64 = s.at
     let depth: u64 = 0
-    while i < n {
-        let x: u8 = src[i]
-        if x == '"' {
-            let end: u64 = quote_end(src, i + 1, n)
-            if end >= n {
-                s.at = n
+    while s.at < src.len() {
+        let c: u8 = src[s.at]
+        if depth == 0 && (c == ',' || c == '}' || c == ']' || is_ws(c)) { return }
+        s.at += 1
+        if c == '"' {
+            s.at = quote_end(src, s.at, src.len()) + 1
+            if s.at > src.len() {
+                s.give_up()
                 return
             }
-            i = end + 1
+        } else if c == '{' || c == '[' {
+            depth += 1
+        } else if c == '}' || c == ']' {
+            depth -= 1
+        } else {
             continue
         }
-        if x == '{' || x == '[' {
-            depth += 1
-            i += 1
-        } else if x == '}' || x == ']' {
-            if depth <= 1 {
-                s.at = i + 1
-                return
-            }
-            depth -= 1
-            i += 1
-        } else {
-            i += 1
-        }
+        if depth == 0 { return }
     }
-    s.at = n
 }
 
 priv fn Scan.str(mut s: Scan) -> str {
-    let src: [u8] = s.src
-    let n: u64 = src.len()
-    if s.at >= n || src[s.at] != '"' {
-        s.bad = true
-        s.at = n
-        return ""
-    }
-    let start: u64 = s.at
-    let p: u64 = s.at
-    let out: str = std.json.get_str(src, mut p) catch { std.json.Bad { .. } => "" }
-    if p <= start || p > n {
-        s.bad = true
-        s.at = n
-        return ""
-    }
-    s.at = p
+    let from: u64 = s.at
+    let out: str = std.json.get_str(s.src, mut s.at) catch { std.json.Bad { .. } => "" }
+    if s.at <= from || s.at > s.src.len() { s.give_up() }
     out
 }
 
@@ -331,91 +279,40 @@ priv fn Scan.value_uint(mut s: Scan) -> u64 {
     0
 }
 
+/// A price in dollars as millionths, rounded. Small ones come as 2.4e-05.
 priv fn Scan.cost_micros(mut s: Scan) -> u64 {
-    let src: [u8] = s.src
-    let n: u64 = src.len()
     let i: u64 = s.at
-    if i >= n || (src[i] != '-' && (src[i] < '0' || src[i] > '9')) {
-        s.skip()
-        return 0
-    }
-    let neg: bool = src[i] == '-'
-    if neg { i += 1 }
-    let mant: u64 = 0
-    let scale: i64 = 0
-    while i < n && src[i] >= '0' && src[i] <= '9' {
-        let d: u64 = (src[i] - '0').to_u64()
-        if !(mant == 0 && d == 0) {
-            if mant < 1000000000000000000 {
-                mant = mant * 10 + d
-            } else if scale < 1000 {
-                scale += 1
-            }
-        }
+    s.skip()
+    let value: u64 = 0
+    let scale: i64 = 6
+    let point = false
+    while i < s.at {
+        let c: u8 = s.src[i]
         i += 1
+        if c == '.' {
+            point = true
+        } else if c == 'e' || c == 'E' {
+            let down = s.src[i] == '-'
+            if down || s.src[i] == '+' { i += 1 }
+            let e = std.num.min(app.json.number_span(s.src, i, s.at) ?? 0, 100).to_i64()
+            scale += if down { -e } else { e }
+            break
+        } else if c < '0' || c > '9' {
+            return 0
+        } else if value < 100_000_000_000_000_000 {
+            value = value * 10 + (c - '0').to_u64()
+            if point { scale -= 1 }
+        } else if !point { scale += 1 }
     }
-    if i < n && src[i] == '.' {
-        i += 1
-        while i < n && src[i] >= '0' && src[i] <= '9' {
-            let d: u64 = (src[i] - '0').to_u64()
-            if mant == 0 && d == 0 {
-                if scale > -1000 { scale -= 1 }
-            } else if mant < 1000000000000000000 {
-                mant = mant * 10 + d
-                if scale > -1000 { scale -= 1 }
-            }
-            i += 1
-        }
+    while scale > 0 {
+        value = value.saturating_mul(10)
+        scale -= 1
     }
-    if i < n && (src[i] == 'e' || src[i] == 'E') {
-        i += 1
-        let eneg: bool = i < n && src[i] == '-'
-        if i < n && (src[i] == '-' || src[i] == '+') { i += 1 }
-        let ex: u64 = 0
-        while i < n && src[i] >= '0' && src[i] <= '9' {
-            if ex < 1000 {
-                ex = ex * 10 + (src[i] - '0').to_u64()
-                if ex > 1000 { ex = 1000 }
-            }
-            i += 1
-        }
-        if eneg {
-            if scale > -2000 { scale -= ex.to_i64() }
-        } else {
-            if scale < 2000 { scale += ex.to_i64() }
-        }
+    while scale < -1 {
+        value /= 10
+        scale += 1
     }
-    s.at = i
-    if neg || mant == 0 { return 0 }
-    let p: i64 = scale + 6
-    if p >= 0 {
-        let lim: u64 = 10000000000000000000
-        let v: u64 = mant
-        let k: u64 = p.to_u64()
-        let j: u64 = 0
-        while j < k {
-            if v >= lim / 10 { return std.u64.MAX }
-            v *= 10
-            j += 1
-        }
-        v
-    } else {
-        let q: u64 = (0i64 - p).to_u64()
-        if q > 19 { return 0 }
-        let div: u64 = 1
-        let j: u64 = 0
-        while j < q {
-            if div > std.u64.MAX / 10 { return 0 }
-            div *= 10
-            j += 1
-        }
-        let quo: u64 = mant / div
-        let rem: u64 = mant % div
-        if rem >= div / 2 {
-            if quo == std.u64.MAX { return quo }
-            quo + 1
-        } else { quo }
-    }
+    if scale == 0 { value } else { value.saturating_add(5) / 10 }
 }
 
 priv fn parse_event(mut d: Decoder, src: [u8], mut out: Vec<app.types.StreamEvent>) {
