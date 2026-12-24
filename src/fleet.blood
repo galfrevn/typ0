@@ -6,8 +6,6 @@ priv const PAINT_MS: u64 = 200
 /// So much of what a failed check printed goes back to the agent.
 priv const CHECK_TEXT: u64 = 8000
 priv const LONGEST_PAUSE_MS: u64 = 60_000
-/// Between two agents that ask again after a pause.
-priv const GAP_MS: u64 = 100
 /// After so many pauses without one answer the agents may give up.
 priv const MAX_PAUSES: u64 = 10
 
@@ -88,10 +86,11 @@ priv struct Fleet {
     files: Vec<Held> = []
     seen: Vec<Seen> = []
     tick: u64 = 0
-    /// Nobody asks the gateway before this time.
+    /// Nobody asks the gateway before this time, and then one after the other: `turn` is when the next one may, `gap` the time between two.
     opens: u64 = 0
     pauses: u64 = 0
-    queued: u64 = 0
+    turn: u64 = 0
+    gap: u64 = 0
     /// Why nothing more starts.
     stop: str = ""
     last_error: str = ""
@@ -478,7 +477,7 @@ priv fn work(mut f: Fleet) -> u8 needs { app.sys.C, std.sys.Fs, std.sys.Env, std
 }
 
 priv fn may_start(f: Fleet, busy: u64, now: u64) -> bool {
-    if f.next >= f.items.len() || !f.stop.is_empty() || now < f.opens { return false }
+    if f.next >= f.items.len() || !f.stop.is_empty() || now < f.turn { return false }
     if f.o.max_cost == 0 || busy == 0 { return true }
     // Lines that would be cut off at the limit are money for nothing.
     let done = f.good + f.bad
@@ -489,6 +488,7 @@ priv fn may_start(f: Fleet, busy: u64, now: u64) -> bool {
 priv fn begin(mut f: Fleet, i: u64, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     let item = f.next
     f.next += 1
+    if f.gap > 0 { f.turn = now + f.gap }
     let agent = app.agent.Agent.new(f.cfg.clone(), f.cwd, "")
     agent.gate_writes = f.o.jobs > 1
     agent.msgs.push(app.types.Msg { role: .System, text: f.system.clone() })
@@ -500,7 +500,7 @@ priv fn begin(mut f: Fleet, i: u64, now: u64) needs { app.sys.C, std.sys.Fs, std
 priv fn pause_ms(f: Fleet, now: u64) -> i32 needs { app.sys.C } {
     let best: u64 = if f.live { PAINT_MS } else { 60_000 }
     if f.o.max_ms > 0 { best = std.num.min(best, (f.started + f.o.max_ms).saturating_sub(now)) }
-    if now < f.opens { best = std.num.min(best, f.opens - now) }
+    if now < f.turn { best = std.num.min(best, f.turn - now) }
     for w in f.team {
         if w.stage == .Free { continue }
         best = std.num.min(best, w.until.saturating_sub(now))
@@ -550,7 +550,10 @@ priv fn serve(mut f: Fleet, i: u64, now: u64) needs { app.sys.C, std.sys.Fs, std
     let waited = f.team[i].agent.phase == .Waiting
     let events: Vec<app.agent.Event> = []
     f.team[i].agent.poll(mut events)
-    if waited && f.team[i].agent.phase == .Streaming { f.pauses = 0 }
+    if waited && f.team[i].agent.phase == .Streaming {
+        f.pauses = 0
+        f.gap -= (f.gap + 7) / 8
+    }
     let ended = false
     for e in move events {
         match e {
@@ -715,13 +718,14 @@ priv fn hold_back(mut f: Fleet, i: u64, now: u64) {
         f.team[i].refused = true
         if now >= f.opens {
             f.pauses += 1
-            f.queued = 0
             f.opens = now + std.num.min(LONGEST_PAUSE_MS, 500 << std.num.min(f.pauses, 8))
+            f.turn = f.opens
+            f.gap = std.num.min(f.gap * 2 + 8, 1000)
         }
         if f.pauses < MAX_PAUSES { f.team[i].agent.retry_index = 0 }
     }
-    f.team[i].agent.retry_deadline = f.opens + f.queued * GAP_MS
-    f.queued += 1
+    f.team[i].agent.retry_deadline = f.turn
+    f.turn += f.gap
 }
 
 /// Its next step would be a request.
