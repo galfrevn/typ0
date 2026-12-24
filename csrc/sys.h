@@ -57,6 +57,9 @@ void sys_mcp_watch(int32_t delta);   // number of MCP calls waiting on server fd
 // ---- fleet.c: for many agents at once
 void sys_fleet_room(int32_t agents);  // enough file descriptors for that many
 int32_t sys_clone(const uint8_t *from, size_t from_len, const uint8_t *to, size_t to_len);  // copy-on-write copy of a folder, -1 when this system has none
+int32_t sys_hold(const uint8_t *path, size_t len);  // locks a file until this program ends; -1 when another one has it
+// Deletes the folder `name` in `runs`, in a process of its own that may outlive this one.
+void sys_remove_run(const uint8_t *runs, size_t runs_len, const uint8_t *name, size_t name_len);
 
 // ---- search.c: parallel literal prefilter for the grep tool
 // rels is NUL-separated paths relative to root; hits is filled with 1 per rel. 0 ok, -1 fallback.
