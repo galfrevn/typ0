@@ -653,40 +653,35 @@ priv fn compile_alt(p: [u8], mut at: u64, mut re: Regex) {
 }
 
 /// The longest text that every match holds, for the quick look at a file.
-priv fn required_literal(p: [u8], mut re: Regex) {
-    if has_alt(p, 0) { return }
-    let cur: std.bytes.Bytes = std.bytes.Bytes.with_capacity(p.len())
-    let best: std.bytes.Bytes = std.bytes.Bytes.new()
-    let i: u64 = 0u64
-    while i <= p.len() {
-        let next = p.len() + 1
-        let flush = true
-        if i < p.len() {
-            let end = atom_end(p, i)
-            let q = quant_at(p, end)
-            let c = p[i]
-            let sign = c == '.' || c == '^' || c == '$' || c == '[' || (c == '(' && end != i + 2)
-            if c == '\\' && i + 1 < p.len() {
-                c = p[i + 1]
-                let lo = fold_byte(c)
-                sign = lo == 'b' || lo == 'd' || lo == 'w' || lo == 's'
-                if !sign { c = escaped(c, mut re) }
+priv fn required_literal(mut re: Regex) {
+    let from: u64 = 0
+    let best: u64 = 0
+    let len: u64 = 0
+    let i: u64 = 0
+    while i < re.ops.len() {
+        if re.ops[i].op == OP_CHAR {
+            i += 1
+            if i - from > len {
+                best = from
+                len = i - from
             }
-            next = if q.ok { q.next } else { end }
-            flush = q.ok || sign
-            if !sign && (!q.ok || q.min > 0) {
-                cur.push_byte(if re.icase { fold_byte(c) } else { c })
-                if c == '(' && p[i] == '(' { cur.push_byte(')') }
-            }
+            continue
         }
-        if flush {
-            if cur.len() > best.len() { std.mem.swap(mut cur, mut best) }
-            cur.clear()
+        if re.ops[i].op == OP_SPLIT {
+            // What a split goes around may be missing: a repeated part, or one of several, which ends in a jump behind the last.
+            let next = re.ops[i].b
+            let end = re.ops[next - 1]
+            i = if end.op == OP_JUMP && end.a > next { end.a } else { next }
+        } else {
+            i += 1
         }
-        i = next
+        from = i
     }
-    re.has_lit = best.len() > 0
-    re.literal = std.bytes.Bytes.into_vec(move best)
+    for k in best..best + len {
+        let b = re.ops[k].a.to_u8()
+        re.literal.push(if re.icase { fold_byte(b) } else { b })
+    }
+    re.has_lit = len > 0
 }
 
 /// Whether "(?i)" or "(?i:" stands in the pattern: then all of it ignores case.
@@ -715,7 +710,7 @@ priv fn compile_regex(pat: str, icase: bool) -> Regex {
     if at < p.len() && re.odd.is_empty() { re.odd = ") without its other half" }
     emit(mut re, OP_MATCH, 0u64, 0u64)
     if !re.odd.is_empty() { return re }
-    required_literal(p, mut re)
+    required_literal(mut re)
     re.plain = re.literal.len() + 1u64 == re.ops.len()
     for op in re.ops {
         if op.op != OP_CHAR && op.op != OP_MATCH { re.plain = false }
