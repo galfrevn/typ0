@@ -87,36 +87,12 @@ pub fn leave(s: Screen) -> str {
     out
 }
 
-priv fn screen_up(mut out: std.bytes.Bytes, n: u64) {
-    if n > 0 {
-        out.push_str("\x1b[")
-        out.push_u64(n)
-        out.push_str("A")
-    }
-}
-
-priv fn screen_down(mut out: std.bytes.Bytes, n: u64) {
-    if n > 0 {
-        out.push_str("\x1b[")
-        out.push_u64(n)
-        out.push_str("B")
-    }
-}
-
-priv fn screen_right(mut out: std.bytes.Bytes, n: u64) {
-    if n > 0 {
-        out.push_str("\x1b[")
-        out.push_u64(n)
-        out.push_str("C")
-    }
-}
-
-priv fn screen_goto_row(mut out: std.bytes.Bytes, from: u64, to: u64) {
-    if to > from {
-        screen_down(mut out, to - from)
-    } else if to < from {
-        screen_up(mut out, from - to)
-    }
+/// Moves the cursor `n` cells: 'A' is up, 'B' down and 'C' right.
+priv fn move_by(mut out: std.bytes.Bytes, n: u64, way: u8) {
+    if n == 0 { return }
+    out.push_str("\x1b[")
+    out.push_u64(n)
+    out.push_byte(way)
 }
 
 /// Appends the bytes that turn the current live area into `f`, inside one synchronized update.
@@ -153,105 +129,46 @@ pub fn Screen.paint(mut s: Screen, move f: Frame, mut out: std.bytes.Bytes) {
         s.tail.drop_front(known - KEEP_ROWS)
     }
 
+    out.push_str("\x1b[?2026h\x1b[?25l\r")
+    // The row where the cursor is.
+    let cur: u64 = 0
     if commit.len() == 0 && new_n == old_n {
-        let any: bool = false
-        let i: u64 = 0
-        while i < new_n {
-            if live[i] != s.live[old_start + i] {
-                any = true
+        move_by(mut out, old_at, 'A')
+        for i in 0..new_n {
+            let before = s.live[old_start + i]
+            if live[i] == before { continue }
+            move_by(mut out, i - cur, 'B')
+            cur = i
+            if before.len() > 0 && live[i].starts_with(before) && live[i].byte(before.len()) < 0x80 {
+                out.push_byte('\r')
+                move_by(mut out, app.width.cells(before), 'C')
+                put_row(mut out, live[i][before.len()..].clone())
+            } else {
+                out.push_str("\r\x1b[K")
+                put_row(mut out, live[i])
             }
-            i += 1
         }
-        if !any {
-            out.push_str("\x1b[?2026h\x1b[?25l\r")
-            screen_goto_row(mut out, old_at, target_row)
-            screen_right(mut out, target_col)
-            out.push_str(if f.hidden { "\x1b[?25l\x1b[?2026l" } else { "\x1b[?25h\x1b[?2026l" })
-            s.live = live
-            s.at = target_row
-            return
+    } else {
+        if old_total == 0 && commit.len() + new_n <= h {
+            out.push_str("\x1b[${h - commit.len() - new_n + 1};1H")
+        } else {
+            move_by(mut out, old_at, 'A')
+            out.push_str("\x1b[J")
         }
-        out.push_str("\x1b[?2026h\x1b[?25l\r")
-        screen_up(mut out, old_at)
-        let cur: u64 = 0
-        let i2: u64 = 0
-        while i2 < new_n {
-            if live[i2] != s.live[old_start + i2] {
-                screen_down(mut out, i2 - cur)
-                let before = s.live[old_start + i2]
-                let grew = before.len() > 0 && live[i2].starts_with(before)
-                if grew && live[i2].byte(before.len()) < 0x80 {
-                    out.push_byte('\r')
-                    screen_right(mut out, app.width.cells(before))
-                    put_row(mut out, live[i2][before.len()..].clone())
-                } else {
-                    out.push_str("\r\x1b[K")
-                    put_row(mut out, live[i2])
-                }
-                cur = i2
-            }
-            i2 += 1
-        }
-        out.push_str("\r")
-        screen_goto_row(mut out, cur, target_row)
-        screen_right(mut out, target_col)
-        out.push_str(if f.hidden { "\x1b[?25l\x1b[?2026l" } else { "\x1b[?25h\x1b[?2026l" })
-        s.live = live
-        s.at = target_row
-        return
-    }
-
-    let committed: u64 = commit.len()
-    if old_total == 0 && committed + new_n <= h {
-        let top: u64 = h - committed - new_n
-        out.push_str("\x1b[?2026h\x1b[?25l\x1b[")
-        out.push_u64(top + 1)
-        out.push_str(";1H")
         for row in commit {
             put_row(mut out, row)
             out.push_str("\r\n")
         }
-        let j0: u64 = 0
-        while j0 < new_n {
-            put_row(mut out, live[j0])
-            if j0 + 1 < new_n {
-                out.push_str("\r\n")
-            }
-            j0 += 1
+        for i in 0..new_n {
+            if i > 0 { out.push_str("\r\n") }
+            put_row(mut out, live[i])
         }
-        out.push_str("\r")
-        if new_n > 0 {
-            screen_up(mut out, new_n - 1 - target_row)
-        }
-        screen_right(mut out, target_col)
-        out.push_str(if f.hidden { "\x1b[?25l\x1b[?2026l" } else { "\x1b[?25h\x1b[?2026l" })
-        s.live = live
-        s.at = target_row
-        return
+        cur = new_n.saturating_sub(1)
     }
-    out.push_str("\x1b[?2026h\x1b[?25l\r")
-    screen_up(mut out, old_at)
-    out.push_str("\x1b[J")
-    for row in commit {
-        put_row(mut out, row)
-        out.push_str("\r\n")
-    }
-    if new_n > 0 {
-        let j: u64 = 0
-        while j < new_n {
-            put_row(mut out, live[j])
-            if j + 1 < new_n {
-                out.push_str("\r\n")
-            }
-            j += 1
-        }
-        out.push_str("\r")
-        screen_up(mut out, new_n - 1 - target_row)
-    } else {
-        out.push_str("\r")
-    }
-    screen_right(mut out, target_col)
-    out.push_str(if f.hidden { "\x1b[?25l\x1b[?2026l" } else { "\x1b[?25h\x1b[?2026l" })
+    out.push_byte('\r')
+    if target_row > cur { move_by(mut out, target_row - cur, 'B') } else { move_by(mut out, cur - target_row, 'A') }
+    move_by(mut out, target_col, 'C')
+    out.push_str(if f.hidden { "\x1b[?2026l" } else { "\x1b[?25h\x1b[?2026l" })
     s.live = live
     s.at = target_row
 }

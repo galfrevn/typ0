@@ -1,15 +1,15 @@
 /// The model lists of the gateway and of other servers (GET {base}/models).
 namespace app.models
 
-/// Language models that can use tools, in catalog order. `provider` is "" for the gateway, or goes before each id.
+/// Language models that can use tools, the newest first. `provider` is "" for the gateway, or goes before each id.
 @overflow(wrap)
 pub fn parse(body: [u8], provider: str) -> Vec<app.types.Model> {
     let out: Vec<app.types.Model> = Vec.new()
     let pos: u64 = 0
     loop {
         let step_opt = app.json.next_field(body, pos)
-        let .Some(step) = step_opt else { return out }
-        let .Some(f) = step.0 else { return out }
+        let .Some(step) = step_opt else { break }
+        let .Some(f) = step.0 else { break }
         pos = step.1
         if app.json.key_is(body, f.key_start, f.key_end, "data") && f.val_start < f.val_end && body[f.val_start] == '[' {
             let items_opt = app.json.array_items(body, f.val_start, f.val_end)
@@ -22,6 +22,8 @@ pub fn parse(body: [u8], provider: str) -> Vec<app.types.Model> {
             }
         }
     }
+    // The user's own servers say nothing about that, and keep their order.
+    if provider.is_empty() { out.sort_by { a, b => if a.released != b.released { b.released.cmp(a.released) } else { a.id.cmp(b.id) } } }
     out
 }
 
@@ -86,6 +88,20 @@ pub fn tokens_text(n: u64) -> str {
     out.into_str_lossy()
 }
 
+/// "$3 / $15" for a million tokens in and out, "" when nobody said.
+pub fn prices(m: app.types.Model) -> str {
+    if m.price_in == 0 && m.price_out == 0 { return "" }
+    "${dollars(m.price_in)} / ${dollars(m.price_out)}"
+}
+
+priv fn dollars(price: u64) -> str {
+    let text = app.activity.cost_text(price)
+    let end = text.len()
+    while text.byte(end - 1) == '0' { end -= 1 }
+    if text.byte(end - 1) == '.' { end -= 1 }
+    text[..end].clone()
+}
+
 /// The price of `u` in millionths of a dollar when the gateway sent no cost.
 @overflow(wrap)
 pub fn price(m: app.types.Model, u: app.types.Usage) -> u64 {
@@ -105,12 +121,15 @@ priv fn parse_entry(raw: str, mut out: Vec<app.types.Model>) {
     if id != app.stream.plain(id) { return }
     if (app.json.text_at(raw, "type") ?? "") != "language" { return }
     if !raw.contains("\"tool-use\"") { return }
+    // "input" also stands elsewhere, for what the model takes.
+    let pricing = app.json.raw_at(raw, "pricing")
     out.push(app.types.Model {
         id: id
         context: app.json.num_at(raw, "context_window") ?? 0u64
         max_output: app.json.num_at(raw, "max_tokens") ?? 0u64
-        price_in: price_after(raw, "\"input\""),
-        price_out: price_after(raw, "\"output\""),
+        price_in: price_after(pricing, "\"input\""),
+        price_out: price_after(pricing, "\"output\""),
+        released: app.json.num_at(raw, "released") ?? 0,
         reasoning: raw.contains("\"reasoning\""),
         vision: raw.contains("\"vision\""),
         files: raw.contains("\"file-input\""),

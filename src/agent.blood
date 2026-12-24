@@ -523,6 +523,7 @@ pub fn Agent.compact(mut a: Agent) needs { app.sys.C, std.sys.Fs, std.sys.Env } 
     if a.phase != .Idle || a.msgs.len() == 0 {
         return
     }
+    a.started_ms = app.sys.C.now_ms()
     agent_begin_job(mut a, .Compact, .Idle)
 }
 
@@ -644,7 +645,7 @@ priv fn agent_save_new(mut a: Agent) needs { std.sys.Fs, std.sys.Env } {
     }
     let n = a.msgs.len()
     let fresh: [app.types.Msg] = a.msgs.view_of()[a.saved..n]
-    app.session.append(a.session, a.cwd, fresh)
+    app.session.append(a.session, a.cwd, fresh, "")
     a.saved = n
 }
 
@@ -854,6 +855,11 @@ priv fn agent_open_net(mut a: Agent, job: Job) -> str needs { app.sys.C, std.sys
     return ""
 }
 
+/// What a resumed session has to know besides its messages.
+priv fn agent_note(a: Agent) needs { std.sys.Fs, std.sys.Env } {
+    if a.save && !a.session.is_empty() { app.session.note(a.session, a.cwd, a.cfg.model, a.spent) }
+}
+
 priv fn agent_finish_turn(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     agent_close_net(mut a)
     agent_reset_attempt(mut a)
@@ -863,6 +869,7 @@ priv fn agent_finish_turn(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, 
     a.phase = .Idle
     a.body = std.bytes.Bytes.new()
     a.ended = a.used
+    agent_note(a)
     out.push(.TurnEnd)
     let failed = std.mem.replace(mut a.failed, false)
     if a.queued.len() > 0 && !(failed && a.hold_queue) {
@@ -1783,7 +1790,7 @@ priv fn agent_handle_compact_eof(mut a: Agent, mut out: Vec<Event>) needs { app.
     if !a.msgs.is_empty() && a.msgs[0].role == .System { a.msgs[0].text = app.prompt.system(a.cwd, a.cfg.model) }
     a.rules = app.rules.start(a.cwd)
     if !a.session.is_empty() && a.save {
-        app.session.replace(a.session, a.cwd, a.msgs)
+        app.session.append(a.session, a.cwd, a.msgs, app.session.RESTART)
     }
     a.last_input = 0
     a.saved = a.msgs.len()
@@ -1796,6 +1803,7 @@ priv fn agent_handle_compact_eof(mut a: Agent, mut out: Vec<Event>) needs { app.
         if a.queued.len() > 0 {
             agent_start_queued_turn(mut a, mut out)
         } else {
+            agent_note(a)
             a.phase = .Idle
         }
     } else if after == .NextStep {
