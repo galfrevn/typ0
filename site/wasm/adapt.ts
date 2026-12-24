@@ -63,12 +63,39 @@ await patch("session.blood", "    append_locked(dir, id, cwd, msgs, lead)\n}", `
 }`)
 await patch("tui.blood", "${app.NAME} --resume ", "/resume ")
 
+// Visitors come to look around: the key is asked for with the first prompt, which waits for it.
+await patch("tui.blood", "        if ui.a.cfg.key.is_empty() && !args.pick { let _ = app_ready(mut ui) }\n", "")
+// The page is the terminal, so its ground follows the theme: text, background and cursor, for the handler in Try.tsx.
+await Bun.write(`${src}/theme.blood`, `${await read("theme.blood")}
+pub fn ground(i: u64) -> str {
+    if i == 0 { return "\\x1b]10;#e3e1dd;#0c0c0c;#dc1f3a\\x07" }
+    let out = "\\x1b]10"
+    for color in [1u64, 0, 3] {
+        out.push(";#")
+        for k in 0..3 { out.push(std.text.fmt_hex_u64(PALETTES[(i - 1) * SIZE + color * 3 + k].to_u64(), 2)) }
+    }
+    out.push("\\x07")
+    out
+}
+`)
+await patch("tui.blood", "    theme: u64 = 0\n", "    theme: u64 = 0\n    ground: Option<u64> = .None\n")
+await patch("tui.blood", "    let themed = !ui.colors || ui.theme != 0\n", `    if ui.ground != .Some(ui.theme) {
+        ui.ground = .Some(ui.theme)
+        let _ = app.sys.C.stdout_write(app.theme.ground(ui.theme))
+    }
+    let themed = !ui.colors || ui.theme != 0
+`)
+// The terminal of the page has 20 rows: fewer names, so that the sample of a theme has room above them.
+await patch("tui.blood", '"theme", move items, "", 12, MENU_THEME', '"theme", move items, "", if ui.scr.rows >= 34 { 12 } else { 4 }, MENU_THEME')
+await patch("tui.blood", "ui.menu_kind == MENU_THEME && ui.scr.rows >= 34", "ui.menu_kind == MENU_THEME && ui.scr.rows >= 20")
+
 // What a page cannot do says so in one sentence, and takes its code along.
 const no = (what: string) => `${what}. Install typ0 to have it on your machine.`
 const failed = (what: string, label: string) => `app.types.ToolResult { ok: false, output: "${what}", act: .Other, label: "${label}" }`
 await patch("providers.blood", "save one, set AI_GATEWAY_API_KEY, or choose a model of your own server with /model.", "save one: https://vercel.com/ai-gateway makes them.")
+await patch("tui.blood", "esc not now; /model also has models on your own computer", "esc not now")
 await patch("prompt.blood", '.Wasm => "Wasm"', '.Wasm => "none, this is a web page. Commands run in a small sh with ls, cat, head, tail, wc, sort, grep, find, echo, mkdir, touch, rm, cp and mv; no other program is there, and fetch reaches no site"')
-await stub("tui.blood", "priv fn app_aside", `    app_notice_block(mut ui, "${no("/$line needs a real machine with its programs, and this is a web page")}", true)`)
+await stub("tui.blood", "priv fn app_aside", `    app_notice_block(mut ui, if line == "doctor" { "${no("/doctor looks at a machine, its programs and its network, and this is a web page. /status and /credits work here")}" } else { "${no("/race needs copies of the project and real tests, which this page does not have")}" }, true)`)
 await stub("tui.blood", "priv fn app_edit_outside", `    app_notice_block(mut ui, "${no("This page has no editor to open")}", true)`)
 await stub("tui.blood", "priv fn app_start_clip", `    app_flash_note(mut ui, "This page cannot send pictures", now)
     ui.paint_dirty = true`)

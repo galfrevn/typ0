@@ -6,6 +6,7 @@ import data from "./data.json"
 
 const SPAN = 12_000 // ms of history in the trace
 const LANES = [["keys", EV.stdin], ["model", EV.net], ["shell", EV.proc], ["timer", 0]] as const
+const THEME = { background: "#0c0c0c", foreground: "#e3e1dd", cursor: "#dc1f3a", selectionBackground: "#dc1f3a66" }
 type Wake = { at: number; events: number }
 
 /** One tick for every time the program's only loop woke up. */
@@ -62,7 +63,7 @@ export function Try() {
       const term = new Terminal({
         fontFamily: '"Open Mono", Menlo, monospace', fontSize: innerWidth < 560 ? 11 : 14, lineHeight: 1.25, convertEol: true, scrollback: 2000,
         cursorBlink: true, cursorInactiveStyle: "outline", fontWeightBold: "700",
-        theme: { background: "#0c0c0c", foreground: "#e3e1dd", cursor: "#dc1f3a", selectionBackground: "#dc1f3a66" },
+        theme: THEME,
       })
       const fit = new FitAddon()
       term.loadAddon(fit)
@@ -105,6 +106,15 @@ export function Try() {
       term.parser.registerOscHandler(52, data => {
         const text = new TextDecoder().decode(Uint8Array.from(atob(data.slice(data.indexOf(";") + 1)), c => c.charCodeAt(0)))
         void navigator.clipboard?.writeText(text).catch(() => {})
+        return true
+      })
+      // /theme. Rows from before keep the colors they were written in, so on another ground those that got too pale are corrected.
+      term.parser.registerOscHandler(10, data => {
+        const [foreground, background, cursor] = data.split(";")
+        if (!background || !cursor) return false
+        term.options.theme = { ...THEME, foreground, background, cursor, selectionBackground: cursor + "66" }
+        term.options.minimumContrastRatio = background === THEME.background ? 1 : 3
+        box.current?.style.setProperty("--ground", background)
         return true
       })
       let ended: (() => void) | null = null
