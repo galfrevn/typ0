@@ -206,7 +206,8 @@ pub struct Agent {
 }
 
 pub fn Agent.new(move cfg: app.config.Config, cwd: str, session: str) -> Agent {
-    Agent { cfg: move cfg, cwd: cwd.clone(), session: session.clone() }
+    let undo = app.files.Undo { log: app.checkpoint.Log { session: session.clone() } }
+    Agent { cfg: move cfg, cwd: cwd.clone(), session: session.clone(), undo: undo }
 }
 
 /// The session's blood type from the last turn's tools and usage.
@@ -221,6 +222,7 @@ pub fn Agent.submit(mut a: Agent, prompt: str) needs { app.sys.C, std.sys.Fs, st
         return
     }
     agent_prepare_turn(mut a)
+    a.undo.log.begin(prompt, app.sys.C.unix_ms())
     agent_flush_job_notes(mut a)
     a.msgs.push(app.types.Msg { role: .User, text: prompt.clone(), media: app.images.named(prompt, a.pics) })
     agent_save_new(mut a)
@@ -268,6 +270,8 @@ pub fn Agent.answer(mut a: Agent, choice: u64) needs { app.sys.C, std.sys.Fs, st
     } else if a.script_approval || pos < a.calls.len() {
         if choice == 1 {
             let call = if a.script_approval { a.script_call.clone() } else { agent_call_of(a.calls[pos]) }
+            // The file that the question showed, not where a link leads by now.
+            call.args = a.undo.allowed(call.args)
             a.session_allowed.push(app.permit.grant(call, a.cwd).key.clone())
         }
         if a.script_approval {
@@ -306,6 +310,7 @@ pub fn Agent.editor_answer(mut a: Agent, ok: bool, text: str) {
         // What the editor cannot read may still be on disk.
         if ok { a.undo.editor.text = .Some(text.clone()) }
     } else if !ok {
+        a.undo.not_saved()
         a.held = .Some(agent_failed(.Edit, "The editor could not save ${a.undo.editor.path}: $text", "Not saved"))
     }
 }
@@ -519,6 +524,7 @@ priv fn agent_prepare_turn(mut a: Agent) needs { app.sys.C, std.sys.Fs, std.sys.
         a.msgs.push(sys)
         std.Vec.append_move(mut a.msgs, move old)
     }
+    if !a.session_synced && a.msgs.len() > 1 { a.undo.recall(a.msgs, app.session.saved_at(a.session), a.cwd) }
     a.step = 0
     a.limit = .None
     a.used = app.types.Usage {}
@@ -738,6 +744,7 @@ priv fn agent_finish_turn(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, 
 
 priv fn agent_start_queued_turn(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     agent_prepare_turn(mut a)
+    a.undo.log.begin(a.queued[0], app.sys.C.unix_ms())
     agent_flush_job_notes(mut a)
     agent_append_queued(mut a, mut out)
     agent_save_new(mut a)
@@ -1029,8 +1036,9 @@ priv fn agent_needs_async(call: app.types.ToolCall) -> bool {
     return call.name == "bash" || call.name == "fetch" || call.name == "search_web"
 }
 
-/// Whether the call runs without a question.
-priv fn agent_allowed(a: Agent, call: app.types.ToolCall) -> bool needs { std.sys.Fs, std.sys.Env } {
+/// Whether the call runs without a question. What counts is the file that its path leads to.
+priv fn agent_allowed(mut a: Agent, raw: app.types.ToolCall) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let call = a.undo.gate(raw.clone(), a.cwd)
     // A tool that does not exist can do nothing, and the model must hear so.
     if call.name == "ask_user" || !app.tools.known(call.name) { return true }
     if a.gate_writes && (call.name == "write" || call.name == "edit") { return false }
@@ -1040,7 +1048,7 @@ priv fn agent_allowed(a: Agent, call: app.types.ToolCall) -> bool needs { std.sy
 
 priv fn agent_may_run(mut a: Agent, pos: u64, call: app.types.ToolCall) -> bool needs { std.sys.Fs, std.sys.Env } {
     if pos >= a.calls.len() { return false }
-    if !a.calls[pos].approved { a.calls[pos].approved = agent_allowed(a, call) }
+    if !a.calls[pos].approved { a.calls[pos].approved = agent_allowed(mut a, call) }
     a.calls[pos].approved
 }
 
@@ -1666,11 +1674,11 @@ priv fn agent_script_advance(mut a: Agent, mut out: Vec<Event>) needs { app.sys.
             continue
         }
         if !a.script_approved {
-            if !agent_allowed(a, call) {
+            if !agent_allowed(mut a, call) {
                 a.script_approval = true
                 a.approval_pos = a.script_outer.to_i64()
                 a.phase = .Approval
-                out.push(.NeedApproval(call))
+                out.push(.NeedApproval(a.undo.gate(call, a.cwd)))
                 return
             }
             a.script_approved = true
@@ -1740,7 +1748,7 @@ priv fn agent_poll_tools(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, s
             if !agent_may_run(mut a, pos, call.clone()) {
                 a.approval_pos = pos.to_i64()
                 a.phase = .Approval
-                out.push(.NeedApproval(call))
+                out.push(.NeedApproval(a.undo.gate(call, a.cwd)))
                 return
             }
         }
@@ -1916,7 +1924,7 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env } {
 priv fn agent_ask_editor(mut a: Agent, call: app.types.ToolCall) -> bool needs { std.sys.Env } {
     let change = call.name == "write" || call.name == "edit"
     if a.editor_asked || !a.undo.editor.reads || !(call.name == "read" || (change && a.undo.editor.writes)) { return false }
-    let path = app.json.text_at(call.args, "path") ?? ""
+    let path = app.json.text_at(a.undo.allowed(call.args), "path") ?? ""
     if path.is_empty() { return false }
     a.undo.editor.path = app.files.resolve(path, a.cwd)
     a.editor_asked = true
@@ -2180,6 +2188,7 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env } {
         agent_record_result(mut a, pos, mut r, mut out)
         return
     }
+    let _ = std.hot.with_box_mut<app.subagent.Pool, bool>(a.pool) { p => { app.subagent.Pool.share(mut p, a.undo.log); true } }
     agent_began(mut a, pos, call, mut out)
     a.task_pos = pos.to_i64()
     a.task_used = app.types.Usage {}
