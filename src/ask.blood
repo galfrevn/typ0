@@ -113,6 +113,7 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     let repairs: u64 = 0
     let finished = false
     let styled = std.sys.Stdio.is_tty(2) && app.style.colors()
+    let tries: u64 = 0
     while !finished {
         let now = app.sys.C.now_ms()
         let over_cost = args.max_cost > 0 && agent.phase == .Tools && std.u64.saturating_add(r.used.cost, agent.used.cost) >= args.max_cost
@@ -135,6 +136,11 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
             for note in agent.poll_jobs() { progress(note, styled) }
         }
         agent.poll(mut events)
+        if agent.tries != tries {
+            tries = agent.tries
+            let left = std.u64.saturating_sub(agent.retry_deadline, app.sys.C.now_ms()) + 999
+            if agent.has_retry { progress("${agent.retry_why}; trying again in ${app.activity.time_text(left)}", styled) }
+        }
         let evs = std.mem.take(mut events)
         let spoken = ""
         for e in move evs {
@@ -172,6 +178,7 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
                 }
                 .Reasoning(_) => {}
                 .Compacted => {}
+                .Rules(path) => progress("Read the rules in $path", styled),
                 .Joined(_) => {}
             }
         }
@@ -201,7 +208,11 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     if !args.save { app.spill.drop(sid) }
     r.duration = std.u64.saturating_sub(app.sys.C.now_ms(), start_ms)
     r.answer = std.text.from_utf8_lossy(out.view_of())
-    if !r.error.is_empty() { std.sys.Stdio.eprintln("error: ${r.error}") }
+    if r.code == 0 && r.answer.trim_view().is_empty() {
+        r.code = FAILED
+        r.error = "The model gave no answer"
+    }
+    if !r.error.is_empty() { std.sys.Stdio.eprintln("error: ${safe(r.error)}") }
     if args.max_cost > 0 && r.used.output > 0 && r.used.cost == 0 {
         std.sys.Stdio.eprintln("this server reports no cost, so --max-cost had no effect")
     }
@@ -211,7 +222,7 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     } else {
         // With a schema, standard output gets an answer that fits, or nothing.
         let text = if schema.is_empty() { r.answer } else { r.value }
-        write_out(text)
+        write_out(if app.sys.C.is_tty(1) == 1 { safe(text) } else { text })
         if !text.is_empty() && !text.ends_with("\n") { write_out("\n") }
     }
     r.code
@@ -305,7 +316,7 @@ priv fn flush_pending(
 }
 
 priv fn print_result(r: app.types.ToolResult, styled: bool) needs { std.sys.Stdio } {
-    if r.label.starts_with("Declined ") {
+    if r.label.starts_with("Declined ") && r.tool != "remember" {
         let name: view str = r.label[9..]
         decline_line(name)
     }
@@ -331,9 +342,15 @@ priv fn write_out(text: str) needs { app.sys.C } {
     }
 }
 
+/// Text of a model or a server without anything that steers a terminal.
+priv fn safe(text: str) -> str {
+    let lines: Vec<str> = [app.permit.visible(line) for line in text.split("\n")]
+    std.text.join(lines, "\n")
+}
+
 priv fn flush_step(mut buf: std.bytes.Bytes, styled: bool) needs { std.sys.Stdio } {
     if buf.is_empty() { return }
-    let text = std.text.from_utf8_lossy(buf.view_of())
+    let text = safe(std.text.from_utf8_lossy(buf.view_of()))
     let shown = if styled { app.style.paint(app.style.DIM, text) } else { text }
     if shown.ends_with("\n") {
         std.sys.Stdio.write_err_bytes(shown) ?? ()
@@ -344,16 +361,13 @@ priv fn flush_step(mut buf: std.bytes.Bytes, styled: bool) needs { std.sys.Stdio
 }
 
 priv fn call_line(label: str, ok: bool, styled: bool) needs { std.sys.Stdio } {
-    if styled {
-        let style = if ok { app.style.DIM } else { app.style.RED }
-        std.sys.Stdio.eprintln(app.style.paint(style, label))
-        return
-    }
-    std.sys.Stdio.eprintln(app.style.plain(label))
+    let text = app.permit.visible(app.style.plain(label))
+    std.sys.Stdio.eprintln(if styled { app.style.paint(if ok { app.style.DIM } else { app.style.RED }, text) } else { text })
 }
 
 priv fn progress(text: str, styled: bool) needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln(if styled { app.style.paint(app.style.DIM, text) } else { text })
+    let line = safe(text)
+    std.sys.Stdio.eprintln(if styled { app.style.paint(app.style.DIM, line) } else { line })
 }
 
 priv fn decline_line(name: view str) needs { std.sys.Stdio } {

@@ -9,6 +9,9 @@ namespace shrink
 /// The runtime lacks a function that the shared bodies call.
 struct Missing { name: str }
 
+/// Blood writes this in another way than the rewrite expects.
+struct Unknown { what: str }
+
 /// Replaces the bytes from..to of a function.
 struct Edit { from: u64, to: u64, text: str }
 
@@ -27,6 +30,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
         0
     } catch {
         Missing { name } => give_up("the Blood runtime has no $name"),
+        Unknown { what } => give_up("the IR has a new shape: $what"),
         std.sys.IoError { path, .. } => give_up("cannot read or write $path"),
         std.Malformed { .. } => give_up("${args[1]} is not text"),
     }
@@ -109,7 +113,7 @@ priv fn push_edited(mut out: str, text: str, mut edits: Vec<Edit>) {
 
 // ---- before the optimizer
 
-priv fn early(ir: str) -> str fails { Missing } {
+priv fn early(ir: str) -> str fails { Missing, Unknown } {
     let out = std.text.with_capacity(ir.len())
     let at: u64 = 0
     while at < ir.len() {
@@ -118,7 +122,7 @@ priv fn early(ir: str) -> str fails { Missing } {
         if line.starts_with("define ") {
             let header_end = end
             end = function_end(ir, at)
-            push_function(mut out, line, ir[header_end..end])
+            push_function(mut out, line, ir[header_end..end])?
         } else {
             push_top_level(mut out, line)
         }
@@ -131,12 +135,13 @@ priv fn early(ir: str) -> str fails { Missing } {
     out
 }
 
-priv fn push_function(mut out: str, header: str, body: str) {
+priv fn push_function(mut out: str, header: str, body: str) fails { Unknown } {
     out.push(header.replace(" align 64 {", " {"))
     if move stub(header) is .Some(instructions) {
         out.push("  $instructions\n}\n")
     } else {
-        share_pushes(without_messages(body), mut out)
+        if header.contains(" @__blood_buf_cow_t_") && std.text.count(body, "ptr %p, ") != 2 { fail Unknown { what: "a copy reads more than the address of the items" } }
+        share_pushes(without_messages(body), mut out)?
     }
 }
 
@@ -227,7 +232,7 @@ priv fn without_messages(body: str) -> str {
 
 /// Turns each push that the compiler expanded in place into a call of a shared body. The blocks of the expansion stay, unreachable, for the
 /// optimizer to remove.
-priv fn share_pushes(body: str, mut out: str) {
+priv fn share_pushes(body: str, mut out: str) fails { Unknown } {
     let edits: Vec<Edit> = []
     let at: u64 = 0
     while move next_match(body, at, body.len(), "  br i1 %*, ") is .Some(branch) {
@@ -242,6 +247,7 @@ priv fn share_pushes(body: str, mut out: str) {
         }
         at = branch.to + 1
     }
+    own_in_place(body, mut edits)?
     push_edited(mut out, body, mut edits)
 }
 
@@ -276,6 +282,34 @@ priv fn share_slot(body: str, branch: Match, n: str, mut edits: Vec<Edit>) {
     replace_line(mut edits, length, "")
     replace_line(mut edits, element, "  %bpwep_$n = call fastcc ptr @typ0_slot$slot(ptr ${vec.parts[0]}, ${grow.parts[5]})\n")
     replace_line(mut edits, store, "")
+}
+
+/// Before a write to a Vec that borrows its items, Blood copies the header to a slot, calls the function that makes an own copy of the items,
+/// and stores the header back. That function reads only the address of the items, so it can work on the Vec itself.
+priv fn own_in_place(body: str, mut edits: Vec<Edit>) fails { Unknown } {
+    let at: u64 = 0
+    while move next_match(body, at, body.len(), "  %*cc = call ptr @__blood_buf_cow_t_*(ptr nonnull %*ct, i64 *, i64 *, ptr null)") is .Some(call) {
+        let id: view str = call.parts[0]
+        let header = next_match(body, call.to + 1, call.to + 2, "  %${id}cv = load { ptr, i64, i64 }, ptr %${id}ct, align 8") ?? fail_shape(id)?
+        let items = next_match(body, header.to + 1, header.to + 2, "  %${id}cd = extractvalue { ptr, i64, i64 } %${id}cv, 0") ?? fail_shape(id)?
+        let back = next_match(body, items.to + 1, items.to + 2, "  store { ptr, i64, i64 } %${id}cv, ptr *, align 8") ?? fail_shape(id)?
+        let vec: view str = back.parts[0]
+        let old = definition(body, "%${id}ci_v0", "insertvalue { ptr, i64, i64 } poison, ptr *, 0") ?? fail_shape(id)?
+        if !is_items_of(body, old.parts[0], vec) || std.text.count(body, "%${id}cv") != 3 { let _ = fail_shape(id)? }
+        replace_line(mut edits, call, "  %${id}cd = call ptr @__blood_buf_cow_t_${call.parts[1]}(ptr nonnull $vec, i64 ${call.parts[3]}, i64 ${call.parts[4]}, ptr null)\n")
+        at = back.to + 1
+        for line in [header, items, back] { replace_line(mut edits, line, "") }
+    }
+}
+
+priv fn fail_shape(id: view str) -> Match fails { Unknown } { fail Unknown { what: "the copy of a borrowed Vec at %$id" } }
+
+/// Whether the value is the address of the items that the header at `vec` holds, as read from there.
+priv fn is_items_of(body: str, value: str, vec: view str) -> bool {
+    if definition(body, value, "load ptr, ptr *, align 8") is .Some(read) { return read.parts[0] == vec }
+    let .Some(field) = definition(body, value, "extractvalue { ptr, i64, i64 } *, 0") else { return false }
+    let .Some(read) = definition(body, field.parts[0], "load { ptr, i64, i64 }, ptr *, align 8") else { return false }
+    read.parts[0] == vec
 }
 
 /// The full name of a function of the runtime, with the hash that ends it.

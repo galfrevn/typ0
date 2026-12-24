@@ -1,0 +1,28 @@
+/// Short commands that this program needs for itself.
+namespace app.command
+
+priv const OUTPUT_MAX: u64 = 8_388_608
+
+/// Runs a shell line to its end: exit code, and output with errors.
+pub fn run(line: str, cwd: str) -> (i32, str) needs { app.sys.C } {
+    let h = app.sys.C.proc_spawn(line, cwd)
+    if h < 0 { return (-1, "could not start a command") }
+    let out = std.bytes.Bytes.new()
+    let buf: [u8; 8192] = [0; 8192]
+    let cut = false
+    loop {
+        let n = app.sys.C.proc_read(h, mut buf)
+        if n < 0 { break }
+        if n > 0 { out.push_bytes(buf[0..n.to_u64()]) } else { let _ = app.sys.C.wait(1000) }
+        cut = out.len() > OUTPUT_MAX
+        if cut { break }
+    }
+    let code = app.sys.C.proc_exit(h)
+    app.sys.C.proc_close(h)
+    (if cut { 0 } else { code }, std.text.from_utf8_lossy(out.view_of()))
+}
+
+/// `text` as one word of a shell line.
+pub fn word(text: str) -> str { "'${text.replace("'", "'\\''")}'" }
+
+pub fn first_line(text: str) -> str { text[0..text.find("\n") ?? text.len()].clone() }
