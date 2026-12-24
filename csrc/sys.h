@@ -9,6 +9,8 @@ int32_t sys_term_run(const uint8_t *cmd, size_t len);  // cmd ends in a zero byt
 int32_t sys_term_raw(void);      // raw mode, installs the signal handlers; 0 ok, -1 not a tty
 void sys_term_cooked(void);      // the terminal as it was, until the next sys_term_raw
 void sys_term_exit(const uint8_t *text, size_t len, int32_t code);  // cooked mode again, the last text, and the end
+void sys_proc_shutdown(void);     // kills the commands that run; sys_term_exit calls it, and the next one
+void sys_mcp_shutdown(void);
 void sys_watch_quit(void);       // from now on Ctrl+C and the like end a sys_wait with SYS_EV_QUIT and not the program
 uint32_t sys_term_size(void);    // cols << 16 | rows, 80x24 when unknown
 int32_t sys_is_tty(int32_t fd);  // 1 or 0

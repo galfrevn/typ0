@@ -50,7 +50,7 @@ static int proc_status(int st) {
 
 static int proc_group_alive(pid_t pid) { return pid > 0 && (kill(-pid, 0) == 0 || errno == EPERM); }
 
-static void proc_shutdown(void) {
+void sys_proc_shutdown(void) {
     for (int i = 0; i < g_top; i++) if (g_slots[i].used && g_slots[i].pid > 0) kill(-g_slots[i].pid, SIGKILL);
     for (int i = 0; i < PROC_RETIRED; i++) if (g_retired[i].pid > 0) kill(-g_retired[i].pid, SIGKILL);
 }
@@ -413,7 +413,7 @@ void sys_proc_log(const uint8_t *path, size_t len) {
 int32_t sys_proc_spawn_in(const uint8_t *cmd, size_t cmd_len, const uint8_t *cwd, size_t cwd_len, const uint8_t *fence, size_t fence_len) {
     static int started;
     if (!cmd) return -1;
-    if (!started) (void)atexit(proc_shutdown);
+    if (!started) (void)atexit(sys_proc_shutdown);
     started = 1;
     sys_watch_children();
     proc_advance();

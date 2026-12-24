@@ -674,6 +674,8 @@ static void address(void) {
         ANSWER, ANSWER, 1, "an address that cannot be used ends with code 1");
     check(connections == before, "no request leaves", seen);
     check(strstr(seen, "TYP0_BASE_URL") != NULL, "the error names TYP0_BASE_URL", seen);
+    /* It leaves while a thread still loads libcurl. */
+    ask("no-prompt", "for i in 1 2 3 4 5 6 7 8 9 10; do \"$TYP0\" ask < /dev/null; code=$?; [ $code = 2 ] || exit $code; done", ANSWER, ANSWER, 0, "without a prompt it ends with code 2, ten times");
 }
 
 static void key(void) {
