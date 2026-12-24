@@ -402,6 +402,14 @@ static pid_t proc_start(const uint8_t *cmd, size_t cmd_len, const uint8_t *cwd, 
     return pid;
 }
 
+static int g_log = -1;
+
+void sys_proc_log(const uint8_t *path, size_t len) {
+    char *name = proc_dup_bytes(path, len);
+    if (name) g_log = open(name, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0600);
+    free(name);
+}
+
 int32_t sys_proc_spawn_in(const uint8_t *cmd, size_t cmd_len, const uint8_t *cwd, size_t cwd_len, const uint8_t *fence, size_t fence_len) {
     static int started;
     if (!cmd) return -1;
@@ -430,6 +438,11 @@ int32_t sys_proc_spawn_in(const uint8_t *cmd, size_t cmd_len, const uint8_t *cwd
     s->used = 1;
     s->fd = rfd;
     s->pid = pid;
+    if (g_log >= 0) {
+        char row[48];
+        int n = snprintf(row, sizeof row, "%d %llu\n", (int)pid, (unsigned long long)sys_proc_born(pid));
+        (void)!write(g_log, row, (size_t)n);
+    }
     return slot;
 }
 
