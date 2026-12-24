@@ -12,6 +12,10 @@ pub struct Options {
     /// JSON array text from `app.tools.schemas()`, or "" for none.
     pub tools: str = ""
     pub dialect: Dialect = .Gateway
+    /// The Responses API, which knows its conversation by the name `session`; `bare` is without what it may refuse.
+    pub responses: bool = false
+    pub bare: bool = false
+    pub session: str = ""
     /// DeepSeek and Moonshot want the model's thoughts back.
     pub echo: bool = false
     pub eyes: app.images.Eyes = app.images.Eyes {}
@@ -22,6 +26,10 @@ priv const CACHE_CONTROL: str = ",\"cache_control\":{\"type\":\"ephemeral\"}"
 
 /// Writes over `out`, which the next step can use again.
 pub fn body(mut out: std.bytes.Bytes, msgs: [app.types.Msg], o: Options) needs { std.sys.Fs, std.sys.Env } {
+    if o.responses {
+        app.responses.body(mut out, msgs, o)
+        return
+    }
     let marks: bool = wants_marks(o)
     // What came last from outside: the provider's cache should reach up to there.
     let last = msgs.len()
@@ -164,7 +172,7 @@ priv fn write_call(mut out: std.bytes.Bytes, c: app.types.ToolCall, strict: bool
 priv fn write_content(mut out: std.bytes.Bytes, m: app.types.Msg, parts: bool, mark: bool, eyes: app.images.Eyes) needs { std.sys.Fs, std.sys.Env } {
     if parts || m.media.len() > 0 {
         out.push_byte('[')
-        if m.media.len() > 0 { app.images.push_parts(mut out, m, eyes) }
+        if m.media.len() > 0 { app.images.push_parts(mut out, m, eyes, false) }
         out.push_str(TEXT_PART)
         app.json.quote(mut out, m.text)
         if mark {
@@ -177,7 +185,7 @@ priv fn write_content(mut out: std.bytes.Bytes, m: app.types.Msg, parts: bool, m
 }
 
 @overflow(wrap)
-priv fn cap_body(msgs: [app.types.Msg], o: Options) -> u64 {
+pub fn cap_body(msgs: [app.types.Msg], o: Options) -> u64 {
     let n: u64 = 256 + o.model.len() + o.tools.len() + o.effort.len()
     for m in msgs {
         n += 96 + m.text.len() + m.reasoning.len() + m.sealed.len() + m.call_id.len()

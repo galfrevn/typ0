@@ -149,7 +149,7 @@ static void reply(FILE *client, const char *body, int page, int known, int head)
     }
     if (*body) {
         kind = "text/event-stream";
-        content = strstr(body, TOOL_RESULT) || strstr(body, "was cut off") ? last_reply : first_reply;
+        content = strstr(body, TOOL_RESULT) || strstr(body, "function_call_output") || strstr(body, "was cut off") ? last_reply : first_reply;
     }
     if (*body && way == PIECES) {
         fprintf(client, "HTTP/1.1 103 Early Hints\r\nlink: </a>\r\n\r\nHTTP/1.1 200 OK\r\nTransfer-Encoding: Chunked\r\n\r\n");
@@ -1001,6 +1001,37 @@ static void broken(void) {
     check(strstr(last_request, "\"name\":\"bash__x__\"") != NULL, "its name goes back in letters that every provider takes", last_request);
 }
 
+#define SAYS(type, rest) "event: " type "\ndata: {\"type\":\"" type "\"," rest "}\n\n"
+#define THOUGHT "\"type\":\"reasoning\",\"summary\":[],\"encrypted_content\":\"sealed-by-the-server\""
+#define WORDS "\"type\":\"message\",\"role\":\"assistant\",\"phase\":\"commentary\",\"content\":[{\"type\":\"output_text\",\"text\":\"I write it.\"}]"
+#define WRITES(end) SAYS("response.output_item.added", "\"output_index\":2,\"item\":{\"type\":\"function_call\",\"call_id\":\"call_a\",\"name\":\"write\",\"arguments\":\"\"}") \
+    SAYS("response.function_call_arguments.delta", "\"output_index\":2,\"delta\":\"{\\\"path\\\":\\\"hello.txt\\\",\"") \
+    SAYS("response.function_call_arguments.delta", "\"output_index\":2,\"delta\":\"\\\"content\\\":\\\"hello" end "\"")
+#define USED "\"usage\":{\"input_tokens\":1200,\"input_tokens_details\":{\"cached_tokens\":1000},\"output_tokens\":7}"
+
+/* A server that speaks the Responses API. */
+static void responses(void) {
+    static const char SETUP[] = "mkdir ~/.typ0; echo '{\"model\":\"corp/m\",\"effort\":\"low\",\"providers\":{\"corp\":{\"base_url\":\"'$TYP0_BASE_URL'\",\"api_key\":\"sk-of-the-smoke-test\",\"api\":\"responses\"}}}' > ~/.typ0/config.json; "
+                                "exec \"$TYP0\" ask --mode full --json 'write it'";
+    static const char TOOLS[] = SAYS("response.output_item.done", "\"output_index\":0,\"item\":{" THOUGHT "}")
+        SAYS("response.output_text.delta", "\"output_index\":1,\"delta\":\"I write it.\"") SAYS("response.output_item.done", "\"output_index\":1,\"item\":{" WORDS "}")
+        WRITES("\\\"}") SAYS("response.completed", "\"response\":{" USED "}");
+    static const char DONE[] = SAYS("response.output_text.delta", "\"output_index\":0,\"delta\":\"It is written.\"") SAYS("response.completed", "\"response\":{" USED "}");
+    keys_sent[0] = 0;
+    ask("responses", SETUP, TOOLS, DONE, 0, "a task over the Responses API ends with code 0");
+    check(!strcmp(file("responses/hello.txt"), "hello") && strstr(seen, "It is written.") && strstr(seen, "2000"), "its tool ran, its answer and its usage are there", seen);
+    check(strstr(keys_sent, "/v1/responses sk-of-the-smoke-test") && !strstr(keys_sent, "/chat/"), "the request went to its own address", keys_sent);
+    check(strstr(last_request, "{" THOUGHT "},{" WORDS "},{\"type\":\"function_call\",\"call_id\":\"call_a\",\"name\":\"write\",") != NULL, "what the model thought, said and called goes back in its order", last_request);
+    check(strstr(last_request, "\"store\":false") && strstr(last_request, "{\"type\":\"function\",\"strict\":false,\"name\":\"read\",") && strstr(last_request, "\"effort\":\"low\""), "the server stores nothing and gets the tools", last_request);
+    ask("incomplete", SETUP, WRITES("") SAYS("response.incomplete", "\"response\":{\"incomplete_details\":{\"reason\":\"max_output_tokens\"}," USED "}"), DONE, 1, "a reply that always ends inside a call ends the task");
+    check(strstr(last_request, "reached the output limit") && !*file("incomplete/hello.txt"), "the model hears why, and no half call runs", last_request);
+    ask("failed", SETUP, SAYS("response.failed", "\"response\":{\"error\":{\"code\":\"insufficient_quota\",\"message\":\"You exceeded your current quota.\"}}"), DONE, 1, "a reply that fails ends the task");
+    check(strstr(seen, "exceeded your current quota") != NULL, "and says why", seen);
+    refusal = "400 Bad Request\r\n\r\n{\"error\":{\"message\":\"Unsupported parameter: reasoning.summary\"}}";
+    ask("bare", SETUP, TOOLS, DONE, 1, "a server that refuses every request ends the task");
+    check(!strstr(last_request, "\"reasoning\"") && !strstr(last_request, "prompt_cache_key"), "after it was asked without the extras", last_request);
+}
+
 static void endless(void) {
     int fd;
     first_reply = CALL("0", "bash", "{\\\"command\\\":\\\"yes\\\"}") FINISH("tool_calls");
@@ -1082,7 +1113,7 @@ static const struct {
     {"headless", headless}, {"interactive", interactive}, {"keys", keys}, {"page", page}, {"moved", moved}, {"comment", comment}, {"long", long_reply}, {"undo", undo}, {"many", undo_many},
     {"diff", diff}, {"resume", resume}, {"bang", bang}, {"theme", theme}, {"earlier", earlier}, {"upgrade", upgrade}, {"each", each}, {"secrets", secrets}, {"pr", pull_request},
     {"tricks", tricks}, {"git-settings", git_settings}, {"other-git", other_git}, {"strict", strict},
-    {"codes", codes}, {"doctor", doctor}, {"broken", broken}, {"endless", endless}, {"login", sign_in}, {"address", address}, {"key", key}, {"late-key", late_key}, {"whose-key", whose_key}, {"starts", starts}, {"refused", refused},
+    {"codes", codes}, {"doctor", doctor}, {"broken", broken}, {"responses", responses}, {"endless", endless}, {"login", sign_in}, {"address", address}, {"key", key}, {"late-key", late_key}, {"whose-key", whose_key}, {"starts", starts}, {"refused", refused},
 };
 
 int main(int argc, char **argv) {
