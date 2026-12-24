@@ -745,11 +745,9 @@ priv fn parse_stream_error(mut s: Scan, src: [u8], mut out: Vec<app.types.Stream
 pub fn error_text(who: str, status: i32, body: [u8]) -> str {
     let detail: str = plain(error_detail(body))
     let lead: str = if status == 429 && no_credit(detail) { "Out of credits" } else { status_lead(who, status) }
-    if detail.len() == 0 { return lead }
-    let out: str = std.text.with_capacity(lead.len() + detail.len() + 2)
-    out.push(lead)
-    out.push(": ")
-    out.push(detail)
+    let out = if detail.is_empty() { lead } else { "$lead: $detail" }
+    // The gateway's own words often have a better link.
+    if (status == 402 || status == 403) && who == app.providers.GATEWAY && !out.contains("https://") { out.push(". See https://vercel.com/ai-gateway") }
     out
 }
 
@@ -771,20 +769,17 @@ priv fn status_lead(who: str, status: i32) -> str {
     if status == 429 { return "Rate limited" }
     if status == 503 || status == 529 { return "The model is overloaded" }
     if status >= 500 && status <= 599 { return "$who had a problem" }
-    let out: str = "$who returned status "
-    if status < 0 {
-        out.push_byte('-')
-        out.push_u64((0i64 - status.to_i64()).to_u64())
-    } else {
-        out.push_u64(status.to_u64())
-    }
-    out
+    "$who returned status $status"
 }
 
 priv fn error_detail(body: [u8]) -> str {
     let found: Option<str> = extract_message(body)
     if found is .Some(msg) { return msg }
-    first_chars(body, 300)
+    let text = std.text.from_utf8_lossy(body)
+    if !text.trim_view().starts_with("<") { return text[0..text.floor_char_boundary(300)].clone() }
+    // A page: only its title says something.
+    let from = (text.find("<title>") ?? return "") + 7
+    text[from..text.find_from("</title>", from) ?? return ""].clone()
 }
 
 priv fn extract_message(src: [u8]) -> Option<str> {
@@ -818,20 +813,4 @@ priv fn extract_message(src: [u8]) -> Option<str> {
     if err_msg.is_some() { return err_msg }
     if top_msg.is_some() { return top_msg }
     err_str
-}
-
-priv fn first_chars(raw: [u8], limit: u64) -> str {
-    let take: u64 = raw.len()
-    if take > limit * 4 { take = limit * 4 }
-    let s: str = std.text.from_utf8_lossy(raw[0..take])
-    let at: u64 = 0
-    let count: u64 = 0
-    while at < s.len() && count < limit {
-        let d = std.text.decode_char(s, at)
-        at += d.len
-        count += 1
-    }
-    if at >= s.len() { return s }
-    let head: str = s[0..at].clone()
-    head
 }

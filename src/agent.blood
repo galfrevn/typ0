@@ -29,6 +29,7 @@ pub enum Event {
 
 priv const SEARCH_MODEL: str = "deepseek/deepseek-v4.1-flash"
 priv const FAILED: str = "Request failed: "
+pub const UNSAVED: str = "This conversation is not saved: ~/.typ0 cannot be written"
 
 /// The limit that ended a turn.
 @derive(Copy, Eq) pub enum Limit { None, Steps, Cost }
@@ -126,6 +127,8 @@ pub struct Agent {
     pub phase: Phase = .Idle
     pub msgs: Vec<app.types.Msg> = []
     pub undo: app.files.Undo = app.files.Undo {}
+    /// The next poll looks at the files around a command that can delete much. That may take a moment, so it is said before.
+    pub looking: bool = false
     /// Totals of the running turn.
     pub used: app.types.Usage = app.types.Usage {}
     pub results: Vec<app.types.ToolResult> = []
@@ -209,6 +212,8 @@ pub struct Agent {
     /// Totals of the turn that ended last.
     pub ended: app.types.Usage = app.types.Usage {}
     saved: u64 = 0
+    /// The last try to save the conversation failed.
+    pub unsaved: bool = false
     /// Keys of `app.permit.grant`.
     session_allowed: Vec<str> = []
     box: app.sandbox.Box = app.sandbox.Box {}
@@ -590,7 +595,8 @@ priv fn agent_save_new(mut a: Agent) needs { app.sys.C, std.sys.Fs, std.sys.Env 
     }
     let n = a.msgs.len()
     let fresh: [app.types.Msg] = a.msgs.view_of()[a.saved..n]
-    if app.session.append(a.session, a.cwd, fresh, "") { a.saved = n }
+    a.unsaved = !app.session.append(a.session, a.cwd, fresh, "")
+    if !a.unsaved { a.saved = n }
 }
 
 priv fn agent_append_queued(mut a: Agent, mut out: Vec<Event>) {
@@ -657,6 +663,7 @@ priv fn agent_kill_jobs(mut a: Agent) needs { app.sys.C, std.sys.Fs, std.sys.Env
 priv fn agent_reset_attempt(mut a: Agent) {
     a.refusal = ""
     a.refusal_words = ""
+    a.looking = false
     a.stream_text.clear()
     a.stream_reason.clear()
     a.stream_sealed.clear()
@@ -1077,7 +1084,8 @@ priv fn agent_declined_result(mut a: Agent, call: app.types.ToolCall) -> app.typ
     let output = std.mem.take(mut a.refusal)
     let words = std.mem.take(mut a.refusal_words)
     let command = app.json.text_at(call.args, "command") ?? ""
-    let label = "Declined ${if command.is_empty() { call.name.clone() } else { app.shell.one_line(command) }}"
+    let place = app.json.text_at(call.args, "path") ?? (app.json.text_at(call.args, "url") ?? "")
+    let label = "Declined ${if !command.is_empty() { app.shell.one_line(command) } else if place.is_empty() { call.name.clone() } else { "${call.name} $place" }}"
     if !words.is_empty() { label.push(": $words") }
     agent_failed(agent_act_of(call.name), if output.is_empty() { "The user declined this call" } else { output }, label)
 }
@@ -1135,7 +1143,10 @@ priv fn agent_question(mut a: Agent, raw: app.types.ToolCall) -> app.types.ToolC
     if !app.permit.runs_command(call) { return call }
     let outside = agent_place(mut a, call).kind == .Open
     let boxed = !a.box.work.is_empty() && app.sys.C.fence_ready(a.box.work) > 0
-    app.permit.with_place(call, if !boxed { "" } else if outside { "runs outside the sandbox" } else { "runs in the sandbox" })
+    let place = if !boxed { "" } else if outside { "runs outside the sandbox" } else { "runs in the sandbox" }
+    let command = app.json.text_at(call.args, "command") ?? ""
+    if a.undo.is_wide(command) && !a.undo.try_look(command, a.cwd).is_empty() { place.push(" · /undo cannot take it back") }
+    app.permit.with_place(call, place)
 }
 
 /// Whether the call runs without a question. What counts is the file that its path leads to.
@@ -1898,6 +1909,10 @@ priv fn agent_poll_tools(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, s
         if parallel && active_total >= MAX_PARALLEL && agent_needs_async(call) { break }
         // Also before a question: while it waits, the user may change files.
         if !parallel { a.undo.after() }
+        if !a.looking && call.name == "bash" && a.undo.is_wide(app.json.text_at(call.args, "command") ?? "") {
+            a.looking = true
+            return
+        }
         if !a.calls[pos].approved {
             if !agent_may_run(mut a, pos, call.clone()) {
                 a.approval_pos = pos.to_i64()
@@ -1908,6 +1923,7 @@ priv fn agent_poll_tools(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, s
         }
         if agent_needs_async(call) {
             if agent_launch(mut a, pos, call, parallel, mut out) { agent_began(mut a, pos, call, mut out) }
+            a.looking = false
         } else if call.name == "script" {
             agent_script_start(mut a, pos, call, mut out)
         } else if call.name == "mcp" {
@@ -1937,6 +1953,8 @@ priv fn agent_poll_tools(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, s
             }
         }
         if all {
+            a.looking = !a.looking && a.undo.owes_look()
+            if a.looking { return }
             agent_finish_tool_step(mut a, mut out)
         }
     }
