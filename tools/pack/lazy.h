@@ -1,5 +1,6 @@
-/* What the launchers of macOS and Linux share: they unpack the program into memory, and most of its code only when it first runs. The system calls that
-   this needs are in macos.c and linux.c, as is the handler of the faults. layout.h says how all of it lies in memory and in the payload.
+/* The part of a launcher that no system is special to: it unpacks the program into memory, and most of its code only when it first runs. The system
+   calls that this needs are in macos.c, as is the handler of the faults (linux.c does not use this yet and unpacks everything at the start). layout.h
+   says how all of it lies in memory and in the payload.
    The data is unpacked before the program runs, because it may pass any of it to the kernel, which fails on pages that are not there. Code that is not
    there yet has no access, and the handler of the fault unpacks the block that it hit. So are the constants that only such code uses: they are there
    before it runs. Two threads unpack what always runs in the meantime. pack.c has checked the layout, so nothing is checked here. */
@@ -9,7 +10,6 @@
 #include "mix.h" /* only for what mix_unpack takes */
 
 #define HELPERS 2
-#define FUNCTION(result, ...) ((result (*)(__VA_ARGS__))0)
 #define FIND(name) ((__typeof__(&name))find(#name))
 
 /* BUSY: a thread is at it. AWAITED: and another one sleeps until it is done. */
@@ -32,7 +32,7 @@ enum { MODEL_PARTS = SECTIONS + 1 }; /* the operations are one, too */
 enum { MODEL_PARTS = SECTIONS };
 #endif
 
-/* From macos.c or linux.c. */
+/* From macos.c. */
 static __attribute__((noreturn)) void fail(void);
 static void *find(const char *name);
 static void *map(size_t size); /* new pages, all zeros */
