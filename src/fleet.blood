@@ -13,26 +13,6 @@ priv const LONGEST_PAUSE_MS: u64 = 60_000
 /// With copies: Preparing makes one, Collecting writes its patch, and Ready waits until the patch before is in.
 @derive(Copy, Eq) priv enum Stage { Free, Preparing, Working, Checking, Collecting, Ready, Applying }
 
-priv struct Options {
-    race: bool
-    help: bool = false
-    prompt: str = ""
-    check: str = ""
-    jobs: u64 = 8
-    retries: u64 = 1
-    max_cost: u64 = 0
-    max_ms: u64 = 0
-    agent_ms: u64 = 600_000
-    again: bool = false
-    json: bool = false
-    /// Every agent gets a copy of the project.
-    isolated: bool = false
-    /// Of a race: all tries end, and the smallest patch wins.
-    smallest: bool = false
-    yes: bool = false
-    models: Vec<str> = []
-}
-
 /// One agent and its line, from the first request to the last check.
 priv struct Worker {
     agent: app.agent.Agent
@@ -74,8 +54,10 @@ priv struct Held {
 }
 
 priv struct Fleet {
-    o: Options
+    o: app.cli.Args
     cfg: app.config.Config
+    /// Of a race: they take turns.
+    models: Vec<str> = []
     fence_told: bool = false
     cwd: str
     system: str = ""
@@ -118,31 +100,37 @@ priv struct Fleet {
 }
 
 @inline(never)
-pub fn run(argv: Vec<str>, move cfg: app.config.Config, cwd: str) -> u8
+pub fn run(args: app.cli.Args, move cfg: app.config.Config, cwd: str) -> u8
 needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
-    let parsed = parse(argv, mut cfg)
-    let o = match move parsed {
-        .Ok(o) => o,
-        .Err(why) => return refuse(argv[0], why),
-    }
+    let o = args.clone()
     if o.help {
         std.sys.Stdio.write_out(help_text(o.race)) ?? ()
         return 0
     }
-    if !o.race && std.sys.Stdio.is_tty(0) { return refuse(argv[0], "no lines. Pipe them in, like: git ls-files | ${app.NAME} each \"...\"") }
-    let problem = app.providers.route(cfg, cfg.model).problem
-    for model in o.models {
-        if problem.is_empty() { problem = app.providers.route(cfg, model).problem }
+    let models = o.model.split(",")
+    if !o.model.is_empty() { cfg.model = models[0].clone() }
+    if !o.effort.is_empty() { cfg.effort = o.effort.clone() }
+    if o.mode is .Some(m) { cfg.mode = m }
+    if o.race { o.isolated = true }
+    if o.jobs == 0 { o.jobs = if o.race { std.num.max(models.len(), 3) } else { 8 } }
+    let problem = if o.prompt.trim_view().is_empty() { "no prompt" }
+        else if o.jobs > MAX_AGENTS { "at most $MAX_AGENTS at once" }
+        else if o.race && o.check.is_empty() { "--check is missing: the command that tells whether a try is good" }
+        else if !o.race && std.sys.Stdio.is_tty(0) { "no lines. Pipe them in, like: git ls-files | ${app.NAME} each \"...\"" }
+        else { "" }
+    if !problem.is_empty() { return refuse(o.race, problem) }
+    for model in models {
+        problem = app.providers.route(cfg, if model.is_empty() { cfg.model.clone() } else { model.clone() }).problem
+        if !problem.is_empty() {
+            let _ = refuse(o.race, problem.replace("/login", "${app.NAME} login").replace("/model", "--model"))
+            return 1
+        }
     }
-    if !problem.is_empty() {
-        let _ = refuse(argv[0], problem.replace("/login", "${app.NAME} login").replace("/model", "--model"))
-        return 1
-    }
-    let f = Fleet { o: move o, cfg: move cfg, cwd: cwd.clone(), buf: std.Vec.zeroed_u8(8192) }
+    let f = Fleet { o: move o, cfg: move cfg, models: models, cwd: cwd.clone(), buf: std.Vec.zeroed_u8(8192) }
     if f.o.race {
         for n in 0..f.o.jobs {
             let name = "try ${n + 1}"
-            if !f.o.models.is_empty() { name.push(" · ${f.o.models[n % f.o.models.len()]}") }
+            if f.models.len() > 1 { name.push(" · ${f.models[n % f.models.len()]}") }
             f.items.push(name)
             f.lines.push(n + 1)
         }
@@ -154,7 +142,7 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     match app.clone.open(f.cwd, f.o.isolated) {
         .Ok(run) => f.run.push(run),
         .Err(why) => {
-            if f.o.isolated { return refuse(argv[0], why) }
+            if f.o.isolated { return refuse(f.o.race, why) }
         },
     }
     if !f.o.isolated {
@@ -172,8 +160,8 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     code
 }
 
-priv fn refuse(command: str, why: str) -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("${app.NAME} $command: $why")
+priv fn refuse(race: bool, why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("${app.NAME} ${if race { "race" } else { "each" }}: $why")
     2
 }
 
@@ -226,70 +214,6 @@ priv const SHARED_HELP: str = "      --check <command>   an agent is done when t
   -e, --mode, --full-access  as for ask
 "
 
-priv const WITH_VALUE: [str; 13] = [
-    "-j", "--jobs", "--check", "--retries", "--max-cost", "--max-time", "--timeout", "-m", "--model", "-e", "--effort", "--mode", "-n",
-]
-
-priv fn known(name: str) -> bool {
-    for o in WITH_VALUE {
-        if o == name { return true }
-    }
-    false
-}
-
-priv fn parse(argv: Vec<str>, mut cfg: app.config.Config) -> Result<Options, str> {
-    let race = argv[0] == "race"
-    let o = Options { race: race, isolated: race, jobs: if race { 0 } else { 8 } }
-    let only_words = false
-    let i: u64 = 1
-    while i < argv.len() {
-        let arg = argv[i].clone()
-        i += 1
-        if only_words || arg.len() < 2 || arg.byte(0) != '-' {
-            if !o.prompt.is_empty() { o.prompt.push(" ") }
-            o.prompt.push(arg)
-        } else if arg == "--" {
-            only_words = true
-        } else if arg == "-h" || arg == "--help" {
-            o.help = true
-            return .Ok(o)
-        } else if arg == "-c" || arg == "--continue" {
-            o.again = true
-        } else if arg == "--json" {
-            o.json = true
-        } else if arg == "--isolated" {
-            o.isolated = true
-        } else if race && arg == "--smallest" {
-            o.smallest = true
-        } else if race && (arg == "-y" || arg == "--yes") {
-            o.yes = true
-        } else if arg == "--full-access" {
-            cfg.mode = .Full
-        } else {
-            // "--jobs 8", "--jobs=8", "-j 8" and "-j8"
-            let cut = if arg.byte(1) == '-' { arg.find("=") ?? arg.len() } else { arg.floor_char_boundary(2) }
-            let name: str = arg[0..cut]
-            if !known(name) { return .Err("unknown option $name") }
-            let value = ""
-            if cut < arg.len() {
-                value = arg[(if arg.byte(cut) == '=' { cut + 1 } else { cut })..].clone()
-            } else if i < argv.len() {
-                value = argv[i].clone()
-                i += 1
-            } else {
-                return .Err("$name needs a value")
-            }
-            if !set_option(mut o, mut cfg, name, value) { return .Err("$name does not take \"$value\"") }
-        }
-    }
-    if o.prompt.trim_view().is_empty() { return .Err("no prompt") }
-    if race {
-        if o.check.is_empty() { return .Err("--check is missing: the command that tells whether a try is good") }
-        if o.jobs == 0 { o.jobs = std.num.max(o.models.len(), 3) }
-    }
-    .Ok(o)
-}
-
 /// The words of a line as a shell sees them, for /race.
 pub fn words(line: str) -> Vec<str> {
     let out: Vec<str> = []
@@ -309,51 +233,6 @@ pub fn words(line: str) -> Vec<str> {
     }
     if open { out.push(word.to_str() ?? "") }
     out
-}
-
-priv fn set_option(mut o: Options, mut cfg: app.config.Config, name: str, value: str) -> bool {
-    let number = std.text.parse_u64(value) ?? 0
-    if name == "-j" || name == "--jobs" || name == "-n" {
-        o.jobs = number
-        return number > 0 && number <= MAX_AGENTS
-    }
-    if name == "--retries" {
-        o.retries = number
-        return value == "0" || number > 0
-    }
-    if name == "--max-cost" {
-        o.max_cost = app.cli.dollars(value)
-        return o.max_cost > 0
-    }
-    if name == "--max-time" {
-        o.max_ms = app.cli.duration(value)
-        return o.max_ms > 0
-    }
-    if name == "--timeout" {
-        o.agent_ms = app.cli.duration(value)
-        return o.agent_ms > 0
-    }
-    if name == "--check" {
-        o.check = value.clone()
-    } else if name == "-m" || name == "--model" {
-        cfg.model = value.clone()
-        if o.race && value.contains(",") {
-            o.models = value.split(",")
-            cfg.model = o.models[0].clone()
-        }
-    } else if name == "-e" || name == "--effort" {
-        cfg.effort = value.clone()
-        return value == "low" || value == "medium" || value == "high"
-    } else if value == "auto" {
-        cfg.mode = .Auto
-    } else if value == "ask" {
-        cfg.mode = .Ask
-    } else if value == "full" {
-        cfg.mode = .Full
-    } else {
-        return false
-    }
-    !value.is_empty()
 }
 
 // ---- lines
@@ -457,7 +336,7 @@ priv fn open_journal(mut f: Fleet) needs { std.sys.Fs, std.sys.Env, std.sys.Stdi
         if app.json.bool_at(row, "ok") ?? false { done.push(app.json.text_at(row, "item") ?? "") }
     }
     if done.is_empty() { return }
-    if !f.o.again {
+    if !f.o.last {
         std.sys.Stdio.eprintln("A former run of this command finished ${done.len()} of its lines; -c leaves them out")
         return
     }
@@ -583,7 +462,7 @@ priv fn begin(mut f: Fleet, i: u64, now: u64) needs { app.sys.C, std.sys.Fs, std
 priv fn start_agent(mut f: Fleet, i: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     let item = f.team[i].item
     let cfg = f.cfg.clone()
-    if !f.o.models.is_empty() { cfg.model = f.o.models[item % f.o.models.len()].clone() }
+    if f.models.len() > 1 { cfg.model = f.models[item % f.models.len()].clone() }
     let system = if f.o.isolated { "${app.prompt.system(f.team[i].cwd, cfg.model)}$ALONE" } else { f.system.clone() }
     let agent = app.agent.Agent.new(move cfg, f.team[i].cwd, "")
     // The time limit of the agent ends its patience.
@@ -1101,14 +980,7 @@ priv fn done_line(f: Fleet, w: Worker, ok: bool, now: u64) -> str {
         "${app.style.RED}✗${app.style.RESET} "
     }
     let line = row(if f.live { lead } else { "" }, f.items[w.item], what, w.steps, now.saturating_sub(w.since), w.used.cost, if f.live { f.scr.cols - 1 } else { 1000 })
-    if f.live { line } else { "$lead${bare(line)}" }
-}
-
-/// The row without its colors, for files and pipes.
-priv fn bare(line: str) -> str {
-    let out = line.replace(app.style.DIM, "")
-    out = out.replace(app.style.BRIGHT, "")
-    out.replace(app.style.RESET, "")
+    if f.live { line } else { "$lead${app.style.plain(line)}" }
 }
 
 priv fn summary(mut f: Fleet, interrupted: bool) needs { app.sys.C, std.sys.Fs, std.sys.Stdio } {
