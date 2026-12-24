@@ -28,7 +28,7 @@ enum { PACKED, BUSY, READY };
 
 static uint8_t *image;
 static struct unpack_model model;
-static atomic_uint unpacked_sections; /* a bit for each */
+static atomic_uint unpacked_sections;
 static protect_fn protect;
 static sigaction_fn set_action;
 static atomic_uchar state[MAX_BLOCKS];
@@ -58,12 +58,12 @@ static void unfilter(uint32_t pc, uint32_t end) {
     }
 }
 
-/* Unpacks a section of the model: the first is for data and constants, the others for code. */
+/* Unpacks a section of the model, which code needs. */
 static void load_section(uint32_t i) {
     const uint8_t *src = (const uint8_t *)&pack + pack.sections[i];
     uint32_t end = i + 1 < SECTIONS ? pack.sections[i + 1] : pack.blocks[0].src;
     if (!unpack_section(&model, src, end - pack.sections[i])) __builtin_trap();
-    atomic_fetch_or(&unpacked_sections, 1u << i);
+    atomic_fetch_add(&unpacked_sections, 1);
 }
 
 /* Makes a block ready, or waits until the thread that is at it has done so. Until then no other thread can run or read any of it. */
@@ -75,9 +75,9 @@ static void load(uint32_t i) {
     }
     const struct packed_block *b = &pack.blocks[i];
     uint8_t *p = image + b->at;
-    uint32_t end = b->at + b->raw, sections = i < SHARED ? 1 : 14;
+    uint32_t end = b->at + b->raw;
     if (i >= CODE) protect(p, b->raw, PROT_READ | PROT_WRITE);
-    while ((atomic_load(&unpacked_sections) & sections) != sections) __asm__ volatile("yield");
+    while (i >= SHARED && atomic_load(&unpacked_sections) < SECTIONS) __asm__ volatile("yield");
     if (!unpack_block((const uint8_t *)&pack + b->src, b[1].src - b->src, p, b->raw)) __builtin_trap();
     if (i >= SHARED) {
         unfilter(b->at, end);
@@ -90,12 +90,12 @@ static void load(uint32_t i) {
     atomic_store(&state[i], READY);
 }
 
-/* The queue of what to unpack ahead: the model for code, and then the constants and the first blocks of code. */
+/* The queue of what to unpack ahead: the model, the constants, and then the first blocks of code. */
 static void work(void) {
     uint32_t n;
-    while ((n = atomic_fetch_add(&taken, 1)) < SECTIONS - 1 + ahead - CONSTANTS) {
-        if (n < SECTIONS - 1) load_section(n + 1);
-        else load(n - (SECTIONS - 1) + CONSTANTS);
+    while ((n = atomic_fetch_add(&taken, 1)) < SECTIONS + ahead - CONSTANTS) {
+        if (n < SECTIONS) load_section(n);
+        else load(n - SECTIONS + CONSTANTS);
     }
 }
 
@@ -180,7 +180,6 @@ int main(int argc, char **argv, char **envp) {
         pthread_t thread;
         CALL(int (*)(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *), "pthread_create")(&thread, NULL, help, NULL);
     }
-    load_section(0);
     load(DATA);
     bind();
     work();

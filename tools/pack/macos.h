@@ -22,6 +22,6 @@ struct pack {
     uint32_t pointers, names, names_end;
     uint32_t ahead[GROUPS_AHEAD]; /* where the blocks end that an option needs, and those of the first frame */
     uint32_t nblocks;
-    uint32_t sections[4]; /* of the model */
+    uint32_t sections[3]; /* of the model */
     struct packed_block blocks[];
 };

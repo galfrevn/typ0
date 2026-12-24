@@ -211,7 +211,7 @@ static void pack_macos(const char *in, const char *out, const char *cuts) {
     fprintf(stderr, "%u bytes in %d blocks, and a model of %u, from %u\n", src, nb, table[0].src - h.sections[0], h.size);
 }
 
-static void put_big(bytes *b, uint64_t v, int n) {
+static void put_network(bytes *b, uint64_t v, int n) {
     while (n--) put(b, &(uint8_t){n < 8 ? (uint8_t)(v >> n * 8) : 0}, 1);
 }
 
@@ -297,39 +297,39 @@ static void sign(bytes *b) {
 
     bytes d = {0}, s = {0};
     static const uint8_t requirements[] = {0xfa, 0xde, 0x0c, 0x01, 0, 0, 0, 12, 0, 0, 0, 0}, none[32];
-    put_big(&d, 0xfade0c02, 4); /* the directory */
-    put_big(&d, size, 4);
-    put_big(&d, 0x20400, 4); /* version */
-    put_big(&d, 2, 4);       /* ad-hoc */
-    put_big(&d, hashes, 4);
-    put_big(&d, 88, 4); /* where the name is */
-    put_big(&d, 2, 4);  /* hashes before the pages: of the requirements and, none, of an Info.plist */
-    put_big(&d, pages, 4);
-    put_big(&d, limit, 4);
-    put_big(&d, 32 << 24 | 2 << 16 | 14, 4); /* SHA-256, over pages of 1 << 14 */
-    put_big(&d, 0, 24);
-    put_big(&d, 0, 8);
-    put_big(&d, text->filesize, 8);
-    put_big(&d, 1, 8); /* the main program */
+    put_network(&d, 0xfade0c02, 4); /* the directory */
+    put_network(&d, size, 4);
+    put_network(&d, 0x20400, 4); /* version */
+    put_network(&d, 2, 4);       /* ad-hoc */
+    put_network(&d, hashes, 4);
+    put_network(&d, 88, 4); /* where the name is */
+    put_network(&d, 2, 4);  /* hashes before the pages: of the requirements and, none, of an Info.plist */
+    put_network(&d, pages, 4);
+    put_network(&d, limit, 4);
+    put_network(&d, 32 << 24 | 2 << 16 | 14, 4); /* SHA-256, over pages of 1 << 14 */
+    put_network(&d, 0, 24);
+    put_network(&d, 0, 8);
+    put_network(&d, text->filesize, 8);
+    put_network(&d, 1, 8); /* the main program */
     put(&d, name, sizeof name);
-    put_big(&d, 0, (int)(hashes - 64 - d.n));
+    put_network(&d, 0, (int)(hashes - 64 - d.n));
     put_hash(&d, requirements, sizeof requirements);
     put(&d, none, sizeof none);
     for (uint32_t i = 0; i < limit; i += PAGE) put_hash(&d, b->p + i, limit - i < PAGE ? limit - i : PAGE);
 
-    put_big(&s, 0xfade0cc0, 4); /* three parts: their kinds and places */
-    put_big(&s, all, 4);
-    put_big(&s, 3, 4);
-    put_big(&s, 0, 4);
-    put_big(&s, 36, 4);
-    put_big(&s, 2, 4);
-    put_big(&s, 36 + size, 4);
-    put_big(&s, 0x10000, 4);
-    put_big(&s, 36 + size + 12, 4);
+    put_network(&s, 0xfade0cc0, 4); /* three parts: their kinds and places */
+    put_network(&s, all, 4);
+    put_network(&s, 3, 4);
+    put_network(&s, 0, 4);
+    put_network(&s, 36, 4);
+    put_network(&s, 2, 4);
+    put_network(&s, 36 + size, 4);
+    put_network(&s, 0x10000, 4);
+    put_network(&s, 36 + size + 12, 4);
     put(&s, d.p, d.n);
     put(&s, requirements, sizeof requirements);
-    put_big(&s, 0xfade0b01, 4);
-    put_big(&s, 8, 4);
+    put_network(&s, 0xfade0b01, 4);
+    put_network(&s, 8, 4);
     put(b, s.p, s.n);
 }
 
