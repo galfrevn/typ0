@@ -1,0 +1,662 @@
+/// Pictures and PDFs: reading, shrinking, sending and leaving them out. Nothing here runs before the first one.
+namespace app.images
+
+/// What the model takes, from the gateway's list. A model that the list does not have gets the picture: its provider answers for it.
+pub struct Eyes {
+    /// The model this is about.
+    pub model: str = ""
+    pub vision: bool = true
+    pub files: bool = false
+    /// Another model that takes both.
+    pub other: str = ""
+}
+
+priv const MAX_FILE: u64 = 64 * 1024 * 1024
+/// A small file can claim to be huge, and whatever shrinks it would unpack it all.
+priv const MAX_PIXELS: u64 = 100_000_000
+/// Claude and GPT see no more than 2000 to 2576 pixels, and Claude refuses more than 3000 when a request has over 20 pictures.
+priv const EDGE: u64 = 2000
+priv const FIT_BYTES: u64 = 1_000_000
+/// As base64 5 MB, the smallest limit of all (Claude on Bedrock).
+priv const SEND_BYTES: u64 = 3_750_000
+priv const SEND_EDGE: u64 = 8000
+priv const PDF_BYTES: u64 = 8_000_000
+/// A page costs 1500 to 3000 tokens as a file and a third of that as text.
+priv const PDF_PAGES: u64 = 20
+priv const PDF_TEXT: u64 = 40 * 1024
+/// The newest pictures always stay.
+priv const KEEP: u64 = 4
+priv const KEEP_PROMPTS: u64 = 3
+priv const MOST: u64 = 16
+/// Gemini takes 20 MB in one request, and base64 adds a third.
+priv const MOST_BYTES: u64 = 12_000_000
+priv const MONTH_NS: i64 = 2_592_000_000_000_000
+priv const NET_MS: u64 = 10_000
+priv const TOOL_MS: u64 = 20_000
+
+priv const SHRINK: str = r#"umask 077; cd "$HOME/.typ0/media" || exit
+fit() {
+if command -v sips; then
+sips $2 -s format $3 -s formatOptions 80 $1 --out $1.tmp && { [ $(wc -c < $1.tmp) -lt 1000000 ] || sips $2 -s format jpeg -s formatOptions 80 $1 --out $1.tmp; }
+else
+t=$(command -v magick || command -v convert) && $t "$1[0]" -resize '2000x2000>' -quality 80 jpg:$1.tmp
+fi && mv $1.tmp $1.fit
+}
+txt() {
+{ pdftotext -layout $1 $1.tmp || osascript -l JavaScript -e 'ObjC.import("Quartz");function run(a){var d=$.PDFDocument.alloc.initWithURL($.NSURL.fileURLWithPath(a[0])),s="";for(var i=0;i<d.pageCount;i++)s+="--- page "+(i+1)+" ---\n"+(d.pageAtIndex(i).string.js||"")+"\n";return s}' $1 > $1.tmp; } && mv $1.tmp $1.txt
+}
+"#
+
+@overflow(wrap)
+priv fn at(b: [u8], i: u64) -> u64 { if i < b.len { b[i].to_u64() } else { 0 } }
+
+@overflow(wrap)
+priv fn be16(b: [u8], i: u64) -> u64 { at(b, i) << 8 | at(b, i + 1) }
+
+@overflow(wrap)
+priv fn le16(b: [u8], i: u64) -> u64 { at(b, i + 1) << 8 | at(b, i) }
+
+/// "png", "jpeg", "gif", "webp" or "pdf" by the first bytes, never by the name; "" for anything else.
+priv fn kind_of(b: [u8]) -> str {
+    if std.bytes.starts_with(b, b"\x89PNG\r\n\x1a\n") { "png" }
+    else if std.bytes.starts_with(b, b"\xff\xd8\xff") { "jpeg" }
+    else if std.bytes.starts_with(b, b"GIF8") { "gif" }
+    else if std.bytes.starts_with(b, b"RIFF") && b.len > 12 && std.bytes.eq(b[8..12], b"WEBP") { "webp" }
+    else if std.bytes.starts_with(b, b"%PDF-") { "pdf" }
+    else { "" }
+}
+
+/// Width and height from the header, (0, 0) when it is broken; for a PDF its pages, as far as they show.
+@overflow(wrap)
+priv fn dims(b: [u8], kind: str) -> (u64, u64) {
+    if kind == "png" { return (be16(b, 16) << 16 | be16(b, 18), be16(b, 20) << 16 | be16(b, 22)) }
+    if kind == "gif" { return (le16(b, 6), le16(b, 8)) }
+    if kind == "webp" {
+        let form = at(b, 15)
+        if form == 'X' { return ((le16(b, 24) | at(b, 26) << 16) + 1, (le16(b, 27) | at(b, 29) << 16) + 1) }
+        if form == 'L' {
+            let bits = le16(b, 21) | le16(b, 23) << 16
+            return if at(b, 20) == 0x2f { ((bits & 0x3fff) + 1, (bits >> 14 & 0x3fff) + 1) } else { (0, 0) }
+        }
+        return (le16(b, 26) & 0x3fff, le16(b, 28) & 0x3fff)
+    }
+    if kind == "jpeg" {
+        let i: u64 = 2
+        while i + 8 < b.len && b[i] == 0xff {
+            let mark = at(b, i + 1)
+            if mark == 0xff {
+                i += 1
+                continue
+            }
+            if mark >= 0xc0 && mark <= 0xcf && mark != 0xc4 && mark != 0xc8 && mark != 0xcc { return (be16(b, i + 7), be16(b, i + 5)) }
+            let size = be16(b, i + 2)
+            if size < 2 || mark == 0xda { break }
+            i += 2 + size
+        }
+        return (0, 0)
+    }
+    let pages: u64 = 0
+    let from: u64 = 0
+    loop {
+        let hit = std.bytes.find_byte(b, from, b.len, '/')
+        if hit >= b.len { break }
+        from = hit + 1
+        if !std.bytes.starts_with(b[from..], b"Count ") { continue }
+        from += 6
+        let n: u64 = 0
+        while at(b, from) >= '0' && at(b, from) <= '9' && n < 1_000_000 {
+            n = n * 10 + at(b, from) - '0'
+            from += 1
+        }
+        if n > pages { pages = n }
+    }
+    (pages, 0)
+}
+
+priv fn is_pdf(m: app.types.Media) -> bool { m.file.ends_with(".pdf") }
+
+priv fn folder() -> str needs { std.sys.Env } { "${std.sys.home_dir() ?? "."}/.typ0/media/" }
+
+priv fn on_disk(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+/// "640x400", "2 pages" or "" when it is not known.
+pub fn shape(m: app.types.Media) -> str {
+    if !is_pdf(m) { return "${m.w}x${m.h}" }
+    if m.w == 0 { "PDF" } else if m.w == 1 { "1 page" } else { "${m.w} pages" }
+}
+
+/// "png picture, 640x400, 7 KB"
+pub fn about(m: app.types.Media) -> str {
+    "${m.file[(m.file.find(".") ?? 0) + 1..]}${if is_pdf(m) { "" } else { " picture" }}, ${shape(m)}, ${m.size / 1024 + 1} KB"
+}
+
+/// Checks a file and keeps a copy under the hash of its bytes: requests must repeat the same bytes even when the file changes or goes away.
+pub fn open(path: str, name: str) -> Result<app.types.Media, str> needs { std.sys.Fs, std.sys.Env } {
+    let bytes: std.bytes.Bytes = try {
+        std.sys.Fs.read_regular_bounded(path, MAX_FILE)?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err(if kind is .Invalid { "it is too large or not a regular file" } else { std.sys.IoKind.message(kind) }),
+    }
+    let b: [u8] = bytes.view_of()
+    let kind = kind_of(b)
+    if kind.is_empty() { return .Err("it is not a PNG, JPEG, GIF, WebP or PDF file") }
+    let size = dims(b, kind)
+    if kind != "pdf" {
+        if size.0 == 0 || size.1 == 0 { return .Err("its $kind header is broken") }
+        if std.u64.saturating_mul(size.0, size.1) > MAX_PIXELS { return .Err("${size.0}x${size.1} pixels are too many") }
+    }
+    let hash = std.hash.Xxh64.new(b.len)
+    hash.update(b)
+    let named = std.bytes.Bytes.with_capacity(24)
+    named.push_hex(hash.finish(), 16, .Lower)
+    named.push_byte('.')
+    named.push_str(kind)
+    let file = named.into_str_lossy()
+    let dir = folder()
+    if !on_disk("$dir$file") {
+        std.sys.Fs.create_dir_mode(dir[0..dir.len() - 7], 448) ?? {}
+        std.sys.Fs.create_dir_mode(dir, 448) ?? {}
+        if !app.config.write_private("$dir$file", b) { return .Err("no copy of it could be saved in $dir") }
+        sweep(dir, "$dir$file")
+    }
+    .Ok(app.types.Media { file, name: name.clone(), w: size.0, h: size.1, size: b.len })
+}
+
+/// Drops copies older than 30 days; a session that still names one says so to the model.
+priv fn sweep(dir: str, newest: str) needs { std.sys.Fs } {
+    let now = std.sys.Fs.stat(newest) ?? return
+    let entries = std.sys.Fs.list(dir) ?? return
+    for e in entries {
+        let path = "$dir${e.name}"
+        let st = std.sys.Fs.stat(path) ?? continue
+        if now.modified.ns > MONTH_NS && st.modified.ns < now.modified.ns - MONTH_NS { std.sys.Fs.remove(path) ?? {} }
+    }
+}
+
+/// The kept copy that a path like "media:0123456789abcdef.png" means, or "".
+pub fn behind(path: str) -> str needs { std.sys.Env } {
+    if !path.starts_with("media:") { return "" }
+    for i in 6..path.len() {
+        let c = path.byte(i)
+        if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '.') { return "" }
+    }
+    "${folder()}${path[6..]}"
+}
+
+/// What a picture costs, by Claude's rule; the others are close to it or below.
+@overflow(wrap)
+pub fn tokens(m: app.types.Msg) -> u64 {
+    let sum: u64 = 0
+    for p in m.media {
+        if !p.gone.is_empty() { continue }
+        if is_pdf(p) {
+            sum += if p.w > PDF_PAGES { PDF_TEXT / 4 } else { p.w * 1800 + 1800 }
+            continue
+        }
+        let long = std.num.max(std.num.max(p.w, p.h), EDGE)
+        sum += std.num.min((p.w * EDGE / long / 28 + 1) * (p.h * EDGE / long / 28 + 1), 4784)
+    }
+    sum
+}
+
+/// Leaves out what is no longer needed. That changes the start of the next request, and the provider's cache of it is worth ten times more than
+/// a picture costs, so it waits until the cache is cold anyway, or until there are too many; then all the old ones go at once.
+@overflow(wrap)
+pub fn forget(mut msgs: Vec<app.types.Msg>, cold: bool) {
+    let count: u64 = 0
+    let bytes: u64 = 0
+    for m in msgs {
+        for p in m.media {
+            if p.gone.is_empty() {
+                count += 1
+                bytes += sent_bytes(p)
+            }
+        }
+    }
+    let crowded = count > MOST || bytes > MOST_BYTES
+    if count == 0 || !cold && !crowded { return }
+    count = 0
+    bytes = 0
+    let prompts: u64 = 0
+    let i = msgs.len()
+    while i > 0 {
+        i -= 1
+        let k = msgs[i].media.len()
+        while k > 0 {
+            k -= 1
+            let p = msgs[i].media[k]
+            if !p.gone.is_empty() { continue }
+            count += 1
+            bytes += sent_bytes(p)
+            // What the running turn has brought goes only to make room, and never unseen.
+            let may = prompts > 0 || crowded && p.seen
+            if prompts >= KEEP_PROMPTS || may && (count > KEEP || bytes > MOST_BYTES) {
+                msgs[i].media[k].gone = "was shown here and is left out now; read media:${p.file} to see it again"
+            }
+        }
+        if msgs[i].role == .User { prompts += 1 }
+    }
+}
+
+priv fn sent_bytes(m: app.types.Media) -> u64 { if m.fit == 2 { std.num.min(m.size, 2 * FIT_BYTES) } else { m.size } }
+
+/// After a provider said no: leaves out the pictures it has not seen before. False when that cannot be the reason, unless the caller is `sure`.
+pub fn refused(mut msgs: Vec<app.types.Msg>, why: str, sure: bool) -> bool {
+    let text = std.text.ascii_lower_str(why)
+    if !sure && !(text.contains("image") || text.contains("media") || text.contains("pdf") || text.contains("document") || text.contains("too large")) { return false }
+    let any = false
+    let line: view str = why[0..why.floor_char_boundary(std.num.min(why.len(), 200))]
+    for m in mut msgs {
+        for p in mut m.media {
+            if p.seen || !p.gone.is_empty() { continue }
+            p.gone = "the provider refused it: $line"
+            any = true
+        }
+    }
+    any
+}
+
+/// The provider took the request.
+pub fn accepted(mut msgs: Vec<app.types.Msg>) {
+    for m in mut msgs {
+        for p in mut m.media { p.seen = true }
+    }
+}
+
+pub fn any(msgs: Vec<app.types.Msg>) -> bool {
+    for m in msgs {
+        if m.media.len() > 0 { return true }
+    }
+    false
+}
+
+/// A PDF goes as a file when the model takes files and it is short.
+priv fn as_file(m: app.types.Media, eyes: Eyes) -> bool {
+    eyes.files && m.size <= (if m.w == 0 { FIT_BYTES } else { PDF_BYTES }) && m.w <= PDF_PAGES
+}
+
+/// Appends the pictures of a message as content parts, each with a comma after it.
+pub fn push_parts(mut out: std.bytes.Bytes, m: app.types.Msg, eyes: Eyes) needs { std.sys.Fs, std.sys.Env } {
+    let dir = folder()
+    for p in m.media {
+        let name = if p.label.is_empty() { "[${p.name}]" } else { p.label.clone() }
+        if !p.gone.is_empty() {
+            push_text(mut out, "$name ${p.gone}")
+            continue
+        }
+        let pdf = is_pdf(p)
+        if pdf && !as_file(p, eyes) {
+            push_text(mut out, pdf_text(p, name, dir, eyes))
+            continue
+        }
+        if !pdf && !eyes.vision {
+            push_text(mut out, "$name This model cannot see pictures.${if eyes.other.is_empty() { "" } else { " ${eyes.other} can." }}")
+            continue
+        }
+        let data: Vec<u8> = std.sys.Fs.read("$dir${p.file}${if p.fit == 2 { ".fit" } else { "" }}") ?? []
+        let kind = kind_of(data)
+        if kind.is_empty() {
+            push_text(mut out, "$name is no longer on this computer")
+            continue
+        }
+        if m.media.len() > 1 { push_text(mut out, name) }
+        if pdf {
+            out.push_str("{\"type\":\"file\",\"file\":{\"filename\":")
+            app.json.quote(mut out, p.name)
+            out.push_str(",\"file_data\":\"data:application/pdf;base64,")
+        } else {
+            out.push_str("{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/")
+            out.push_str(kind)
+            out.push_str(";base64,")
+        }
+        push_base64(mut out, data)
+        out.push_str("\"}},")
+    }
+}
+
+@overflow(wrap)
+pub fn push_base64(mut out: std.bytes.Bytes, data: [u8]) {
+    let digits: [u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let i: u64 = 0
+    while i < data.len {
+        let left = data.len - i
+        let x = at(data, i) << 16 | at(data, i + 1) << 8 | at(data, i + 2)
+        out.push_byte(digits[x >> 18 & 63])
+        out.push_byte(digits[x >> 12 & 63])
+        out.push_byte(if left > 1 { digits[x >> 6 & 63] } else { '=' })
+        out.push_byte(if left > 2 { digits[x & 63] } else { '=' })
+        i += 3
+    }
+}
+
+/// Bytes that `push_parts` will write, about.
+pub fn part_bytes(m: app.types.Msg) -> u64 {
+    let n: u64 = 0
+    for p in m.media { n = std.u64.saturating_add(n, sent_bytes(p) / 3 * 4 + 400) }
+    n
+}
+
+priv fn push_text(mut out: std.bytes.Bytes, text: str) {
+    out.push_str("{\"type\":\"text\",\"text\":")
+    app.json.quote(mut out, text)
+    out.push_str("},")
+}
+
+priv fn pdf_text(p: app.types.Media, name: str, dir: str, eyes: Eyes) -> str needs { std.sys.Fs } {
+    let text = std.text.from_utf8_lossy(std.sys.Fs.read("$dir${p.file}.txt") ?? [])
+    let bare = true
+    for line in text.split("\n") {
+        if !line.trim().is_empty() && !line.starts_with("--- page ") {
+            bare = false
+            break
+        }
+    }
+    if bare {
+        let who = if eyes.files || eyes.other.is_empty() { "" } else { " This model takes no PDFs; ${eyes.other} does." }
+        return "$name No text could be read from it here: it is a scan, or pdftotext is missing.$who"
+    }
+    if text.len() <= PDF_TEXT { return "$name Its text:\n$text" }
+    let cut = text.floor_char_boundary(PDF_TEXT)
+    "$name The start of its text:\n${text[0..cut]}\n[Read media:${p.file}.txt with an offset for the rest.]"
+}
+
+/// The work that must end before a request with pictures can go out: the model list, once per model, then shrinking.
+pub struct Prep {
+    net: i32 = -1
+    proc: i32 = -1
+    until: u64 = 0
+    tried: bool = false
+    body: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+pub fn Prep.busy(p: Prep) -> bool { p.net >= 0 || p.proc >= 0 }
+
+/// Starts the next piece of work. False when everything is ready.
+pub fn Prep.start(mut p: Prep, mut msgs: Vec<app.types.Msg>, mut eyes: Eyes, cfg: app.config.Config) -> bool
+needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    let now = app.sys.C.now_ms()
+    if eyes.model != cfg.model {
+        eyes = Eyes { model: cfg.model.clone() }
+        p.body.clear()
+        p.net = app.sys.C.net_open("${cfg.base}/models", app.request.headers(cfg.key), p.body)
+        p.until = std.u64.saturating_add(now, NET_MS)
+        if p.net >= 0 { return true }
+    }
+    let command = wanted(mut msgs, eyes, p.tried)
+    p.tried = false
+    if command.is_empty() { return false }
+    p.proc = app.sys.C.proc_spawn("$SHRINK$command", "")
+    p.until = std.u64.saturating_add(now, TOOL_MS)
+    p.tried = true
+    if p.proc < 0 { let _ = wanted(mut msgs, eyes, true) }
+    p.proc >= 0
+}
+
+/// The shell lines for what has no smaller copy or no text yet. After they ran, decides about the pictures that still have none.
+priv fn wanted(mut msgs: Vec<app.types.Msg>, eyes: Eyes, tried: bool) -> str needs { std.sys.Fs, std.sys.Env } {
+    let dir = folder()
+    let out = ""
+    for m in mut msgs {
+        for p in mut m.media {
+            if !p.gone.is_empty() || p.fit != 0 { continue }
+            if is_pdf(p) {
+                if !tried && !as_file(p, eyes) && !on_disk("$dir${p.file}.txt") { out.push("txt ${p.file}\n") }
+                continue
+            }
+            let edge = std.num.max(p.w, p.h)
+            if !eyes.vision { continue }
+            if edge <= EDGE && p.size <= FIT_BYTES {
+                p.fit = 1
+            } else if on_disk("$dir${p.file}.fit") {
+                p.fit = 2
+            } else if !tried {
+                let kind = if p.file.ends_with("jpeg") { "jpeg" } else { "png" }
+                out.push("fit ${p.file} '${if edge > EDGE { "-Z 2000" } else { "" }}' $kind\n")
+            } else if edge <= SEND_EDGE && p.size <= SEND_BYTES {
+                p.fit = 1
+            } else {
+                p.gone = "is too big to send (${about(p)}), and this computer has no sips or ImageMagick to shrink it"
+            }
+        }
+    }
+    out
+}
+
+/// True when the running piece of work has ended, well or not.
+pub fn Prep.poll(mut p: Prep, mut eyes: Eyes) -> bool needs { app.sys.C } {
+    let late = app.sys.C.now_ms() >= p.until
+    let buf: [u8; 8192] = [0; 8192]
+    if p.proc >= 0 {
+        while app.sys.C.proc_read(p.proc, mut buf) > 0 {}
+        if app.sys.C.proc_exit(p.proc) == -1 && !late { return false }
+        p.stop()
+        return true
+    }
+    if p.net < 0 { return true }
+    let n: i64 = 1
+    while n > 0 {
+        n = app.sys.C.net_read(p.net, mut buf)
+        if n > 0 { p.body.push_bytes(buf[0..std.num.min(n.to_u64(), 8192)]) }
+    }
+    if n == 0 && !late && app.sys.C.net_status(p.net) >= 0 { return false }
+    if app.sys.C.net_status(p.net) == 200 { eyes = of_model(app.models.parse(p.body.view_of()), eyes.model) }
+    p.stop()
+    true
+}
+
+pub fn Prep.stop(mut p: Prep) needs { app.sys.C } {
+    if p.net >= 0 { app.sys.C.net_close(p.net) }
+    if p.proc >= 0 {
+        app.sys.C.proc_kill(p.proc)
+        app.sys.C.proc_close(p.proc)
+    }
+    p.net = -1
+    p.proc = -1
+    p.body = std.bytes.Bytes.new()
+}
+
+/// `other` is the cheapest that takes pictures and PDFs, of the same vendor if there is one.
+pub fn of_model(list: Vec<app.types.Model>, id: str) -> Eyes {
+    let eyes = Eyes { model: id.clone() }
+    let vendor: view str = id[0..id.find("/") ?? 0]
+    let best = std.u64.MAX
+    for m in list {
+        if m.id == id {
+            eyes.vision = m.vision
+            eyes.files = m.files
+        } else if m.vision && m.files && !m.id.contains("-batch") {
+            let cost = std.u64.saturating_add(m.price_in, if m.id.starts_with(vendor) { 0 } else { 1_000_000_000_000 })
+            if cost < best {
+                best = cost
+                eyes.other = m.id.clone()
+            }
+        }
+    }
+    eyes
+}
+
+/// The pictures that a prompt names by their labels.
+pub fn named(text: str, pics: Vec<app.types.Media>) -> Vec<app.types.Media> {
+    let out: Vec<app.types.Media> = []
+    for p in pics {
+        if text.contains(p.label) { out.push(p.clone()) }
+    }
+    out
+}
+
+/// For the session file: `,"media":[...]`, or nothing.
+pub fn push_json(mut out: std.bytes.Bytes, media: Vec<app.types.Media>) {
+    let sep = ",\"media\":["
+    for p in media {
+        out.push_str(sep)
+        out.push_str("{\"file\":")
+        app.json.quote(mut out, p.file)
+        out.push_str(",\"name\":")
+        app.json.quote(mut out, p.name)
+        out.push_str(",\"label\":")
+        app.json.quote(mut out, p.label)
+        out.push_str(",\"gone\":")
+        app.json.quote(mut out, p.gone)
+        out.push_str(",\"w\":${p.w},\"h\":${p.h},\"size\":${p.size}}")
+        sep = ","
+    }
+    if media.len() > 0 { out.push_byte(']') }
+}
+
+pub fn from_json(line: [u8], items: Vec<(u64, u64)>) -> Vec<app.types.Media> {
+    let out: Vec<app.types.Media> = []
+    for item in items {
+        let raw: str = std.text.from_utf8_slice(line[item.0..item.1]) ?? continue
+        out.push(app.types.Media {
+            file: app.json.text_at(raw, "file") ?? continue,
+            name: app.json.text_at(raw, "name") ?? "",
+            label: app.json.text_at(raw, "label") ?? "",
+            gone: app.json.text_at(raw, "gone") ?? "",
+            w: app.json.num_at(raw, "w") ?? 0,
+            h: app.json.num_at(raw, "h") ?? 0,
+            size: app.json.num_at(raw, "size") ?? 0,
+        })
+    }
+    out
+}
+
+/// Attaches a file to the conversation. Answers the label that stands for it in the user's text.
+pub fn attach(mut pics: Vec<app.types.Media>, msgs: Vec<app.types.Msg>, path: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Env } {
+    if pics.is_empty() {
+        for m in msgs {
+            for p in m.media {
+                if !p.label.is_empty() { pics.push(app.types.Media { gone: "", fit: 0, seen: false, ..p.clone() }) }
+            }
+        }
+    }
+    let name = short_name(path)
+    let m = match open(path, name) {
+        .Ok(m) => m,
+        .Err(why) => return .Err("$name: $why"),
+    }
+    for p in pics {
+        if p.file == m.file && p.name == name { return .Ok(p.label.clone()) }
+    }
+    let label = "[${if is_pdf(m) { "PDF" } else { "Image" }} #${pics.len() + 1} $name ${shape(m)}]"
+    m.label = label.clone()
+    pics.push(m)
+    .Ok(label)
+}
+
+/// The last part of a path, without what could break a label or a row.
+priv fn short_name(path: str) -> str {
+    let from = path.rfind("/") ?? return path.clone()
+    let start = from + 1
+    if path.len() - start > 40 {
+        start = path.len() - 40
+        while !path.is_char_boundary(start) { start += 1 }
+    }
+    let out = ""
+    for c in path[start..].clone().chars() {
+        if c < 0x20 || c >= 0x7f && c < 0xa0 || c == '[' || c == ']' { out.push("_") } else { std.text.push_char(mut out, c) }
+    }
+    out
+}
+
+/// One word as a shell or a terminal writes it, with quotes, backslashes or as a file:// URL, and where it ends.
+@overflow(wrap)
+priv fn word(s: [u8], from: u64) -> (str, u64) {
+    let url = std.bytes.starts_with(s[from..], b"file://")
+    let out = std.bytes.Bytes.new()
+    let mark: u8 = 0
+    let i = if url { std.bytes.find_byte(s, from + 7, s.len, '/') } else { from }
+    while i < s.len {
+        let c = s[i]
+        if mark != 0 {
+            if c == mark { mark = 0 } else { out.push_byte(c) }
+        } else if c == ' ' || c == '\n' || c == '\t' {
+            break
+        } else if c == '"' || c == '\'' {
+            mark = c
+        } else if c == '\\' && i + 1 < s.len {
+            i += 1
+            out.push_byte(s[i])
+        } else if url && c == '%' && i + 2 < s.len {
+            out.push_byte((hex(s[i + 1]) * 16 + hex(s[i + 2])).to_u8())
+            i += 2
+        } else {
+            out.push_byte(c)
+        }
+        i += 1
+    }
+    (out.into_str() ?? "", i)
+}
+
+@overflow(wrap)
+priv fn hex(c: u8) -> u64 { if c <= '9' { (c - '0').to_u64() & 15 } else { ((c | 32) - 'a' + 10).to_u64() & 15 } }
+
+/// A name that says picture or PDF; what the file is, `open` finds out.
+pub fn looks_right(path: str) -> bool {
+    let dot = path.rfind(".") ?? return false
+    let low = std.text.ascii_lower_str(path[dot..].clone())
+    low == ".png" || low == ".jpg" || low == ".jpeg" || low == ".gif" || low == ".webp" || low == ".pdf"
+}
+
+/// The files of a paste that names pictures and PDFs by full path and holds nothing else: what a terminal sends for a file dragged into it.
+pub fn dropped(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let b: [u8] = text
+    let i: u64 = 0
+    while i < b.len {
+        if b[i] <= ' ' {
+            i += 1
+            continue
+        }
+        let w = word(b, i)
+        if !(w.0.starts_with("/") || w.0.starts_with("~/")) || !looks_right(w.0) { return [] }
+        out.push(w.0.clone())
+        i = w.1
+    }
+    out
+}
+
+/// The user's text with a label in place of every "@picture.png" that is there.
+pub fn mentions(text: str, cwd: str, mut pics: Vec<app.types.Media>, msgs: Vec<app.types.Msg>) -> str needs { std.sys.Fs, std.sys.Env } {
+    if !text.contains("@") { return text.clone() }
+    let b: [u8] = text
+    let out = std.bytes.Bytes.with_capacity(b.len + 64)
+    let i: u64 = 0
+    while i < b.len {
+        if b[i] == '@' && (i == 0 || b[i - 1] <= ' ') {
+            let w = word(b, i + 1)
+            let end = w.1
+            let path = w.0.clone()
+            while !looks_right(path) && path.len() > 1 && (path.ends_with(",") || path.ends_with(".") || path.ends_with("?") || path.ends_with("!") || path.ends_with(":") || path.ends_with(")")) {
+                path = path[0..path.len() - 1].clone()
+                end -= 1
+            }
+            if looks_right(path) {
+                let kept = behind(path)
+                if attach(mut pics, msgs, if kept.is_empty() { app.files.resolve(path, cwd) } else { kept }) is .Ok(label) {
+                    out.push_str(label)
+                    i = end
+                    continue
+                }
+            }
+        }
+        out.push_byte(b[i])
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+/// For the prompt history, which other sessions read: a mention in place of every label.
+pub fn unlabel(text: str, pics: Vec<app.types.Media>) -> str {
+    let out = text.clone()
+    for p in pics { out = out.replace(p.label, "@media:${p.file}") }
+    out
+}
+
+/// Prints the path of a copied file, or of a new file with the picture on the clipboard. AppKit stays out of this process: it costs 10 MB.
+pub fn clipboard() -> str {
+    r#"umask 077; mkdir -p "$HOME/.typ0/media" && cd "$HOME/.typ0/media" || exit; f="$PWD/clipboard.png"; rm -f "$f"
+if command -v osascript >&2; then
+osascript -e 'try' -e 'return POSIX path of (the clipboard as «class furl»)' -e 'end try' -e 'set d to the clipboard as «class PNGf»' -e "set f to open for access POSIX file \"$f\" with write permission" -e 'write d to f' -e 'close access f' -e 'return ""'
+elif [ -n "$WAYLAND_DISPLAY" ]; then wl-paste -t image/png > "$f"
+else xclip -selection clipboard -t image/png -o > "$f"; fi 2>/dev/null; [ -s "$f" ] && echo "$f""#
+}
