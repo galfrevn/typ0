@@ -122,6 +122,38 @@ pub fn Log.add(mut l: Log, c: Change) needs { app.sys.C, std.sys.Fs, std.sys.Env
     append(l, out)
 }
 
+/// A file that a command names, as it was before the command ran.
+pub struct Named { path: str, file: File, keep: u64 }
+
+priv const NAMED_BYTES: u64 = 4_194_304
+
+/// What `rm`, `git checkout -- file` or `sed -i` may destroy, so that it can be taken back as well.
+pub fn named(command: str, cwd: str) -> Vec<Named> needs { app.sys.C, std.sys.Fs } {
+    let out: Vec<Named> = []
+    let room = NAMED_BYTES
+    for path in app.shell.paths(command, std.sys.Fs.resolve(cwd) ?? cwd) {
+        let .Ok(file) = load(path, room) else { continue }
+        room -= file.data.len()
+        let near = std.path.parent(path) ?? "/"
+        while near.len() > 1 && !(std.sys.Fs.exists(near) ?? true) { near = std.path.parent(near) ?? "/" }
+        out.push(Named { path: path.clone(), file: file, keep: near.len() })
+    }
+    out
+}
+
+/// Writes down what the command did to them.
+pub fn Log.compare(mut l: Log, named: Vec<Named>) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    for n in named {
+        let .Ok(now) = load(n.path, NAMED_BYTES) else { continue }
+        let was = n.file.stamp != 0
+        let is_there = now.stamp != 0
+        if was == is_there && name_of(n.file.data) == name_of(now.data) { continue }
+        let old = if was { l.put(n.path, n.file.data) } else { "" }
+        let fresh = if is_there { l.put(n.path, now.data) } else { "" }
+        l.add(Change { path: n.path.clone(), old: old, fresh: fresh, old_mode: n.file.mode, mode: now.mode, keep: n.keep })
+    }
+}
+
 /// The turns that can be taken back, newest first.
 pub fn Log.turns(mut l: Log) -> Vec<Turn> needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     let groups = read_log(mut l)

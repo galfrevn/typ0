@@ -152,7 +152,7 @@ pub fn note(kind: Kind, offline: bool, output: str, failed: bool, cwd: str) -> s
     if kind == .Strict {
         out.push("It ran without a question, so with less than others: it writes in temporary folders only, has no network, and sees no personal files and few environment variables. To change the workspace, use the edit tools or a script in a file. ")
     } else {
-        out.push("Commands write in the workspace, temporary folders and build caches. They cannot read places with secrets, use the keychain, SSH keys or other programs, or change .git/config and .git/hooks. ")
+        out.push("Commands write in the workspace, temporary folders and build caches. They cannot read places with secrets, use the keychain, SSH keys or other programs, stop what an earlier command started, or change .git/config and .git/hooks. ")
     }
     if path.ends_with("/.git") { out.push("`git init` alone in one command works. ") }
     if output.contains("sandbox_apply") { out.push("Swift packages build with --disable-sandbox. ") }
@@ -287,6 +287,7 @@ priv fn is_secret_file(name: str) -> bool {
 
 priv const BASE: str = r#"(version 1)
 (deny default)
+(allow signal (target same-sandbox))
 (allow process* sysctl* ipc-posix* pseudo-tty system-socket system-fsctl file-ioctl file-read*)
 (allow user-preference-read (preference-domain "kCFPreferencesAnyApplication" "com.apple.dt.Xcode"))
 (allow mach-lookup (global-name "com.apple.system.opendirectoryd.libinfo" "com.apple.system.opendirectoryd.membership" "com.apple.system.notification_center" "com.apple.system.logger" "com.apple.logd" "com.apple.diagnosticd" "com.apple.trustd" "com.apple.trustd.agent" "com.apple.cfprefsd.daemon" "com.apple.cfprefsd.agent" "com.apple.SystemConfiguration.configd" "com.apple.SystemConfiguration.DNSConfiguration" "com.apple.bsd.dirhelper" "com.apple.FSEvents" "com.apple.sysmond") (xpc-service-name "com.apple.MTLCompilerService"))
@@ -302,11 +303,8 @@ priv const LOCAL: str = r#"(allow network-inbound network-bind (local ip))
 (allow network-outbound network-bind (regex "^/private/var/folders/[^/]+/[^/]+/T/typ0/"))
 (allow network-outbound (regex "^/private/tmp/([.]s[.]PGSQL[.]|mysql)"))
 (allow process-exec* (literal "/bin/ps") (with no-sandbox))
-(allow signal)
 "#
 priv const ONLINE: str = r#"(allow network-outbound (remote ip) (literal "/private/var/run/mDNSResponder"))
-"#
-priv const STRICT: str = r#"(allow signal (target same-sandbox))
 "#
 
 /// `text` in a quoted string; `pattern` when it is part of a regular expression.
@@ -381,7 +379,7 @@ priv fn below(mut out: std.bytes.Bytes, path: str) {
 
 priv fn seatbelt(mut out: std.bytes.Bytes, p: Plan) {
     out.push_str(BASE)
-    out.push_str(if p.strict { STRICT } else { LOCAL })
+    if !p.strict { out.push_str(LOCAL) }
     if p.online { out.push_str(ONLINE) }
     if p.holds_home && !p.strict {
         out.push_str("(allow file-write*")
@@ -431,7 +429,9 @@ priv fn seatbelt(mut out: std.bytes.Bytes, p: Plan) {
     if p.strict {
         out.push_str("(deny file-read-data")
         below(mut out, p.ws)
-        out.push_str("(.*/)?([.]env([.][^/]*)?|[.]npmrc|[.]netrc|[^/]*[.](pem|key|p12|pfx)|id_[^/]*|[^/]*private_key[^/]*)$\"))\n")
+        out.push_str("(.*/)?([.]env([.][^/]*)?|[.]npmrc|[.]netrc|[^/]*[.](pem|key|p12|pfx)|id_[^/]*|[^/]*private_key[^/]*)$\"))\n(allow file-read-data")
+        below(mut out, p.ws)
+        out.push_str("(.*/)?[.]env[.](example|sample|template|dist)$\"))\n")
         return
     }
     // Only the repository of the workspace itself: another one can come in with a folder that is moved, which the kernel sees as one entry.

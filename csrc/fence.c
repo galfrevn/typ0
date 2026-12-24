@@ -252,8 +252,7 @@ static void prepare(struct fence *f) {
         if (*e == 'n' || *e == 'o') f->mode = *e;
     // Without the second version nothing can move between folders, and without the third truncate(2) is free to all.
     if (version < (f->mode == 'n' ? 3 : 2)) return;
-    struct ruleset_attr all = {READING | WRITE_FILE | REMOVE_DIR | REMOVE_FILE | MAKE | REFER | (version > 2 ? TRUNCATE : 0), 0, version > 5 ? 1 : 0};
-    if (version > 5 && f->mode == 'n') all.scoped = 3;  // no signals to the outside
+    struct ruleset_attr all = {READING | WRITE_FILE | REMOVE_DIR | REMOVE_FILE | MAKE | REFER | (version > 2 ? TRUNCATE : 0), 0, version > 5 ? 3 : 0};  // no abstract sockets and no signals to the outside
     uint64_t files = all.fs;
     if (version > 8) all.fs |= SOCKETS;
     f->rules = (int)syscall(CREATE_RULESET, &all, version > 5 ? sizeof all : sizeof all.fs, 0);

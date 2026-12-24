@@ -73,6 +73,7 @@ priv struct ProcJob {
     pub timed_out: bool = false
     kind: app.sandbox.Kind = .Open
     offline: bool = false
+    named: Vec<app.checkpoint.Named> = []
     pub output: app.shell.Output = app.shell.Output.new()
     /// Output ended or the process exited: no event may follow, so poll soon.
     eof: bool = false
@@ -1858,6 +1859,7 @@ priv fn agent_begin_bash(mut a: Agent, call: app.types.ToolCall, slot: u64, para
     let timeout = if spec.timeout_ms == 0 { DEFAULT_BASH_TIMEOUT_MS } else { spec.timeout_ms }
     let p = agent_place(mut a, call)
     let line = if p.keys { app.shell.without_hooks(spec.command) } else { spec.command.clone() }
+    let named: Vec<app.checkpoint.Named> = if app.shell.read_only(spec.command) { [] } else { app.checkpoint.named(spec.command, a.cwd) }
     let h = app.sys.C.proc_spawn_in(line, a.cwd, app.sandbox.Box.fence(a.box, p.kind))
     // It may have made a repository, whose settings the next command must not reach.
     if p.keys { a.box = app.sandbox.Box {} }
@@ -1873,6 +1875,7 @@ priv fn agent_begin_bash(mut a: Agent, call: app.types.ToolCall, slot: u64, para
         parallel: parallel,
         kind: p.kind,
         offline: a.cfg.sandbox == .Offline,
+        named: named,
     })
 }
 
@@ -2049,6 +2052,7 @@ priv fn agent_poll_procs(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, s
             let why = if j.timed_out { "timed out" } else { "" }
             let kind = j.kind
             let offline = j.offline
+            a.undo.log.compare(j.named)
             let r = app.shell.finish(move j.output, j.command, code, why)
             let note = app.sandbox.note(kind, offline, r.output, code != 0, a.cwd)
             if slot != SCRIPT_SLOT { app.shell.shorten(mut r, j.command, a.session, "bash-${a.step}") }
