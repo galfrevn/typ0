@@ -100,6 +100,7 @@ priv struct App {
     theme_prev: u64 = 0
     theme_chosen_prev: bool = false
     truecolor: bool = false
+    colors: bool = true
     tint: std.bytes.Bytes = std.bytes.Bytes.new()
     focused: bool = true
     /// The user's own process: /diff, or a line that starts with "!".
@@ -389,6 +390,7 @@ priv fn app_build_frame(mut ui: App, now: u64) -> app.screen.Frame needs { app.s
     app_live_add(mut live, move tasks)
     if ui.has_approval {
         app_live_gap(mut live)
+        app_waiting_rows(ui, mut live)
         return app_approval_frame(mut ui, move commit, move live, now)
     }
     let busy = app_busy(ui)
@@ -408,16 +410,7 @@ priv fn app_build_frame(mut ui: App, now: u64) -> app.screen.Frame needs { app.s
         app_push_row(mut live, ui.spin_row.clone())
         app_push_row(mut live, "")
     }
-    for q in ui.queued {
-        for line in q.split("\n") {
-            let clean = line.trim_end()
-            if clean.is_empty() { continue }
-            let raw = "  "
-            raw.push(clean)
-            let styled = app.style.paint(app.style.DIM, raw)
-            app_push_row(mut live, app.width.fit(styled, cols))
-        }
-    }
+    app_waiting_rows(ui, mut live)
     let cv = app_composer_view(mut ui, cols)
     let comp_top = live.len()
     std.Vec.append_move(mut live, move cv.rows)
@@ -460,6 +453,22 @@ priv fn app_frame_status(ui: App, cols: u64, now: u64) -> Vec<str> {
         app_push_row(mut out, app.activity.status(ui.a.cfg.mode, model, ui.a.cfg.effort, right, cols))
     }
     out
+}
+
+/// The prompts that wait for the next step.
+@inline(never)
+priv fn app_waiting_rows(ui: App, mut live: Vec<str>) {
+    if ui.queued.is_empty() { return }
+    let cols = ui.scr.cols
+    for q in ui.queued {
+        let rows = app.width.wrap(q, app_now_sub(cols, 2), "", "")
+        for i in 0..std.num.min(rows.len(), 3) {
+            let more = if i == 2 && rows.len() > 3 { " …" } else { "" }
+            app_push_row(mut live, app.width.fit(app.style.paint(app.style.DIM, "┃ ${rows[i]}$more"), cols))
+        }
+    }
+    app_push_row(mut live, app.width.fit(app.style.paint(app.style.DIM, "  waits for the next step    ↑ takes it back    esc stops the work"), cols))
+    app_push_row(mut live, "")
 }
 
 /// The question about a call, under it what the user is writing, and the keys that answer.
@@ -1101,6 +1110,7 @@ priv fn app_replace_agent(mut ui: App, sid: str, move msgs: Vec<app.types.Msg>) 
         key: old.key.clone(),
     }
     let next = app.agent.Agent.new(cfg, ui.cwd, sid)
+    next.hold_queue = true
     next.msgs = move msgs
     app.agent.Agent.move_jobs_to(mut ui.a, mut next)
     ui.a = next
@@ -1333,6 +1343,7 @@ priv fn app_send_prompt(mut ui: App, text: str, now: u64) needs { app.sys.C, std
     let busy = ui.a.phase != .Idle
     let notes = std.mem.take(mut ui.bang_notes)
     if busy {
+        ui.a.submit("$notes$text")
         app_push_row(mut ui.queued, text.clone())
         app_push_row(mut ui.queued_notes, notes)
     } else {
@@ -1588,10 +1599,21 @@ priv fn app_cancel_turn(mut ui: App) needs { app.sys.C, std.sys.Fs, std.sys.Env 
     ui.a.cancel()
     ui.cancel_requested = true
     app_set_approval_none(mut ui)
-    ui.queued.clear()
-    ui.queued_notes.clear()
+    app_take_back(mut ui)
     ui.spinner_word = "Working"
     ui.paint_dirty = true
+}
+
+/// Prompts that never reached the model go back into the box.
+priv fn app_take_back(mut ui: App) {
+    while ui.a.unqueue() is .Some(_) {}
+    if ui.queued.is_empty() { return }
+    ui.comp.put_before(std.text.join(ui.queued, "\n"))
+    ui.queued.clear()
+    let notes = std.text.join(ui.queued_notes, "")
+    ui.queued_notes.clear()
+    notes.push(ui.bang_notes)
+    ui.bang_notes = notes
 }
 
 priv fn app_handle_login_key(mut ui: App, k: app.keys.Key, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
@@ -1766,6 +1788,7 @@ priv fn app_handle_menu_key(mut ui: App, k: app.keys.Key, now: u64) needs { app.
 priv fn app_handle_composer_key(mut ui: App, k: app.keys.Key, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     if k is .Up && ui.comp.text.is_empty() && ui.queued.len() > 0 {
         let q = ui.queued.pop() ?? ""
+        let _ = ui.a.unqueue()
         if ui.queued_notes.len() > 0 {
             let n = ui.queued_notes.pop() ?? ""
             if !n.is_empty() {
@@ -2168,12 +2191,9 @@ priv fn app_flush_tool_group(mut ui: App, cols: u64) {
 }
 
 @inline(never)
-priv fn app_handle_events(mut ui: App, move evs: Vec<app.agent.Event>, now: u64, prev_used: app.types.Usage)
+priv fn app_handle_events(mut ui: App, move evs: Vec<app.agent.Event>, now: u64)
 needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     let cols = ui.scr.cols
-    let ended = false
-    let cancelled = false
-    let failed = false
     for e in move evs {
         match e {
             .Text(t) => {
@@ -2223,10 +2243,16 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env } {
                 ui.spinner_word = "Waiting"
                 ui.paint_dirty = true
             }
-            .TurnEnd => {
-                ended = true
-                if ui.cancel_requested { cancelled = true }
-                if !ui.fail_text.is_empty() { failed = true }
+            .TurnEnd => app_turn_end(mut ui, now),
+            .Joined(n) => {
+                let count = std.num.min(n, ui.queued.len())
+                for i in 0..count {
+                    app_commit_block(mut ui, app.activity.prompt_card(ui.queued[i], cols))
+                    ui.turn_input_tokens = std.u64.saturating_add(ui.turn_input_tokens, app_est_tokens(ui.queued[i]))
+                }
+                ui.queued.drop_front(count)
+                ui.queued_notes.drop_front(std.num.min(count, ui.queued_notes.len()))
+                ui.paint_dirty = true
             }
             .Compacted => {
                 app_notice_block(mut ui, "Context compacted", false)
@@ -2237,31 +2263,27 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env } {
             }
         }
     }
-    if !ended { return }
-    app_turn_end(mut ui, now, prev_used, cancelled, failed)
 }
 
 @inline(never)
-priv fn app_turn_end(mut ui: App, now: u64, prev_used: app.types.Usage, cancelled: bool, failed: bool)
-needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+priv fn app_turn_end(mut ui: App, now: u64) {
     let cols = ui.scr.cols
     app_take_reply(mut ui)
     app_set_approval_none(mut ui)
     app_flush_tool_group(mut ui, cols)
     let elapsed = app_now_sub(now, ui.turn_started_ms)
-    let used = if ui.a.phase == .Idle { ui.a.used } else { prev_used }
+    let used = ui.a.ended
     ui.last_results = ui.turn_results.clone()
     ui.session_cost = std.u64.saturating_add(ui.session_cost, used.cost)
-    if failed {
+    if !ui.fail_text.is_empty() {
+        app_take_back(mut ui)
         let msg = std.mem.take(mut ui.fail_text)
         let rows = app.activity.notice(msg, true, cols)
         app_commit_block(mut ui, rows)
-    } else if cancelled {
-        ui.fail_text = ""
+    } else if ui.cancel_requested {
         let rows: Vec<str> = [app.activity.cancelled()]
         app_commit_block(mut ui, rows)
     } else {
-        ui.fail_text = ""
         let summary = app.activity.turn_summary(ui.turn_results, elapsed, app_turn_usage(ui, used))
         if !summary.is_empty() {
             let rows: Vec<str> = [summary]
@@ -2276,22 +2298,8 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     ui.turn_results.clear()
     ui.cancel_requested = false
     ui.spinner_word = "Working"
-    if ui.queued.len() > 0 && !ui.quit {
-        let qs: Vec<str> = std.mem.take(mut ui.queued)
-        let ns: Vec<str> = std.mem.take(mut ui.queued_notes)
-        let tokens: u64 = 0
-        for i in 0..qs.len() {
-            let q = qs[i].clone()
-            let rows = app.activity.prompt_card(q, cols)
-            app_commit_block(mut ui, rows)
-            let n = if i < ns.len() { ns[i] } else { "" }
-            ui.a.submit("$n$q")
-            tokens = std.u64.saturating_add(tokens, app_est_tokens(q))
-        }
-        ui.turn_started_ms = now
-        ui.turn_input_tokens = tokens
-        ui.turn_results.clear()
-    }
+    ui.turn_started_ms = now
+    ui.turn_input_tokens = 0
     ui.paint_dirty = true
 }
 
@@ -2329,10 +2337,10 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env } {
 }
 
 priv fn app_flush_out(mut ui: App, last: bool) needs { app.sys.C } {
-    let themed = ui.theme != 0 && ui.truecolor
+    let themed = !ui.colors || (ui.theme != 0 && ui.truecolor)
     if themed {
         ui.tint.clear()
-        app.theme.recolor(ui.theme, ui.out.view_of(), mut ui.tint)
+        if ui.colors { app.theme.recolor(ui.theme, ui.out.view_of(), mut ui.tint) } else { app.theme.uncolor(ui.out.view_of(), mut ui.tint) }
     }
     let text: [u8] = if themed { ui.tint.view_of() } else { ui.out.view_of() }
     if last { app.sys.C.term_exit(text, ui.exit_code.to_i32()) } else { let _ = app.sys.C.stdout_write(text) }
@@ -2364,10 +2372,12 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     let start_unix = app.sys.C.unix_ms()
     let sid = if !args.resume.is_empty() { args.resume.clone() } else { app.session.new_id(start_unix) }
     let agent = app.agent.Agent.new(mut_cfg, cwd.clone(), sid.clone())
+    agent.hold_queue = true
     let size = app_term_size()
     let scr = app.screen.Screen { cols: size.0, rows: size.1 }
     let ui = App { a: agent, cwd: cwd.clone(), scr: scr }
     ui.truecolor = app.theme.truecolor()
+    ui.colors = app.style.colors()
     ui.branch = app_branch(ui.cwd)
     match app.theme.find(ui.a.cfg.theme) {
         .Some(i) => {
@@ -2485,10 +2495,9 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
                 ui.paint_dirty = true
             }
         }
-        let prev_used = ui.a.used
         let events: Vec<app.agent.Event> = []
         ui.a.poll(mut events)
-        app_handle_events(mut ui, move events, now2, prev_used)
+        app_handle_events(mut ui, move events, now2)
         if app_should_paint(ui, now2) || ui.out.len() > 0 {
             app_draw(mut ui, now2)
         }
