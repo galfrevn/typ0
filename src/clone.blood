@@ -85,7 +85,7 @@ pub fn word(value: str) -> str { "'${value.replace("'", "'\\''")}'" }
 priv const START: str = """
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
 export LC_ALL=C
-g() { GIT_DIR=$$G GIT_WORK_TREE=$$D git -c core.checkStat=minimal -c core.trustctime=false -c core.fsmonitor=false -c advice.addEmbeddedRepo=false "$$@"; }
+g() { GIT_DIR=$$G GIT_WORK_TREE=$$D git -c core.checkStat=minimal -c core.trustctime=false -c core.fsmonitor=false -c core.quotePath=false -c advice.addEmbeddedRepo=false "$$@"; }
 copy() { if [ "$$(uname)" = Darwin ]; then cp -cRp "$$1" "$$2" 2>/dev/null || cp -Rp "$$1" "$$2"; else cp -a --reflink=auto "$$1" "$$2"; fi; }
 
 """
@@ -108,12 +108,13 @@ if [ -d .git/objects ]; then
     cat .git/info/exclude >> "$$G/info/exclude" 2>/dev/null
 fi
 printf '%s\\n' __pycache__/ node_modules/ .DS_Store >> "$$G/info/exclude"
-g add -A && g write-tree > "$$G/start"
+g add -A && g write-tree > "$$G/start" && g diff --submodule=diff > "$$G/inner"
 """
 
 priv const COLLECT: str = """
 g add -A && end=$$(g write-tree) && start=$$(cat "$$G/start") || exit 1
-g diff-tree -r -p --binary --full-index $$start $$end > "$$G/patch" && g diff-tree -r --numstat $$start $$end > "$$G/files"
+g diff-tree -r -p --binary --full-index $$start $$end > "$$G/patch" && g diff-tree -r --numstat $$start $$end > "$$G/files" || exit 1
+g diff --submodule=diff | cmp -s - "$$G/inner" || { echo "changes in a repository inside the project cannot come back"; exit 1; }
 """
 
 priv const APPLY: str = """
@@ -140,6 +141,16 @@ pub fn Run.keep(r: Run, n: u64) -> str needs { std.sys.Fs } {
     let to = r.patch(n)
     std.sys.Fs.rename("${r.dir}/$n/git/patch", to) ?? ()
     to
+}
+
+/// The files that the patch is going to change.
+pub fn Run.targets(r: Run, n: u64) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for line in std.text.from_utf8_lossy(std.sys.Fs.read(r.patch(n)) ?? []).split("\n") {
+        // The same name twice: "diff --git a/x b/x"
+        if line.starts_with("diff --git a/") { out.push("${r.root}/${line[13..line.floor_char_boundary(13 + line.len().saturating_sub(16) / 2)]}") }
+    }
+    out
 }
 
 /// Writes the patch beside the copy.
