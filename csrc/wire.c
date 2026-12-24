@@ -131,7 +131,7 @@ static char g_refused[4][256];  // hosts whose TLS failed here: libcurl asks the
 // It reads the certificates from pipes, so that there is no file to swap or to forget. Nothing of what the server sends gets into the command
 // line; the host is there, and must not start with a hyphen: after `-n -x` it would check no name at all.
 static const char JUDGE[] = "/usr/bin/security";
-enum { VERDICTS = 8, CHAIN = 8, CHAIN_MAX = 60000, JUDGE_MS = 3000, YES_MS = 3600000 };
+enum { VERDICTS = 8, CHAIN = 8, CHAIN_MAX = 16000, JUDGE_MS = 3000, YES_MS = 3600000 };
 enum { ASKED = 1, YES, LATE };  // LATE: nobody waits for it any more, but its process has not ended
 typedef struct Verdict {
     int state;
@@ -186,11 +186,8 @@ static int judge(Wire *w, Any *chain) {
     size_t size = 0;
     uint64_t now = sys_now_ms();
     Verdict *room = NULL;
-    if (n < 1 || n > CHAIN || *w->host == '-') return 0;
-    for (int i = 0; i < n; i++) {
-        sizes[i] = ssl.bytes(ssl.at(chain, i), NULL);
-        if (sizes[i] < 1 || (size += (size_t)sizes[i]) > CHAIN_MAX) return 0;
-    }
+    if (*w->host == '-') return 0;
+    for (int i = 0; i < n; i++) size += (size_t)(sizes[i] = ssl.bytes(ssl.at(chain, i), NULL));
     uint8_t *all = malloc(size), *to = all;
     if (!all) return 0;
     for (int i = 0; i < n; i++) ssl.bytes(ssl.at(chain, i), &to);
@@ -220,19 +217,21 @@ static Wire *g_shaking;  // whose chain the library asks about; nobody's when a 
 // Of the 128 roots in the file only those join the store that issued something in the chain of this server: as objects of the library all of them
 // would be 1.2 MB. Nothing is trusted that is not in the file, and the check itself is the library's own.
 static int check_chain(Any *check, void *unused) {
-    enum { LINKS = 8 };
-    uint8_t names[LINKS][512], root[8192];
+    uint8_t names[CHAIN][512], root[8192];
     char line[256];
-    int sizes[LINKS] = {0}, inside = 0;
+    int sizes[CHAIN] = {0}, inside = 0;
     unsigned bits = 0, count = 0;
     size_t have = 0;
     (void)unused;
     Any *chain = ssl.chain(check), *known = NULL;
     int links = chain ? ssl.size(chain) : 0;
-    if (links < 1) return 0;
+    if (links < 1 || links > CHAIN) return 0;
+    // Nobody has vouched for them yet, and LibreSSL before 4.4 copies the name of the issuer for each of certain entries of a certificate:
+    // one of 92 KB took 2 GB and 13 s. What is larger than any honest chain is libcurl's.
+    for (int i = 0; i < links; i++) if ((have += (size_t)ssl.bytes(ssl.at(chain, i), NULL)) > CHAIN_MAX) return 0;
     FILE *file = ssl.issuer(&known, check, ssl.at(chain, links - 1)) == 1 ? NULL : fopen(ROOTS, "r");
     if (known) ssl.drop(known);
-    for (int i = 0; file && i < links && i < LINKS; i++) {
+    for (int i = 0; file && i < links; i++) {
         Any *name = ssl.issuer_name(ssl.at(chain, i));
         uint8_t *to = names[i];
         int size = ssl.encode(name, NULL);
@@ -242,7 +241,7 @@ static int check_chain(Any *check, void *unused) {
         if (!strncmp(line, "-----BEGIN CERT", 15)) { inside = 1; count = 0; have = 0; continue; }
         if (inside && *line == '-') {
             inside = 0;
-            for (int i = 0; i < LINKS; i++) {
+            for (int i = 0; i < links; i++) {
                 const uint8_t *from = root;
                 if (!sizes[i] || !memmem(root, have, names[i], (size_t)sizes[i])) continue;
                 Any *one = ssl.decode(NULL, &from, (long)have);
@@ -410,7 +409,7 @@ static void connected(Wire *w, int fd) {
         w->stage = SHAKING;
         w->tls = ssl.make(g_tls);
         if (w->tls) param = ssl.param(w->tls);
-        if (param) ssl.flags(param, NO_PARTIAL_WILDCARDS);
+        if (param) ssl.flags(param, STRICT);
         // Without the name in place nothing would be checked against it.
         if (!param || !(named ? ssl.name(param, w->host, 0) : ssl.address(param, w->host)) || (named && !ssl.ctrl(w->tls, HOST_NAME, 0, w->host)) ||
             ssl.offer(w->tls, (const uint8_t *)"\x08http/1.1", 9) || !ssl.set_fd(w->tls, fd)) {
