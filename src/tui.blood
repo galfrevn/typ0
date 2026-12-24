@@ -98,7 +98,7 @@ priv struct App {
     armed_until: u64 = 0
     /// The program asks for a key: `secret` takes the keys, and `comp` keeps what the user wanted to say.
     login: bool = false
-    /// The question has closed by itself, and no key was pressed since.
+    /// The question has closed, and no key was pressed since.
     just_closed: bool = false
     secret: app.composer.Composer = app.composer.Composer.new()
     /// Prompts on their way back to the box, or, when `held`, those that go out once the key works.
@@ -224,6 +224,7 @@ priv fn app_ask_key(mut ui: App, name: str) {
 priv fn app_leave_key(mut ui: App, now: u64) {
     ui.login = false
     ui.held = false
+    ui.just_closed = true
     ui.quiet_until = std.u64.saturating_add(now, QUIET_MS)
 }
 
@@ -1643,7 +1644,6 @@ priv fn app_use_key(mut ui: App, name: str, key: str, move v: app.login.Verdict,
     if ui.login {
         if ui.login_name != name || !ui.secret.text.is_empty() { return }
         app_leave_key(mut ui, now)
-        ui.just_closed = true
     }
     if !works { return }
     if held { app_send_prompt(mut ui, std.mem.take(mut ui.back), now) } else { app_go_on(mut ui, now) }
@@ -2188,7 +2188,7 @@ priv fn app_handle_key(mut ui: App, k: app.keys.Key, now: u64) needs { app.sys.C
         .Paste(text) | .Text(text) => text.len() >= 20 && app.login.is_secret(text),
         _ => false,
     }
-    // The question that this key was for has closed by itself a moment ago.
+    // The question that this key was for has closed a moment ago, maybe by itself.
     if std.mem.replace(mut ui.just_closed, false) && secret && now < ui.quiet_until { app_ask_key(mut ui, ui.login_name.clone()) }
     // Whoever types while a turn ends for its key does not mean the question. Who pastes a key or wants to leave does.
     if ui.login && ui.under is .None && (now >= ui.quiet_until || secret || k is .Esc || (k is .Ctrl(c) && c == 'c')) {
