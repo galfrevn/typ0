@@ -8,8 +8,9 @@
 enum {
     ROUNDS = 6,
     WHOLE = 40, /* classes for whole instructions */
-    /* How many tables to share. More of them pack better and take longer to unpack. */
-    MOST_CLASS_TABLES = 24, MOST_PART_TABLES = 16,
+    SEEDS = 400, /* the contexts that tables start from */
+    /* How many tables to share. More of them pack better, up to what one symbol can name. */
+    MOST_CLASS_TABLES = 63, MOST_PART_TABLES = 62,
 };
 
 /* What a table costs in the model, in bits: each symbol, each gap between symbols, each change of table from one context to the next. */
@@ -137,7 +138,7 @@ static void share_tables(tables *t) {
         for (; k > 0 && total[order[k - 1]] < total[c]; k--) order[k] = order[k - 1];
         order[k] = c;
     }
-    int seeds = active < 200 ? active : 200;
+    int seeds = active < SEEDS ? active : SEEDS;
     if (!seeds) order[0] = 0, seeds = 1;
     double *sums = doubles((size_t)seeds * n), *own = doubles((size_t)seeds), *both = doubles((size_t)n), *gain = doubles((size_t)seeds * seeds);
     char *gone = need((size_t)seeds);
