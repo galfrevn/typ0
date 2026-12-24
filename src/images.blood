@@ -118,7 +118,14 @@ priv fn dims(b: [u8], kind: str) -> (u64, u64) {
 
 priv fn is_pdf(m: app.types.Media) -> bool { m.file.ends_with(".pdf") }
 
-priv fn folder() -> str needs { std.sys.Env } { "${std.sys.home_dir() ?? "."}/.typ0/media/" }
+/// The path of a kept copy, or of what was made from it.
+priv fn kept(file: str, ending: str) -> str needs { std.sys.Env } {
+    let out = std.sys.home_dir() ?? "."
+    out.push("/.typ0/media/")
+    out.push(file)
+    out.push(ending)
+    out
+}
 
 priv fn on_disk(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
 
@@ -152,21 +159,62 @@ pub fn of_bytes(b: [u8], name: str) -> Result<app.types.Media, str> needs { std.
         if size.0 == 0 || size.1 == 0 { return .Err("its $kind header is broken") }
         if std.u64.saturating_mul(size.0, size.1) > MAX_PIXELS { return .Err("${size.0}x${size.1} pixels are too many") }
     }
-    let hash = std.hash.Xxh64.new(b.len)
-    hash.update(b)
     let named = std.bytes.Bytes.with_capacity(24)
-    named.push_hex(hash.finish(), 16, .Lower)
+    named.push_hex(hash(b), 16, .Lower)
     named.push_byte('.')
     named.push_str(kind)
     let file = named.into_str_lossy()
-    let dir = folder()
-    if !on_disk("$dir$file") {
+    let path = kept(file, "")
+    if !on_disk(path) {
+        let dir = kept("", "")
         std.sys.Fs.create_dir_mode(dir[0..dir.len() - 7], 448) ?? {}
         std.sys.Fs.create_dir_mode(dir, 448) ?? {}
-        if !app.config.write_private("$dir$file", b) { return .Err("no copy of it could be saved in $dir") }
-        sweep(dir, "$dir$file")
+        if !app.config.write_private(path, b) { return .Err("no copy of it could be saved in $dir") }
+        sweep(dir, path)
     }
     .Ok(app.types.Media { file, name: name.clone(), w: size.0, h: size.1, size: b.len })
+}
+
+priv const P1: u64 = 0x9e3779b185ebca87
+priv const P2: u64 = 0xc2b2ae3d27d4eb4f
+priv const P3: u64 = 0x165667b19e3779f9
+priv const P4: u64 = 0x85ebca77c2b2ae63
+priv const P5: u64 = 0x27d4eb2f165667c5
+
+@overflow(wrap)
+priv fn mix(acc: u64, x: u64) -> u64 { (acc + x * P2).rotate_left(31) * P1 }
+
+/// XXH64, with the size as the seed. It names the copies, so it must never change.
+@overflow(wrap)
+priv fn hash(b: [u8]) -> u64 {
+    let n = b.len
+    let i: u64 = 0
+    let h = n + P5
+    if n >= 32 {
+        let lanes: [u64; 4] = [n + P1 + P2, n + P2, n, n - P1]
+        while i + 32 <= n {
+            for k in 0..4 { lanes[k] = mix(lanes[k], std.bytes.load_u64_le(b, i + k * 8)) }
+            i += 32
+        }
+        h = lanes[0].rotate_left(1) + lanes[1].rotate_left(7) + lanes[2].rotate_left(12) + lanes[3].rotate_left(18)
+        for k in 0..4 { h = (h ^ mix(0, lanes[k])) * P1 + P4 }
+    }
+    h += n
+    while i + 8 <= n {
+        h = (h ^ mix(0, std.bytes.load_u64_le(b, i))).rotate_left(27) * P1 + P4
+        i += 8
+    }
+    if i + 4 <= n {
+        h = (h ^ std.bytes.load_u32_le(b, i).to_u64() * P1).rotate_left(23) * P2 + P3
+        i += 4
+    }
+    while i < n {
+        h = (h ^ b[i].to_u64() * P5).rotate_left(11) * P1
+        i += 1
+    }
+    h = (h ^ h >> 33) * P2
+    h = (h ^ h >> 29) * P3
+    h ^ h >> 32
 }
 
 /// Drops copies older than 30 days; a session that still names one says so to the model.
@@ -187,7 +235,7 @@ pub fn behind(path: str) -> str needs { std.sys.Env } {
         let c = path.byte(i)
         if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '.') { return "" }
     }
-    "${folder()}${path[6..]}"
+    kept(path[6..], "")
 }
 
 /// What a picture costs, by Claude's rule; the others are close to it or below.
@@ -285,7 +333,6 @@ priv fn as_file(m: app.types.Media, eyes: Eyes) -> bool {
 
 /// Appends the pictures of a message as content parts, each with a comma after it.
 pub fn push_parts(mut out: std.bytes.Bytes, m: app.types.Msg, eyes: Eyes) needs { std.sys.Fs, std.sys.Env } {
-    let dir = folder()
     for p in m.media {
         let name = if p.label.is_empty() { "[${p.name}]" } else { p.label.clone() }
         if !p.gone.is_empty() {
@@ -294,14 +341,14 @@ pub fn push_parts(mut out: std.bytes.Bytes, m: app.types.Msg, eyes: Eyes) needs 
         }
         let pdf = is_pdf(p)
         if pdf && !as_file(p, eyes) {
-            push_text(mut out, pdf_text(p, name, dir, eyes))
+            push_text(mut out, pdf_text(p, name, eyes))
             continue
         }
         if !pdf && !eyes.vision {
             push_text(mut out, "$name This model cannot see pictures.${if eyes.other.is_empty() { "" } else { " ${eyes.other} can." }}")
             continue
         }
-        let data: Vec<u8> = std.sys.Fs.read("$dir${p.file}${if p.fit == 2 { ".fit" } else { "" }}") ?? []
+        let data: Vec<u8> = std.sys.Fs.read(kept(p.file, if p.fit == 2 { ".fit" } else { "" })) ?? []
         let kind = kind_of(data)
         if kind.is_empty() {
             push_text(mut out, "$name It is no longer on this computer.")
@@ -350,8 +397,8 @@ priv fn push_text(mut out: std.bytes.Bytes, text: str) {
     out.push_str("},")
 }
 
-priv fn pdf_text(p: app.types.Media, name: str, dir: str, eyes: Eyes) -> str needs { std.sys.Fs } {
-    let text = std.text.from_utf8_lossy(std.sys.Fs.read("$dir${p.file}.txt") ?? [])
+priv fn pdf_text(p: app.types.Media, name: str, eyes: Eyes) -> str needs { std.sys.Fs, std.sys.Env } {
+    let text = std.text.from_utf8_lossy(std.sys.Fs.read(kept(p.file, ".txt")) ?? [])
     let bare = true
     for line in text.split("\n") {
         if !line.trim().is_empty() && !line.starts_with("--- page ") {
@@ -407,20 +454,19 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env } {
 
 /// The shell lines for what has no smaller copy or no text yet. After they ran, decides about the pictures that still have none.
 priv fn wanted(mut msgs: Vec<app.types.Msg>, eyes: Eyes, tried: bool) -> str needs { std.sys.Fs, std.sys.Env } {
-    let dir = folder()
     let out = ""
     for m in mut msgs {
         for p in mut m.media {
             if !p.gone.is_empty() || p.fit != 0 { continue }
             if is_pdf(p) {
-                if !tried && !as_file(p, eyes) && !on_disk("$dir${p.file}.txt") { out.push("txt ${p.file}\n") }
+                if !tried && !as_file(p, eyes) && !on_disk(kept(p.file, ".txt")) { out.push("txt ${p.file}\n") }
                 continue
             }
             let edge = std.num.max(p.w, p.h)
             if !eyes.vision { continue }
             if edge <= EDGE && p.size <= FIT_BYTES {
                 p.fit = 1
-            } else if on_disk("$dir${p.file}.fit") {
+            } else if on_disk(kept(p.file, ".fit")) {
                 p.fit = 2
             } else if !tried {
                 let kind = if p.file.ends_with("jpeg") { "jpeg" } else { "png" }
@@ -646,14 +692,15 @@ pub fn mentions(text: str, cwd: str, mut pics: Vec<app.types.Media>) -> str need
             let w = word(b, i + 1)
             let end = w.1
             let path = w.0.clone()
-            while !looks_right(path) && path.len() > 1 && (path.ends_with(",") || path.ends_with(".") || path.ends_with("?") || path.ends_with("!") || path.ends_with(":") || path.ends_with(")")) {
+            while !looks_right(path) && path.len() > 1 && std.bytes.find_byte(b",.?!:)", 0, 6, path.byte(path.len() - 1)) < 6 {
                 path = path[0..path.len() - 1].clone()
                 end -= 1
             }
             if looks_right(path) {
-                let kept = behind(path)
-                let full = if kept.is_empty() { app.files.resolve(path, cwd) } else { kept.clone() }
-                if (!kept.is_empty() || app.files.inside(full, cwd)) && attach(mut pics, full) is .Ok(label) {
+                let full = behind(path)
+                let copy = !full.is_empty()
+                if !copy { full = app.files.resolve(path, cwd) }
+                if (copy || app.files.inside(full, cwd)) && attach(mut pics, full) is .Ok(label) {
                     out.push_str(label)
                     i = end
                     continue
@@ -697,7 +744,7 @@ pub fn may_draw() -> bool needs { std.sys.Env } {
 @overflow(wrap)
 pub fn drawing(m: app.types.Media, cols: u64) -> (str, u64) needs { std.sys.Fs, std.sys.Env } {
     if !m.file.ends_with(".png") || m.size > 2 * FIT_BYTES || cols < 24 { return ("", 0) }
-    let data: Vec<u8> = std.sys.Fs.read("${folder()}${m.file}") ?? return ("", 0)
+    let data: Vec<u8> = std.sys.Fs.read(kept(m.file, "")) ?? return ("", 0)
     let coded = std.bytes.Bytes.with_capacity(data.len() / 3 * 4 + 4)
     push_base64(mut coded, data)
     // A cell is about twice as high as it is wide; the terminal keeps the shape from one side.
