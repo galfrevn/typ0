@@ -53,12 +53,12 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     let problem = app.providers.route(cfg, cfg.model).problem
     if !problem.is_empty() { return .Err(problem.replace("/login", "login").replace("/model", "--model")) }
     app.sys.C.net_warm("")
-    let diff = app.command.run("git rev-parse --git-dir >/dev/null && git diff --cached --no-color --no-ext-diff --no-textconv -M -U2", cwd)
+    let diff = app.command.run("git rev-parse --git-dir >/dev/null && git -c core.quotePath=false diff --cached --no-color --no-ext-diff --no-textconv -M -U2", cwd)
     if diff.0 != 0 { return .Err(app.command.first_line(diff.1)) }
     if diff.1.is_empty() { return .Err("nothing is staged; git add what belongs into the commit") }
     // Empty before the first commit.
     let history = app.command.run("git log -15 --no-merges --format=%x1e%B 2>/dev/null; echo; printf 'Branch: '; git branch --show-current", cwd).1
-    let request = "Recent messages, newest first:\n${plain_history(history)}\n\nThe staged diff:\n${shorten(diff.1, cwd)}"
+    let request = "Recent messages, newest first:\n${plain_history(history)}\n\nThe staged diff:\n${shorten(diff.1)}"
     for line in request.split("\n") {
         if line.starts_with("### ") && line.ends_with(SECRET) { std.sys.Stdio.eprintln("careful, this may hold secrets: ${line[4..]}") }
     }
@@ -126,14 +126,15 @@ priv fn is_trailer(line: str) -> bool {
 
 /// The diff in fewer words: no generated files, no secrets, and no file takes more than its share.
 @overflow(wrap)
-priv fn shorten(diff: str, cwd: str) -> str needs { std.sys.Fs, std.sys.Env } {
+priv fn shorten(diff: str) -> str {
     let parts = "\n$diff".split("\ndiff --git ")
     let share = if diff.len() <= DIFF_SHOWN { FILE_SHOWN } else { std.num.clamp(DIFF_SHOWN / parts.len(), 800, FILE_SHOWN) }
     let out = std.text.with_capacity(DIFF_SHOWN)
     for part in parts {
         if part.is_empty() { continue }
-        let title = app.command.first_line(part)
-        let name: str = title[(title.rfind(" b/") ?? 0) + 3..].clone()
+        let title = app.command.first_line(part).replace("\"", "")
+        let cut = title.rfind(" b/") ?? 0
+        let name: str = title[cut + 3..].clone()
         out.push("### $name")
         let body = ""
         let in_hunk = false
@@ -157,7 +158,7 @@ priv fn shorten(diff: str, cwd: str) -> str needs { std.sys.Fs, std.sys.Env } {
         }
         out.push(" (+$added -$removed)")
         if is_generated(name) { body = "" }
-        else if app.permit.check(.Auto, app.types.ToolCall { id: "", name: "read", args: "{\"path\":${quoted(name)}}" }, cwd) == .Ask {
+        else if app.permit.path_secret(name) || app.permit.path_secret(title[0..cut]) {
             body = ""
             out.push(SECRET)
         }
@@ -165,12 +166,6 @@ priv fn shorten(diff: str, cwd: str) -> str needs { std.sys.Fs, std.sys.Env } {
         if out.len() < DIFF_SHOWN * 2 { out.push(body) }
     }
     out
-}
-
-priv fn quoted(s: str) -> str {
-    let out = std.bytes.Bytes.new()
-    app.json.quote(mut out, s)
-    out.into_str_lossy()
 }
 
 priv fn is_generated(path: str) -> bool {
