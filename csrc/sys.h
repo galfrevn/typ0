@@ -23,8 +23,8 @@ uint64_t sys_unix_ms(void);      // wall clock
 #define SYS_EV_RESIZE 8u
 #define SYS_EV_QUIT 16u
 
-// ---- net.c: HTTPS over the system libcurl, loaded with dlopen on a background thread
-void sys_net_warm(const uint8_t *url, size_t len);  // returns at once: starts the thread, loads curl, connects to the host
+// ---- net.c: HTTPS over the system libcurl, loaded with dlopen in background threads
+void sys_net_warm(const uint8_t *url, size_t len);  // returns at once and connects to the host
 // Headers are "Name: value\n" lines. An empty body means GET. Returns a handle >= 0, or -1.
 int32_t sys_net_open(const uint8_t *url, size_t url_len, const uint8_t *headers, size_t headers_len,
                       const uint8_t *body, size_t body_len);
@@ -33,6 +33,8 @@ int32_t sys_net_status(int32_t h);                           // HTTP status, 0 b
 int64_t sys_net_error(int32_t h, uint8_t *buf, size_t cap);  // transport error text
 void sys_net_close(int32_t h);                               // cancels if still running and frees the slot
 int32_t sys_net_wake_fd(void);   // used by sys_wait; -1 until started
+struct pollfd;
+int32_t sys_net_poll(struct pollfd *p, int32_t ms);  // poll for sys_wait's first three in one cheaper call, -2 when it cannot
 void sys_net_wake_drain(void);
 
 // ---- proc.c: shell commands in their own process group, stdout and stderr merged
