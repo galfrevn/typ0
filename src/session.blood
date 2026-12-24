@@ -231,13 +231,7 @@ pub fn fork(id: str, keep_msgs: u64, now_ms: u64) -> Option<str> needs { std.sys
     if std.bytes.rfind(data, RESTART) is .Some(last) { pos = last + RESTART.len() }
     let nid: str = new_id(now_ms)
     let path: str = std.path.join(dir, file_name(nid))
-    let bump: u64 = 0u64
-    while nid == id || (std.sys.Fs.exists(path) ?? false) {
-        bump = std.u64.saturating_add(bump, 1u64)
-        if bump > 16u64 { return .None }
-        nid = new_id(std.u64.saturating_add(now_ms, bump))
-        path = std.path.join(dir, file_name(nid))
-    }
+    if std.sys.Fs.exists(path) ?? true { return .None }
     let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(std.u64.saturating_add(n, 128u64))
     write_header(mut body, nid, head.cwd, now_ms, head.title, head.named)
     let kept: u64 = 0
@@ -253,18 +247,7 @@ pub fn fork(id: str, keep_msgs: u64, now_ms: u64) -> Option<str> needs { std.sys
         }
         if at < n { at = at + 1u64 }
     }
-    let fd: std.os.Fd = try {
-        std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.CreateNew, 384u32)?
-    } catch {
-        std.sys.IoError { .. } => return .None,
-    }
-    defer std.sys.Fs.close_quiet(move fd)
-    try {
-        std.sys.Fs.write_all(fd, body.view_of())?
-        .Some(nid)
-    } catch {
-        std.sys.IoError { .. } => .None,
-    }
+    if app.config.write_private(path, body.view_of()) { .Some(nid) } else { .None }
 }
 
 /// The user prompts, newest first; `value` is the message index.
