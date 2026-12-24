@@ -530,7 +530,8 @@ static void fail_loop(void) {
 }
 static void *net_thread(void *arg) {
     (void)arg;
-    sigset_t all; sigfillset(&all); pthread_sigmask(SIG_SETMASK, &all, NULL);
+    /* Faults stay open: blocked ones would hang the thread, and the packed program unpacks its code on them. */
+    sigset_t all; sigfillset(&all); sigdelset(&all, SIGSEGV); sigdelset(&all, SIGBUS); pthread_sigmask(SIG_SETMASK, &all, NULL);
     if (!load_curl()) fail_loop();
     for (;;) {
         scan_slots(); maybe_start_warm();

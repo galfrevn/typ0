@@ -16,143 +16,98 @@ import tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 
-def macos_memory_image(data):
-    """Return the Mach-O memory image (vm offsets from __TEXT) with zero-fill."""
-    if len(data) < 32:
-        raise SystemExit("bad Mach-O")
+def macos_layout(data):
+    """Sections, segments (offsets from the start of the image) and the entry point."""
     ncmds = struct.unpack_from("<I", data, 16)[0]
     off = 32
-    segs = []
-    fixup = None
+    segs, secs, entry, fixups = {}, {}, None, None
     for _ in range(ncmds):
-        if off + 8 > len(data):
-            raise SystemExit("bad Mach-O load commands")
         cmd, cmdsize = struct.unpack_from("<II", data, off)
-        if cmdsize < 8 or off + cmdsize > len(data):
-            raise SystemExit("bad Mach-O load command size")
         if cmd == 0x19:
-            segname = data[off + 8:off + 24].split(b"\0", 1)[0]
-            vmaddr, vmsize, fileoff, filesize = struct.unpack_from("<QQQQ", data, off + 24)
-            segs.append((segname, vmaddr, vmsize, fileoff, filesize, off))
+            name = data[off + 8:off + 24].split(b"\0", 1)[0]
+            segs[name] = struct.unpack_from("<QQQQ", data, off + 24)
+            for i in range(struct.unpack_from("<I", data, off + 64)[0]):
+                so = off + 72 + i * 80
+                secs[data[so:so + 16].split(b"\0", 1)[0], name] = struct.unpack_from("<QQ", data, so + 32)
+        elif cmd == 0x80000028:
+            entry = struct.unpack_from("<Q", data, off + 8)[0]
         elif cmd == 0x80000034:
-            doff, dsize = struct.unpack_from("<II", data, off + 8)
-            fixup = [doff, dsize, off]
+            fixups = struct.unpack_from("<II", data, off + 8)
         off += cmdsize
-    text = [s for s in segs if s[0] == b"__TEXT"]
-    if not text:
-        raise SystemExit("no __TEXT segment")
-    base = text[0][1]
-    total = 0
-    for segname, vmaddr, vmsize, fileoff, filesize, _ in segs:
-        if segname == b"__PAGEZERO":
-            continue
-        if vmaddr < base:
-            raise SystemExit("segment below __TEXT")
-        total = max(total, vmaddr - base + vmsize)
-    if total == 0 or total > (1 << 31):
-        raise SystemExit("bad Mach-O image size")
-    image = bytearray(total)
-    for segname, vmaddr, vmsize, fileoff, filesize, _ in segs:
-        if segname == b"__PAGEZERO" or filesize == 0:
-            continue
-        if fileoff + filesize > len(data):
-            raise SystemExit("segment past end of file")
-        dst = vmaddr - base
-        if segname == b"__LINKEDIT":
-            # Only the chained fixups blob is needed by the launcher.
-            continue
-        end = min(dst + filesize, total)
-        image[dst:end] = data[fileoff:fileoff + (end - dst)]
-    if fixup is None:
-        raise SystemExit("no chained fixups")
-    doff, dsize, cmdoff = fixup
-    linkedit = [s for s in segs if s[0] == b"__LINKEDIT"]
-    if not linkedit:
-        raise SystemExit("no __LINKEDIT segment")
-    _, lvm, _, lfo, _, _ = linkedit[0]
-    if doff < lfo or dsize > len(data) - doff:
-        raise SystemExit("bad chained fixups range")
-    fdst = lvm - base + (doff - lfo)
-    if fdst + dsize > total:
-        raise SystemExit("chained fixups past image")
-    image[fdst:fdst + dsize] = data[doff:doff + dsize]
-    # Rewrite dataoff to the vm offset inside the memory image.
-    struct.pack_into("<I", image, cmdoff + 8, fdst)
-    return bytes(image)
+    base = segs[b"__TEXT"][0]
+    segs = {k: (v[0] - base, *v[1:]) for k, v in segs.items()}
+    return segs, {k: (a - base, n) for k, (a, n) in secs.items()}, entry, data[fixups[0]:fixups[0] + fixups[1]]
 
 
-def macos_pack_ranges(data, image):
-    """Return (ranges, (fixup_off, fixup_end)) of nonzero bytes to pack."""
-    ncmds = struct.unpack_from("<I", data, 16)[0]
-    off = 32
-    base = None
-    segs = []
-    for _ in range(ncmds):
-        cmd, cmdsize = struct.unpack_from("<II", data, off)
-        if cmd == 0x19:
-            segname = data[off + 8:off + 24].split(b"\0", 1)[0]
-            vmaddr, vmsize, fileoff, filesize = struct.unpack_from("<QQQQ", data, off + 24)
-            if segname == b"__TEXT":
-                base = vmaddr
-            segs.append((segname, vmaddr, fileoff, filesize))
-        off += cmdsize
-    if base is None:
-        raise SystemExit("no __TEXT segment")
-    in_cmds = struct.unpack_from("<I", image, 16)[0]
-    off = 32
-    fixoff = fixsize = None
-    for _ in range(in_cmds):
-        cmd, cmdsize = struct.unpack_from("<II", image, off)
-        if cmd == 0x80000034:
-            fixoff, fixsize = struct.unpack_from("<II", image, off + 8)
-        off += cmdsize
-    if fixoff is None:
-        raise SystemExit("no chained fixups")
-    ranges = []
-    for segname, vmaddr, fileoff, filesize in segs:
-        if segname in (b"__PAGEZERO", b"__LINKEDIT") or vmaddr < base or filesize == 0:
+def macos_fixups(image, blob):
+    """The imported names, and all pointers to fix as (offset, is an import, its number or the offset that it points to)."""
+    _, starts, imports, symbols, count, fmt, _ = struct.unpack_from("<7I", blob)
+    if fmt != 1:
+        raise SystemExit("unknown import format")
+    names, places = [], []
+    for i in range(count):
+        at = symbols + (struct.unpack_from("<I", blob, imports + 4 * i)[0] >> 9)
+        names.append(blob[at:blob.index(b"\0", at)])
+    for seg in range(struct.unpack_from("<I", blob, starts)[0]):
+        info = struct.unpack_from("<I", blob, starts + 4 + 4 * seg)[0]
+        if not info:
             continue
-        lo = vmaddr - base
-        hi = min(lo + filesize, len(image))
-        while lo < hi and image[lo] == 0:
-            lo += 1
-        while hi > lo and image[hi - 1] == 0:
-            hi -= 1
-        if lo < hi:
-            ranges.append((lo, hi))
-    fix = (fixoff, fixoff + fixsize)
-    ranges = [r for r in ranges if r[1] <= fix[0] or r[0] >= fix[1]]
-    return ranges, fix
+        _, page_size, fmt, seg_off, _, pages = struct.unpack_from("<IHHQIH", blob, starts + info)
+        if fmt != 6:
+            raise SystemExit("unknown pointer format")
+        for page in range(pages):
+            start = struct.unpack_from("<H", blob, starts + info + 22 + 2 * page)[0]
+            at = seg_off + page * page_size + start
+            step = start != 0xFFFF
+            while step:
+                value = struct.unpack_from("<Q", image, at)[0]
+                if value >> (24 if value >> 63 else 36) & (0x7FFFFFF if value >> 63 else 0xFF):
+                    raise SystemExit("a pointer with an addend or a tag")
+                places.append((at, value >> 63, value & (0xFFFFFF if value >> 63 else 0xFFFFFFFFF)))
+                step = value >> 51 & 0xFFF
+                at += step * 4
+    return names, places
 
 
-def macos_split_ranges(ranges, nblocks):
-    total = sum(b - a for a, b in ranges)
-    if len(ranges) > nblocks:
-        raise SystemExit("not enough blocks for ranges")
-    counts = [1] * len(ranges)
-    left = nblocks - len(ranges)
-    if total:
-        for i, (a, b) in enumerate(ranges):
-            counts[i] = 1 + left * (b - a) // total
-    while sum(counts) < nblocks:
-        i = max(range(len(ranges)), key=lambda j: (ranges[j][1] - ranges[j][0]) * counts[j])
-        counts[i] += 1
-    while sum(counts) > nblocks:
-        i = max((j for j in range(len(ranges)) if counts[j] > 1),
-                key=lambda j: (ranges[j][1] - ranges[j][0]) / counts[j])
-        counts[i] -= 1
-    blocks = []
-    for (a, b), count in zip(ranges, counts):
-        units = (b - a) // 4096
-        if count <= 1 or units < count:
-            blocks.append((a, b))
-            continue
-        for i in range(count):
-            s = a + (units * i // count) * 4096
-            e = b if i + 1 == count else a + (units * (i + 1) // count) * 4096
-            if e > s:
-                blocks.append((s, e))
-    return blocks
+def macos_image(data):
+    """The program as it lies in memory, ready for macos.c, and where its parts are: see `struct pack` there."""
+    segs, secs, entry, blob = macos_layout(data)
+    parts = [v for k, v in segs.items() if k not in (b"__PAGEZERO", b"__LINKEDIT")]
+    size = max(at + vmsize for at, vmsize, _, _ in parts)
+    image = bytearray(size)
+    for at, _, fileoff, n in parts:
+        image[at:at + n] = data[fileoff:fileoff + n]
+    writable = min(at for at, _, _, _ in parts if at)
+    names, places = macos_fixups(image, blob)
+    # Nobody reads the load commands and the unwind tables.
+    code = secs[b"__text", b"__TEXT"]
+    for at, n in ((0, code[0]), secs.get((b"__unwind_info", b"__TEXT"), (0, 0))):
+        image[at:at + n] = bytes(n)
+    # The descriptor of a thread variable gets its address instead of its offset.
+    if (b"__thread_vars", b"__DATA") in secs:
+        at, n = secs[b"__thread_vars", b"__DATA"]
+        block = secs.get((b"__thread_data", b"__DATA")) or secs[b"__thread_bss", b"__DATA"]
+        places += [(v + 16, 0, block[0] + struct.unpack_from("<Q", image, v + 16)[0]) for v in range(at, at + n, 24)]
+    places.sort()
+    for (at, is_import, value), after in zip(places, places[1:] + places[-1:]):
+        struct.pack_into("<Q", image, at, is_import << 63 | (after[0] - at) << 32 | value)
+    # The names of the imports lie behind the data, where the program expects zeros. macos.c clears them.
+    ours = {b"__tlv_bootstrap": b"\1", b"_sigaction": b"\2"}
+    names = b"".join(ours.get(name, name[1:]) + b"\0" for name in names)
+    at = len(image.rstrip(b"\0"))
+    if at + len(names) > size:
+        raise SystemExit("no room for the names")
+    image[at:at + len(names)] = names
+    stubs, inits = secs[b"__stubs", b"__TEXT"], secs.get((b"__init_offsets", b"__TEXT"), (0, 0))
+    return image, (size, writable, sum(stubs), entry, *inits, places[0][0], at, at + len(names)), sum(code)
+
+
+def macos_blocks(image, head, code_end, pages):
+    """The ranges to pack: the data, the constants with the page that they share with the code, and the code, cut at `pages`."""
+    writable, names_end = head[1], head[-1]
+    constants = code_end & ~(MAC_PAGE - 1)
+    cuts = [0] + [p * MAC_PAGE for p in pages if 0 < p * MAC_PAGE < constants] + [constants]
+    return [(writable, names_end), (constants, len(image[:writable].rstrip(b"\0")))] + list(zip(cuts, cuts[1:]))
 
 
 def filter_arm64(image, a, b):
@@ -174,12 +129,10 @@ def filter_arm64(image, a, b):
 
 def compress_macos(data):
     import brotli
-    return min((brotli.compress(data, mode=m, quality=11, lgwin=18) for m in (0, 1)), key=len)
+    return min((brotli.compress(data, mode=m, quality=11, lgwin=w) for m in (0, 1) for w in (18, 19)), key=len)
 
 
 MAC_PAGE = 0x4000
-PACK_MAGIC = 0x4b434150
-PACK_BLOCKS = range(5, 9)
 
 
 def strip_macos_data(data):
@@ -346,40 +299,26 @@ def sign_macos(path):
         f.write(data)
 
 
-def pack_macos(inp, out, nblocks):
+def pack_macos(inp, out, pages):
     with open(inp, "rb") as f:
         data = f.read()
     if data[:4] != b"\xcf\xfa\xed\xfe":
         raise SystemExit("input is not a 64-bit Mach-O")
-    image = macos_memory_image(data)
-    n = len(image)
-    ranges, fix = macos_pack_ranges(data, image)
-    blocks_raw = [(fix[0], fix[1])]
-    blocks_raw += macos_split_ranges(ranges, nblocks - 1)
-    entries = []
-    for a, b in blocks_raw:
-        first = (a, b) == blocks_raw[0]
-        comp = compress_macos(image[a:b] if first else filter_arm64(image, a, b))
-        entries.append((a, len(comp), b - a, comp))
-    # Longest compressed blocks first so the tail is short.
-    head, rest = entries[:1], entries[1:]
-    rest.sort(key=lambda e: -e[1])
-    entries = head + rest
-    nblocks = len(entries)
-    desc = bytearray(16)
-    struct.pack_into("<IIII", desc, 0, PACK_MAGIC, n, nblocks, 0)
-    body = bytearray()
-    payload_parts = []
-    for _dest, clen, rawlen, comp in entries:
-        body += struct.pack("<III", clen, _dest, rawlen)
-        payload_parts.append(comp)
-    payload_bytes = b"".join(payload_parts)
+    image, head, code_end = macos_image(data)
+    ranges = macos_blocks(image, head, code_end, pages)
+    code_len = head[2]
+    image[:code_len] = filter_arm64(image, 0, code_len)
+    blocks = [compress_macos(bytes(image[a:b])) for a, b in ranges]
+    # As `struct pack` in macos.c. One more block marks the end of the last one.
+    table = struct.pack("<10I", *head, len(blocks))
+    at = len(table) + 12 * (len(blocks) + 1)
+    for (a, b), block in zip(ranges + [(0, 0)], blocks + [b""]):
+        table += struct.pack("<3I", a, b - a, at)
+        at += len(block)
     with tempfile.TemporaryDirectory() as tmp:
         payload = os.path.join(tmp, "payload")
         with open(payload, "wb") as f:
-            f.write(desc)
-            f.write(body)
-            f.write(payload_bytes)
+            f.write(table + b"".join(blocks))
         launcher = os.path.join(tmp, "launcher")
         cmd = [
             "cc", "-target", "arm64-apple-macosx15.0", "-Oz", "-Wall", "-Wextra",
@@ -568,16 +507,14 @@ def main():
     mac = sub.add_parser("macos")
     mac.add_argument("--in", dest="inp", required=True)
     mac.add_argument("--out", dest="out", required=True)
+    mac.add_argument("--pages", default="", help="where to cut the code, as printed by hot.sh")
     lin = sub.add_parser("linux")
     lin.add_argument("--in", dest="inp", required=True)
     lin.add_argument("--out", required=True)
     lin.add_argument("--arch", choices=["x86_64", "arm64"], required=True)
     args = ap.parse_args()
     if args.cmd == "macos":
-        # More blocks unpack faster but pack worse, and the file grows a page at a time: the most blocks that cost no page.
-        sizes = {n: pack_macos(args.inp, args.out, n) for n in PACK_BLOCKS}
-        best = max(n for n in PACK_BLOCKS if sizes[n] == min(sizes.values()))
-        print(f"{pack_macos(args.inp, args.out, best)} bytes, {best} blocks")
+        print(f"{pack_macos(args.inp, args.out, [int(p) for p in args.pages.split(',') if p])} bytes")
     elif args.cmd == "linux":
         pack_linux(args.inp, args.out, args.arch)
 

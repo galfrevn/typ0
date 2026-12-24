@@ -24,9 +24,9 @@ else
     python3 tools/shrink.py late "$work/opt.ll" "$work/late.ll"
     "$llvm/opt" -passes='function(simplifycfg,dce,adce,simplifycfg),mergefunc,globaldce' "$work/late.ll" -o "$work/small.bc"
     if [ "$(uname -s)" = Darwin ]; then
-        target=(--target=arm64-apple-macosx15.0 -mcpu=apple-m1)
+        target=(--target=arm64-apple-macosx15.0 -mcpu=apple-m1 -mno-outline)
         cc=cc
-        link=(-Wl,-dead_strip -Wl,-x -Wl,-S -Wl,-no_data_const -Wl,-no_function_starts)
+        link=(-Wl,-dead_strip -Wl,-no_data_const -Wl,-no_function_starts)
     else
         cc="$llvm/clang"
         target=(-ffunction-sections -fdata-sections -fPIE -fno-ident -fno-asynchronous-unwind-tables)
@@ -36,19 +36,23 @@ else
     "$llvm/clang" "${target[@]}" -Oz -Wno-override-module -mllvm -disable-lsr -mllvm -enable-machine-outliner=never -c "$work/small.bc" -o "$work/small.o"
     for file in term net proc mcp search; do "$cc" "${target[@]}" -std=c11 -Oz -Icsrc -c "csrc/$file.c" -o "$work/$file.o"; done
     if [ "$(uname -s)" = Darwin ]; then
-        python3 tools/order.py "$work/small.o" "$work/order.txt"
+        python3 tools/order.py "$work/small.o" "$work/similar.txt"
+        tools/pack/hot.sh order "$work/similar.txt" > "$work/order.txt"
         link+=("-Wl,-order_file,$work/order.txt")
     else
         python3 tools/order.py "$work/small.o" "$work/order.txt" "$llvm/llvm-readelf"
         link+=("-Wl,--symbol-ordering-file,$work/order.txt" -Wl,--no-warn-symbol-ordering)
     fi
     "$cc" "${target[@]}" -o "$out" "$work"/small.o "$work"/{term,net,proc,mcp,search}.o "${link[@]}"
-    if [ "$(uname -s)" = Darwin ]; then strip "$out" 2>/dev/null; fi
+    if [ "$(uname -s)" = Darwin ]; then
+        pages="$(tools/pack/hot.sh pages "$out")"
+        strip "$out" 2>/dev/null
+    fi
 fi
 python=python3
 pack=(linux --arch "$(uname -m | sed 's/aarch64/arm64/')")
 if [ "$(uname -s)" = Darwin ]; then
-    pack=(macos)
+    pack=(macos --pages "${pages:-}")
     if ! python3 -c 'import brotli' 2>/dev/null; then
         python=build/venv/bin/python
         [ -x "$python" ] || { python3 -m venv build/venv && "$python" -m pip install --quiet --require-hashes -r tools/pack/requirements.txt; } >&2
