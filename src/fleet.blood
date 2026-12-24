@@ -628,7 +628,7 @@ priv fn turn_done(mut f: Fleet, mut w: Worker) needs { app.sys.C, std.sys.Fs, st
 priv fn serve_shell(mut f: Fleet, mut w: Worker) needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     if !w.ended(mut f.buf) { return }
     if w.stage == .Checking {
-        w.agent.told.push(w.look.mend(false))
+        w.agent.told.push(std.mem.replace(mut w.look, app.sandbox.Look {}).mend(false))
         check_done(mut f, mut w)
         return
     }
@@ -785,13 +785,17 @@ priv fn add_usage(mut u: app.types.Usage, v: app.types.Usage) {
 }
 
 /// Ends the agent and all it started.
-priv fn dismiss(mut f: Fleet, mut w: Worker) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+priv fn dismiss(mut f: Fleet, mut w: Worker) needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     if w.stage == .Free { return }
     bank(mut f, mut w)
     if w.agent.phase == .Waiting || w.agent.phase == .Streaming { f.cut_off = true }
     w.agent.cancel()
     w.agent.stop_all()
     if w.shell >= 0 { app.sys.C.proc_close(w.shell) }
+    // Also after a check that did not end.
+    w.agent.told.push(w.look.mend(false))
+    let told = app.ask.safe(w.agent.told.trim())
+    if !told.is_empty() { say(mut f, told) }
     let item = w.item
     for h in mut f.files {
         if h.last == item { h.held = false }
@@ -825,8 +829,6 @@ priv fn finish(mut f: Fleet, mut w: Worker, ok: bool) needs { app.sys.C, std.sys
         }
     }
     let line = done_line(f, w, ok)
-    let told = app.ask.safe(w.agent.told.trim())
-    if !told.is_empty() { say(mut f, told) }
     dismiss(mut f, mut w)
     say(mut f, line)
 }
