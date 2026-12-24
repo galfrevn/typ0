@@ -27,6 +27,8 @@ pub struct Undo {
     real: str = ""
     seen: Vec<Seen> = []
     watch: app.snapshot.Watch = app.snapshot.Watch {}
+    /// Files that the last command named, as they were before it.
+    pub named: Vec<app.checkpoint.Named> = []
     pub editor: Editor = Editor {}
 }
 
@@ -100,7 +102,14 @@ pub fn Undo.not_saved(mut u: Undo) { u.seen = std.mem.take(mut u.editor.known) }
 /// Around a command: what it changes in a git repository can be taken back too.
 pub fn Undo.before(mut u: Undo, command: str, cwd: str) needs { app.sys.C, std.sys.Fs, std.sys.Env } { u.watch.before(mut u.log, command, cwd) }
 
-pub fn Undo.after(mut u: Undo) needs { app.sys.C, std.sys.Fs, std.sys.Env } { u.watch.after(mut u.log) }
+/// Once the command has ended: at the latest before anything else may change files. Costs nothing when that is done already.
+pub fn Undo.after(mut u: Undo) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    u.watch.after(mut u.log)
+    if !u.named.is_empty() { u.log.compare(std.mem.take(mut u.named)) }
+}
+
+/// What the user should know about it, once.
+pub fn Undo.notice(mut u: Undo) -> str { std.mem.take(mut u.watch.notice) }
 
 priv fn Undo.saw(mut u: Undo, path: str, text: str) {
     u.seen.retain { s => s.path != path }

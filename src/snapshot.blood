@@ -4,7 +4,7 @@
 namespace app.snapshot
 
 priv const WAIT_MS: u32 = 500
-priv const SLOW_MS: u64 = 150
+priv const SLOW_MS: u64 = 40
 priv const MAX_FILES: u64 = 1000
 priv const MAX_FILE: u64 = 8 * 1024 * 1024
 priv const MAX_BYTES: u64 = 64 * 1024 * 1024
@@ -29,6 +29,7 @@ pub struct Watch {
     own: str = ""
     off: str = ""
     slow: u64 = 0
+    pub notice: str = ""
     open: bool = false
     command: str = ""
     start_ns: u64 = 0
@@ -44,8 +45,8 @@ priv struct Kept { path: str, stamp: u64, name: str = "", mode: u64 = 0 }
 priv struct Entry { path: str, tracked: bool, size: u64 = 0 }
 
 pub fn Watch.before(mut w: Watch, mut l: app.checkpoint.Log, command: str, cwd: str) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
-    w.open = false
     if l.session.is_empty() || app.shell.read_only(command) { return }
+    w.open = false
     let dir = l.folder()
     if dir.is_empty() { return }
     if w.cwd != cwd { w = find(cwd) }
@@ -65,7 +66,10 @@ pub fn Watch.before(mut w: Watch, mut l: app.checkpoint.Log, command: str, cwd: 
         return
     }
     if app.sys.C.now_ms() - at > SLOW_MS { w.slow += 1 } else { w.slow = 0 }
-    if w.slow > 2 { w.off = "the repository is too large to look through at every command" }
+    if w.slow > 2 {
+        w.off = "this repository is too large"
+        w.notice = "/undo now covers only files that a command names: ${w.off}"
+    }
     w.command = command.clone()
     w.open = true
 }
@@ -311,9 +315,14 @@ priv fn find(cwd: str) -> Watch needs { app.sys.C, std.sys.Fs, std.sys.Env } {
         w.off = "this repository has a format that is not followed"
     }
     w.program = app.sandbox.program("git", cwd)
-    // On a Mac without the developer tools /usr/bin/git only opens a window that offers them.
-    let stub = w.program == "/usr/bin/git" && std.os.target() is .MacOs && !(std.sys.Fs.exists("/var/db/xcode_select_link") ?? false) && !(std.sys.Fs.exists("/Library/Developer/CommandLineTools") ?? false)
-    if stub || w.program.is_empty() { w.off = "git is not installed" }
+    // /usr/bin/git of a Mac takes 10 ms to find the real one, and without the developer tools it opens a window that offers them.
+    if w.program == "/usr/bin/git" && std.os.target() is .MacOs {
+        w.program = ""
+        for dir in ["/var/db/xcode_select_link", "/Library/Developer/CommandLineTools"] {
+            if w.program.is_empty() && (std.sys.Fs.exists("$dir/usr/bin/git") ?? false) { w.program = "$dir/usr/bin/git" }
+        }
+    }
+    if w.program.is_empty() { w.off = "git is not installed" }
     w
 }
 
