@@ -27,7 +27,7 @@
 
 extern char **environ;
 
-#define MAX_PROC_FDS 64
+#define MAX_PROC_FDS 512
 #define MAX_MCP_FDS 32
 
 static int32_t g_mcp_watch = 0;
@@ -181,11 +181,10 @@ int64_t sys_pipe_write(const uint8_t *data, size_t len) {
 
 uint32_t sys_term_size(void) {
     struct winsize ws;
-    if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) != 0 || ws.ws_col == 0 || ws.ws_row == 0) {
-        if (ioctl(STDIN_FILENO, TIOCGWINSZ, &ws) != 0 || ws.ws_col == 0 || ws.ws_row == 0)
-            return (80u << 16) | 24u;
-    }
-    return ((uint32_t)ws.ws_col << 16) | (uint32_t)ws.ws_row;
+    static const uint8_t fds[] = {STDOUT_FILENO, STDIN_FILENO, STDERR_FILENO};
+    for (size_t i = 0; i < sizeof(fds); i++)
+        if (ioctl(fds[i], TIOCGWINSZ, &ws) == 0 && ws.ws_col && ws.ws_row) return ((uint32_t)ws.ws_col << 16) | (uint32_t)ws.ws_row;
+    return (80u << 16) | 24u;
 }
 
 int32_t sys_is_tty(int32_t fd) { return isatty(fd) == 1; }
@@ -247,6 +246,7 @@ void sys_watch_quit(void) {
     set_handler(SIGINT, on_wake_signal, 0);
     set_handler(SIGTERM, on_wake_signal, 0);
     set_handler(SIGHUP, on_wake_signal, 0);
+    set_handler(SIGWINCH, on_wake_signal, 0);
 }
 
 int32_t sys_stdin_ready(int32_t timeout_ms) {
