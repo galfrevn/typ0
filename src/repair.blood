@@ -1,0 +1,108 @@
+/// Tool calls that a small model printed as text, because its server did not recognize them.
+namespace app.repair
+
+pub struct Printed {
+    pub name: str
+    pub args: str
+    /// The text it was read from.
+    pub raw: str
+}
+
+/// The calls in `text` when it holds nothing else, or none. `tools` is the JSON of the tools the model has.
+/// Formats: <tool_call>{..}</tool_call>, <function=..><parameter=..>, [TOOL_CALLS], <|python_tag|> and a bare or fenced object.
+pub fn calls(text: str, tools: str) -> Vec<Printed> {
+    let out: Vec<Printed> = []
+    let bytes: [u8] = text
+    let marks: [str; 8] = ["<tool_call>", "</tool_call>", "[TOOL_CALLS]", "<|python_tag|>", "```json", "```", "[", ","]
+    let at: u64 = 0
+    loop {
+        at = skip_space(bytes, at)
+        if at >= bytes.len { return out }
+        let from = at
+        let name = ""
+        let args = ""
+        if bytes[at] == '{' {
+            at = app.json.skip_value(bytes, at, 0) ?? return []
+            let object: str = text[from..at].clone()
+            name = app.json.text_at(object, "name") ?? ""
+            args = app.json.raw_at(object, "arguments")
+            if args.is_empty() { args = app.json.raw_at(object, "parameters") }
+            if args.starts_with("\"") { args = app.json.text_at(object, "arguments") ?? "" }
+        } else if text[at..].starts_with("<function=") {
+            let end = text.find_from("</function>", at) ?? return []
+            let open = text.find_from(">", at) ?? return []
+            if open > end { return [] }
+            name = text[at + 10..open].trim()
+            args = tagged_args(text[open + 1..end].clone(), tools) ?? return []
+            at = end + 11
+        } else if out.len() > 0 && bytes[at] == ']' {
+            at += 1
+            continue
+        } else {
+            let found = false
+            for m in marks {
+                if text[at..].starts_with(m) {
+                    at += m.len()
+                    found = true
+                    break
+                }
+            }
+            if found { continue }
+            // Mistral: [TOOL_CALLS]name[ARGS]{..}
+            while at < bytes.len && is_name_byte(bytes[at]) { at += 1 }
+            name = text[from..at].clone()
+            if text[at..].starts_with("[ARGS]") { at += 6 }
+            if name.is_empty() || at >= bytes.len || bytes[at] != '{' { return [] }
+            let end = app.json.skip_value(bytes, at, 0) ?? return []
+            args = text[at..end].clone()
+            at = end
+        }
+        if !is_tool(name, tools) || !app.json.is_object(args) { return [] }
+        out.push(Printed { name: name, args: args, raw: text[from..at].clone() })
+    }
+}
+
+priv fn skip_space(b: [u8], from: u64) -> u64 {
+    let i = from
+    while i < b.len && (b[i] == ' ' || b[i] == '\n' || b[i] == '\r' || b[i] == '\t') { i += 1 }
+    i
+}
+
+priv fn is_name_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+}
+
+priv fn is_tool(name: str, tools: str) -> bool {
+    for i in 0..name.len() {
+        if !is_name_byte(name.byte(i)) { return false }
+    }
+    !name.is_empty() && tools.contains("\"name\":\"$name\"")
+}
+
+/// The object that <parameter=key>value</parameter> pairs stand for.
+priv fn tagged_args(body: str, tools: str) -> Option<str> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('{')
+    let at: u64 = 0
+    loop {
+        let from = body.find_from("<parameter=", at) ?? break
+        let open = body.find_from(">", from) ?? return .None
+        let end = body.find_from("</parameter>", open) ?? return .None
+        let key: str = body[from + 11..open].trim()
+        let value: str = body[open + 1..end].clone()
+        // Each tag stands on a line of its own.
+        if value.starts_with("\n") { value = value[1..].clone() }
+        if value.ends_with("\n") { value = value[0..value.len() - 1].clone() }
+        if out.len() > 1 { out.push_byte(',') }
+        app.json.quote(mut out, key)
+        out.push_byte(':')
+        if tools.contains("\"$key\":{\"type\":\"string\"") || app.json.validate(value) is .Some(_) {
+            app.json.quote(mut out, value)
+        } else {
+            out.push_str(value)
+        }
+        at = end + 12
+    }
+    out.push_byte('}')
+    .Some(out.into_str() ?? return .None)
+}

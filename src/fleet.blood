@@ -128,8 +128,9 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
         std.sys.Stdio.eprintln("${app.NAME} each: no lines. Pipe them in: git ls-files | ${app.NAME} each \"...\"")
         return 2
     }
-    if cfg.key.is_empty() && cfg.base == (app.config.Config {}).base {
-        std.sys.Stdio.eprintln("no key. Run `${app.NAME} login` or set AI_GATEWAY_API_KEY")
+    let problem = app.providers.route(cfg, cfg.model).problem
+    if !problem.is_empty() {
+        std.sys.Stdio.eprintln(problem.replace("/login", "${app.NAME} login").replace("/model", "--model"))
         return 1
     }
     let f = Fleet { o: move o, cfg: move cfg, cwd: cwd.clone(), buf: std.Vec.zeroed_u8(8192) }
@@ -706,11 +707,12 @@ priv fn hold_back(mut f: Fleet, i: u64, now: u64) {
         f.team[i].refused = true
         if now >= f.opens {
             f.pauses += 1
-            f.opens = now + std.num.min(LONGEST_PAUSE_MS, 500 << std.num.min(f.pauses, 8))
+            // The agent's own time is later when the server said how long to wait.
+            f.opens = std.num.max(now + std.num.min(LONGEST_PAUSE_MS, 500 << std.num.min(f.pauses, 8)), f.team[i].agent.retry_deadline)
             f.turn = f.opens
             f.gap = std.num.min(f.gap * 2 + 8, 1000)
         }
-        if f.pauses < MAX_PAUSES { f.team[i].agent.retry_index = 0 }
+        if f.pauses < MAX_PAUSES { f.team[i].agent.tries = 0 }
     }
     f.team[i].agent.retry_deadline = f.turn
     f.turn += f.gap

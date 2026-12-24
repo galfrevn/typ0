@@ -1,7 +1,6 @@
 /// The interactive program: one loop that waits, reads keys, polls the agent and paints.
 namespace app.tui
 
-priv const DEFAULT_BASE: str = "https://ai-gateway.vercel.sh/v1"
 priv const SPINNER_MS: u64 = 500
 priv const NOTE_MS: u64 = 3000
 priv const EXIT_ARM_MS: u64 = 2000
@@ -10,10 +9,15 @@ priv const TYPING_MS: u64 = 800
 priv const NO_OPTION: u64 = 9
 priv const ESC_MS: u64 = 30
 priv const DRAFT_MS: u64 = 1000
-priv const FILE_CAP: u64 = 2000
+priv const FILE_CAP: u64 = 200_000
+/// How long one look at the disk for "@" may take, and how often the list follows it.
+priv const WALK_MS: u64 = 8
+priv const REFRESH_MS: u64 = 100
 priv const FUZZY_CAP: u64 = 20
-priv const MAX_BODY_BYTES: u64 = 4_194_304
 priv const HINT_TEXT: str = "interactive mode needs a terminal; use `ask` for a single request"
+
+/// Changes since the last commit, also staged ones, and files that git does not know yet.
+priv const DIFF: str = "d='git --no-pager diff --color=always'; $$d HEAD 2>/dev/null || $$d; git ls-files -oz --exclude-standard | xargs -0 -n1 $$d --no-index /dev/null"
 
 priv const SKILL: str = "Skill"
 priv const BANG_ROWS: u64 = 40
@@ -63,14 +67,15 @@ priv struct App {
     gap_above: bool = false
     turn_results: Vec<app.types.ToolResult> = []
     turn_started_ms: u64 = 0
-    turn_input_tokens: u64 = 0
     step_results: Vec<app.types.ToolResult> = []
     step_calls: Vec<app.types.ToolCall> = []
     queued: Vec<str> = []
     queued_notes: Vec<str> = []
     last_results: Vec<app.types.ToolResult> = []
-    session_cost: u64 = 0
-    detail_open: bool = false
+    /// The screen under the details, which cover it while they are open.
+    under: Option<app.screen.Screen> = .None
+    /// The job that the details are about, when they are not about a turn.
+    job_log: Vec<app.types.ToolResult> = []
     detail_rows: Vec<str> = []
     detail_top: u64 = 0
     help_hint: bool = true
@@ -88,11 +93,16 @@ priv struct App {
     login: bool = false
     cancel_requested: bool = false
     fail_text: str = ""
-    cat_h: i32 = -1
     warmed: bool = false
-    catalog: Vec<app.types.Model> = []
-    cat_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    catalog: app.catalog.Catalog = app.catalog.Catalog {}
     want_models: bool = false
+    /// The last turn failed: choosing a model goes on with it.
+    stuck: bool = false
+    /// The model whose running context Ollama was asked for.
+    asked_context: str = ""
+    warned_context: bool = false
+    /// Whose key `login` waits for, with a space after it; "" for the gateway.
+    login_name: str = ""
     credits_h: i32 = -1
     credits_buf: std.bytes.Bytes = std.bytes.Bytes.new()
     theme: u64 = 0
@@ -121,16 +131,15 @@ priv struct App {
     bang: str = ""
     /// What "!" commands printed; joins the next prompt so that the model knows it.
     bang_notes: str = ""
-    file_paths: Vec<str> = []
-    files_built: bool = false
+    /// The files for "@", and the list that will take its place.
+    files: app.search.Walk = app.search.Walk.new("", 0)
     walk: app.search.Walk = app.search.Walk.new("", 0)
     walking: bool = false
-    walk_seen: u64 = 0
+    refresh_at: u64 = 0
     mention: Mention = Mention {}
     out: std.bytes.Bytes = std.bytes.Bytes.new()
     paint_dirty: bool = false
     stream_dirty: bool = false
-    force_paint: bool = false
     force_live: bool = false
     last_blink: u64 = 0
     quit: bool = false
@@ -168,8 +177,9 @@ priv fn app_prev_cut(s: str, end: u64) -> u64 {
     cut
 }
 
-priv fn app_has_key(a: App) -> bool {
-    !(a.a.cfg.key.is_empty() && a.a.cfg.base == DEFAULT_BASE)
+/// Why the model in use cannot be asked, "" when it can.
+priv fn app_problem(a: App) -> str needs { std.sys.Env } {
+    app.providers.route(a.a.cfg, a.a.cfg.model).problem
 }
 
 priv fn app_busy(a: App) -> bool {
@@ -262,6 +272,7 @@ priv fn app_effective_note(a: App) -> str {
 priv fn app_clear_transcript(mut ui: App) {
     ui.scr.live.clear()
     ui.scr.at = 0
+    ui.scr.tail.clear()
     ui.commit.clear()
     ui.has_committed = false
     ui.gap_above = false
@@ -269,7 +280,6 @@ priv fn app_clear_transcript(mut ui: App) {
     ui.out.push_str("\x1b[0m\x1b[${ui.scr.rows};1H${std.text.repeat("\n", ui.scr.rows)}\x1b[H")
     let header: Vec<str> = [app.activity.header(app.VERSION)]
     app_commit_block(mut ui, header)
-    ui.force_paint = true
     ui.paint_dirty = true
 }
 
@@ -278,10 +288,6 @@ priv fn app_notice_block(mut ui: App, text: str, bad: bool) {
     let rows = app.activity.notice(text, bad, cols)
     app_commit_block(mut ui, rows)
     ui.paint_dirty = true
-}
-
-priv fn app_key_notice(mut ui: App) {
-    app_notice_block(mut ui, "No API key set. Run /login to save one or set AI_GATEWAY_API_KEY.", true)
 }
 
 priv fn app_composer_view(mut ui: App, cols: u64) -> app.composer.View {
@@ -316,7 +322,8 @@ priv fn app_job_note_rows(notes: Vec<str>, cols: u64) -> Vec<str> {
     rows
 }
 
-priv fn app_spinner_word(a: App) -> str {
+priv fn app_spinner_word(a: App, now: u64) -> str {
+    if a.a.has_retry { return "Trying again in ${app.activity.time_text(app_now_sub(a.a.retry_deadline, now) + 999)}, esc stops" }
     match a.a.phase {
         .Waiting => "Working",
         .Tools => "Running",
@@ -349,23 +356,17 @@ priv fn app_est_tokens(text: str) -> u64 {
 
 priv fn app_turn_usage(ui: App, used: app.types.Usage) -> app.types.Usage {
     let out = if used.output > 0 { used.output } else { app_est_tokens(ui.cur_reply) }
-    app.types.Usage {
-        input: ui.turn_input_tokens,
-        output: out,
-        cached: used.cached,
-        cost: 0,
-    }
+    app.types.Usage { input: used.input, output: out }
 }
 
 @inline(never)
 priv fn app_build_frame(mut ui: App, now: u64) -> app.screen.Frame needs { app.sys.C } {
     let cols = ui.scr.cols
-    let commit: Vec<str> = std.mem.take(mut ui.commit)
     let live: Vec<str> = []
-    if ui.detail_open {
+    if ui.under is .Some(_) {
         let view_h = std.num.max(1u64, ui.scr.rows.saturating_sub(2))
         let total = ui.detail_rows.len()
-        let top = if total > view_h && ui.detail_top > total - view_h { total - view_h } else { ui.detail_top }
+        let top = std.num.min(ui.detail_top, total.saturating_sub(view_h))
         ui.detail_top = top
         let end = std.num.min(total, std.u64.saturating_add(top, view_h))
         for i in top..end {
@@ -373,8 +374,9 @@ priv fn app_build_frame(mut ui: App, now: u64) -> app.screen.Frame needs { app.s
         }
         if total == 0 { app_push_row(mut live, app.width.fit(app.style.paint(app.style.DIM, "  No turn details yet"), cols)) }
         app_push_row(mut live, app.width.fit(app.style.paint(app.style.DIM, "  ↑↓ PgUp PgDn scroll · esc close"), cols))
-        return app.screen.Frame { commit: commit, live: live, row: 0, col: 0, hidden: true }
+        return app.screen.Frame { commit: [], live: live, row: 0, col: 0, hidden: true }
     }
+    let commit: Vec<str> = std.mem.take(mut ui.commit)
     // A reply that goes on right below its settled rows brings its own blank rows.
     let stream_tail = app.markdown.Live.tail(ui.live, cols)
     if ui.has_committed && !ui.gap_above && !(ui.stream_block && stream_tail.len() > 0) {
@@ -401,7 +403,7 @@ priv fn app_build_frame(mut ui: App, now: u64) -> app.screen.Frame needs { app.s
     if (ui.a.phase == .Tools || ui.a.phase == .Approval) && calls.len() > 0 {
         if has_body { app_live_gap(mut live) }
         let skip = if ui.has_approval { ui.approval_call.id.clone() } else { "" }
-        let group = app.activity.live_group(calls, ui.step_calls.clone(), ui.step_results.clone(), skip, cols)
+        let group = app.activity.live_group(calls, ui.step_calls.clone(), ui.step_results.clone(), ui.a.printed(), skip, cols)
         app_live_add(mut live, move group)
     } else if ui.step_results.len() > 0 {
         if has_body { app_live_gap(mut live) }
@@ -422,7 +424,7 @@ priv fn app_build_frame(mut ui: App, now: u64) -> app.screen.Frame needs { app.s
         }
         let started = ui.a.started_ms
         let elapsed = app_now_sub(now, started)
-        let word = app_spinner_word(ui)
+        let word = app_spinner_word(ui, now)
         let beat = now / (SPINNER_MS / 2)
         if beat != ui.spin_beat || word != ui.spin_word {
             ui.spin_beat = beat
@@ -430,6 +432,10 @@ priv fn app_build_frame(mut ui: App, now: u64) -> app.screen.Frame needs { app.s
             ui.spin_word = word
         }
         app_push_row(mut live, ui.spin_row.clone())
+        if ui.a.tries > 0 && (ui.a.phase == .Waiting || ui.a.phase == .Compacting) {
+            let tries = if ui.a.tries == 1 { "" } else { " (${ui.a.tries} times)" }
+            app_push_row(mut live, app.width.fit(app.style.paint(app.style.DIM, "  ${ui.a.retry_why.replace("\n", " ")}$tries · /model asks another"), cols))
+        }
         app_push_row(mut live, "")
     }
     app_waiting_rows(ui, mut live)
@@ -537,7 +543,6 @@ priv fn app_paint(mut ui: App, now: u64) needs { app.sys.C } {
     ui.last_blink = now / SPINNER_MS
     ui.paint_dirty = false
     ui.stream_dirty = false
-    ui.force_paint = false
 }
 
 priv fn app_draw(mut ui: App, now: u64) needs { app.sys.C } {
@@ -553,7 +558,7 @@ priv fn app_draw(mut ui: App, now: u64) needs { app.sys.C } {
 
 priv fn app_should_paint(a: App, now: u64) -> bool {
     // Every word that arrives is painted; words that arrive together share a paint.
-    if a.force_paint || a.paint_dirty || a.stream_dirty { return true }
+    if a.paint_dirty || a.stream_dirty { return true }
     if app_busy(a) {
         if a.last_blink != now / SPINNER_MS { return true }
     }
@@ -578,6 +583,10 @@ priv fn app_timeout(a: App, now: u64) -> i32 needs { app.sys.C } {
         if best < 0 || r < best { best = r }
     }
     if a.esc_deadline > 0 { best = app_min_due(best, a.esc_deadline, now) }
+    if a.catalog.busy() {
+        let ms = a.catalog.timeout_ms()
+        if best < 0 || ms < best { best = ms }
+    }
     if a.note_until > 0 { best = app_min_due(best, a.note_until, now) }
     if a.draft_due > 0 { best = app_min_due(best, a.draft_due, now) }
     if a.armed_until > 0 { best = app_min_due(best, a.armed_until, now) }
@@ -640,56 +649,37 @@ priv fn app_open_slash(mut ui: App) needs { std.sys.Fs, std.sys.Env } {
 
 @inline(never)
 priv fn app_file_items(ui: App) -> Vec<app.menu.Item> {
-    let out: Vec<app.menu.Item> = []
-    let refs = app.search.fuzzy_ref(ui.file_paths, ui.mention.query, FUZZY_CAP)
-    for idx in refs {
-        if idx < ui.file_paths.len() {
-            let p = ui.file_paths[idx].clone()
-            out.push(app.menu.Item { name: p.clone(), about: "", tail: "", value: p })
-        }
-    }
-    out
+    let paths = if ui.files.len() > 0 { ui.files.find(ui.mention.query, FUZZY_CAP) } else { ui.walk.find(ui.mention.query, FUZZY_CAP) }
+    [app.menu.Item { name: p.clone(), about: "", value: p.clone() } for p in paths]
 }
 
 priv fn app_open_files(mut ui: App, m: Mention) needs { std.sys.Fs } {
-    if !ui.files_built && !ui.walking {
+    if ui.menu_kind != MENU_FILES && !ui.walking {
         ui.walk = app.search.Walk.new(ui.cwd, FILE_CAP)
-        ui.file_paths.clear()
-        ui.walk_seen = 0
         ui.walking = true
     }
     ui.mention = Mention { at: m.at, query: m.query.clone() }
-    let items = app_file_items(ui)
-    app_show_menu(mut ui, "files", move items, "↑↓ navigate     tab complete     enter insert     esc close", 5, MENU_FILES)
+    app_show_menu(mut ui, "files", app_file_items(ui), "↑↓ navigate     tab complete     enter insert     esc close", 5, MENU_FILES)
     ui.paint_dirty = true
 }
 
 @inline(never)
-priv fn app_step_walk(mut ui: App) needs { std.sys.Fs } {
+priv fn app_step_walk(mut ui: App, now: u64) needs { app.sys.C, std.sys.Fs } {
     if !ui.walking { return }
-    let done = app.search.Walk.step(mut ui.walk, 128u64)
-    let total = app.search.Walk.len(ui.walk)
-    let grew = total > ui.walk_seen
-    while ui.walk_seen < total {
-        app_push_row(mut ui.file_paths, app.search.Walk.path(ui.walk, ui.walk_seen))
-        ui.walk_seen += 1
+    while !ui.walk.step(64) {
+        if app.sys.C.now_ms() < now + WALK_MS { continue }
+        if now < ui.refresh_at { return }
+        break
     }
-    if done {
+    ui.refresh_at = now + REFRESH_MS
+    if ui.walk.done() {
         ui.walking = false
-        ui.files_built = true
+        ui.files = std.mem.replace(mut ui.walk, app.search.Walk.new("", 0))
     }
-    if grew && ui.menu_kind == MENU_FILES {
-        let items = app_file_items(ui)
-        ui.menu.items = items
-        let matches = ui.menu.matches().len()
-        if matches == 0 {
-            ui.menu.at = 0
-            ui.menu.top = 0
-        } else if ui.menu.at >= matches {
-            ui.menu.at = matches - 1
-        }
-        ui.paint_dirty = true
-    }
+    if ui.menu_kind != MENU_FILES { return }
+    ui.menu.refill(app_file_items(ui))
+    if ui.files.len() >= FILE_CAP { ui.menu.title = "files, the first $FILE_CAP" }
+    ui.paint_dirty = true
 }
 
 priv fn app_close_menu(mut ui: App) {
@@ -740,37 +730,60 @@ priv fn app_sync_menu(mut ui: App) needs { std.sys.Fs, std.sys.Env } {
     }
 }
 
-priv fn app_sync_context(mut ui: App) {
-    let id: view str = ui.a.cfg.model
-    for i in 0..ui.catalog.len() {
-        if ui.catalog.get_view(i) is .Some(m) {
-            if m.id == id { ui.a.context = m.context }
-        }
+priv fn app_sync_context(mut ui: App) needs { std.sys.Env } {
+    let set = app.providers.route(ui.a.cfg, ui.a.cfg.model).context
+    ui.a.context = if set > 0 { set } else { ui.catalog.context_of(ui.a.cfg.model) }
+}
+
+priv fn app_models_items(ui: App) -> Vec<app.menu.Item> {
+    let items: Vec<app.menu.Item> = []
+    let id = ui.a.cfg.model
+    // Not every server has a list.
+    if !ui.catalog.has(id) { items.push(app.menu.Item { name: id.clone(), about: "in use", tail: "", value: id.clone() }) }
+    for m in ui.catalog.models {
+        items.push(app.menu.Item {
+            name: m.id.clone(),
+            about: if m.context == 0 { "" } else { "${app.models.tokens_text(m.context)} context" },
+            tail: if m.max_output == 0 { "" } else { "${app.models.tokens_text(m.max_output)} output" },
+            value: m.id.clone(),
+        })
     }
+    items
 }
 
 @inline(never)
 priv fn app_open_models_menu(mut ui: App) {
-    app_sync_context(mut ui)
-    let items: Vec<app.menu.Item> = []
-    let current: u64 = 0
-    let found = false
-    for i in 0..ui.catalog.len() {
-        if ui.catalog.get_view(i) is .Some(m) {
-            if m.id == ui.a.cfg.model {
-                current = items.len()
-                found = true
-            }
-            items.push(app.menu.Item {
-                name: m.id.clone(),
-                about: "${app.models.tokens_text(m.context)} context",
-                tail: "${app.models.tokens_text(m.max_output)} output",
-                value: m.id.clone(),
-            })
-        }
+    app_show_menu(mut ui, "models", app_models_items(ui), "", 5, MENU_MODELS)
+    let id = ui.a.cfg.model.clone()
+    app_menu_select(mut ui, id)
+}
+
+priv fn app_ask_models(mut ui: App) needs { app.sys.C, std.sys.Env } {
+    ui.catalog.start_all(ui.a.cfg)
+    if ui.catalog.models.is_empty() {
+        ui.want_models = true
+        app_stick_note(mut ui, "Loading models")
+    } else {
+        app_open_models_menu(mut ui)
     }
-    app_show_menu(mut ui, "models", move items, "", 5, MENU_MODELS)
-    if found { ui.menu.at = current }
+}
+
+/// Another list has arrived: the selection stays on its model.
+priv fn app_refresh_models_menu(mut ui: App) {
+    let chosen = ui.a.cfg.model.clone()
+    if ui.menu.moved {
+        if app_picked(ui) is .Some(item) { chosen = item.value.clone() }
+    }
+    ui.menu.items = app_models_items(ui)
+    app_menu_select(mut ui, chosen)
+}
+
+priv fn app_menu_select(mut ui: App, value: str) {
+    let ms = ui.menu.matches()
+    for i in 0..ms.len() {
+        if ui.menu.items[ms[i]].value == value { ui.menu.at = i }
+    }
+    ui.menu.step(0)
 }
 
 @inline(never)
@@ -841,7 +854,7 @@ priv fn app_open_monitor_menu(mut ui: App) {
     ui.menu = app.menu.Menu {
         title: "jobs",
         items: items,
-        hint: "↑↓ navigate     enter stop     esc close",
+        hint: "↑↓ navigate     enter output     ctrl+x stop     esc close",
         rows: 6,
     }
     ui.menu_kind = MENU_JOBS
@@ -888,9 +901,8 @@ priv fn app_enter_folder(mut ui: App, cwd: str) needs { app.sys.C, std.sys.Fs, s
     ui.draft = ""
     ui.cwd = cwd.clone()
     ui.branch = app_branch(cwd)
-    ui.files_built = false
+    ui.files = app.search.Walk.new("", 0)
     ui.walking = false
-    ui.file_paths.clear()
     ui.prompts_loaded = false
 }
 
@@ -928,49 +940,41 @@ priv fn app_net_eof(h: i32, mut out: std.bytes.Bytes, cap: u64) -> bool needs { 
     }
 }
 
-priv fn app_start_catalog(mut ui: App) needs { app.sys.C } {
-    if ui.cat_h >= 0 { return }
-    let h = app_start_get(ui, "/models", mut ui.cat_buf)
-    ui.cat_h = h
-    if h < 0 && ui.want_models {
+@inline(never)
+priv fn app_poll_catalog(mut ui: App) needs { app.sys.C, std.sys.Env } {
+    if !ui.catalog.busy() || !ui.catalog.poll(ui.a.cfg) { return }
+    app_sync_context(mut ui)
+    app_small_context(mut ui)
+    ui.paint_dirty = true
+    if ui.menu_kind == MENU_MODELS {
+        app_refresh_models_menu(mut ui)
+    } else if ui.want_models && !ui.catalog.models.is_empty() {
         ui.want_models = false
         app_clear_note(mut ui)
-        app_notice_block(mut ui, "Could not load models", true)
+        app_open_models_menu(mut ui)
     }
-}
-
-@inline(never)
-priv fn app_poll_catalog(mut ui: App) needs { app.sys.C } {
-    if ui.cat_h < 0 { return }
-    let h = ui.cat_h
-    let status = app.sys.C.net_status(h)
-    if status == 0 { return }
-    if status != 200 {
-        app.sys.C.net_close(h)
-        ui.cat_h = -1
-        if ui.want_models {
-            ui.want_models = false
-            app_notice_block(mut ui, "Could not load models", true)
-        }
-        return
-    }
-    if !app_net_eof(h, mut ui.cat_buf, MAX_BODY_BYTES) { return }
-    app.sys.C.net_close(h)
-    ui.cat_h = -1
-    ui.catalog = app.models.parse(ui.cat_buf.view_of())
-    ui.cat_buf.clear()
-    ui.paint_dirty = true
+    if ui.catalog.busy() { return }
+    let failed = std.mem.take(mut ui.catalog.failed)
     if ui.want_models {
         ui.want_models = false
         app_clear_note(mut ui)
-        if ui.catalog.len() == 0 {
-            app_notice_block(mut ui, "No models in the catalog", true)
-        } else {
-            app_open_models_menu(mut ui)
-        }
-    } else {
-        app_sync_context(mut ui)
+        app_notice_block(mut ui, "Could not load models", true)
+    } else if failed.len() > 0 && !failed[0].is_empty() {
+        app_flash_note(mut ui, "No model list from ${std.text.join(failed, ", ")}", app.sys.C.now_ms())
     }
+}
+
+/// Ollama tells the context of a model only while it runs, so this waits for the first words of a reply.
+priv fn app_ask_context(mut ui: App) needs { app.sys.C } {
+    if ui.a.route.name != "ollama" || ui.a.route.context > 0 || ui.asked_context == ui.a.cfg.model { return }
+    ui.asked_context = ui.a.cfg.model.clone()
+    ui.catalog.ask_context(ui.a.route)
+}
+
+priv fn app_small_context(mut ui: App) {
+    if ui.a.cfg.model != "ollama/${ui.a.route.model}" || ui.a.context == 0 || ui.a.context >= 16_000 || ui.warned_context { return }
+    ui.warned_context = true
+    app_notice_block(mut ui, "Ollama runs this model with a context of ${app.models.tokens_text(ui.a.context)} tokens and drops the rest without a word. Start it with OLLAMA_CONTEXT_LENGTH=64000.", true)
 }
 
 priv fn app_start_credits(mut ui: App) needs { app.sys.C } {
@@ -1016,7 +1020,7 @@ priv fn app_start_diff(mut ui: App) needs { app.sys.C } {
         ui.paint_dirty = true
         return
     }
-    let h = app.sys.C.proc_spawn("git --no-pager diff --color=always", ui.cwd)
+    let h = app.sys.C.proc_spawn(DIFF, ui.cwd)
     if h < 0 {
         app_notice_block(mut ui, "Could not run git diff", true)
         return
@@ -1127,7 +1131,7 @@ priv fn app_attach(mut ui: App, path: str, now: u64) -> bool needs { app.sys.C, 
         }
     }
     let model = ui.a.cfg.model.clone()
-    if ui.catalog.len() > 0 && ui.a.eyes.model != model { ui.a.eyes = app.images.of_model(ui.catalog, model) }
+    if ui.catalog.has(model) && ui.a.eyes.model != model { ui.a.eyes = app.images.of_model(ui.catalog.models, model) }
     if ui.a.eyes.model == model && !ui.a.eyes.vision {
         app_flash_note(mut ui, "${app.models.short_name(model)} cannot see pictures; ${ui.a.eyes.other} can", now)
     }
@@ -1235,21 +1239,22 @@ priv fn app_parse_mode_name(s: str) -> Option<app.types.Mode> {
     else { .None }
 }
 
+/// Here a user watches: failures may last until esc, and prompts that wait can go back.
+priv fn app_own(mut a: app.agent.Agent) {
+    a.hold_queue = true
+    a.retry_budget_ms = 0
+}
+
 @inline(never)
 priv fn app_replace_agent(mut ui: App, sid: str, move msgs: Vec<app.types.Msg>) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     if ui.a.phase != .Idle || ui.cancel_requested { ui.a.cancel() }
     let old = ui.a.cfg
-    let cfg = app.config.Config {
-        model: old.model.clone(),
-        effort: old.effort.clone(),
-        mode: old.mode,
-        base: old.base.clone(),
-        key: old.key.clone(),
-    }
-    let next = app.agent.Agent.new(cfg, ui.cwd, sid)
+    let next = app.agent.Agent.new(old.clone(), ui.cwd, sid)
     next.pics = app.images.labelled(msgs)
-    next.hold_queue = true
+    app_own(mut next)
     next.msgs = move msgs
+    next.context = ui.a.context
+    ui.stuck = false
     app.agent.Agent.move_jobs_to(mut ui.a, mut next)
     ui.a = next
     ui.live = app.markdown.Live.new()
@@ -1260,14 +1265,9 @@ priv fn app_replace_agent(mut ui: App, sid: str, move msgs: Vec<app.types.Msg>) 
     ui.step_calls.clear()
     ui.turn_results.clear()
     ui.last_results.clear()
-    ui.session_cost = 0
-    ui.detail_open = false
-    ui.detail_rows.clear()
-    ui.detail_top = 0
     ui.queued.clear()
     ui.queued_notes.clear()
     ui.turn_started_ms = 0
-    ui.turn_input_tokens = 0
     ui.cancel_requested = false
     app_set_approval_none(mut ui)
     ui.approval_at = 0
@@ -1389,7 +1389,7 @@ priv fn app_show_approval(mut ui: App) needs { app.sys.C, std.sys.Fs, std.sys.En
     ui.paint_dirty = true
 }
 
-priv fn app_set_model(mut ui: App, id: str, now: u64) needs { std.sys.Fs, std.sys.Env } {
+priv fn app_set_model(mut ui: App, id: str, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     ui.a.cfg.model = id.clone()
     app_sync_context(mut ui)
     if app.config.save(ui.a.cfg) {
@@ -1398,6 +1398,18 @@ priv fn app_set_model(mut ui: App, id: str, now: u64) needs { std.sys.Fs, std.sy
     } else {
         app_notice_block(mut ui, "Could not save the model", true)
     }
+    if ui.a.context == 0 { ui.catalog.start(ui.a.cfg) }
+    ui.a.retry_now()
+    if !ui.stuck { return }
+    let problem = app_problem(ui)
+    if !problem.is_empty() {
+        app_notice_block(mut ui, problem, true)
+        return
+    }
+    ui.stuck = false
+    ui.a.go_on()
+    ui.turn_started_ms = now
+    ui.turn_results.clear()
 }
 
 priv fn app_set_effort(mut ui: App, effort: str, now: u64) needs { std.sys.Fs, std.sys.Env } {
@@ -1480,8 +1492,9 @@ priv fn app_menu_accept(mut ui: App, now: u64) needs { app.sys.C, std.sys.Fs, st
         }
         MENU_PROMPTS => { app_fork_prompt(mut ui, value, now) }
         MENU_JOBS => {
-            let id = std.text.parse_u64(value) ?? 0
-            if ui.a.jobs_stop(id) { app_open_monitor_menu(mut ui) } else { app_notice_block(mut ui, "Could not stop job", true) }
+            ui.job_log = [ui.a.job_log(std.text.parse_u64(value) ?? 0)]
+            app_fill_detail(mut ui)
+            app_toggle_detail(mut ui)
         }
         _ => {}
     }
@@ -1497,10 +1510,13 @@ priv fn app_cycle_mode(mut ui: App) needs { std.sys.Fs, std.sys.Env } {
     ui.paint_dirty = true
 }
 
-priv fn app_apply_key(mut ui: App, key: str, now: u64) needs { std.sys.Fs, std.sys.Env } {
-    ui.a.cfg.key = key.clone()
-    if app.config.save_key(key) {
-        app_flash_note(mut ui, "API key saved", now)
+/// `text` is "KEY" for the gateway or "NAME KEY" for a provider.
+priv fn app_apply_key(mut ui: App, text: str, now: u64) needs { std.sys.Fs, std.sys.Env } {
+    if app.providers.save_key(ui.a.cfg, text) is .Some(name) {
+        let saved = app.config.load()
+        ui.a.cfg.providers = saved.providers
+        if name == "gateway" { ui.a.cfg.key = text.clone() }
+        app_flash_note(mut ui, "API key saved for $name", now)
     } else {
         app_notice_block(mut ui, "Could not save the API key", true)
     }
@@ -1516,7 +1532,7 @@ priv fn app_finish_login(mut ui: App, now: u64) needs { std.sys.Fs, std.sys.Env 
         ui.paint_dirty = true
         return
     }
-    app_apply_key(mut ui, key, now)
+    app_apply_key(mut ui, "${ui.login_name}$key", now)
     ui.paint_dirty = true
 }
 
@@ -1534,10 +1550,10 @@ priv fn app_send_prompt(mut ui: App, typed: str, now: u64) needs { app.sys.C, st
     } else {
         let rows = app.activity.prompt_card(text, cols)
         app_commit_block(mut ui, rows)
+        ui.stuck = false
         if ui.draws { app_commit_picture(mut ui, text) }
         ui.a.submit("$notes$text")
         ui.turn_started_ms = now
-        ui.turn_input_tokens = app_est_tokens(text)
         ui.turn_results.clear()
         ui.spinner_word = "Working"
     }
@@ -1610,18 +1626,19 @@ priv fn app_cmd_unknown(mut ui: App, word: str, rest: str, now: u64) needs { app
 @inline(never)
 priv fn app_cmd_login(mut ui: App, is_login: bool, rest: str, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     if is_login {
-        if !rest.is_empty() {
-            let key = rest.trim()
-            app_apply_key(mut ui, key, now)
+        let name = rest.trim()
+        if !name.is_empty() && !app.providers.is_name(ui.a.cfg, name) {
+            app_apply_key(mut ui, name, now)
         } else {
+            ui.login_name = if name.is_empty() { "" } else { "$name " }
             ui.login = true
             ui.comp.set("")
             app_close_menu(mut ui)
-            app_stick_note(mut ui, "Enter your API key")
+            app_stick_note(mut ui, if name.is_empty() { "Enter your API key" } else { "Enter your API key for $name" })
             ui.paint_dirty = true
         }
     } else {
-        let ok = app.config.save_key("")
+        let ok = app.config.save_key("", "")
         ui.a.cfg.key = ""
         if ok {
             app_flash_note(mut ui, "Signed out", now)
@@ -1649,12 +1666,8 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env } {
         .Model => {
             if !rest.is_empty() {
                 app_set_model(mut ui, rest, now)
-            } else if ui.catalog.len() > 0 {
-                app_open_models_menu(mut ui)
             } else {
-                ui.want_models = true
-                app_stick_note(mut ui, "Loading models")
-                app_start_catalog(mut ui)
+                app_ask_models(mut ui)
             }
         }
         .Effort => {
@@ -1699,8 +1712,9 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env } {
             app_start_diff(mut ui)
         }
         .Init => {
-            if !app_has_key(ui) {
-                app_key_notice(mut ui)
+            let problem = app_problem(ui)
+            if !problem.is_empty() {
+                app_notice_block(mut ui, problem, true)
             } else {
                 let text = "Create an AGENTS.md file in this folder with concise instructions for coding agents: how to build, test and run the project, and the conventions you find."
                 app_send_prompt(mut ui, text, now)
@@ -1765,8 +1779,9 @@ priv fn app_run_line(mut ui: App, line: str, now: u64) needs { app.sys.C, std.sy
         app_start_bang(mut ui, line[1..].trim())
         return
     }
-    if !app_has_key(ui) {
-        app_key_notice(mut ui)
+    let problem = app_problem(ui)
+    if !problem.is_empty() {
+        app_notice_block(mut ui, problem, true)
         return
     }
     app_send_prompt(mut ui, line, now)
@@ -1903,6 +1918,12 @@ priv fn app_handle_menu_key(mut ui: App, k: app.keys.Key, now: u64) needs { app.
         ui.paint_dirty = true
         return
     }
+    if ui.menu_kind == MENU_JOBS && k is .Ctrl(c) && c == 'x' {
+        let id = if app_picked(ui) is .Some(item) { std.text.parse_u64(item.value) ?? 0 } else { 0 }
+        app_close_menu(mut ui)
+        if ui.a.jobs_stop(id) { app_open_monitor_menu(mut ui) } else { app_notice_block(mut ui, "Could not stop job", true) }
+        return
+    }
     let typed = ui.menu_kind == MENU_SLASH || ui.menu_kind == MENU_FILES
     if k is .Esc {
         if ui.menu_kind == MENU_FILES { ui.mention = Mention {} }
@@ -1997,9 +2018,9 @@ priv fn app_handle_composer_key(mut ui: App, k: app.keys.Key, now: u64) needs { 
     if ui.comp.key(k) == .Submit {
         if std.text.trim_view(ui.comp.text).is_empty() { return }
         let first = ui.comp.text.byte(0)
-        if first != '/' && first != '!' && !app_has_key(ui) {
-            app_key_notice(mut ui)
-            ui.paint_dirty = true
+        let problem = if first == '/' || first == '!' { "" } else { app_problem(ui) }
+        if !problem.is_empty() {
+            app_notice_block(mut ui, problem, true)
             return
         }
         let taken = ui.comp.take()
@@ -2036,18 +2057,13 @@ priv fn app_handle_key(mut ui: App, key: app.keys.Key, now: u64) needs { app.sys
     match k {
         .Ctrl(c) => {
             if c == 'l' {
-                ui.force_live = true
+                ui.scr.resize(ui.scr.cols, ui.scr.rows, mut ui.out)
                 ui.paint_dirty = true
                 return
             }
             if c == 'o' {
-                if ui.detail_open {
-                    ui.detail_open = false
-                } else {
-                    app_fill_detail(mut ui)
-                    ui.detail_top = 0
-                    ui.detail_open = true
-                }
+                if ui.under is .None { app_fill_detail(mut ui) }
+                app_toggle_detail(mut ui)
                 ui.paint_dirty = true
                 return
             }
@@ -2083,10 +2099,11 @@ priv fn app_handle_key(mut ui: App, key: app.keys.Key, now: u64) needs { app.sys
     if !ui.warmed {
         // libcurl costs 9 MB: load it and connect while the user types, not at start.
         ui.warmed = true
-        app.sys.C.net_warm("${ui.a.cfg.base}/models")
-        app_start_catalog(mut ui)
+        let base = app.providers.route(ui.a.cfg, ui.a.cfg.model).base
+        app.sys.C.net_warm("$base/models")
+        ui.catalog.start(ui.a.cfg)
     }
-    if ui.detail_open {
+    if ui.under is .Some(_) {
         app_detail_key(mut ui, k)
         return
     }
@@ -2204,13 +2221,31 @@ priv fn app_edit_outside(mut ui: App) needs { app.sys.C, std.sys.Fs, std.sys.Env
 }
 
 priv fn app_fill_detail(mut ui: App) {
-    ui.detail_rows = if ui.has_approval { app.permit.Panel.rows(ui.panel, ui.scr.cols) } else { app.activity.turn_details(ui.last_results.clone(), ui.scr.cols) }
+    let results = if !ui.job_log.is_empty() { ui.job_log } else if ui.turn_results.is_empty() { ui.last_results } else { ui.turn_results }
+    ui.detail_rows = if ui.has_approval { app.permit.Panel.rows(ui.panel, ui.scr.cols) } else { app.activity.turn_details(results, ui.scr.cols) }
+}
+
+/// Shows `detail_rows` on the other screen of the terminal, so that the conversation stays where it is, or goes back.
+priv fn app_toggle_detail(mut ui: App) {
+    let cols = ui.scr.cols
+    let rows = ui.scr.rows
+    if std.mem.take(mut ui.under) is .Some(main) {
+        ui.scr = main
+        ui.job_log.clear()
+        ui.out.push_str("\x1b[?1049l")
+        if ui.scr.cols != cols || ui.scr.rows != rows { ui.scr.resize(cols, rows, mut ui.out) }
+    } else {
+        // Of a turn the end is the news.
+        ui.detail_top = if ui.has_approval { 0 } else { std.u64.MAX }
+        ui.under = .Some(std.mem.replace(mut ui.scr, app.screen.Screen { cols: cols, rows: rows }))
+        ui.out.push_str("\x1b[?1049h\x1b[H")
+    }
 }
 
 priv fn app_detail_key(mut ui: App, k: app.keys.Key) {
     let page = if ui.scr.rows > 3 { ui.scr.rows - 3 } else { 1 }
     let max_top = if ui.detail_rows.len() > page { ui.detail_rows.len() - page } else { 0 }
-    if k is .Esc { ui.detail_open = false }
+    if k is .Esc { app_toggle_detail(mut ui) }
     else if k is .Up { if ui.detail_top > 0 { ui.detail_top -= 1 } }
     else if k is .Down { if ui.detail_top < max_top { ui.detail_top += 1 } }
     else if k is .PageUp { ui.detail_top = ui.detail_top.saturating_sub(page) }
@@ -2237,9 +2272,9 @@ priv fn app_status_right(ui: App) -> str {
     let out = ""
     let pct = app_context_pct(ui)
     if pct > 0 { out.push("ctx ${pct}%") }
-    if ui.session_cost > 0 {
+    if ui.a.spent > 0 {
         if !out.is_empty() { out.push(" · ") }
-        out.push(app.activity.cost_text(ui.session_cost))
+        out.push(app.activity.cost_text(ui.a.spent))
     }
     let jobs = app_running_jobs(ui)
     if jobs > 0 {
@@ -2404,6 +2439,7 @@ priv fn app_flush_tool_group(mut ui: App, cols: u64) {
 priv fn app_handle_events(mut ui: App, move evs: Vec<app.agent.Event>, now: u64)
 needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     let cols = ui.scr.cols
+    if evs.len() > 0 { app_ask_context(mut ui) }
     for e in move evs {
         match e {
             .Text(t) => {
@@ -2427,6 +2463,7 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env } {
                 ui.spinner_word = "Running"
                 ui.turn_results.push(r.clone())
                 ui.step_results.push(r)
+                if ui.under is .Some(_) && !ui.has_approval { app_fill_detail(mut ui) }
                 ui.paint_dirty = true
             }
             .StepEnd => {
@@ -2459,7 +2496,6 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env } {
                 let count = std.num.min(n, ui.queued.len())
                 for i in 0..count {
                     app_commit_block(mut ui, app.activity.prompt_card(ui.queued[i], cols))
-                    ui.turn_input_tokens = std.u64.saturating_add(ui.turn_input_tokens, app_est_tokens(ui.queued[i]))
                 }
                 ui.queued.drop_front(count)
                 ui.queued_notes.drop_front(std.num.min(count, ui.queued_notes.len()))
@@ -2478,7 +2514,7 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env } {
 }
 
 @inline(never)
-priv fn app_turn_end(mut ui: App, now: u64) {
+priv fn app_turn_end(mut ui: App, now: u64) needs { app.sys.C, std.sys.Env } {
     let cols = ui.scr.cols
     app_take_reply(mut ui)
     app_set_approval_none(mut ui)
@@ -2486,12 +2522,16 @@ priv fn app_turn_end(mut ui: App, now: u64) {
     let elapsed = app_now_sub(now, ui.turn_started_ms)
     let used = ui.a.ended
     ui.last_results = ui.turn_results.clone()
-    ui.session_cost = std.u64.saturating_add(ui.session_cost, used.cost)
     if !ui.fail_text.is_empty() {
+        let waiting = !ui.queued.is_empty()
         app_take_back(mut ui)
         let msg = std.mem.take(mut ui.fail_text)
+        ui.stuck = ui.queued.is_empty() && ui.a.phase == .Idle
+        if ui.stuck { msg.push("\n/model goes on with this turn, on the same or another model.") }
         let rows = app.activity.notice(msg, true, cols)
         app_commit_block(mut ui, rows)
+        // The prompt that waited is back in the composer, where /model would go.
+        if ui.stuck && waiting { app_ask_models(mut ui) }
     } else if ui.cancel_requested {
         let rows: Vec<str> = [app.activity.cancelled()]
         app_commit_block(mut ui, rows)
@@ -2512,7 +2552,6 @@ priv fn app_turn_end(mut ui: App, now: u64) {
     ui.cancel_requested = false
     ui.spinner_word = "Working"
     ui.turn_started_ms = now
-    ui.turn_input_tokens = 0
     ui.paint_dirty = true
 }
 
@@ -2581,7 +2620,7 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     let start_unix = app.sys.C.unix_ms()
     let sid = if !args.resume.is_empty() { args.resume.clone() } else { app.session.new_id(start_unix) }
     let agent = app.agent.Agent.new(mut_cfg, cwd.clone(), sid.clone())
-    agent.hold_queue = true
+    app_own(mut agent)
     let size = app_term_size()
     let scr = app.screen.Screen { cols: size.0, rows: size.1 }
     let ui = App { a: agent, cwd: cwd.clone(), scr: scr }
@@ -2596,7 +2635,6 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
         .None => { app_theme_apply(mut ui, std.sys.Env.var("COLORFGBG") ?? "") }
     }
     ui.paint_dirty = true
-    ui.force_paint = true
     let header: Vec<str> = [app.activity.header(app.VERSION)]
     app_commit_block(mut ui, header)
     let title = "${app.NAME} v"
@@ -2608,8 +2646,8 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
         ui.out.push_str("\x1b]11;?\x07")
     }
     app_draw(mut ui, start_ms)
-    // First frame is on screen; start network and load the session after it.
-    let warm = ui.a.cfg.base.clone()
+    // First frame is on screen; load the session after it.
+    if ui.a.cfg.broken { app_notice_block(mut ui, app.config.BROKEN, true) }
     if !args.resume.is_empty() {
         app_resume_at_start(mut ui, args.resume)
     } else if args.last {
@@ -2623,10 +2661,12 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     }
     for path in args.images { let _ = app_attach(mut ui, path, start_ms) }
     if args.pick { app_open_picker(mut ui, args.prompt) }
-    if args.action is .Login { app_cmd_login(mut ui, true, "", start_ms) }
-    if !args.prompt.is_empty() && !args.pick {
-        if !app_has_key(ui) {
-            app_key_notice(mut ui)
+    if args.action is .Login {
+        app_cmd_login(mut ui, true, args.prompt, start_ms)
+    } else if !args.prompt.is_empty() && !args.pick {
+        let problem = app_problem(ui)
+        if !problem.is_empty() {
+            app_notice_block(mut ui, problem, true)
         } else {
             app_send_prompt(mut ui, args.prompt, app.sys.C.now_ms())
         }
@@ -2643,7 +2683,7 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     while !ui.quit {
         ui.out.clear()
         let now0 = app.sys.C.now_ms()
-        app_step_walk(mut ui)
+        app_step_walk(mut ui, now0)
         app_step_picker(mut ui)
         if ui.note_until > 0 && now0 >= ui.note_until {
             app_clear_note(mut ui)
@@ -2672,11 +2712,10 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
             let size2 = app_term_size()
             ui.scr.resize(size2.0, size2.1, mut ui.out)
             if ui.has_approval { app_show_approval(mut ui) }
-            if ui.detail_open { app_fill_detail(mut ui) }
+            if ui.under is .Some(_) { app_fill_detail(mut ui) }
             let mcap = std.num.max(1u64, ui.scr.rows.saturating_sub(5))
             if ui.menu.rows > mcap { ui.menu.rows = mcap }
-            ui.force_paint = true
-            ui.paint_dirty = true
+                    ui.paint_dirty = true
         }
         let keys: Vec<app.keys.Key> = []
         if (ev & app.sys.EV_STDIN) != 0 {
@@ -2708,7 +2747,7 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
             ui.quit = true
         }
         if args.once && !ui.login {
-            if !app_has_key(ui) { ui.exit_code = 1 }
+            if ui.login_name.is_empty() && ui.a.cfg.key.is_empty() { ui.exit_code = 1 }
             ui.quit = true
         }
         if ui.quit { break }
@@ -2736,13 +2775,10 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
         app.sys.C.proc_close(ui.diff_h)
         ui.diff_h = -1
     }
+    ui.catalog.stop()
     if ui.clip_h >= 0 {
         app.sys.C.proc_kill(ui.clip_h)
         app.sys.C.proc_close(ui.clip_h)
-    }
-    if ui.cat_h >= 0 {
-        app.sys.C.net_close(ui.cat_h)
-        ui.cat_h = -1
     }
     if ui.credits_h >= 0 {
         app.sys.C.net_close(ui.credits_h)
@@ -2755,6 +2791,7 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     let had_messages = ui.a.msgs.len() > 0 && !ui.a.session.is_empty()
     let session_id = ui.a.session.clone()
     ui.out.clear()
+    if ui.under is .Some(_) { app_toggle_detail(mut ui) }
     ui.out.push_str(app.screen.leave(ui.scr))
     ui.out.push_str("\x1b]0;${app.NAME}\x07")
     if had_messages {
