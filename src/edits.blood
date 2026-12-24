@@ -123,7 +123,7 @@ priv fn places(text: str, e: Edit, rel: str, strict: bool) -> Result<Vec<Rep>, s
     let found = exact(text, old, fresh)
     if !strict && inside_indent(text, old, found) {
         let lines = alike(text, old, fresh)
-        if !lines.is_empty() { found = lines }
+        if lines.len() >= found.len() { found = lines }
     }
     if found.is_empty() && strict { return .Err("old_text is not there word for word.") }
     if found.is_empty() { found = alike(text, old, fresh) }
@@ -133,6 +133,8 @@ priv fn places(text: str, e: Edit, rel: str, strict: bool) -> Result<Vec<Rep>, s
         let next = if bare_new.0.is_empty() { fresh.clone() } else { bare_new.0.clone() }
         found = exact(text, bare.0, next)
         if found.is_empty() { found = alike(text, bare.0, next) }
+        // Numbers stand before whole lines, so a part of one is meant only when the number is right.
+        found.retain { r => alone(text, r.from, r.to) || line_of(text, r.from) == bare.1 }
         // The copied number says which one is meant.
         if found.len() > 1 {
             let meant: Vec<Rep> = []
@@ -154,8 +156,16 @@ priv fn places(text: str, e: Edit, rel: str, strict: bool) -> Result<Vec<Rep>, s
 /// Whether a place starts in the middle of an indent: then the model has the line, but with too few spaces.
 priv fn inside_indent(text: str, old: str, found: Vec<Rep>) -> bool {
     if !old.starts_with(" ") && !old.starts_with("\t") { return false }
-    for r in found { if r.from > 0 && (text.byte(r.from - 1) == ' ' || text.byte(r.from - 1) == '\t') { return true } }
+    for r in found { if r.from > 0 && (text.byte(r.from - 1) == ' ' || text.byte(r.from - 1) == '\t') && alone(text, r.from, text.len()) { return true } }
     false
+}
+
+/// Whether only spaces stand before `from` and after `to` in their lines.
+priv fn alone(text: str, from: u64, to: u64) -> bool {
+    let start = from
+    while start > 0 && text.byte(start - 1) != '\n' { start -= 1 }
+    let end = if to > 0 && text.byte(to - 1) == '\n' { to } else { std.text.find_byte_in(text, to, text.len(), '\n') }
+    key("${text[start..from]}${text[to..end]}").is_empty()
 }
 
 priv fn exact(text: str, old: str, fresh: str) -> Vec<Rep> {
@@ -351,7 +361,7 @@ priv fn numberless(text: str) -> (str, u64) {
 }
 
 priv fn unescape(text: str) -> str {
-    text.replace("\\n", "\n").replace("\\t", "\t").replace("\\\"", "\"").replace("\\\\", "\\")
+    text.replace("\\\\", "\0").replace("\\n", "\n").replace("\\t", "\t").replace("\\\"", "\"").replace("\0", "\\")
 }
 
 /// Says that `old` is not there, and shows the place that is most like it with the differences.
