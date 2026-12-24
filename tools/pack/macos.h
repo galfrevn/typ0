@@ -1,0 +1,32 @@
+/* What pack.c writes for macos.c. All places are offsets, in the image from its start and in the payload from the start of `struct pack`. */
+#include <stdint.h>
+
+enum {
+    MAX_BLOCKS = 128,
+    BLOCK_PAGES = 2, /* the size of a block of code; those of the first groups have one page, so that the threads end together */
+};
+
+/* The groups of hot.txt: what an option needs, the first screen, the first keys, and a first prompt. */
+enum { OPTION, SCREEN, KEYS, PROMPT, GROUPS_AHEAD };
+
+/* The image is code, then constants, then from `writable` on data. Block 0 is the data. The next ones are the constants, in two halves, and the
+   code that ends in their first page. From CODE on comes the code before that page, by address: what runs first is there first.
+   Every block ends in the payload where the next one starts. */
+enum { DATA, CONSTANTS, SHARED = CONSTANTS + 2, CODE };
+
+/* Stands for the name of sigaction among the imports, as the launcher has its own. */
+enum { OURS = 1 };
+
+struct packed_block {
+    uint32_t at, raw, src;
+};
+
+struct pack {
+    uint32_t size, writable;
+    uint32_t entry, inits, inits_size;
+    uint32_t pointers, names, names_end;
+    uint32_t ahead[GROUPS_AHEAD]; /* where the blocks of each group end */
+    uint32_t nblocks;
+    uint32_t sections[3]; /* of the model */
+    struct packed_block blocks[];
+};

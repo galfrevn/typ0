@@ -1,96 +1,138 @@
-/* The start of the packed program on macOS; see lazy.h. */
+/* The start of the packed program on macOS.
+   The data is unpacked before the program runs, because it may pass any of it to the kernel, which fails on pages that are not there. Code is
+   unpacked when it first runs: until then its pages have no access, and the handler of the fault unpacks the block that it hit. Two threads
+   unpack what always runs in the meantime. pack.c has checked the layout, so nothing is checked here. */
 #include <dlfcn.h>
 #include <errno.h>
-#include <mach-o/loader.h>
 #include <pthread.h>
 #include <signal.h>
-#include <unistd.h>
+#include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <sys/mman.h>
 #include <sys/ucontext.h>
+#include "codec.h"
+#include "macos.h"
 
-extern const struct pack pack __asm("section$start$__TEXT$__payload");
-#include "lazy.h"
-
+#define PAGE 0x4000u
+#define MAX_IMPORTS 256
+#define HELPERS 2
+#define CALL(type, name) ((type)find(name))
 #ifdef RECORD
 #define RECORD_ROOM 0x10000u
 #else
 #define RECORD_ROOM 0
 #endif
-#define FIND(name) ((__typeof__(&name))find(#name))
 
-int __ulock_wait(uint32_t operation, void *at, uint64_t value, uint32_t timeout);
-int __ulock_wake(uint32_t operation, void *at, uint64_t value);
-enum { COMPARE_AND_WAIT = 1, WAKE_ALL = 0x100 };
+extern const struct pack pack __asm("section$start$__TEXT$__payload");
 
-static __typeof__(&mmap) map_memory;
-static __typeof__(&munmap) unmap_memory;
-static __typeof__(&mprotect) protect;
-static __typeof__(&sigaction) set_action;
-static __typeof__(&raise) send;
-static __typeof__(&getpid) process;
-static __typeof__(&__ulock_wait) sleep_on;
-static __typeof__(&__ulock_wake) wake;
+typedef int (*protect_fn)(void *, size_t, int);
+typedef int (*sigaction_fn)(int, const struct sigaction *, struct sigaction *);
+
+enum { PACKED, BUSY, READY };
+
+static uint8_t *image;
+static struct unpack_model model;
+static atomic_uint unpacked_sections;
+static protect_fn protect;
+static sigaction_fn set_action;
+static int (*send)(int);
+static pid_t (*process)(void);
 static pid_t owner;
+static atomic_uchar state[MAX_BLOCKS];
+static atomic_uint taken;
+/* A helper sleeps on `wanted` until the first fault, which comes with the first key, and then unpacks what a prompt needs. */
+static atomic_uint wanted;
+static int (*_Atomic wake)(uint32_t, void *, uint64_t);
 /* What the program wants done on SIGBUS, the signal for a page without access. It takes effect at the first one that is not about packed code. */
 static struct sigaction theirs;
 static atomic_uchar given_back;
 
-/* A trap would not end the program where signals are blocked: such a thread would hang instead. */
-static void fail(void) {
-    ((void (*)(int))dlsym(RTLD_NEXT, "_exit"))(127);
-    __builtin_trap();
-}
-
 static void *find(const char *name) {
     void *symbol = dlsym(RTLD_NEXT, name);
-    if (!symbol) fail();
+    if (!symbol) __builtin_trap();
     return symbol;
 }
 
-static void *map(size_t size) {
-    void *at = map_memory(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-    if (at == MAP_FAILED) fail();
-    return at;
+/* The packer turns the targets of bl and adrp into absolute ones, which repeat and so compress. This undoes it. */
+static void unfilter(uint32_t pc, uint32_t end) {
+    for (; pc < end; pc += 4) {
+        uint32_t *at = (uint32_t *)(image + pc), w = *at;
+        if (w >> 26 == 0x25) {
+            *at = 0x94000000u | ((w - (pc >> 2)) & 0x03ffffffu);
+        } else if ((w & 0x9f000000u) == 0x90000000u) {
+            uint32_t page = ((w >> 29) & 3) | ((w >> 3) & 0x1ffffcu);
+            page -= pc >> 12;
+            *at = (w & 0x9f00001fu) | (page & 3) << 29 | (page & 0x1ffffcu) << 3;
+        }
+    }
 }
 
-static void unmap(void *at, size_t size) { unmap_memory(at, size); }
-static void sleep_while(atomic_uint *at, unsigned value) { sleep_on(COMPARE_AND_WAIT, at, value, 0); }
-static void wake_all(atomic_uint *at) { wake(COMPARE_AND_WAIT | WAKE_ALL, at, 0); }
-
-static int has_forked(void) {
-    pid_t now = process();
-    if (now == owner) return 0;
-    owner = now;
-    return 1;
+/* Unpacks a section of the model, which code needs. */
+static void load_section(uint32_t i) {
+    const uint8_t *src = (const uint8_t *)&pack + pack.sections[i];
+    uint32_t end = i + 1 < SECTIONS ? pack.sections[i + 1] : pack.blocks[0].src;
+    if (!unpack_section(&model, src, end - pack.sections[i])) __builtin_trap();
+    atomic_fetch_add(&unpacked_sections, 1);
 }
 
-/* Blocks unpack where they belong. Until that is done, code cannot run there, and only code that comes later uses the constants. */
-static uint8_t *open_block(uint32_t at, uint32_t size) {
-    protect(image + at, size, PROT_READ | PROT_WRITE);
-    return image + at;
-}
-
-static void close_block(uint32_t at, uint32_t size, uint8_t *from, int is_code) {
-    if (is_code) {
-        for (uint32_t k = 0; k < size; k += 64) __asm__ volatile("dc cvau, %0" :: "r"(from + k));
+/* Makes a block ready that nobody has started. Until then no other thread can run any of it. */
+static void unpack(uint32_t i) {
+    unsigned char packed = PACKED;
+    if (!atomic_compare_exchange_strong(&state[i], &packed, BUSY)) return;
+    const struct packed_block *b = &pack.blocks[i];
+    uint8_t *p = image + b->at;
+    uint32_t end = b->at + b->raw;
+    if (i >= CODE) protect(p, b->raw, PROT_READ | PROT_WRITE);
+    while (i >= SHARED && atomic_load(&unpacked_sections) < SECTIONS) __asm__ volatile("yield");
+    if (!unpack_block((const uint8_t *)&pack + b->src, b[1].src - b->src, p, b->raw)) __builtin_trap();
+    if (i >= SHARED) {
+        unfilter(b->at, end);
+        for (uint32_t at = b->at; at < end; at += 64) __asm__ volatile("dc cvau, %0" :: "r"(image + at));
         __asm__ volatile("dsb ish");
-        for (uint32_t k = 0; k < size; k += 64) __asm__ volatile("ic ivau, %0" :: "r"(from + k));
+        for (uint32_t at = b->at; at < end; at += 64) __asm__ volatile("ic ivau, %0" :: "r"(image + at));
         __asm__ volatile("dsb ish\nisb");
     }
-    protect(image + at, size, is_code ? PROT_READ | PROT_EXEC : PROT_READ);
+    if (i >= CODE) protect(p, b->raw, PROT_READ | PROT_EXEC);
+    atomic_store(&state[i], READY);
 }
 
-/* All signals but those of a crash: with them blocked, macOS would try the instruction that crashed again for ever, and the program would hang. */
-#define BIT(signal) (1u << (signal - 1))
-enum { NO_CRASH = ~(BIT(SIGSEGV) | BIT(SIGBUS) | BIT(SIGILL) | BIT(SIGTRAP)) };
+/* Makes a block ready, or waits until the thread that is at it has done so. */
+static void load(uint32_t i) {
+    for (unpack(i); atomic_load(&state[i]) != READY; unpack(i)) {
+        /* A fork copies the blocks that other threads were at, but not the threads: the child starts those over. */
+        if (process() != owner) {
+            owner = process();
+            for (uint32_t k = 0; k < pack.nblocks; k++) {
+                unsigned char busy = BUSY;
+                atomic_compare_exchange_strong(&state[k], &busy, PACKED);
+            }
+        }
+        __asm__ volatile("yield");
+    }
+}
 
-static void *start_helper(void *group) {
-    sigset_t most = (sigset_t)NO_CRASH;
-    FIND(pthread_sigmask)(SIG_SETMASK, &most, NULL);
-    FIND(pthread_detach)(FIND(pthread_self)());
-    help((uint32_t)(uintptr_t)group);
+/* Works on the queue of what to unpack ahead, which is the model, the constants, and then the blocks of code, up to the end of a group. */
+static void work(uint32_t group) {
+    uint32_t n = atomic_load(&taken);
+    while (n < SECTIONS + pack.ahead[group] - CONSTANTS) {
+        if (!atomic_compare_exchange_weak(&taken, &n, n + 1)) continue;
+        if (n < SECTIONS) load_section(n);
+        else unpack(n - SECTIONS + CONSTANTS);
+        n = atomic_load(&taken);
+    }
+}
+
+/* No signal may land on a helper: its handler could be in the very block that the helper is unpacking. */
+static void *help(void *group) {
+    sigset_t all = ~0u;
+    CALL(int (*)(int, const sigset_t *, sigset_t *), "pthread_sigmask")(SIG_SETMASK, &all, NULL);
+    CALL(int (*)(pthread_t), "pthread_detach")(CALL(pthread_t (*)(void), "pthread_self")());
+    work((uint32_t)(uintptr_t)group);
+    if ((uintptr_t)group != KEYS || atomic_exchange(&wake, CALL(int (*)(uint32_t, void *, uint64_t), "__ulock_wake"))) return NULL;
+    int (*sleep_on)(uint32_t, void *, uint64_t, uint32_t) = CALL(int (*)(uint32_t, void *, uint64_t, uint32_t), "__ulock_wait");
+    while (!atomic_load(&wanted)) sleep_on(1, &wanted, 0, 0); /* 1: while it has this value, 0 */
+    work(PROMPT);
     return NULL;
 }
 
@@ -98,26 +140,26 @@ static void *start_helper(void *group) {
 #include "record.h"
 #endif
 
-/* Runs with all other signals blocked, as the handler of another one could be in the very block that this is unpacking. */
+/* Runs with all signals blocked, for the same reason. */
 static void on_fault(int sig, siginfo_t *info, void *context) {
     (void)info;
     int saved = errno;
     const _STRUCT_MCONTEXT64 *cpu = ((const ucontext_t *)context)->uc_mcontext;
-    uint64_t at = cpu->__es.__far - (uint64_t)image, pc = cpu->__ss.__pc;
-    uint32_t i = block_of(at), kind = cpu->__es.__esr >> 26;
-    /* When the unpacking itself gets at something that is not there, that is a mistake in here. */
-    if (kind == 0x24 && ((uint64_t)&pack - pc < 0x4000 || (uint64_t)image + pack.mixer - pc < 0x2000)) fail();
+    uint64_t at = cpu->__es.__far - (uint64_t)image;
 #ifdef RECORD
     if (record_hit(at, context)) return;
 #endif
-    /* An instruction that could not be fetched, 0x20, or read, 0x24, which happens only where code gets at constants in a way that the packer cannot
-       see. The report can be about an older fault, and then the pc is another one. */
-    if (i < pack.nblocks && is_code(i) ? kind == 0x20 && cpu->__es.__far == pc : i < pack.nblocks && kind == 0x24 && atomic_load(&state[i]) != READY) {
-        load_on_fault(i);
+    /* 0x20: an instruction could not be fetched. The pc says nothing: when SIGINT comes with the fault, its handler is entered first, and the pc
+       is there. */
+    if (cpu->__es.__esr >> 26 == 0x20 && at < pack.blocks[SHARED].at) {
+        uint32_t i = CODE;
+        while (i + 1 < pack.nblocks && at >= pack.blocks[i + 1].at) i++;
+        if (i >= pack.ahead[KEYS] && !atomic_exchange(&wanted, 1) && atomic_load(&wake)) wake(1, &wanted, 0);
+        load(i);
     } else {
         /* A crash, or a signal that somebody sent: nothing tells which. Both are the program's own matter from now on. Its handler may be in any
            block, and gets the signal as soon as this one returns. */
-        for (i = CODE; i < pack.nblocks; i++) load(i);
+        for (uint32_t i = CODE; i < pack.nblocks; i++) load(i);
         atomic_store(&given_back, 1);
         set_action(SIGBUS, &theirs, NULL);
         send(sig);
@@ -125,46 +167,63 @@ static void on_fault(int sig, siginfo_t *info, void *context) {
     errno = saved;
 }
 
-/* What the program calls as sigaction, so that it does not replace on_fault, and none of its handlers keeps this signal out. */
-static int our_sigaction(int sig, const struct sigaction *new, struct sigaction *old) {
-    struct sigaction action, before = theirs;
-    if (new) {
-        action = *new;
-        action.sa_mask &= ~BIT(SIGBUS);
-        new = &action;
-    }
+/* What the program calls as sigaction, so that it does not replace on_fault. */
+static int hook_sigaction(int sig, const struct sigaction *new, struct sigaction *old) {
     if (sig != SIGBUS || atomic_load(&given_back)) return set_action(sig, new, old);
-    if (new) theirs = action;
+    struct sigaction before = theirs;
+    if (new) theirs = *new;
     if (old) *old = before;
     return 0;
 }
 
-int main(int argc, char **argv, char **envp) {
-    map_memory = FIND(mmap);
-    unmap_memory = FIND(munmap);
-    protect = FIND(mprotect);
-    set_action = FIND(sigaction);
-    send = FIND(raise);
-    process = FIND(getpid);
-    sleep_on = FIND(__ulock_wait);
-    wake = FIND(__ulock_wake);
-    owner = process();
-    image = map_memory(NULL, pack.size + RECORD_ROOM, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
-    if (image == MAP_FAILED) return 127;
-    protect(image + pack.writable, pack.size - pack.writable, PROT_READ | PROT_WRITE);
+/* Fills in the pointers of the data. */
+static void bind(void) {
+    void *imports[MAX_IMPORTS];
+    char *name = (char *)image + pack.names;
+    for (uint32_t i = 0; name < (char *)image + pack.names_end; i++) {
+        imports[i] = *name == OURS ? (void *)hook_sigaction : find(name);
+        /* The program expects zeros where the names are. */
+        while (*name) *name++ = 0;
+        name++;
+    }
+    /* Each holds what it points to, the distance to the next one, and in the top bit whether it is an import. */
+    uint8_t *at = image + pack.pointers;
+    for (uint32_t step = 1; step;) {
+        uint64_t value = *(uint64_t *)at;
+        step = value >> 32 & 0x7fffffff;
+        *(void **)at = value >> 63 ? imports[(uint32_t)value] : image + (uint32_t)value;
+        at += step;
+    }
+}
 
-    uint32_t group = group_for(argc, argv);
+int main(int argc, char **argv, char **envp) {
+    protect = CALL(protect_fn, "mprotect");
+    set_action = CALL(sigaction_fn, "sigaction");
+    send = CALL(int (*)(int), "raise");
+    process = CALL(pid_t (*)(void), "getpid");
+    owner = process();
+    image = CALL(void *(*)(void *, size_t, int, int, int, off_t), "mmap")(NULL, pack.size + RECORD_ROOM, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (image == MAP_FAILED) return 127;
+    uint32_t shared = pack.blocks[SHARED].at;
+    protect(image + shared, pack.size - shared, PROT_READ | PROT_WRITE);
+
+    unpack_with = &model;
+    /* The helpers go on with the code for the first keys while the screen comes up. */
+    uint32_t group = argc < 2 ? SCREEN : argv[1][0] == '-' ? OPTION : PROMPT;
+    uintptr_t further = group == SCREEN ? KEYS : group;
     for (int i = 0; i < HELPERS; i++) {
         pthread_t thread;
-        FIND(pthread_create)(&thread, NULL, start_helper, (void *)(uintptr_t)group_ahead(group));
+        CALL(int (*)(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *), "pthread_create")(&thread, NULL, help, (void *)further);
     }
-    void *ours[OURS_END];
-    ours[OUR_SIGACTION] = (void *)our_sigaction;
-    unpack_start(group, ours);
+    load(DATA);
+    bind();
+    work(group);
+    for (uint32_t i = CONSTANTS; i <= CODE; i++) load(i);
+    protect(image + shared, pack.writable - shared, PROT_READ | PROT_EXEC);
 
-    struct sigaction action = {.sa_mask = (sigset_t)NO_CRASH, .sa_flags = SA_SIGINFO | SA_NODEFER};
-    action.sa_sigaction = on_fault;
-    set_action(SIGBUS, &action, NULL);
+    struct sigaction ours = {.sa_mask = ~0u, .sa_flags = SA_SIGINFO};
+    ours.sa_sigaction = on_fault;
+    set_action(SIGBUS, &ours, NULL);
 #ifdef RECORD
     for (uint32_t i = CODE; i < pack.nblocks; i++) load(i);
     record_start();

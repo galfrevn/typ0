@@ -3,7 +3,6 @@
 //   shrink2 std   IN.ll OUT.ll   the functions of csrc/std.c take the place of the std functions they are named after
 //   shrink2 slots IN.ll OUT.ll   constant texts stop being built on the stack, and locals that are never in use at the same time
 //                                share one place, which makes frames smaller and their offsets alike
-//   shrink2 order IN.ll OUT.ll GROUPS   functions go into the order of that list (hot.sh), and constants where those need them first
 //   shrink2 calls IN.ll OUT.ll   functions that many places call keep all registers, so that the callers move less out of the way
 //
 // Every name, type and attribute is read from the text, so an unknown form is left as it is.
@@ -1195,145 +1194,6 @@ static void share_slots(void) {
     fprintf(stderr, "shrink2: %d locals in %d places, %d constant texts\n", before, after, constant_count);
 }
 
-// ---- order: constants go by their first use, so that addresses go up by small steps and a part of the program finds its texts together
-
-static Map globals;       // @name to the line that defines it
-static bool *is_placed;   // by line
-static int *order;        // lines of constants
-static int order_count, order_cap;
-
-static bool is_constant(int line) { return has(lines[line], S(" constant ")); }
-
-// A constant comes before those that it points to.
-static void place_constants(Str rest) {
-    for (Str name; (name = next_name(&rest, '@')).len;) {
-        int *at = look(&globals, name, false);
-        if (!at || is_placed[*at]) continue;
-        is_placed[*at] = true;
-        if (is_constant(*at)) PUSH(order, order_count, order_cap, *at);
-        place_constants(skip(lines[*at], name.len));
-    }
-}
-
-// Those without pointers get one section.
-static void put_constant(Str line, const char *section, int page_size) {
-    Str rest = line, align = S(", align ");
-    next_name(&rest, '@');
-    const char *end = 0;
-    if (!next_name(&rest, '@').len) for (const char *at = line.at; (at = memmem(at, line.at + line.len - at, align.at, align.len)); at++) end = at;
-    const char *merged = find(line, S(" unnamed_addr constant "));
-    if (end) {
-        // Without unnamed_addr, or ELF linkers would sort the texts to merge their ends.
-        size_t kept = merged && merged < end ? merged - line.at : 0;
-        const char *from = kept ? merged + strlen(" unnamed_addr") : line.at;
-        fprintf(out, "%.*s%.*s, section \"%s\"", (int)kept, line.at, (int)(end - from), from, section);
-        if (page_size) fprintf(out, ", align %d\n", page_size); else fprintf(out, "%.*s\n", (int)(line.at + line.len - end), end);
-    } else fprintf(out, "%.*s\n", (int)line.len, line.at);
-}
-
-// A function in the order of the program: `line` is where it is defined, or 0 if it is made up here.
-typedef struct { Str name; int line, align; } Placed;
-
-static void put_placed(const Placed *list, int count) {
-    for (int i = 0; i < count; i++) {
-        if (list[i].line) for (int k = list[i].line; k == list[i].line || !starts(lines[k - 1], S("}")); k++) fprintf(out, "%.*s\n", (int)lines[k].len, lines[k].at);
-        else fprintf(out, "define i32 @%.*s() minsize optsize noinline nounwind align %d {\n  ret i32 %d\n}\n", (int)list[i].name.len, list[i].name.at, list[i].align, i); // no two alike, or linkers would make one of them
-    }
-}
-
-// The line that defines the function with this symbol, or 0. On macOS symbols have an underscore in front, but for names that start with \\01.
-static int line_of(const Map *defined, Str symbol, bool macos) {
-    bool plain = !macos || *symbol.at == '_';
-    Str name = plain ? skip(symbol, macos) : symbol;
-    const char *forms[] = {plain ? "@%.*s" : "@\"\\01%.*s\"", "@\"%.*s\""};
-    for (int i = 0; i < 2; i++) {
-        const int *at = look((Map *)defined, text_from(print(forms[i], (int)name.len, name.at)), false);
-        if (at) return *at;
-    }
-    return 0;
-}
-
-// Places the constants that a function uses, and those of the small functions that it calls, as they may become a part of it.
-static void place_used(const Map *defined, int line, int depth) {
-    for (int k = line + 1; !starts(lines[k], S("}")); k++) {
-        place_constants(lines[k]);
-        if (!depth || !has(lines[k], S("call "))) continue;
-        Str rest = lines[k];
-        for (Str name; (name = next_name(&rest, '@')).len;) {
-            const int *at = look((Map *)defined, name, false);
-            int size = 0;
-            while (at && size < 40 && !starts(lines[*at + size], S("}"))) size++;
-            if (size && size < 40) place_used(defined, *at, depth - 1);
-        }
-    }
-}
-
-// The list of groups has one symbol per line. This makes the functions typ0_part_N, typ0_page_N and typ0_later_N in it: they do nothing but tell where
-// a group starts. The second kind starts on a page of its own, and that group is the last in the program, as the calls to libraries follow it, which
-// all code needs. The third kind needs constants that start on a page, too. Linkers keep this order.
-static void order_program(const char *path) {
-    int first_global = line_count, functions = line_count;
-    Map defined = {0};
-    for (int i = 0; i < functions; i++) {
-        Str rest = lines[i], name;
-        if (starts(lines[i], S("define "))) name = next_name(&rest, '@'), *look(&defined, name, true) = i;
-        else if (starts(lines[i], S("@"))) name = name_at(lines[i]), *look(&globals, name, true) = i, first_global = i < first_global ? i : first_global;
-    }
-    is_placed = room(line_count, sizeof *is_placed);
-    bool *is_seen = room(line_count, sizeof *is_seen);
-    Placed *most = 0, *last = 0;
-    int most_count = 0, most_cap = 0, last_count = 0, last_cap = 0, starts_at[8] = {0}, parts = 1;
-    bool macos = false, in_last = false;
-    int page_size = 16384;
-    for (int i = 0; i < functions; i++) if (starts(lines[i], S("target triple "))) {
-        macos = has(lines[i], S("apple"));
-        if (has(lines[i], S("x86_64"))) page_size = 4096;
-        break;
-    }
-    read_all(path);
-    for (int i = functions; i < line_count; i++) {
-        int line = line_of(&defined, lines[i], macos);
-        if (line) is_seen[line] = true;
-    }
-    // What the list does not have is a part of functions that it has, and nobody knows of which.
-    for (int i = 0; i < functions; i++) if (starts(lines[i], S("define ")) && !is_seen[i]) {
-        place_used(&defined, i, 0);
-        PUSH(most, most_count, most_cap, (Placed){{0, 0}, i, 0});
-    }
-    for (int i = functions; i < line_count; i++) {
-        Placed p = {.name = skip(lines[i], macos)};
-        bool later = starts(p.name, S("typ0_later_")), page = starts(p.name, S("typ0_page_")), part = starts(p.name, S("typ0_part_"));
-        if (later || page || part) {
-            if (later && parts == 8) die("too many parts", p.name);
-            if (later) starts_at[parts++] = order_count;
-            in_last = page;
-            p.align = part ? 16 : page_size;
-        } else {
-            p.line = line_of(&defined, lines[i], macos);
-            if (!p.line || !is_seen[p.line]) continue;
-            is_seen[p.line] = false;
-            place_used(&defined, p.line, 2);
-        }
-        if (in_last) PUSH(last, last_count, last_cap, p);
-        else PUSH(most, most_count, most_cap, p);
-    }
-    const char *section = macos ? "__TEXT,__const" : ".rodata";
-    for (int i = 0; i < functions; i++) {
-        if (i == first_global) {
-            for (int k = 0; k < functions; k++) if (starts(lines[k], S("@")) && is_constant(k) && !is_placed[k]) put_constant(lines[k], section, 0); // only data points to it
-            for (int k = 0, part = 1; k < order_count; k++) {
-                bool on_page = part < parts && k >= starts_at[part] && !next_name(&(Str){lines[order[k]].at + 1, lines[order[k]].len - 1}, '@').len;
-                while (on_page && part < parts && k >= starts_at[part]) part++;
-                put_constant(lines[order[k]], section, on_page ? page_size : 0);
-            }
-        }
-        if (starts(lines[i], S("define "))) while (!starts(lines[i], S("}"))) i++;
-        else if (!starts(lines[i], S("@")) || !is_constant(i)) fprintf(out, "%.*s\n", (int)lines[i].len, lines[i].at);
-    }
-    put_placed(most, most_count);
-    put_placed(last, last_count);
-}
-
 // ---- calls: who saves the registers
 
 // A register saved at the start of a function takes one or two bytes, once; a value that a caller moves out of the way takes more, at each call.
@@ -1386,13 +1246,6 @@ static void keep_registers(void) {
 }
 
 int main(int argc, char **argv) {
-    if (argc == 5 && !strcmp(argv[1], "order")) {
-        read_all(argv[2]);
-        out = fopen(argv[3], "wb");
-        if (!out) die("cannot write", text_from(argv[3]));
-        order_program(argv[4]);
-        return fclose(out) != 0;
-    }
     if (argc != 4) die("usage: shrink2 std|slots|calls IN.ll OUT.ll", (Str){"", 0});
     read_all(argv[2]);
     out = fopen(argv[3], "wb");

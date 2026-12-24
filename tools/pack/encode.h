@@ -9,15 +9,14 @@ enum {
     ROUNDS = 6,
     WHOLE = 40, /* classes for whole instructions */
     SEEDS = 400, /* the contexts that tables start from */
-    MOST_TABLES = 62, /* to share. More of them pack better, up to what one symbol can name */
+    /* How many tables to share. More of them pack better, up to what one symbol can name. */
+    MOST_CLASS_TABLES = 63, MOST_PART_TABLES = 62,
 };
 
 /* What a table costs in the model, in bits: each symbol, each gap between symbols, each change of table from one context to the next. */
 static const double SYMBOL_BITS = 3.2, GAP_BITS = 4, CHANGE_BITS = 7;
 /* A copy of instructions has to save as many bits to be worth the time that it takes to unpack. */
 static const double COPY_BITS = 1;
-
-static int most_tables = MOST_TABLES; /* less code needs fewer */
 
 static const int part_bit[PARTS] = {16, 10, 5, 0}, part_symbols[PARTS] = {32, 64, 32, 32};
 
@@ -623,7 +622,7 @@ static int best_shift(const coder *q, const int *at, int n, int f) {
 
 /* Makes the tables from the steps. */
 static void learn(coder *q) {
-    tables_init(&q->next, (q->count + 1) * GROUPS, q->count + ESCAPE + 1, BIG_BITS, most_tables);
+    tables_init(&q->next, (q->count + 1) * GROUPS, q->count + ESCAPE + 1, BIG_BITS, MOST_CLASS_TABLES);
     tables_init(&q->near, 1, SMALL_SYMBOLS, SMALL_BITS, 1);
     tables_init(&q->far, 1, SMALL_SYMBOLS, SMALL_BITS, 1);
     tables_init(&q->length, 1, SMALL_SYMBOLS, SMALL_BITS, 1);
@@ -644,7 +643,7 @@ static void learn(coder *q) {
     for (int i = n - 1; i >= 0; i--) at[--first[own[i][1] + 1]] = own[i][0]; /* now first[c + 1] is where class c starts */
     first[q->count + 1] = n;
     for (int f = 0; f < PARTS; f++) {
-        tables_init(&q->part[f], q->count * 32, part_symbols[f], SMALL_BITS, most_tables);
+        tables_init(&q->part[f], q->count * 32, part_symbols[f], SMALL_BITS, MOST_PART_TABLES);
         for (int c = 0; c < q->plain; c++) q->shift[f][c] = best_shift(q, at + first[c + 1], first[c + 2] - first[c + 1], f);
         for (int i = 0; i < n; i++) tally(&q->part[f], part_context(q, f, own[i][1], own[i][0]), part_value(q, f, own[i][1], own[i][0]));
         share_tables(&q->part[f]);

@@ -1,12 +1,10 @@
 /* Turns a program into the payload of a launcher (macos.c, linux.c), and a linked launcher into the file to ship. pack.sh runs it.
-   usage: pack macos PROGRAM PAYLOAD CUTS   CUTS: where the groups of code start after the first, a slash, and where mix_unpack is, as
-                                            hot.sh prints them
+   usage: pack macos PROGRAM PAYLOAD CUTS   CUTS: the pages where the groups of hot.txt end, as hot.sh prints them
           pack macos-finish LAUNCHER        drops what the launcher does not need and signs it
           pack linux PROGRAM PAYLOAD
           pack linux-finish LAUNCHER        cuts what no segment has */
 #include "encode.h"
-#include "mix_encode.h"
-#include "layout.h"
+#include "linux.h"
 #include "x86_words.h"
 
 static bytes read_file(const char *path) {
@@ -25,365 +23,45 @@ static void write_file(const char *path, const bytes *b) {
     if (!f || fwrite(b->p, 1, b->n, f) != b->n || fclose(f)) die("cannot write the output");
 }
 
-enum { MIXED_PAGES = 8, FAST_BLOCK = 0x4000, MOST_GROUPS = 16 }; /* a mixed block has up to 128 KB: the first use of any of it waits for all of it */
-typedef struct { uint32_t at, size; } range;
-
-/* A pointer in the data: to a place in the image, or to an import. */
-typedef struct { uint32_t at, import, value; } pointer;
-
-/* The program as it lies in memory, and what the packer wants to know of it. */
-typedef struct {
-    uint8_t *image;
-    pointer *pointers;
-    int npointers;
-    range code, calls, constants; /* calls: at the end of the code, those to libraries */
-    uint32_t page;
-    x86_table *x86;               /* or none */
-    uint32_t *words;              /* of all code */
-    int *starts, nwords;          /* x86-64: the offset in the code of the instruction that each word belongs to */
-    struct pack h;
-} program;
-
-typedef struct {
-    block of[MAX_BLOCKS];
-    struct packed_block table[MAX_BLOCKS + 1];
-    struct block_ends ends[MAX_BLOCKS];
-    uint32_t n;
-} block_list;
-
-static uint32_t rounded_up(uint32_t v, uint32_t to) { return (v + to - 1) & ~(to - 1); }
-
-static uint32_t add_block(block_list *l, const uint8_t *bytes, uint32_t size, uint32_t at, uint32_t raw, uint32_t words) {
-    if (l->n == MAX_BLOCKS) die("too many blocks");
-    if (size < 8) die("a block is too small");
-    l->of[l->n] = (block){.bytes = bytes, .size = (int)size, .unit = words ? 4 : 1};
-    l->table[l->n] = (struct packed_block){.at = at, .raw = raw, .words = words};
-    return l->n++;
-}
-
-static void add_bytes(block_list *l, const program *p, uint32_t from, uint32_t to) {
-    while (to > from + 8 && !p->image[to - 1]) to--;
-    add_block(l, p->image + from, to - from, from, to - from, 0);
-}
-
-static void add_code(block_list *l, const program *p, uint32_t from, uint32_t to) {
-    uint32_t base = p->code.at, a = 0, b;
-    if (!p->x86) {
-        add_block(l, (const uint8_t *)(p->words + (from - base) / 4), to - from, from, to - from, (to - from) / 4);
-        return;
-    }
-    while ((int)a < p->nwords && (uint32_t)p->starts[a] < from - base) a++;
-    for (b = a; (int)b < p->nwords && (uint32_t)p->starts[b] < to - base; b++) {}
-    if (b <= a) die("a block without an instruction");
-    uint32_t i = add_block(l, (const uint8_t *)(p->words + a), (b - a) * 4, from, to - from, b - a), tail = 1;
-    struct block_ends *e = &l->ends[i];
-    while (tail < b - a && p->starts[b - 1 - tail] == p->starts[b - 1]) tail++;
-    e->tail = (uint8_t)tail;
-    e->head = (uint8_t)((uint32_t)p->starts[a] - (from - base));
-    if (e->head > sizeof e->first) die("an instruction is too long");
-    memcpy(e->first, p->image + from, e->head);
-
-    /* As in lazy.h. */
-    uint8_t *back = need(to - from + 32), rest[32], *at = back + e->head;
-    at = x86_assemble(p->x86->op, &p->x86->layout, p->words + a, b - a - tail, at, to - from - e->head, from + e->head);
-    uint8_t *end = x86_assemble(p->x86->op, &p->x86->layout, p->words + b - tail, tail, rest, sizeof rest, from + (uint32_t)(at - back));
-    memcpy(back, e->first, e->head);
-    if (at + (end - rest) < back + (to - from)) die("a block lacks its end");
-    memcpy(at, rest, (size_t)(back + (to - from) - at));
-    if (memcmp(back, p->image + from, to - from)) die("a block does not assemble back");
-    free(back);
-}
-
 /* bl holds a distance in instructions and adrp one in pages. As targets they repeat, and so pack better; the launcher undoes this. */
-static void filter_arm64(uint32_t *words, uint32_t pc, uint32_t n) {
-    for (uint32_t i = 0; i < n; i++, pc += 4) {
-        uint32_t w = words[i];
+static void filter_arm64(uint8_t *image, uint32_t from, uint32_t to) {
+    for (uint32_t pc = from; pc < to; pc += 4) {
+        uint32_t w = load32(image + pc);
         if (w >> 26 == 0x25) w = 0x94000000 | ((w + (pc >> 2)) & 0x03ffffff);
         if ((w & 0x9f000000) == 0x90000000) {
             uint32_t page = ((w >> 29 & 3) | (w >> 3 & 0x1ffffc)) + (pc >> 12);
             w = (w & 0x9f00001f) | (page & 3) << 29 | (page & 0x1ffffc) << 3;
         }
-        words[i] = w;
+        memcpy(image + pc, &w, 4);
     }
-}
-
-static void make_words(program *p) {
-    uint32_t n = p->code.size;
-    p->words = need(sizeof(uint32_t) * (size_t)(n + 16));
-    if (!p->x86) {
-        memcpy(p->words, p->image + p->code.at, n);
-        filter_arm64(p->words, p->code.at, n / 4);
-        return;
-    }
-    p->starts = need(sizeof(int) * (size_t)(n + 16));
-    p->h.code = p->code.at;
-    p->h.globals = p->h.writable - p->code.at;
-    p->x86->layout = (struct x86_layout){p->h.code, p->h.globals};
-    put_words(p->x86, p->image + p->code.at, (int)n, p->code.at, p->words, p->starts);
-    p->x86->n = keep_common(p->x86);
-    p->nwords = put_words(p->x86, p->image + p->code.at, (int)n, p->code.at, p->words, p->starts);
-}
-
-/* A list that goes along with the blocks. */
-static uint32_t add_list(bytes *payload, const void *p, size_t n) {
-    size_t room = LIST_ROOM(n);
-    uint8_t *list = need(room), *back = need(room);
-    block b = {.bytes = list, .size = (int)room, .unit = 1};
-    uint32_t at = (uint32_t)payload->n;
-    if (!n) return at;
-    memcpy(list, p, n);
-    pack_bytes(&b);
-    if (!unpack_block(b.packed, b.packed_size, back, room) || memcmp(back, list, room)) die("a list does not read back");
-    put(payload, b.packed, b.packed_size);
-    free(list); free(back);
-    return at;
-}
-
-/* When something is there: from the start, or with the groups PROMPT or TOOLS, or with the others. */
-enum { AT_START, WITH_PROMPT, WITH_TOOLS, WITH_OTHERS };
-static uint32_t when(uint32_t group) { return group < PROMPT ? AT_START : group == PROMPT ? WITH_PROMPT : group == TOOLS ? WITH_TOOLS : WITH_OTHERS; }
-
-/* The code that is there at that time uses this address of the constants or the data. */
-typedef struct { uint32_t at, when; } use;
-typedef struct { use *p; int n, room; } uses;
-
-static void add_use(uses *l, uint32_t at, uint32_t when) {
-    if (l->n == l->room && !(l->p = realloc(l->p, sizeof(use) * (size_t)(l->room = l->room * 2 + 4096)))) die("out of memory");
-    l->p[l->n++] = (use){at, when};
-}
-
-static int by_address(const void *a, const void *b) {
-    const use *x = a, *y = b;
-    return x->at != y->at ? (x->at > y->at) - (x->at < y->at) : (x->when > y->when) - (x->when < y->when);
-}
-
-static void find_uses(const program *p, uint32_t from, uint32_t to, uint32_t when, uses *l) {
-    if (p->x86) {
-        for (uint32_t at = from; at < to;) {
-            uint8_t in[32] = {0};
-            instruction x;
-            memcpy(in, p->image + at, to - at < 16 ? to - at : 16);
-            int known = read_instruction(in, (int)(to - at), &x);
-            if (known && x.has_modrm && (x.modrm & 0xc7) == 5) add_use(l, at + (uint32_t)x.size + (uint32_t)x.distance, when);
-            at += known ? (uint32_t)x.size : 1;
-        }
-        return;
-    }
-    uint32_t page[32] = {0}; /* what adrp put into each register, plus one */
-    for (uint32_t at = from; at < to; at += 4) {
-        uint32_t w = p->words[(at - p->code.at) / 4], base = page[w >> 5 & 31], offset = w >> 10 & 0xfff;
-        if ((w & 0x9f000000) == 0x90000000) {
-            page[w & 31] = (((w >> 29 & 3) | (w >> 3 & 0x1ffffc)) << 12) + 1;
-            add_use(l, page[w & 31] - 1, when); /* the page itself, as what follows may escape this */
-            continue;
-        }
-        if (base && (w & 0xffc00000) == 0x91000000) add_use(l, base - 1 + offset, when);
-        if (base && (w & 0x3b000000) == 0x39000000) add_use(l, base - 1 + (offset << ((w & 0x04800000) == 0x04800000 ? 4 : w >> 30)), when);
-        if (w >> 26 == 0x25) memset(page, 0, 18 * sizeof *page);
-        else if (w >> 26 == 5 || (w & 0xfffffc1f) == 0xd65f0000) memset(page, 0, sizeof page);
-        else if ((w & 0x3b400000) != 0x39000000 && (w & 0x3a400000) != 0x28000000) page[w & 31] = 0;
-    }
-}
-
-/* When the thing that this address is in must be there. Things go up to the next use. */
-static uint32_t when_used(const uses *l, uint32_t at) {
-    int from = 0, to = l->n;
-    while (from < to) {
-        int middle = (from + to) / 2;
-        if (l->p[middle].at <= at) from = middle + 1; else to = middle;
-    }
-    if (!from) return AT_START;
-    while (from > 1 && l->p[from - 2].at == l->p[from - 1].at) from--;
-    return l->p[from - 1].when;
-}
-
-/* For each page of the constants, when it must be there: the kernel fails on a text that is not, and does not say so by a fault. */
-static uint8_t *time_constants(const program *p, const uint32_t *groups, uint32_t ngroups, uint32_t last_page) {
-    uint32_t from = p->constants.at, to = from + p->constants.size, page = p->page;
-    uint8_t *times = need((to - from) / page + 2);
-    uses l = {0};
-    find_uses(p, last_page, p->code.at + p->code.size, AT_START, &l);
-    for (uint32_t g = 0; g < ngroups; g++) {
-        uint32_t end = last_page;
-        for (uint32_t i = 0; i < ngroups; i++) if (groups[i] > groups[g] && groups[i] < end) end = groups[i];
-        if (groups[g] < end) find_uses(p, groups[g], end, when(g), &l);
-    }
-    /* Pointers in the data are as those that use them, over up to three steps. */
-    for (int step = 0; step < 3; step++) {
-        qsort(l.p, (size_t)l.n, sizeof *l.p, by_address);
-        int n = l.n;
-        uses known = {l.p, n, 0};
-        for (int i = 0; i < p->npointers; i++) if (!p->pointers[i].import) {
-            uint32_t w = when_used(&known, p->pointers[i].at);
-            add_use(&l, p->pointers[i].value, w);
-            known.p = l.p;
-        }
-    }
-    qsort(l.p, (size_t)l.n, sizeof *l.p, by_address);
-    memset(times, WITH_OTHERS, (to - from) / page + 2);
-    times[0] = AT_START;
-    for (int i = 0; i < l.n; i++) if (l.p[i].at >= from && l.p[i].at < to) {
-        uint32_t end = i + 1 < l.n && l.p[i + 1].at < to ? l.p[i + 1].at : to, w = l.p[i].when;
-        for (uint32_t k = (l.p[i].at - from) / page; k * page + from < end || k == (l.p[i].at - from) / page; k++) if (times[k] > w) times[k] = (uint8_t)w;
-    }
-    free(l.p);
-    return times;
-}
-
-/* Adds the pages of constants of one time. */
-static void add_constants(block_list *l, const program *p, const uint8_t *times, uint32_t when, uint32_t from) {
-    uint32_t end = p->constants.at + p->constants.size;
-    for (uint32_t to; from < end; from = to) {
-        for (to = from + p->page; to < end && (times[(to - p->constants.at) / p->page] == when) == (times[(from - p->constants.at) / p->page] == when);) to += p->page;
-        if (times[(from - p->constants.at) / p->page] == when) add_bytes(l, p, from, to < end ? to : end);
-    }
-}
-
-/* Makes the blocks in the order that layout.h gives, packs them and writes the payload. */
-static void write_payload(program *p, const char *cuts, const char *out) {
-    static block_list l;
-    struct pack h = p->h;
-    const uint32_t page = p->page, code_end = p->code.at + p->code.size;
-    uint32_t groups[MOST_GROUPS] = {p->code.at}, ngroups = 1, last_page = p->calls.at & ~(page - 1), first = p->constants.at;
-    if (last_page < p->code.at) last_page = p->code.at;
-    while (*cuts && *cuts != '/' && ngroups < MOST_GROUPS) groups[ngroups++] = rounded_up((uint32_t)strtoul(cuts, (char **)&cuts, 10), page), cuts += *cuts == ',';
-    if (*cuts == '/') h.mixer = (uint32_t)strtoul(cuts + 1, NULL, 10);
-    if (first % page) die("the constants do not start on a page of their own");
-    make_words(p);
-    const uint8_t *times = time_constants(p, groups, ngroups, last_page);
-    while (first < p->constants.at + p->constants.size && times[(first - p->constants.at) / page] == AT_START) first += page;
-    uint32_t middle = rounded_up(p->constants.at + (first - p->constants.at) / 2, page);
-    add_bytes(&l, p, h.writable, h.names_end);
-    add_bytes(&l, p, p->constants.at, middle);
-    add_bytes(&l, p, middle, first);
-    h.constants = p->constants.at;
-    h.constants_end = l.table[2].at + l.table[2].raw;
-    add_code(&l, p, last_page, code_end);
-    add_constants(&l, p, times, AT_START, first);
-    h.needed = l.n;
-    for (uint32_t group = 0; group < ngroups || group <= GROUPS_AHEAD; group++) {
-        /* A group goes up to the next one in the image, which need not be the next one here. */
-        uint32_t at = group < ngroups ? groups[group] : last_page, end = last_page;
-        for (uint32_t i = 0; i < ngroups; i++) if (groups[i] > at && groups[i] < end) end = groups[i];
-        if (group == TOOLS) h.mixed = l.n;
-        if (group >= PROMPT && group <= GROUPS_AHEAD) add_constants(&l, p, times, when(group), first);
-        uint32_t size = FAST_BLOCK, pages = (end - (at & ~(page - 1)) + page - 1) / page, most = MIXED_PAGES * 0x4000 / page;
-        if (group >= TOOLS && end > at) size = (pages + (pages + most - 1) / most - 1) / ((pages + most - 1) / most) * page;
-        for (uint32_t to; at < end; at = to) {
-            to = (at & ~(page - 1)) + size;
-            if (to > end) to = end;
-            add_code(&l, p, at, to);
-        }
-        if (group < GROUPS_AHEAD) h.ahead[group] = l.n;
-    }
-    h.nblocks = l.n;
-    /* The mixer learns from the code before. More of it packs up to 1% better, but each mixed block then takes 3 ms more to unpack. */
-    h.learned = p->x86 ? CODE : h.ahead[KEYS];
-    h.learned_end = h.mixed;
-
-    bytes sections[SECTIONS], payload = {0}, classes = {0}, fast = {0}, rest = {0};
-    int plain = (int)h.mixed;
-    most_tables = 32;
-    compress(l.of, plain, sections);
-    for (uint32_t i = CODE; i < l.n; i++) if (l.table[i].words) {
-        if (i >= h.mixed) put(&rest, l.of[i].bytes, (size_t)l.of[i].size);
-        else if (i >= h.learned && i < h.learned_end) put(&fast, l.of[i].bytes, (size_t)l.of[i].size);
-    }
-    if (rest.n) {
-        if (!h.mixer) die("the program has no mix_unpack");
-        for (int i = plain; i < (int)l.n; i++) if (h.mixer >= l.table[i].at && h.mixer < l.table[i].at + l.table[i].raw) die("mix_unpack is not in the code that unpacks fast");
-        classes = choose_patterns((const uint32_t *)(void *)rest.p, (int)(rest.n / 4));
-        if (LIST_ROOM(classes.n) > sizeof(struct mix_list)) die("the list of classes is too long");
-    }
-    for (int i = plain; i < (int)l.n; i++) {
-        block *b = &l.of[i];
-        bytes o = l.table[i].words ? mix_instructions(&classes, (const uint32_t *)(void *)fast.p, (uint32_t)fast.n / 4, (const uint32_t *)(const void *)b->bytes, l.table[i].words)
-            : mix_bytes(p->image + h.constants, h.constants_end - h.constants, b->bytes, (uint32_t)b->size);
-        b->packed = o.p;
-        b->packed_size = o.n;
-    }
-
-    put(&payload, &h, sizeof h);
-    put(&payload, l.table, sizeof *l.table * (size_t)(l.n + 1));
-    h.ends = (uint32_t)payload.n;
-    if (p->x86) put(&payload, l.ends, sizeof *l.ends * (size_t)l.n);
-    for (int s = 0; s < SECTIONS; s++) h.sections[s] = (uint32_t)payload.n, put(&payload, sections[s].p, sections[s].n);
-    h.operations_size = p->x86 ? (uint32_t)p->x86->n * (uint32_t)sizeof *p->x86->op : 0;
-    h.operations = add_list(&payload, p->x86 ? p->x86->op : NULL, h.operations_size);
-    h.classes_size = (uint32_t)classes.n;
-    h.classes = add_list(&payload, classes.p, classes.n);
-    for (uint32_t i = 0; i <= l.n; i++) {
-        l.table[i].src = (uint32_t)payload.n;
-        if (i < l.n) put(&payload, l.of[i].packed, l.of[i].packed_size);
-    }
-    memcpy(payload.p, &h, sizeof h);
-    memcpy(payload.p + sizeof h, l.table, sizeof *l.table * (size_t)(l.n + 1));
-    if (getenv("VERBOSE")) for (uint32_t i = 0; i < l.n; i++)
-        fprintf(stderr, "%3u %s%s at %6x: %6u to %5zu\n", i, i < h.mixed ? "" : "mixed ", l.table[i].words ? "code" : "bytes", l.table[i].at, l.table[i].raw, l.of[i].packed_size);
-    fprintf(stderr, "%zu bytes in %u blocks, %u of them mixed, and lists of %u, from %u\n", payload.n, l.n, l.n - h.mixed, l.table[0].src, h.size);
-    put(&payload, "\0\0\0\0\0\0\0", 8); /* the decoders read a little more than there is */
-    write_file(out, &payload);
-}
-
-/* The pointers in the data become a chain: each holds the number of the import or how far its place is
-   from the one of the last pointer, the distance to the next one, and in the top bit whether it is an import. Most are of texts, which have their
-   length behind the pointer and lie one after the other, so that length counts too. */
-static int by_place(const void *a, const void *b) { return (((const pointer *)a)->at > ((const pointer *)b)->at) - (((const pointer *)a)->at < ((const pointer *)b)->at); }
-
-static void chain_pointers(program *p, pointer *list, int n) {
-    if (!n) die("no pointers");
-    qsort(list, (size_t)n, sizeof *list, by_place);
-    for (int i = 0, last = -1; i < n; i++) {
-        uint64_t v = (uint64_t)list[i].import << 63 | (uint64_t)(i + 1 < n ? list[i + 1].at - list[i].at : 0) << 32;
-        uint32_t value = list[i].value;
-        if (!list[i].import) {
-            if (last >= 0) value -= list[last].value + (list[i].at - list[last].at > 8 ? load32(p->image + list[last].at + 8) : 0);
-            last = i;
-        }
-        v |= value;
-        memcpy(p->image + list[i].at, &v, 8);
-    }
-    p->h.pointers = list[0].at;
-    p->pointers = list;
-    p->npointers = n;
-}
-
-/* The names of the imports lie behind the data, where the program expects zeros. The launcher clears them. */
-static void add_name(program *p, const char *name) {
-    static const struct { const char *name; char ours[2]; } known[] = {{"sigaction", {OUR_SIGACTION}}, {"pthread_create", {OUR_THREAD}}};
-    if (!p->h.names) {
-        p->h.names = p->h.size;
-        while (!p->image[p->h.names - 1]) p->h.names--;
-        p->h.names_end = p->h.names;
-    }
-    for (size_t i = 0; i < sizeof known / sizeof *known; i++) if (!strcmp(name, known[i].name)) name = known[i].ours;
-    size_t size = strlen(name) + 1;
-    if (p->h.names_end + size > p->h.size) die("no room for the names of the imports");
-    memcpy(p->image + p->h.names_end, name, size);
-    p->h.names_end += (uint32_t)size;
 }
 
 #ifdef __APPLE__
 #include <CommonCrypto/CommonDigest.h>
 #include <mach-o/fixup-chains.h>
 #include <mach-o/loader.h>
+#include "macos.h"
 
-/* A Mach-O file. Ranges count from the start of the image in memory. */
+enum { PAGE = 0x4000 };
+
+typedef struct { uint32_t at, size; } range;
+
+/* A Mach-O file and what the packer wants to know of it. Ranges count from the start of the image in memory. */
 typedef struct {
     uint8_t *data;
     size_t size;
     struct segment_command_64 *text, *writable, *linkedit;
-    range code, stubs, inits, unwind, frames, constants;
+    range code, stubs, inits, unwind, frames;
     uint32_t entry;
     const uint8_t *fixups;
     uint32_t fixups_size;
-} mach_program;
+} program;
 
 static int is_named(const char *name, const char *want) { return !strncmp(name, want, 16); }
 
-static mach_program read_mach(const char *path) {
+static program read_program(const char *path) {
     bytes b = read_file(path);
-    mach_program p = {.data = b.p, .size = b.n};
+    program p = {.data = b.p, .size = b.n};
     const struct mach_header_64 *h = (const void *)b.p;
     if (b.n < sizeof *h || h->magic != MH_MAGIC_64 || h->filetype != MH_EXECUTE) die("not a 64-bit Mach-O program");
     uint8_t *at = b.p + sizeof *h;
@@ -404,20 +82,24 @@ static mach_program read_mach(const char *path) {
         const struct section_64 *c = (const void *)(s + 1);
         for (uint32_t k = 0; k < s->nsects; k++, c++) {
             static const struct { const char *name; size_t where; } known[] = {
-                {"__text", offsetof(mach_program, code)}, {"__stubs", offsetof(mach_program, stubs)}, {"__init_offsets", offsetof(mach_program, inits)},
-                {"__unwind_info", offsetof(mach_program, unwind)}, {"__eh_frame", offsetof(mach_program, frames)}, {"__const", offsetof(mach_program, constants)},
+                {"__text", offsetof(program, code)}, {"__stubs", offsetof(program, stubs)}, {"__init_offsets", offsetof(program, inits)},
+                {"__unwind_info", offsetof(program, unwind)}, {"__eh_frame", offsetof(program, frames)},
             };
             range r = {(uint32_t)(c->addr - p.text->vmaddr), (uint32_t)c->size};
-            for (size_t j = 0; j < sizeof known / sizeof *known; j++) if (is_named(s->segname, "__TEXT") && is_named(c->sectname, known[j].name)) memcpy((char *)&p + known[j].where, &r, sizeof r);
+            for (size_t j = 0; j < sizeof known / sizeof *known; j++) if (is_named(c->sectname, known[j].name)) memcpy((char *)&p + known[j].where, &r, sizeof r);
             if (is_named(c->sectname, "__thread_vars")) die("the launcher does not know thread variables");
-            if (is_named(s->segname, "__TEXT") && (is_named(c->sectname, "__cstring") || !strncmp(c->sectname, "__literal", 9))) die("constants outside of __const, where the start would not find them");
         }
     }
     if (!p.text || !p.writable || !p.linkedit || !p.fixups || !p.entry || !p.code.size) die("a part of the program is missing");
     return p;
 }
 
-static int read_pointers(const mach_program *p, const uint8_t *image, uint32_t size, pointer **out) {
+/* A pointer in the data: to a place in the image, or to an import. */
+typedef struct { uint32_t at, import, value; } pointer;
+
+static int by_place(const void *a, const void *b) { return (((const pointer *)a)->at > ((const pointer *)b)->at) - (((const pointer *)a)->at < ((const pointer *)b)->at); }
+
+static int read_pointers(const program *p, const uint8_t *image, uint32_t size, pointer **out) {
     const struct dyld_chained_fixups_header *h = (const void *)p->fixups;
     const struct dyld_chained_starts_in_image *all = (const void *)(p->fixups + h->starts_offset);
     if (h->imports_format != DYLD_CHAINED_IMPORT) die("unknown format of imports");
@@ -443,35 +125,91 @@ static int read_pointers(const mach_program *p, const uint8_t *image, uint32_t s
     return n;
 }
 
+static void add_block(block *b, int *n, const uint8_t *image, uint32_t from, uint32_t to, int unit) {
+    if (*n == MAX_BLOCKS) die("too many blocks");
+    if (to - from < 8) die("a block is too small");
+    b[(*n)++] = (block){.bytes = image + from, .size = (int)(to - from), .unit = unit};
+}
+
 static void pack_macos(const char *in, const char *out, const char *cuts) {
-    mach_program m = read_mach(in);
-    uint32_t writable = (uint32_t)(m.writable->vmaddr - m.text->vmaddr);
-    program p = {.page = 0x4000, .h = {.size = writable + (uint32_t)m.writable->vmsize, .writable = writable, .entry = m.entry, .inits = m.inits.at, .inits_size = m.inits.size}};
-    p.image = need(p.h.size);
-    memcpy(p.image, m.data + m.text->fileoff, m.text->filesize);
-    memcpy(p.image + writable, m.data + m.writable->fileoff, m.writable->filesize);
+    program p = read_program(in);
+    struct pack h = {.writable = (uint32_t)(p.writable->vmaddr - p.text->vmaddr), .entry = p.entry, .inits = p.inits.at, .inits_size = p.inits.size};
+    h.size = h.writable + (uint32_t)p.writable->vmsize;
+    uint8_t *image = need(h.size);
+    memcpy(image, p.data + p.text->fileoff, p.text->filesize);
+    memcpy(image + h.writable, p.data + p.writable->fileoff, p.writable->filesize);
     /* Nobody reads the load commands and the unwind tables. */
-    memset(p.image, 0, m.code.at);
-    memset(p.image + m.unwind.at, 0, m.unwind.size);
-    memset(p.image + m.frames.at, 0, m.frames.size);
-    p.code.at = m.code.at & ~(p.page - 1);
-    p.code.size = m.stubs.at + m.stubs.size - p.code.at;
-    p.calls = m.stubs;
-    p.constants = (range){m.constants.at, writable - m.constants.at};
+    memset(image, 0, p.code.at);
+    memset(image + p.unwind.at, 0, p.unwind.size);
+    memset(image + p.frames.at, 0, p.frames.size);
 
     pointer *pointers;
-    int n = read_pointers(&m, p.image, p.h.size, &pointers);
-    chain_pointers(&p, pointers, n);
-    const struct dyld_chained_fixups_header *f = (const void *)m.fixups;
-    int has_sigaction = 0;
-    if (f->imports_count > MAX_IMPORTS) die("too many imports");
-    for (uint32_t i = 0; i < f->imports_count; i++) {
-        const char *name = (const char *)m.fixups + f->symbols_offset + (load32(m.fixups + f->imports_offset + 4 * i) >> 9) + 1;
-        has_sigaction |= !strcmp(name, "sigaction");
-        add_name(&p, name);
+    int n = read_pointers(&p, image, h.size, &pointers);
+    if (!n) die("no pointers");
+    qsort(pointers, (size_t)n, sizeof *pointers, by_place);
+    for (int i = 0; i < n; i++) {
+        uint64_t v = (uint64_t)pointers[i].import << 63 | (uint64_t)(i + 1 < n ? pointers[i + 1].at - pointers[i].at : 0) << 32 | pointers[i].value;
+        memcpy(image + pointers[i].at, &v, 8);
     }
+    h.pointers = pointers[0].at;
+
+    /* The names of the imports lie behind the data, where the program expects zeros. The launcher clears them. */
+    const struct dyld_chained_fixups_header *f = (const void *)p.fixups;
+    uint32_t end = h.size;
+    int has_sigaction = 0;
+    while (!image[end - 1]) end--;
+    h.names = end;
+    for (uint32_t i = 0; i < f->imports_count; i++) {
+        const char *name = (const char *)p.fixups + f->symbols_offset + (load32(p.fixups + f->imports_offset + 4 * i) >> 9);
+        const char ours[] = {'_', OURS, 0};
+        if (!strcmp(name, "_sigaction")) name = ours, has_sigaction = 1;
+        size_t size = strlen(name + 1) + 1;
+        if (end + size > h.size) die("no room for the names of the imports");
+        memcpy(image + end, name + 1, size);
+        end += (uint32_t)size;
+    }
+    h.names_end = end;
     if (!has_sigaction) die("the program does not import sigaction, so it could take the faults on packed code away from the launcher");
-    write_payload(&p, cuts, out);
+
+    /* The blocks, in the order that macos.h gives. */
+    static block b[MAX_BLOCKS];
+    int nb = 0;
+    uint32_t code_end = p.stubs.at + p.stubs.size, shared = code_end & ~(PAGE - 1u), constants_end = h.writable, at = 0, group = 0;
+    filter_arm64(image, 0, code_end);
+    while (!image[constants_end - 1]) constants_end--;
+    uint32_t middle = code_end + (constants_end - code_end) / 2;
+    add_block(b, &nb, image, h.writable, h.names_end, 1);
+    add_block(b, &nb, image, code_end, middle, 1);
+    add_block(b, &nb, image, middle, constants_end, 1);
+    add_block(b, &nb, image, shared, code_end, 4);
+    while (at < shared) {
+        uint32_t cut = (uint32_t)strtoul(cuts, (char **)&cuts, 10) * PAGE;
+        cuts += *cuts == ',';
+        if (!cut || cut > shared) cut = shared;
+        while (at < cut) {
+            uint32_t pages = group < PROMPT ? 1 : BLOCK_PAGES, to = cut - at > pages * PAGE ? at + pages * PAGE : cut;
+            add_block(b, &nb, image, at, to, 4);
+            at = to;
+        }
+        if (group < GROUPS_AHEAD) h.ahead[group++] = (uint32_t)nb;
+    }
+    while (group < GROUPS_AHEAD) h.ahead[group++] = (uint32_t)nb;
+    h.nblocks = (uint32_t)nb;
+
+    bytes sections[SECTIONS], payload = {0};
+    struct packed_block table[MAX_BLOCKS + 1] = {{0}};
+    compress(b, nb, sections);
+    uint32_t src = (uint32_t)(sizeof h + sizeof *table * (size_t)(nb + 1));
+    for (int s = 0; s < SECTIONS; s++) h.sections[s] = src, src += (uint32_t)sections[s].n;
+    for (int i = 0; i < nb; i++) table[i] = (struct packed_block){(uint32_t)(b[i].bytes - image), (uint32_t)b[i].size, src}, src += (uint32_t)b[i].packed_size;
+    table[nb].src = src;
+    put(&payload, &h, sizeof h);
+    put(&payload, table, sizeof *table * (size_t)(nb + 1));
+    for (int s = 0; s < SECTIONS; s++) put(&payload, sections[s].p, sections[s].n);
+    for (int i = 0; i < nb; i++) put(&payload, b[i].packed, b[i].packed_size);
+    put(&payload, "\0\0\0", 4);
+    write_file(out, &payload);
+    fprintf(stderr, "%u bytes in %d blocks, and a model of %u, from %u\n", src, nb, table[0].src - h.sections[0], h.size);
 }
 
 static void put_network(bytes *b, uint64_t v, int n) {
@@ -604,8 +342,6 @@ static void finish_macos(const char *path) {
 #endif
 
 /* ---- Linux ---- */
-#include "linux.h"
-
 enum { ELF_X86_64 = 62, ELF_ARM64 = 183, ELF_LOAD = 1, ELF_CAN_RUN = 1, ELF_CAN_WRITE = 2 };
 typedef struct { uint8_t name[16]; uint16_t type, machine; uint32_t version; uint64_t entry, segments, sections; uint32_t flags; uint16_t size, segment_size, segment_count, section_size, section_count, names; } elf_header;
 typedef struct { uint32_t type, flags; uint64_t offset, address, physical, size, memory, align; } elf_segment;
@@ -633,7 +369,7 @@ static void add_linux_block(linux_blocks *l, const void *p, uint32_t at, uint32_
     l->b[l->n++] = (block){.bytes = p, .size = (int)(words ? words * 4 : raw), .unit = words ? 4 : 1};
 }
 
-static void add_linux_bytes(linux_blocks *l, const uint8_t *file, uint32_t from, uint32_t to) {
+static void add_bytes(linux_blocks *l, const uint8_t *file, uint32_t from, uint32_t to) {
     uint32_t parts = (to - from + BLOCK_BYTES - 1) / BLOCK_BYTES;
     for (uint32_t i = 0; i < parts; i++) {
         uint32_t a = from + (to - from) / parts * i, b = i + 1 < parts ? from + (to - from) / parts * (i + 1) : to;
@@ -663,7 +399,7 @@ static void pack_linux(const char *in, const char *out) {
         n = put_words(&t, file.p + from, (int)(to - from), h.code, words, starts);
         starts[n] = (int)(to - from);
         add_linux_block(&l, t.op, 0, (uint32_t)t.n * (uint32_t)sizeof *t.op, 0);
-        add_linux_bytes(&l, file.p, 0, from);
+        add_bytes(&l, file.p, 0, from);
         for (int a = 0, b; a < n; a = b) {
             for (b = a + BLOCK_WORDS < n ? a + BLOCK_WORDS : n; b < n && starts[b] == starts[b - 1]; b--) {}
             uint32_t at = from + (uint32_t)starts[a], raw = (uint32_t)(starts[b] - starts[a]);
@@ -674,8 +410,8 @@ static void pack_linux(const char *in, const char *out) {
         }
     } else if (e->machine == ELF_ARM64) {
         to &= ~3u;
-        add_linux_bytes(&l, file.p, 0, from);
-        filter_arm64((uint32_t *)(void *)(file.p + from), from, (to - from) / 4);
+        add_bytes(&l, file.p, 0, from);
+        filter_arm64(file.p, from, to);
         for (uint32_t a = from, b; a < to; a = b) {
             b = to - a > BLOCK_WORDS * 4 ? a + BLOCK_WORDS * 4 : to;
             add_linux_block(&l, file.p + a, a, b - a, (b - a) / 4);
@@ -683,7 +419,7 @@ static void pack_linux(const char *in, const char *out) {
     } else {
         die("unknown processor");
     }
-    add_linux_bytes(&l, file.p, to, h.size);
+    add_bytes(&l, file.p, to, h.size);
 
     compress(l.b, l.n, sections);
     uint32_t src = (uint32_t)(sizeof h + sizeof(struct linux_block) * (size_t)(l.n + 1));
