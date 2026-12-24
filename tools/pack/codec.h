@@ -9,7 +9,7 @@ enum {
     SMALL_BITS = 8, /* and of the small ones: parts of an instruction, offsets, lengths, and the sizes in tables */
     SMALL_SYMBOLS = 64,
     BIG_TABLES = 64,
-    SMALL_TABLES = 160,
+    SMALL_TABLES = 256,
     REPEATS = 3, /* the last offsets have symbols of their own */
     LENGTHS = 8, /* so do the short lengths; the last one stands for all the longer ones */
     ESCAPE = (REPEATS + 1) * LENGTHS, /* an instruction without a class */
