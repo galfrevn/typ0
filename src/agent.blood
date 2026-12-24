@@ -35,6 +35,8 @@ priv const FAILED: str = "Request failed: "
 
 const RETRY_WAITS: [u64; 7] = [500, 1000, 2000, 4000, 8000, 16_000, 30_000]
 const RETRY_WAIT_MAX: u64 = 3_600_000
+/// How long to try a host that has never answered: the address or the network is wrong, and a script waits.
+const FIRST_ANSWER_MS: u64 = 20_000
 /// Replies in a row that are empty, blocked or no reply at all, and replies that the output limit cut.
 const MAX_BAD: u64 = 3
 const MAX_CUTS: u64 = 8
@@ -193,6 +195,8 @@ pub struct Agent {
     pub has_retry: bool = false
     /// How long failures may go on before the turn ends, 0 for as long as they last.
     pub retry_budget_ms: u64 = 300_000
+    /// The host has answered a request before, so it exists.
+    pub reached: bool = false
     /// What the server asked for.
     retry_after_ms: u64 = 0
     failing_since: u64 = 0
@@ -673,7 +677,8 @@ priv fn agent_schedule_retry(mut a: Agent, why: str, bad: bool) -> bool needs { 
     a.tries += 1
     if bad { a.bad_replies += 1 }
     let late = std.u64.saturating_add(now, wait) - a.failing_since
-    if a.bad_replies >= MAX_BAD || (a.retry_budget_ms > 0 && late > a.retry_budget_ms) { return false }
+    let budget = if a.reached { a.retry_budget_ms } else { std.num.min(a.retry_budget_ms, FIRST_ANSWER_MS) }
+    if a.bad_replies >= MAX_BAD || (budget > 0 && late > budget) { return false }
     a.retry_why = why.clone()
     a.retry_deadline = std.u64.saturating_add(now, wait)
     a.has_retry = true
@@ -1436,6 +1441,7 @@ priv fn agent_poll_net(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, std
     let h = a.net_h
     let status = app.sys.C.net_status(h)
     if status == 0 { return }
+    if status > 0 { a.reached = true }
     agent_need_buf(mut a)
     if job == .Window {
         if status < 0 || agent_drain(mut a.buf, h, mut a.http_body, CATALOG_MAX) { agent_take_window(mut a) }
@@ -1492,7 +1498,7 @@ priv fn agent_reply_ended(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, 
     if absent {
         why = "No answer from ${a.route.name} at ${a.route.base} ($why). Is it running?"
         if a.tries >= 2 { a.bad_replies = MAX_BAD }
-    } else if lost { why = "Connection lost: $why" }
+    } else if lost { why = if a.reached { "Connection lost: $why" } else { "No answer from ${app.permit.url_host(a.route.base)}: $why" } }
     agent_close_net(mut a)
     if a.job == .Chat && a.stream_fail.is_empty() && (!a.stream_finish.is_empty() || a.stream_text.len() + a.stream_reason.len() > 0) {
         app.images.accepted(mut a.msgs)

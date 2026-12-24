@@ -14,6 +14,10 @@
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <malloc/malloc.h>
+#include <sys/mman.h>
+#endif
 
 typedef uint8_t u8;
 typedef uint64_t u64;
@@ -80,6 +84,21 @@ static u8 *take(u64 *count, u64 item) {
     return (u8 *)block;
 }
 
+enum { HUGE = 1 << 20 };
+
+// malloc on macOS keeps huge blocks after they are freed, hundreds of megabytes after a few big diffs. The system may have their pages.
+static void release(u64 *block, u64 bytes) {
+#ifdef __APPLE__
+    if (bytes >= HUGE) {
+        u64 page = 16384, from = ((u64)block + page - 1) & -page, to = ((u64)block + malloc_size(block)) & -page;
+        if (from < to) madvise((void *)from, to - from, MADV_FREE_REUSABLE);
+    }
+#else
+    (void)bytes;
+#endif
+    free(block);
+}
+
 static void give(void *at, u64 bytes) {
     u64 *block = at;
     if (!block) return;
@@ -89,7 +108,7 @@ static void give(void *at, u64 bytes) {
         for (u64 *waiting = lists[k].head; waiting; waiting = next_of(waiting)) if (waiting == block) TRAP();
     }
     if (k == CLASSES || (k >= CARVED && lists[k].kept >= KEEP)) {
-        free(block);
+        release(block, bytes);
         return;
     }
     *block = (u64)lists[k].head ^ (u64)block >> 12;
@@ -100,7 +119,7 @@ static void give(void *at, u64 bytes) {
 
 // Moves `keep` bytes into a block for `*count` items.
 static u8 *resize(u8 *at, u64 had, u64 keep, u64 *count, u64 item) {
-    if (at && had && class_of(had + GUARD) == CLASSES && *count < 1ull << 32 && item < 1ull << 16 && class_of(*count * item + GUARD) == CLASSES) {
+    if (at && had && had < HUGE && class_of(had + GUARD) == CLASSES && *count < 1ull << 32 && item < 1ull << 16 && class_of(*count * item + GUARD) == CLASSES) {
         u8 *grown = realloc(at, *count * item + GUARD);
         if (!grown) TRAP();
         memset(grown + *count * item, 0, GUARD);
