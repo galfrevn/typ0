@@ -140,8 +140,11 @@ priv fn push_function(mut out: str, header: str, body: str) fails { Unknown } {
     if move stub(header) is .Some(instructions) {
         out.push("  $instructions\n}\n")
     } else {
-        if header.contains(" @__blood_buf_cow_t_") && std.text.count(body, "ptr %p, ") != 2 { fail Unknown { what: "a copy reads more than the address of the items" } }
         share_pushes(without_messages(body), mut out)?
+        if move next_match(header, 0, header.len(), "define weak_odr hidden nonnull ptr @__blood_buf_cow_t_*(ptr nonnull captures(none) %p, ") is .Some(copy) {
+            if std.text.count(body, "ptr %p, ") != 2 { fail Unknown { what: "a copy of a Vec reads more than the address of the items" } }
+            push_shared_own(mut out, copy.parts[0])
+        }
     }
 }
 
@@ -284,25 +287,42 @@ priv fn share_slot(body: str, branch: Match, n: str, mut edits: Vec<Edit>) {
     replace_line(mut edits, store, "")
 }
 
-/// Before a write to a Vec that borrows its items, Blood copies the header to a slot, calls the function that makes an own copy of the items,
-/// and stores the header back. That function reads only the address of the items, so it can work on the Vec itself.
+/// Before a write to a Vec, Blood tests whether it borrows its items, and if so copies the header to a slot, calls the function that makes
+/// an own copy of the items, and stores the header back. That function reads only the address of the items, so it can work on the Vec
+/// itself, and a shared function makes the test.
 priv fn own_in_place(body: str, mut edits: Vec<Edit>) fails { Unknown } {
     let at: u64 = 0
     while move next_match(body, at, body.len(), "  %*cc = call ptr @__blood_buf_cow_t_*(ptr nonnull %*ct, i64 *, i64 *, ptr null)") is .Some(call) {
         let id: view str = call.parts[0]
-        let header = next_match(body, call.to + 1, call.to + 2, "  %${id}cv = load { ptr, i64, i64 }, ptr %${id}ct, align 8") ?? fail_shape(id)?
-        let items = next_match(body, header.to + 1, header.to + 2, "  %${id}cd = extractvalue { ptr, i64, i64 } %${id}cv, 0") ?? fail_shape(id)?
-        let back = next_match(body, items.to + 1, items.to + 2, "  store { ptr, i64, i64 } %${id}cv, ptr *, align 8") ?? fail_shape(id)?
+        let header = next_match(body, call.to + 1, call.to + 2, "  %${id}cv = load { ptr, i64, i64 }, ptr %${id}ct, align 8") ?? new_shape(id)?
+        let items = next_match(body, header.to + 1, header.to + 2, "  %${id}cd = extractvalue { ptr, i64, i64 } %${id}cv, 0") ?? new_shape(id)?
+        let back = next_match(body, items.to + 1, items.to + 2, "  store { ptr, i64, i64 } %${id}cv, ptr *, align 8") ?? new_shape(id)?
         let vec: view str = back.parts[0]
-        let old = definition(body, "%${id}ci_v0", "insertvalue { ptr, i64, i64 } poison, ptr *, 0") ?? fail_shape(id)?
-        if !is_items_of(body, old.parts[0], vec) || std.text.count(body, "%${id}cv") != 3 { let _ = fail_shape(id)? }
-        replace_line(mut edits, call, "  %${id}cd = call ptr @__blood_buf_cow_t_${call.parts[1]}(ptr nonnull $vec, i64 ${call.parts[3]}, i64 ${call.parts[4]}, ptr null)\n")
+        let old = definition(body, "%${id}ci_v0", "insertvalue { ptr, i64, i64 } poison, ptr *, 0") ?? new_shape(id)?
+        if !is_items_of(body, old.parts[0], vec) || std.text.count(body, "%${id}cv") != 3 { let _ = new_shape(id)? }
+        let split = std.text.rfind(id, "c_") ?? 0
+        let kind: view str = id[0..split]
+        let n: view str = id[split + 2..]
+        match kind {
+            // Writing an element, a byte, a slice and a moved range need nothing but the address.
+            "bf" | "bs" | "bsl" | "bc" => {
+                let branch = "  br i1 %${kind}sh_$n, label %${kind}_cow_$n, label %"
+                let before = std.text.find_sub_in(body, 0, call.from, "\n$branch") ?? body.len()
+                let size = "%$kind${n}_l"
+                let tested = definition(body, "%${kind}sh_$n", "icmp eq i64 %$kind${n}_c, 0")
+                if before == body.len() || tested is .None || call.parts[3] != size || call.parts[4] != size { let _ = new_shape(id)? }
+                edits.push(Edit { from: before + 1, to: before + 1 + branch.len(), text: "  br i1 true, label %${kind}_cow_$n, label %" })
+                replace_line(mut edits, call, "  %${id}cd = call preserve_mostcc ptr @typ0_own_${call.parts[1]}(ptr nonnull $vec)\n")
+            },
+            _ => replace_line(mut edits, call,
+                "  %${id}cd = call ptr @__blood_buf_cow_t_${call.parts[1]}(ptr nonnull $vec, i64 ${call.parts[3]}, i64 ${call.parts[4]}, ptr null)\n"),
+        }
         at = back.to + 1
         for line in [header, items, back] { replace_line(mut edits, line, "") }
     }
 }
 
-priv fn fail_shape(id: view str) -> Match fails { Unknown } { fail Unknown { what: "the copy of a borrowed Vec at %$id" } }
+priv fn new_shape(id: view str) -> Match fails { Unknown } { fail Unknown { what: "the copy of a borrowed Vec at %$id" } }
 
 /// Whether the value is the address of the items that the header at `vec` holds, as read from there.
 priv fn is_items_of(body: str, value: str, vec: view str) -> bool {
@@ -310,6 +330,26 @@ priv fn is_items_of(body: str, value: str, vec: view str) -> bool {
     let .Some(field) = definition(body, value, "extractvalue { ptr, i64, i64 } *, 0") else { return false }
     let .Some(read) = definition(body, field.parts[0], "load { ptr, i64, i64 }, ptr *, align 8") else { return false }
     read.parts[0] == vec
+}
+
+/// Gives the address of the items of a Vec, after making an own copy if it borrows them.
+priv fn push_shared_own(mut out: str, kind: view str) {
+    out.push("""
+
+    define internal preserve_mostcc ptr @typ0_own_$kind(ptr nonnull %v) minsize optsize noinline nounwind {
+      %h = load { ptr, i64, i64 }, ptr %v, align 8
+      %p = extractvalue { ptr, i64, i64 } %h, 0
+      %l = extractvalue { ptr, i64, i64 } %h, 1
+      %c = extractvalue { ptr, i64, i64 } %h, 2
+      %borrowed = icmp eq i64 %c, 0
+      br i1 %borrowed, label %copy, label %own
+    copy:
+      %q = call ptr @__blood_buf_cow_t_$kind(ptr nonnull %v, i64 %l, i64 %l, ptr null)
+      ret ptr %q
+    own:
+      ret ptr %p
+    }
+    """)
 }
 
 /// The full name of a function of the runtime, with the hash that ends it.
