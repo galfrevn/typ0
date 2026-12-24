@@ -123,7 +123,7 @@ priv fn places(text: str, e: Edit, rel: str, strict: bool) -> Result<Vec<Rep>, s
     let found = exact(text, old, fresh)
     if !strict && inside_indent(text, old, found) {
         let lines = alike(text, old, fresh)
-        if !lines.is_empty() { found = lines }
+        if lines.len() >= found.len() { found = lines }
     }
     if found.is_empty() && strict { return .Err("old_text is not there word for word.") }
     if found.is_empty() { found = alike(text, old, fresh) }
@@ -133,12 +133,11 @@ priv fn places(text: str, e: Edit, rel: str, strict: bool) -> Result<Vec<Rep>, s
         let next = if bare_new.0.is_empty() { fresh.clone() } else { bare_new.0.clone() }
         found = exact(text, bare.0, next)
         if found.is_empty() { found = alike(text, bare.0, next) }
-        // The copied number says which one is meant.
-        if found.len() > 1 {
-            let meant: Vec<Rep> = []
-            for r in move found { if line_of(text, r.from) == bare.1 { meant.push(r) } }
-            found = meant
-        }
+        // The copied number says which one is meant. When it is wrong, only the whole lines will do.
+        let single = found.len() == 1
+        let meant: Vec<Rep> = []
+        for r in move found { if line_of(text, r.from) == bare.1 || (single && whole(text, r.from, r.to)) { meant.push(r) } }
+        found = meant
     }
     if found.is_empty() && old.contains("\\") {
         // Escaped once too often.
@@ -154,8 +153,16 @@ priv fn places(text: str, e: Edit, rel: str, strict: bool) -> Result<Vec<Rep>, s
 /// Whether a place starts in the middle of an indent: then the model has the line, but with too few spaces.
 priv fn inside_indent(text: str, old: str, found: Vec<Rep>) -> bool {
     if !old.starts_with(" ") && !old.starts_with("\t") { return false }
-    for r in found { if r.from > 0 && (text.byte(r.from - 1) == ' ' || text.byte(r.from - 1) == '\t') { return true } }
+    for r in found { if r.from > 0 && (text.byte(r.from - 1) == ' ' || text.byte(r.from - 1) == '\t') && blank(text, r.from) { return true } }
     false
+}
+
+/// Whether only spaces stand before `at` in its line.
+priv fn blank(text: str, at: u64) -> bool { text[text[0..at].rfind("\n") ?? 0..at].trim_view().is_empty() }
+
+/// Whether these are whole lines, but for spaces.
+priv fn whole(text: str, from: u64, to: u64) -> bool {
+    blank(text, from) && text[from..std.text.find_byte_in(text, to - 1, text.len(), '\n')].trim_view().len() == text[from..to].trim_view().len()
 }
 
 priv fn exact(text: str, old: str, fresh: str) -> Vec<Rep> {
@@ -351,7 +358,7 @@ priv fn numberless(text: str) -> (str, u64) {
 }
 
 priv fn unescape(text: str) -> str {
-    text.replace("\\n", "\n").replace("\\t", "\t").replace("\\\"", "\"").replace("\\\\", "\\")
+    text.replace("\\\\", "\0").replace("\\n", "\n").replace("\\t", "\t").replace("\\\"", "\"").replace("\0", "\\")
 }
 
 /// Says that `old` is not there, and shows the place that is most like it with the differences.

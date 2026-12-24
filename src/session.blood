@@ -55,22 +55,22 @@ priv fn lock_store() -> Option<std.os.Fd> needs { std.sys.Fs, std.sys.Env } {
 pub const RESTART: str = "{\"restart\":true}\n"
 priv const NOTE: str = "{\"model\":"
 
-/// `lead` is a line that goes before the messages, or "".
+/// `lead` is a line that goes before the messages, or "". False when they are not saved.
 @overflow(wrap)
-pub fn append(id: str, cwd: str, msgs: [app.types.Msg], lead: str) needs { std.sys.Fs, std.sys.Env } {
-    if bad_id(id) { return }
-    let .Some(lock) = lock_store() else { return }
+pub fn append(id: str, cwd: str, msgs: [app.types.Msg], lead: str) -> bool needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    if bad_id(id) { return false }
+    let .Some(lock) = lock_store() else { return false }
     defer std.sys.Fs.close_quiet(move lock)
-    let dir = sessions_dir() ?? return
+    let dir = sessions_dir() ?? return false
     append_locked(dir, id, cwd, msgs, lead)
 }
 
 /// Remembers the model and what the session has cost, in millionths of a dollar.
-pub fn note(id: str, cwd: str, model: str, spent: u64) needs { std.sys.Fs, std.sys.Env } {
+pub fn note(id: str, cwd: str, model: str, spent: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     let line = std.bytes.Bytes.new()
     line.push_str(NOTE)
     app.json.quote(mut line, model)
-    append(id, cwd, [], "${line.into_str_lossy()},\"spent\":$spent}\n")
+    let _ = append(id, cwd, [], "${line.into_str_lossy()},\"spent\":$spent}\n")
 }
 
 /// What `note` wrote last.
@@ -81,68 +81,55 @@ pub fn noted(id: str) -> (str, u64) needs { std.sys.Fs, std.sys.Env } {
     (app.json.text_at(line, "model") ?? "", app.json.num_at(line, "spent") ?? 0)
 }
 
-/// Rewrites the whole log, used after compaction replaces old messages.
-@overflow(wrap)
-pub fn replace(id: str, cwd: str, msgs: [app.types.Msg]) needs { std.sys.Fs, std.sys.Env } {
-    if bad_id(id) { return }
-    let .Some(lock) = lock_store() else { return }
+/// Writes the messages of a session anew. False when they are not saved.
+pub fn replace(id: str, cwd: str, msgs: [app.types.Msg]) -> bool needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    if info(id) is .None { append(id, cwd, msgs, "") } else { renew(id, msgs, 0) }
+}
+
+/// With a `size` only while the file has it: then no other window has added something.
+priv fn renew(id: str, msgs: [app.types.Msg], size: u64) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let .Some(lock) = lock_store() else { return false }
     defer std.sys.Fs.close_quiet(move lock)
-    let dir = sessions_dir() ?? return
-    let path: str = std.path.join(dir, file_name(id))
-    let at_ms: u64 = 0u64
-    let title: str = title_of(msgs)
-    let named = false
-    if read_head(path) is .Some(old) {
-        at_ms = old.at_ms
-        title = old.title.clone()
-        named = old.named
-    }
-    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
-    write_header(mut body, id, cwd, at_ms, title, named)
-    push_messages(mut body, msgs)
-    std.sys.Fs.write_atomic(path, body.view_of()) ?? ()
+    let path = file_path(id) ?? return false
+    let st = std.sys.Fs.stat(path) ?? return false
+    if size > 0 && st.len != size { return false }
+    let rest = std.bytes.Bytes.new()
+    push_messages(mut rest, msgs)
+    rewrite(path, st, read_head(path) ?? return false, rest)
+}
+
+/// The file keeps its time, and so its place among the others.
+priv fn rewrite(path: str, st: std.sys.Stat, head: Info, rest: [u8]) -> bool needs { std.sys.Fs } {
+    let body = std.bytes.Bytes.with_capacity(rest.len() + 256)
+    write_header(mut body, head.id, head.cwd, head.at_ms, head.title, head.named)
+    body.push_bytes(rest)
+    if !app.config.write_private(path, body.view_of()) { return false }
+    std.sys.Fs.set_times(path, .At(st.modified), .At(st.modified)) ?? ()
+    true
 }
 
 @overflow(wrap)
-priv fn append_locked(dir: str, id: str, cwd: str, msgs: [app.types.Msg], lead: str) needs { std.sys.Fs } {
+priv fn append_locked(dir: str, id: str, cwd: str, msgs: [app.types.Msg], lead: str) -> bool needs { app.sys.C, std.sys.Fs } {
     let path: str = std.path.join(dir, file_name(id))
-    let fd: std.os.Fd = try {
-        std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.ReadWriteCreate, 384u32)?
-    } catch {
-        std.sys.IoError { .. } => return,
-    }
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.ReadWriteCreate, 384u32) ?? return false
     defer std.sys.Fs.close_quiet(move fd)
-    let st: std.sys.Stat = try { std.sys.Fs.stat_fd(fd)? } catch { std.sys.IoError { .. } => return }
+    let st = std.sys.Fs.stat_fd(fd) ?? return false
     let len: u64 = st.len
+    let mark = ""
     let body: std.bytes.Bytes = std.bytes.Bytes.new()
     if len == 0u64 {
         let at_ms: u64 = if st.modified.ns <= 0i64 { 0u64 } else { (st.modified.ns / 1000000i64).to_u64() }
-        if msgs.is_empty() { return }
+        if msgs.is_empty() { return true }
         write_header(mut body, id, cwd, at_ms, title_of(msgs), false)
-        push_messages(mut body, msgs)
     } else {
-        body.push_str(lead)
-        push_messages(mut body, msgs)
-        if body.is_empty() { return }
-        let tail: Vec<u8> = try { std.sys.Fs.read_exact_at(fd, len - 1u64, 1u64)? } catch { std.sys.IoError { .. } => return }
-        if !(tail.len() == 1u64 && tail[0] == '\n') {
-            let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(body.len() + 1u64)
-            out.push_byte('\n')
-            out.push_bytes(body.view_of())
-            body = out
-        }
+        let tail = std.sys.Fs.read_exact_at(fd, len - 1u64, 1u64) ?? return false
+        mark = if tail[0] == '\n' { lead.clone() } else { "\n$lead" }
     }
-    write_at_body(fd, len, body.view_of())
-}
-
-@overflow(wrap)
-priv fn write_at_body(fd: std.os.Fd, at: u64, bytes: [u8]) needs { std.sys.Fs } {
-    try {
-        std.sys.Fs.write_at(fd, at, bytes)?
-        ()
-    } catch {
-        std.sys.IoError { .. } => {}
-    }
+    push_messages(mut body, msgs)
+    // RESTART takes the place of all before it, so it comes last. What a full disk cut off goes again.
+    if (try std.sys.Fs.write_at(fd, len + mark.len(), body.view_of())).is_ok() && (try std.sys.Fs.write_at(fd, len, mark)).is_ok() { return true }
+    let _ = app.sys.C.file_cut(fd.borrow().raw_fd(), len)
+    false
 }
 
 @overflow(wrap)
@@ -201,11 +188,7 @@ pub fn load(id: str) -> Option<Vec<app.types.Msg>> needs { std.sys.Fs, std.sys.E
             break
         }
     }
-    if dirty {
-        if read_head(path) is .Some(head) {
-            replace(id, head.cwd, msgs)
-        }
-    }
+    if dirty { let _ = renew(id, msgs, bytes.len()) }
     .Some(msgs)
 }
 
@@ -218,34 +201,22 @@ pub fn saved_at(id: str) -> u64 needs { std.sys.Fs, std.sys.Env } {
 /// Copies the header and the first `keep_msgs` messages (all when 0) into a new session.
 @overflow(wrap)
 pub fn fork(id: str, keep_msgs: u64, now_ms: u64) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
-    if bad_id(id) { return .None }
-    let .Some(dir) = sessions_dir() else { return .None }
-    let orig: str = std.path.join(dir, file_name(id))
-    let .Some(head) = read_head(orig) else { return .None }
-    let bytes: Vec<u8> = try { std.sys.Fs.read(orig)? } catch { std.sys.IoError { .. } => return .None }
-    let data: [u8] = bytes.view_of()
-    let n: u64 = data.len
-    let header_end: u64 = find_nl(data, 0)
-    let pos: u64 = if header_end < n { header_end + 1u64 } else { n }
+    let head = info(id) ?? return .None
+    let text = std.text.from_utf8_lossy(std.sys.Fs.read(file_path(id) ?? return .None) ?? return .None)
     // What a summary replaced is not part of the conversation.
-    if (try std.text.from_utf8_lossy(data).rfind(RESTART)) is .Ok(last) { pos = last + RESTART.len() }
+    let pos = if (try text.rfind(RESTART)) is .Ok(last) { last + RESTART.len() } else { (text.find("\n") ?? return .None) + 1 }
     let nid: str = new_id(now_ms)
-    let path: str = std.path.join(dir, file_name(nid))
+    let path = file_path(nid) ?? return .None
     if std.sys.Fs.exists(path) ?? true { return .None }
-    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(std.u64.saturating_add(n, 128u64))
+    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len() + 128)
     write_header(mut body, nid, head.cwd, now_ms, head.title, head.named)
     let kept: u64 = 0
-    let at: u64 = pos
-    while at < n {
+    for line in text[pos..].clone().split("\n") {
         if keep_msgs != 0u64 && kept >= keep_msgs { break }
-        let start: u64 = at
-        while at < n && data[at] != '\n' { at = at + 1u64 }
-        if at > start {
-            body.push_bytes(data[start..at])
-            body.push_byte('\n')
-            if !std.bytes.starts_with(data[start..at], NOTE) { kept = std.u64.saturating_add(kept, 1u64) }
-        }
-        if at < n { at = at + 1u64 }
+        if line.is_empty() { continue }
+        body.push_str(line)
+        body.push_byte('\n')
+        if !line.starts_with(NOTE) { kept += 1 }
     }
     if app.config.write_private(path, body.view_of()) { .Some(nid) } else { .None }
 }
@@ -314,12 +285,9 @@ pub fn rename(id: str, title: str) -> bool needs { std.sys.Fs, std.sys.Env } {
     let .Some(head) = read_head(path) else { return false }
     let st = std.sys.Fs.stat(path) ?? return false
     let old: Vec<u8> = std.sys.Fs.read(path) ?? return false
-    let body = std.bytes.Bytes.with_capacity(old.len() + 128)
-    write_header(mut body, id, head.cwd, head.at_ms, title, true)
-    body.push_bytes(old.view_of()[std.num.min(find_nl(old.view_of(), 0) + 1, old.len())..])
-    if !app.config.write_private(path, body.view_of()) { return false }
-    std.sys.Fs.set_times(path, .At(st.modified), .At(st.modified)) ?? ()
-    true
+    head.title = title.clone()
+    head.named = true
+    rewrite(path, st, head, old.view_of()[std.num.min(find_nl(old.view_of(), 0) + 1, old.len())..])
 }
 
 pub fn remove(id: str) -> bool needs { std.sys.Fs, std.sys.Env } {
@@ -327,12 +295,7 @@ pub fn remove(id: str) -> bool needs { std.sys.Fs, std.sys.Env } {
     let .Some(path) = file_path(id) else { return false }
     app.spill.drop(id)
     app.checkpoint.forget(id)
-    try {
-        std.sys.Fs.remove(path)?
-        true
-    } catch {
-        std.sys.IoError { .. } => false,
-    }
+    (try std.sys.Fs.remove(path)).is_ok()
 }
 
 @inline(never)
@@ -409,22 +372,8 @@ priv fn title_line(text: str) -> str {
 
 @overflow(wrap)
 pub fn first_line_cut(text: str) -> str {
-    let n: u64 = text.len()
-    let end: u64 = 0u64
-    let i: u64 = 0u64
-    let found: bool = false
-    while i < n && !found {
-        let b: u8 = text.byte(i)
-        if b == '\n' || b == '\r' {
-            end = i
-            found = true
-        } else {
-            i = i + 1u64
-        }
-    }
-    if !found { end = n }
-    let line: str = text[0..end].clone()
-    cut_chars(line, TITLE_CHARS)
+    let line: view str = text[..text.find("\n") ?? text.len()]
+    cut_chars(line[..line.find("\r") ?? line.len()].clone(), TITLE_CHARS)
 }
 
 @overflow(wrap)
@@ -600,8 +549,9 @@ priv fn next_prompt(data: [u8], from: u64, title: str) -> str {
 
 /// The JSON for `Msg.row`.
 @overflow(wrap)
-pub fn row_of(r: app.types.ToolResult) -> str {
+pub fn row_of(r: app.types.ToolResult, now_ms: u64) -> str {
     let out = app.record.open()
+    app.record.number(mut out, "at", now_ms)
     app.record.flag(mut out, "ok", r.ok)
     app.record.number(mut out, "act", act_number(r.act))
     app.record.number(mut out, "added", r.added)

@@ -80,17 +80,24 @@ pub fn Undo.gate(mut u: Undo, move call: app.types.ToolCall, cwd: str) -> app.ty
 /// The arguments as they were judged, when these are the ones that were.
 pub fn Undo.allowed(u: Undo, args: str) -> str { if u.asked == args && !args.is_empty() { u.given.clone() } else { args.clone() } }
 
-/// Takes over what an earlier run of this session knew: the files its calls name, as they were at `at` (nanoseconds).
+/// Takes over what an earlier run of this session knew: the files its calls name, as they were when the last result came. Sessions of
+/// earlier versions do not say when that was: then it is `at` (nanoseconds).
+@overflow(wrap)
 pub fn Undo.recall(mut u: Undo, msgs: Vec<app.types.Msg>, at: u64, cwd: str) needs { std.sys.Fs, std.sys.Env } {
     if !u.seen.is_empty() { return }
     let raws: Vec<str> = []
-    for m in msgs {
-        for c in m.calls {
+    let i = msgs.len()
+    while i > 0 {
+        i -= 1
+        for c in msgs[i].calls {
             if c.name != "read" && c.name != "write" && c.name != "edit" { continue }
             let raw = app.json.text_at(c.args, "path") ?? continue
             if raws.contains(raw) { continue }
             let real = std.sys.Fs.resolve(resolve(raw, cwd)) ?? continue
-            u.seen.push(Seen { path: real, at: at })
+            let k = i + 1
+            while k < msgs.len() && msgs[k].role == .Tool && msgs[k].call_id != c.id { k += 1 }
+            let ms = if k < msgs.len() { app.json.num_at(msgs[k].row, "at") ?? 0 } else { 0 }
+            u.seen.push(Seen { path: real, at: if ms > 0 { (ms + 1) * 1_000_000 } else { at } })
             raws.push(raw)
         }
     }
@@ -439,7 +446,8 @@ priv fn other_text(raw: [u8]) -> str {
         } else if c < 9 || (c > 13 && c < 27) { return "\u{0}" }
         out.push_str(std.text.from_scalar(c))
     }
-    if high != 0 { "\u{0}" } else { out.into_str_lossy() }
+    // Half a unit at the end would get lost.
+    if high != 0 || (wide && raw.len() % 2 == 1) { "\u{0}" } else { out.into_str_lossy() }
 }
 
 /// `text` in the encoding of `before`, None when that has no place for a character.

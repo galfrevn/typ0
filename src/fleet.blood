@@ -9,6 +9,8 @@ priv const CHECK_TEXT: u64 = 8000
 /// Between two starts, so that not hundreds of connections open at once.
 priv const START_MS: u64 = 5
 priv const LONGEST_PAUSE_MS: u64 = 60_000
+/// So much of the files that a patch changes is held until it is in.
+priv const PATCH_BYTES: u64 = 1 << 30
 
 /// With copies: Preparing makes one, Collecting writes its patch, and Ready waits until the patch before is in.
 @derive(Copy, Eq) priv enum Stage { Free, Preparing, Working, Checking, Collecting, Ready, Applying }
@@ -67,6 +69,8 @@ priv struct Fleet {
     /// Where the copies are, when there are any.
     run: app.clone.Run = app.clone.Run {}
     applying: bool = false
+    /// The files of the patch that goes in, as they were: git takes them away before it writes the new ones, and stops where it cannot.
+    before: Vec<app.checkpoint.Named> = []
     /// Of a race: the try that won so far, and the size of its patch.
     winner: Option<u64> = .None
     size: u64 = std.u64.MAX
@@ -565,7 +569,8 @@ priv fn serve(mut f: Fleet, mut w: Worker) needs { app.sys.C, std.sys.Fs, std.sy
     }
     if w.stage == .Ready && !f.applying {
         f.applying = true
-        start(f, mut w, .Applying, f.run.apply(w.item))
+        let command = apply(mut f, w.item)
+        start(f, mut w, .Applying, command)
     }
     if w.stage != .Working {
         if w.stage != .Ready { serve_shell(mut f, mut w) }
@@ -625,14 +630,16 @@ priv fn serve_shell(mut f: Fleet, mut w: Worker) needs { app.sys.C, std.sys.Fs, 
     let ok = w.succeeded
     if !ok {
         let what: str = if w.stage == .Preparing { "could not copy the project" } else if w.stage == .Collecting { "could not write the patch" }
-            else { "the patch does not fit any more, because the same lines have changed" }
+            else { "the patch does not fit any more or cannot be written${lost(mut f)}" }
         w.why = "$what${last_line(w.text)}"
     } else if w.stage == .Preparing {
         start_agent(mut f, mut w)
         return
     }
     if w.stage == .Collecting {
-        if ok { w.count(std.sys.Fs.read_text(f.run.files(w.item)) ?? "") } else { w.passed = false }
+        // What there is of it, also when something went wrong.
+        w.count(std.text.from_utf8_lossy(std.sys.Fs.read(f.run.files(w.item)) ?? []))
+        if !ok { w.passed = false }
         ok = w.passed
         if !w.paths.is_empty() {
             w.patch = f.run.keep(w.item)
@@ -649,6 +656,18 @@ priv fn serve_shell(mut f: Fleet, mut w: Worker) needs { app.sys.C, std.sys.Fs, 
         }
     }
     finish(mut f, mut w, ok)
+}
+
+/// The command that puts the patch in.
+priv fn apply(mut f: Fleet, item: u64) -> str needs { app.sys.C, std.sys.Fs } {
+    f.before = app.checkpoint.keep(f.run.targets(item), PATCH_BYTES)
+    f.run.apply(item)
+}
+
+/// After a patch that did not go in: puts back what is missing, and says what could not be.
+priv fn lost(mut f: Fleet) -> str needs { app.sys.C } {
+    let names = app.checkpoint.put_back(std.mem.take(mut f.before))
+    if names.is_empty() { "" } else { ", and these files could not be put back:$names" }
 }
 
 /// Whether its command has ended; `text` has what it printed then.
@@ -1092,7 +1111,7 @@ priv fn crown(mut f: Fleet, code: u8) -> u8 needs { app.sys.C, std.sys.Fs, std.s
         if n != item { remove(f.run.patch(n)) }
     }
     let path = f.run.patch(item)
-    let patch = std.sys.Fs.read_text(path) ?? ""
+    let patch = std.sys.Fs.read(path) ?? []
     if patch.is_empty() {
         std.sys.Stdio.eprintln("${f.items[item]} passed without a change")
         return 0
@@ -1103,7 +1122,7 @@ priv fn crown(mut f: Fleet, code: u8) -> u8 needs { app.sys.C, std.sys.Fs, std.s
         std.sys.Stdio.eprintln("Not applied. The patch: $path")
         return 0
     }
-    let h = app.sys.C.proc_spawn(f.run.apply(item), "/")
+    let h = app.sys.C.proc_spawn(apply(mut f, item), "/")
     let end: i32 = -1
     while h >= 0 {
         end = app.sys.C.proc_exit(h)
@@ -1111,7 +1130,7 @@ priv fn crown(mut f: Fleet, code: u8) -> u8 needs { app.sys.C, std.sys.Fs, std.s
         let _ = app.sys.C.wait(50)
     }
     if end != 0 {
-        std.sys.Stdio.eprintln("Not applied: the same lines have changed since. The patch: $path")
+        std.sys.Stdio.eprintln("Not applied: the patch does not fit any more or cannot be written${lost(mut f)}. The patch: $path")
         return 1
     }
     remove(path)
@@ -1120,11 +1139,12 @@ priv fn crown(mut f: Fleet, code: u8) -> u8 needs { app.sys.C, std.sys.Fs, std.s
 }
 
 /// The patch as it is, or painted on a terminal.
-priv fn show(f: Fleet, patch: str, painted: bool) needs { app.sys.C } {
+priv fn show(f: Fleet, raw: [u8], painted: bool) needs { app.sys.C } {
     if !painted {
-        let _ = app.sys.C.stdout_write(patch)
+        let _ = app.sys.C.stdout_write(raw)
         return
     }
+    let patch = std.text.from_utf8_lossy(raw)
     let out = std.bytes.Bytes.new()
     // Only patches of several files name them.
     let name: view str = if patch.split("\n--- ").len() == 2 { patch[13..(patch.find(" b/") ?? 13)] } else { "" }
