@@ -37,6 +37,9 @@ priv struct Worker {
     shell: i32 = -1
     command: str = ""
     out: app.shell.Output = app.shell.Output.new()
+    /// How its last command ended, and what that printed.
+    succeeded: bool = false
+    text: str = ""
     /// The file it wants to change while another agent works on it.
     want: str = ""
     want_ms: u64 = 0
@@ -46,11 +49,11 @@ priv struct Worker {
     refused: bool = false
 }
 
-/// A file that agents change. `holder` keeps it until its line is done.
+/// A file that agents change. The line `last` keeps it until it is done.
 priv struct Held {
     path: str
-    holder: Option<u64>
     last: u64
+    held: bool = true
 }
 
 priv struct Fleet {
@@ -62,7 +65,7 @@ priv struct Fleet {
     cwd: str
     system: str = ""
     /// Where the copies are, when there are any.
-    run: Vec<app.clone.Run> = []
+    run: app.clone.Run = app.clone.Run {}
     applying: bool = false
     /// Of a race: the try that won so far, and the size of its patch.
     winner: Option<u64> = .None
@@ -71,11 +74,12 @@ priv struct Fleet {
     /// The line of each item in the input.
     lines: Vec<u64> = []
     next: u64 = 0
-    team: Vec<Worker> = []
     good: u64 = 0
     bad: u64 = 0
     spent: app.types.Usage = app.types.Usage {}
     started: u64 = 0
+    /// The time of this round of the loop.
+    now: u64 = 0
     files: Vec<Held> = []
     /// Nobody asks the gateway before this time, and then one after the other: `turn` is when the next one may, `gap` the time between two.
     opens: u64 = 0
@@ -96,42 +100,48 @@ priv struct Fleet {
     scr: app.screen.Screen = app.screen.Screen { cols: 80, rows: 24, live: [""] }
     above: Vec<str> = []
     painted: u64 = 0
-    buf: Vec<u8> = []
+    buf: Vec<u8> = std.Vec.zeroed_u8(8192)
 }
 
 @inline(never)
+@overflow(wrap)
 pub fn run(args: app.cli.Args, move cfg: app.config.Config, cwd: str) -> u8
 needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
-    let o = args.clone()
-    if o.help {
-        std.sys.Stdio.write_out(help_text(o.race)) ?? ()
+    let f = Fleet { o: args.clone(), cfg: move cfg, models: args.model.split(","), cwd: cwd.clone() }
+    let team: Vec<Worker> = []
+    manage(mut f, mut team, args)
+}
+
+/// Apart from `run`, so that the many ways out need not take fleet and team down.
+@inline(never)
+@overflow(wrap)
+priv fn manage(mut f: Fleet, mut team: Vec<Worker>, args: app.cli.Args) -> u8 needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let race = args.race
+    if args.help {
+        std.sys.Stdio.write_out(help_text(race)) ?? ()
         return 0
     }
-    let models = o.model.split(",")
-    if !o.model.is_empty() { cfg.model = models[0].clone() }
-    if !o.effort.is_empty() { cfg.effort = o.effort.clone() }
-    if o.mode is .Some(m) { cfg.mode = m }
-    if o.race { o.isolated = true }
-    if o.jobs == 0 { o.jobs = if o.race { std.num.max(models.len(), 3) } else { 8 } }
-    let problem = if o.prompt.trim_view().is_empty() { "no prompt" }
-        else if o.jobs > MAX_AGENTS { "at most $MAX_AGENTS at once" }
-        else if o.race && o.check.is_empty() { "--check is missing: the command that tells whether a try is good" }
-        else if !o.race && std.sys.Stdio.is_tty(0) { "no lines. Pipe them in, like: git ls-files | ${app.NAME} each \"...\"" }
+    if !args.model.is_empty() { f.cfg.model = f.models[0].clone() }
+    if !args.effort.is_empty() { f.cfg.effort = args.effort.clone() }
+    if args.mode is .Some(m) { f.cfg.mode = m }
+    if race { f.o.isolated = true }
+    if f.o.jobs == 0 { f.o.jobs = if race { std.num.max(f.models.len(), 3) } else { 8 } }
+    let problem = if args.prompt.trim_view().is_empty() { "no prompt" }
+        else if f.o.jobs > MAX_AGENTS { "at most $MAX_AGENTS at once" }
+        else if race && args.check.is_empty() { "--check is missing: the command that tells whether a try is good" }
+        else if !race && std.sys.Stdio.is_tty(0) { "no lines. Pipe them in, like: git ls-files | ${app.NAME} each \"...\"" }
         else { "" }
-    if !problem.is_empty() { return refuse(o.race, problem) }
-    for model in models {
-        problem = app.providers.route(cfg, if model.is_empty() { cfg.model.clone() } else { model.clone() }).problem
-        if !problem.is_empty() {
-            let _ = refuse(o.race, problem.replace("/login", "${app.NAME} login").replace("/model", "--model"))
+    if !problem.is_empty() { return refuse(race, problem) }
+    for model in f.models {
+        let route = if model.is_empty() { app.providers.route(f.cfg, f.cfg.model) } else { app.providers.route(f.cfg, model) }
+        if !route.problem.is_empty() {
+            let _ = refuse(race, route.problem.replace("/login", "${app.NAME} login").replace("/model", "--model"))
             return 1
         }
     }
-    let f = Fleet { o: move o, cfg: move cfg, models: models, cwd: cwd.clone(), buf: std.Vec.zeroed_u8(8192) }
-    if f.o.race {
+    if race {
         for n in 0..f.o.jobs {
-            let name = "try ${n + 1}"
-            if f.models.len() > 1 { name.push(" · ${f.models[n % f.models.len()]}") }
-            f.items.push(name)
+            f.items.push(if f.models.len() > 1 { "try ${n + 1} · ${f.models[n % f.models.len()]}" } else { "try ${n + 1}" })
             f.lines.push(n + 1)
         }
     } else {
@@ -139,13 +149,10 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
         read_items(mut f, std.text.from_utf8_lossy(input.view_of()))
         open_journal(mut f)
     }
-    match app.clone.open(f.cwd, f.o.isolated) {
-        .Ok(run) => f.run.push(run),
-        .Err(why) => {
-            if f.o.isolated { return refuse(f.o.race, why) }
-        },
-    }
-    if !f.o.isolated {
+    let why = app.clone.open(mut f.run, f.cwd, f.o.isolated)
+    if f.o.isolated {
+        if !why.is_empty() { return refuse(race, why) }
+    } else {
         f.system = app.prompt.system(f.cwd, f.cfg.model)
         f.system.push(TOGETHER)
         if f.o.jobs > 1 && f.items.len() > 1 {
@@ -153,10 +160,11 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
         }
     }
     f.live = std.sys.Stdio.is_tty(2) && app.style.colors()
-    f.results = f.o.json || (!f.o.race && !std.sys.Stdio.is_tty(1))
-    let code = work(mut f)
-    if f.o.race && code != 130 { code = crown(mut f, code) }
-    for run in f.run { run.close() }
+    f.results = f.o.json || (!race && !std.sys.Stdio.is_tty(1))
+    for _ in 0..std.num.min(f.o.jobs, f.items.len()) { team.push(nobody(f)) }
+    let code = work(mut f, mut team)
+    if race && code != 130 { code = crown(mut f, code) }
+    f.run.close()
     code
 }
 
@@ -171,26 +179,33 @@ priv const ALONE: str = "\n# A copy\n\nThis folder is a copy of the project that
 // ---- options
 
 priv fn help_text(race: bool) -> str {
-    if race {
-        return "usage: ${app.NAME} race [options] --check <command> <prompt>
+    let head = if race { RACE_HEAD } else { EACH_HEAD }
+    let options = if race { RACE_OPTIONS } else { EACH_OPTIONS }
+    let end = if race { RACE_END } else { EACH_END }
+    "usage: ${app.NAME} $head${app.NAME} $options$SHARED_HELP$end"
+}
+
+priv const RACE_HEAD: str = "race [options] --check <command> <prompt>
 
 Several agents try the same task at once, each in a copy of the project. The first that passes the check wins and the others
 stop. Then you see the patch and decide whether it is applied; until then nothing touches your files.
-  ${app.NAME} race -n 4 'fix the failing test' --check 'cargo test'
+  "
+priv const RACE_OPTIONS: str = "race -n 4 'fix the failing test' --check 'cargo test'
 
   -n <n>                  tries (3)
   -m, --model <a,b,c>     models that take turns
       --smallest          let all tries end; the smallest patch that passes wins
   -y, --yes               apply the patch without asking
-$SHARED_HELP
+"
+priv const RACE_END: str = "
 Without a terminal the patch goes to standard output and is not applied.
 Exit codes: 0 a try passed, 1 none did or the patch does not fit, 2 wrong usage, 4 --max-cost, 5 --max-time, 130 interrupted.
 "
-    }
-    "usage: ${app.NAME} each [options] <prompt>
+priv const EACH_HEAD: str = "each [options] <prompt>
 
 Runs one agent for every line of standard input, many at the same time.
-  git ls-files '*.py' | ${app.NAME} each -j 32 'add type hints to {}' --check 'mypy {}'
+  git ls-files '*.py' | "
+priv const EACH_OPTIONS: str = "each -j 32 'add type hints to {}' --check 'mypy {}'
 
 In the prompt and the check {} stands for the line, {/} for its file name, {.} for the line without extension,
 {//} for its folder and {#} for its number. A prompt without any of them gets the line at its end.
@@ -199,12 +214,11 @@ In the prompt and the check {} stands for the line, {/} for its file name, {.} f
       --isolated          a copy of the project for each agent; what passes comes back as a patch
   -c, --continue          leave out the lines that this command has finished before
   -m, --model <id>
-$SHARED_HELP
+"
+priv const EACH_END: str = "
 Results go to standard output as JSON lines, progress to standard error.
 Exit codes: 0 all lines done, 1 some failed, 2 wrong usage, 4 --max-cost, 5 --max-time, 130 interrupted.
 "
-}
-
 priv const SHARED_HELP: str = "      --check <command>   an agent is done when this succeeds; when it fails, the agent reads its output and goes on
       --retries <n>       how often it may do so (1)
       --max-cost <usd>    stop when the run has cost this much
@@ -215,14 +229,15 @@ priv const SHARED_HELP: str = "      --check <command>   an agent is done when t
 "
 
 /// The words of a line as a shell sees them, for /race.
+@overflow(wrap)
 pub fn words(line: str) -> Vec<str> {
     let out: Vec<str> = []
     let word = std.bytes.Bytes.new()
     let quote: u8 = 0
     let open = false
-    for i in 0..line.len() {
-        let c = line.byte(i)
-        if quote == 0 && (c == ' ' || c == '\n') {
+    for i in 0..line.len() + 1 {
+        let c: u8 = if i < line.len() { line.byte(i) } else { '\n' }
+        if i == line.len() || (quote == 0 && (c == ' ' || c == '\n')) {
             if open { out.push(word.to_str() ?? "") }
             word.clear()
             open = false
@@ -231,27 +246,30 @@ pub fn words(line: str) -> Vec<str> {
         open = true
         if c == quote { quote = 0 } else if quote == 0 && (c == '"' || c == '\'') { quote = c } else { word.push_byte(c) }
     }
-    if open { out.push(word.to_str() ?? "") }
     out
 }
 
 // ---- lines
 
+@overflow(wrap)
 priv fn read_items(mut f: Fleet, text: str) {
     let line: u64 = 0
     for raw in text.split(if text.contains("\0") { "\0" } else { "\n" }) {
         line += 1
-        let item = raw[0..(if raw.ends_with("\r") { raw.len() - 1 } else { raw.len() })].clone()
-        if item.trim_view().is_empty() { continue }
-        f.items.push(item)
+        if raw.trim_view().is_empty() { continue }
+        let item: view str = raw[..if raw.ends_with("\r") { raw.len() - 1 } else { raw.len() }]
+        f.items.push(item.to_owned())
         f.lines.push(line)
     }
 }
 
 priv const HOLES: [str; 5] = ["{}", "{/}", "{.}", "{//}", "{#}"]
 
-/// Puts the line into the text. In a command every value stays one word, also inside quotes.
-priv fn fill(text: str, item: str, line: u64, command: bool) -> str {
+/// Puts the line of an item into the prompt or the check; a race has none. In a command every value stays one word, also inside quotes.
+@overflow(wrap)
+priv fn fill(f: Fleet, text: str, n: u64, command: bool) -> str {
+    if f.o.race { return text.clone() }
+    let item = f.items[n]
     let out = std.bytes.Bytes.with_capacity(text.len() + item.len())
     let quote: u8 = 0
     let any = false
@@ -267,7 +285,7 @@ priv fn fill(text: str, item: str, line: u64, command: bool) -> str {
         if hole < HOLES.len() {
             any = true
             i += HOLES[hole].len()
-            let value = hole_value(hole, item, line)
+            let value = hole_value(hole, item, f.lines[n])
             if command { push_word(mut out, value, quote) } else { out.push_str(value) }
             continue
         }
@@ -289,6 +307,7 @@ priv fn fill(text: str, item: str, line: u64, command: bool) -> str {
     out.into_str_lossy()
 }
 
+@overflow(wrap)
 priv fn hole_value(hole: u64, item: str, line: u64) -> str {
     let base: u64 = if item.contains("/") { (item.rfind("/") ?? 0) + 1 } else { 0 }
     if hole == 1 { return item[base..] }
@@ -302,6 +321,7 @@ priv fn hole_value(hole: u64, item: str, line: u64) -> str {
 }
 
 /// `quote` is the kind of quotes that the word stands in, 0 for none.
+@overflow(wrap)
 priv fn push_word(mut out: std.bytes.Bytes, value: str, quote: u8) {
     if quote == 0 { out.push_byte('\'') }
     for i in 0..value.len() {
@@ -321,6 +341,7 @@ priv fn push_word(mut out: std.bytes.Bytes, value: str, quote: u8) {
 // ---- the journal: which lines of this command are done
 
 /// Takes the lines out that are done when the run goes on. A new run keeps the old journal until its first line ends.
+@overflow(wrap)
 priv fn open_journal(mut f: Fleet) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     let dir = app.home.folder("each")
     if dir.is_empty() { return }
@@ -335,18 +356,22 @@ priv fn open_journal(mut f: Fleet) needs { std.sys.Fs, std.sys.Env, std.sys.Stdi
         return
     }
     f.journal_open = true
-    let items: Vec<str> = std.mem.take(mut f.items)
-    let lines: Vec<u64> = std.mem.take(mut f.lines)
     let from: u64 = 0
-    for i in 0..items.len() {
-        if take_done(mut done, mut from, items[i]) { continue }
-        f.items.push(items[i].clone())
-        f.lines.push(lines[i])
+    let left: u64 = 0
+    let all = f.items.len()
+    for i in 0..all {
+        if take_done(mut done, mut from, f.items[i]) { continue }
+        f.items.swap(left, i)
+        f.lines.swap(left, i)
+        left += 1
     }
-    std.sys.Stdio.eprintln("${items.len() - f.items.len()} already done, ${f.items.len()} to go")
+    f.items.truncate(left)
+    f.lines.truncate(left)
+    std.sys.Stdio.eprintln("${all - left} already done, $left to go")
 }
 
 /// Lines come back in nearly the same order, so the search goes on where the last one ended.
+@overflow(wrap)
 priv fn take_done(mut done: Vec<str>, mut from: u64, item: str) -> bool {
     let n = done.len()
     for k in 0..n {
@@ -360,73 +385,77 @@ priv fn take_done(mut done: Vec<str>, mut from: u64, item: str) -> bool {
     false
 }
 
-priv fn write_journal(mut f: Fleet, item: str, ok: bool) needs { std.sys.Fs } {
+priv fn write_journal(mut f: Fleet, item: u64, ok: bool) needs { std.sys.Fs } {
     if f.journal.is_empty() { return }
-    if !f.journal_open { std.sys.Fs.remove(f.journal) ?? () }
+    if !f.journal_open { remove(f.journal) }
     f.journal_open = true
     let row = app.record.open()
     app.record.flag(mut row, "ok", ok)
-    app.record.text(mut row, "item", item)
+    app.record.text(mut row, "item", f.items[item])
     row.push_str("}\n")
-    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(f.journal), .ReadWriteCreate, 384) ?? return
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(f.journal), .Append, 384) ?? return
     defer std.sys.Fs.close_quiet(move fd)
-    let st = std.sys.Fs.stat_fd(fd) ?? return
-    let _ = std.sys.Fs.write_at(fd, st.len, row.view_of()) ?? 0
+    std.sys.Fs.write_all(fd, row.view_of()) ?? ()
 }
 
 // ---- the loop
 
-priv fn work(mut f: Fleet) -> u8 needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
-    let agents = std.num.min(f.o.jobs, f.items.len())
+@overflow(wrap)
+priv fn work(mut f: Fleet, mut team: [Worker]) -> u8 needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     app.sys.C.watch_quit()
-    app.sys.C.fleet_room(agents.to_i32())
+    app.sys.C.fleet_room(team.len().to_i32())
     f.started = app.sys.C.now_ms()
     measure_screen(mut f)
-    for _ in 0..agents { f.team.push(nobody(f)) }
     let interrupted = false
     loop {
-        let now = app.sys.C.now_ms()
-        check_limits(mut f, now)
+        f.now = app.sys.C.now_ms()
+        check_limits(mut f, mut team)
         let busy: u64 = 0
-        for i in 0..agents {
-            if f.team[i].stage == .Free && may_start(f, busy, now) { begin(mut f, i, now) }
-            if f.team[i].stage != .Free { busy += 1 }
+        for w in mut team {
+            if w.stage == .Free && may_start(f, busy) { begin(mut f, mut w) }
+            if w.stage != .Free { busy += 1 }
         }
         if busy == 0 && (f.next >= f.items.len() || !f.stop.is_empty()) { break }
         if f.winner is .Some(_) && !f.o.smallest { break }
-        paint(mut f, now, false)
-        let ev = app.sys.C.wait(pause_ms(f, now))
+        paint(mut f, team, false)
+        let ev = app.sys.C.wait(pause_ms(f, team))
         if (ev & app.sys.EV_QUIT) != 0 {
             interrupted = true
             break
         }
         if (ev & app.sys.EV_RESIZE) != 0 { measure_screen(mut f) }
-        let now = app.sys.C.now_ms()
-        for i in 0..agents { serve(mut f, i, now) }
-        for i in 0..agents {
-            if !f.team[i].want.is_empty() { grant(mut f, i, now) }
+        f.now = app.sys.C.now_ms()
+        for i in 0..team.len() {
+            serve(mut f, mut team[i])
+            // The newest wish comes first: when agents wait in a circle, it is the one that closed it.
+            if team[i].want_ms == f.now { grant(mut f, mut team, i) }
         }
+        for i in 0..team.len() { grant(mut f, mut team, i) }
     }
     // A patch goes in as a whole.
     while f.applying {
         let _ = app.sys.C.wait(20)
-        for i in 0..agents {
-            if f.team[i].stage == .Applying { serve_shell(mut f, i, app.sys.C.now_ms()) }
+        f.now = app.sys.C.now_ms()
+        for w in mut team {
+            if w.stage == .Applying { serve_shell(mut f, mut w) }
         }
     }
-    for i in 0..agents { dismiss(mut f, i) }
-    summary(mut f, interrupted)
-    if interrupted { return 130 }
-    if f.code > 0 { return f.code }
-    if f.bad > 0 { 1 } else { 0 }
+    for w in mut team { dismiss(mut f, mut w) }
+    if interrupted {
+        f.stop = "Interrupted"
+        f.code = 130
+    }
+    summary(mut f, team)
+    if f.code == 0 && f.bad > 0 { 1 } else { f.code }
 }
 
 /// A free place in the team.
 @inline(never)
 priv fn nobody(f: Fleet) -> Worker { Worker { agent: app.agent.Agent.new(f.cfg.clone(), f.cwd, ""), cwd: f.cwd.clone() } }
 
-priv fn may_start(f: Fleet, busy: u64, now: u64) -> bool {
-    if f.next >= f.items.len() || !f.stop.is_empty() || now < f.turn { return false }
+@overflow(wrap)
+priv fn may_start(f: Fleet, busy: u64) -> bool {
+    if f.next >= f.items.len() || !f.stop.is_empty() || f.now < f.turn { return false }
     if f.o.max_cost == 0 || busy == 0 { return true }
     // Lines that would be cut off at the limit are money for nothing.
     let done = f.good + f.bad
@@ -434,34 +463,31 @@ priv fn may_start(f: Fleet, busy: u64, now: u64) -> bool {
     std.u64.saturating_add(f.spent.cost, usual * (busy + 1)) <= f.o.max_cost
 }
 
-priv fn begin(mut f: Fleet, i: u64, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+@overflow(wrap)
+priv fn begin(mut f: Fleet, mut w: Worker) needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     let item = f.next
     f.next += 1
-    f.turn = now + std.num.max(f.gap, START_MS)
-    let w = nobody(f)
+    f.turn = f.now + std.num.max(f.gap, START_MS)
     w.item = item
-    w.since = now
-    w.until = std.u64.saturating_add(now, f.o.agent_ms)
+    w.since = f.now
+    w.until = std.u64.saturating_add(f.now, f.o.agent_ms)
     if f.o.isolated {
-        w.cwd = "${f.run[0].folder(item)}${f.run[0].sub}"
-        w.start(.Preparing, f.run[0].prepare(item), "Copying the project", "/", "")
+        w.cwd = f.run.folder(item)
+        w.cwd.push(f.run.sub)
+        start(f, mut w, .Preparing, f.run.prepare(item))
     }
-    f.team[i] = move w
-    if !f.o.isolated { start_agent(mut f, i) }
+    if !f.o.isolated { start_agent(mut f, mut w) }
 }
 
-priv fn start_agent(mut f: Fleet, i: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
-    let item = f.team[i].item
-    let cfg = f.cfg.clone()
-    if f.models.len() > 1 { cfg.model = f.models[item % f.models.len()].clone() }
-    let system = if f.o.isolated { "${app.prompt.system(f.team[i].cwd, cfg.model)}$ALONE" } else { f.system.clone() }
-    let agent = app.agent.Agent.new(move cfg, f.team[i].cwd, "")
+priv fn start_agent(mut f: Fleet, mut w: Worker) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    if f.models.len() > 1 { w.agent.cfg.model = f.models[w.item % f.models.len()].clone() }
+    w.agent.cwd = w.cwd.clone()
     // The time limit of the agent ends its patience.
-    agent.retry_budget_ms = 0
-    agent.gate_writes = !f.o.isolated && f.o.jobs > 1
-    agent.msgs.push(app.types.Msg { role: .System, text: system })
-    f.team[i].agent = move agent
-    f.team[i].work(if f.o.race { f.o.prompt.clone() } else { fill(f.o.prompt, f.items[item], f.lines[item], false) })
+    w.agent.retry_budget_ms = 0
+    w.agent.gate_writes = !f.o.isolated && f.o.jobs > 1
+    let system = if f.o.isolated { "${app.prompt.system(w.cwd, w.agent.cfg.model)}$ALONE" } else { f.system.clone() }
+    w.agent.msgs.push(app.types.Msg { role: .System, text: system })
+    w.work(fill(f, f.o.prompt, w.item, false))
 }
 
 priv fn Worker.work(mut w: Worker, prompt: str) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
@@ -470,32 +496,32 @@ priv fn Worker.work(mut w: Worker, prompt: str) needs { app.sys.C, std.sys.Fs, s
     w.agent.submit(prompt)
 }
 
-/// Runs a command for its line; `shell_done` hears of the end.
-priv fn Worker.start(mut w: Worker, stage: Stage, command: str, doing: str, cwd: str, fence: str) needs { app.sys.C } {
+/// Runs a command for the line of the worker; `serve_shell` hears of the end.
+/// Checks and git meet what an agent wrote: they may do no more than the agent, and write only in its place and in caches.
+priv fn start(f: Fleet, mut w: Worker, stage: Stage, move command: str) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     w.stage = stage
-    w.command = command.clone()
-    w.doing = doing.clone()
-    w.shell = app.sys.C.proc_spawn_in(command, cwd, fence)
-}
-
-/// For commands that meet what an agent wrote: they may do no more than the agent, and write only in its place and in caches.
-priv fn fence_of(f: Fleet, item: u64) -> str needs { app.sys.C, std.sys.Fs, std.sys.Env } {
-    let fence = app.sandbox.fence(f.cfg, .Work, if f.o.isolated { f.run[0].place(item) } else { f.cwd.clone() })
-    if fence.is_empty() || app.sys.C.fence_ready(fence) == 0 { "" } else { fence }
+    let fence = ""
+    if stage == .Checking || stage == .Collecting {
+        fence = app.sandbox.fence(f.cfg, .Work, if f.o.isolated { f.run.place(w.item) } else { f.cwd.clone() })
+        if !fence.is_empty() && app.sys.C.fence_ready(fence) == 0 { fence = "" }
+    }
+    w.shell = app.sys.C.proc_spawn_in(command, if stage == .Checking { w.cwd } else { "/" }, fence)
+    w.command = command
 }
 
 /// How long nothing can change without an event.
-priv fn pause_ms(f: Fleet, now: u64) -> i32 needs { app.sys.C } {
+@overflow(wrap)
+priv fn pause_ms(f: Fleet, team: [Worker]) -> i32 needs { app.sys.C } {
     let best: u64 = if f.live { PAINT_MS } else { 60_000 }
-    if f.o.max_ms > 0 { best = std.num.min(best, (f.started + f.o.max_ms).saturating_sub(now)) }
-    if now < f.turn { best = std.num.min(best, f.turn - now) }
-    for w in f.team {
+    if f.o.max_ms > 0 { best = std.num.min(best, (f.started + f.o.max_ms).saturating_sub(f.now)) }
+    if f.now < f.turn { best = std.num.min(best, f.turn - f.now) }
+    for w in team {
         if w.stage == .Free { continue }
-        best = std.num.min(best, w.until.saturating_sub(now))
+        best = std.num.min(best, w.until.saturating_sub(f.now))
         if w.stage != .Working {
             // A command that has ended may leave its output open; no event follows then.
             if w.shell < 0 || app.sys.C.proc_exit(w.shell) >= 0 { best = std.num.min(best, 50) }
-        } else if !is_held(f, w, now) {
+        } else if !is_held(f, w) {
             let t = app.agent.Agent.timeout_ms(w.agent)
             if t >= 0 { best = std.num.min(best, t.to_u64()) }
         }
@@ -503,12 +529,13 @@ priv fn pause_ms(f: Fleet, now: u64) -> i32 needs { app.sys.C } {
     best.to_i32()
 }
 
-priv fn check_limits(mut f: Fleet, now: u64) {
+@overflow(wrap)
+priv fn check_limits(mut f: Fleet, mut team: [Worker]) {
     if !f.stop.is_empty() { return }
-    if f.o.max_cost > 0 && cost_now(f) >= f.o.max_cost {
+    if f.o.max_cost > 0 && cost_now(f, team) >= f.o.max_cost {
         f.stop = "Stopped at the cost limit"
         f.code = 4
-    } else if f.o.max_ms > 0 && now >= f.started + f.o.max_ms {
+    } else if f.o.max_ms > 0 && f.now >= f.started + f.o.max_ms {
         f.stop = "Stopped at the time limit"
         f.code = 5
     } else if f.good == 0 && f.same_errors >= 3 {
@@ -516,125 +543,117 @@ priv fn check_limits(mut f: Fleet, now: u64) {
         f.code = 1
     }
     if f.stop.is_empty() { return }
-    for i in 0..f.team.len() { f.team[i].until = 0 }
+    for w in mut team { w.until = 0 }
 }
 
-priv fn cost_now(f: Fleet) -> u64 {
+priv fn cost_now(f: Fleet, team: [Worker]) -> u64 {
     let cost = f.spent.cost
-    for w in f.team { cost += w.agent.used.cost }
+    for w in team { cost += w.agent.used.cost }
     cost
 }
 
-priv fn serve(mut f: Fleet, i: u64, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
-    if f.team[i].stage == .Free { return }
-    if now >= f.team[i].until && f.team[i].stage != .Applying {
+@overflow(wrap)
+priv fn serve(mut f: Fleet, mut w: Worker) needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    if w.stage == .Free { return }
+    if f.now >= w.until && w.stage != .Applying {
         if !f.stop.is_empty() {
-            dismiss(mut f, i)
+            dismiss(mut f, mut w)
             return
         }
-        f.team[i].why = "took longer than ${app.activity.time_text(f.o.agent_ms)}"
-        finish(mut f, i, false, now)
+        w.why = "took longer than ${app.activity.time_text(f.o.agent_ms)}"
+        finish(mut f, mut w, false)
         return
     }
-    if f.team[i].stage == .Ready && !f.applying {
+    if w.stage == .Ready && !f.applying {
         f.applying = true
-        let command = f.run[0].apply(f.team[i].item)
-        f.team[i].start(.Applying, command, "Applying the patch", "/", "")
+        start(f, mut w, .Applying, f.run.apply(w.item))
     }
-    if f.team[i].stage != .Working {
-        if f.team[i].stage != .Ready { serve_shell(mut f, i, now) }
+    if w.stage != .Working {
+        if w.stage != .Ready { serve_shell(mut f, mut w) }
         return
     }
-    if f.team[i].agent.has_retry { hold_back(mut f, i, now) } else { f.team[i].refused = false }
-    if is_held(f, f.team[i], now) { return }
-    let waited = f.team[i].agent.phase == .Waiting
+    if w.agent.has_retry { hold_back(mut f, mut w) } else { w.refused = false }
+    if is_held(f, w) { return }
+    let waited = w.agent.phase == .Waiting
     let events: Vec<app.agent.Event> = []
-    f.team[i].agent.poll(mut events)
-    if waited && f.team[i].agent.phase == .Streaming {
+    w.agent.poll(mut events)
+    if waited && w.agent.phase == .Streaming {
         f.pauses = 0
         f.gap -= (f.gap + 7) / 8
     }
     let ended = false
-    for e in move events {
+    for e in events {
         match e {
-            .TextEnd => { f.team[i].steps += 1 }
+            .TextEnd => { w.steps += 1 }
             .CallBegan(call) => {
-                f.team[i].doing = app.tools.doing(call)
+                w.doing = app.tools.doing(call)
                 if call.name == "bash" && !f.fence_told {
                     f.fence_told = true
                     let warning = app.sandbox.warning(f.cfg, f.cwd)
                     if !warning.is_empty() { say(mut f, warning) }
                 }
             }
-            .StepEnd => { f.team[i].doing = "" }
-            .NeedApproval(call) => ask_file(mut f, i, call, now),
+            .StepEnd => { w.doing = "" }
+            .NeedApproval(call) => ask_file(mut f, mut w, call),
             .Question(_) => {
-                f.team[i].agent.question_done(app.types.ToolResult { ok: false, output: "Nobody can answer here. Decide yourself and go on.", act: .Other, label: "No user to ask" })
+                w.agent.question_done(app.types.ToolResult { ok: false, output: "Nobody can answer here. Decide yourself and go on.", act: .Other, label: "No user to ask" })
             }
-            .Failed(why) => { f.team[i].why = why }
+            .Failed(why) => { w.why = why.clone() }
             .TurnEnd => { ended = true }
             _ => {}
         }
     }
-    if ended { turn_done(mut f, i, now) }
+    if ended { turn_done(mut f, mut w) }
 }
 
-priv fn turn_done(mut f: Fleet, i: u64, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
-    bank(mut f, i)
-    if !f.team[i].why.is_empty() {
-        verdict(mut f, i, false, now)
+priv fn turn_done(mut f: Fleet, mut w: Worker) needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    bank(mut f, mut w)
+    if !w.why.is_empty() {
+        verdict(mut f, mut w, false)
     } else if f.o.check.is_empty() {
-        verdict(mut f, i, true, now)
+        verdict(mut f, mut w, true)
     } else {
-        let item = f.team[i].item
-        let command = if f.o.race { f.o.check.clone() } else { fill(f.o.check, f.items[item], f.lines[item], true) }
-        let fence = fence_of(f, item)
-        let cwd = f.team[i].cwd.clone()
-        f.team[i].start(.Checking, command, "Checking", cwd, fence)
+        start(f, mut w, .Checking, fill(f, f.o.check, w.item, true))
     }
 }
 
-priv fn serve_shell(mut f: Fleet, i: u64, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
-    let item = f.team[i].item
-    let stage = f.team[i].stage
-    let .Some(end) = f.team[i].ended(mut f.buf) else { return }
-    let why = last_line(end.output)
-    if stage == .Checking {
-        check_done(mut f, i, end.ok, end.output, now)
-    } else if stage == .Preparing && end.ok {
-        start_agent(mut f, i)
-    } else if stage == .Preparing {
-        f.team[i].why = "could not copy the project$why"
-        finish(mut f, i, false, now)
-    } else if stage == .Collecting {
-        if end.ok {
-            f.team[i].count(std.sys.Fs.read_text(f.run[0].files(item)) ?? "")
-        } else {
-            f.team[i].passed = false
-            f.team[i].why = "could not write the patch$why"
-        }
-        if !f.team[i].paths.is_empty() {
-            f.team[i].patch = f.run[0].keep(item)
-            if f.team[i].passed && !f.o.race {
-                f.team[i].stage = .Ready
+priv fn serve_shell(mut f: Fleet, mut w: Worker) needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    if !w.ended(mut f.buf) { return }
+    if w.stage == .Checking {
+        check_done(mut f, mut w)
+        return
+    }
+    let ok = w.succeeded
+    if !ok {
+        let what: str = if w.stage == .Preparing { "could not copy the project" } else if w.stage == .Collecting { "could not write the patch" }
+            else { "the patch does not fit any more, because the same lines have changed" }
+        w.why = "$what${last_line(w.text)}"
+    } else if w.stage == .Preparing {
+        start_agent(mut f, mut w)
+        return
+    }
+    if w.stage == .Collecting {
+        if ok { w.count(std.sys.Fs.read_text(f.run.files(w.item)) ?? "") } else { w.passed = false }
+        ok = w.passed
+        if !w.paths.is_empty() {
+            w.patch = f.run.keep(w.item)
+            if ok && !f.o.race {
+                w.stage = .Ready
                 return
             }
         }
-        finish(mut f, i, f.team[i].passed, now)
-    } else {
+    } else if w.stage == .Applying {
         f.applying = false
-        if end.ok {
-            f.team[i].patch = ""
-            std.sys.Fs.remove(f.run[0].patch(item)) ?? ()
-        } else {
-            f.team[i].why = "the patch does not fit any more, because the same lines have changed$why"
+        if ok {
+            w.patch = ""
+            remove(f.run.patch(w.item))
         }
-        finish(mut f, i, end.ok, now)
     }
+    finish(mut f, mut w, ok)
 }
 
-/// The result of its command, once that has ended.
-priv fn Worker.ended(mut w: Worker, mut buf: Vec<u8>) -> Option<app.types.ToolResult> needs { app.sys.C } {
+/// Whether its command has ended; `text` has what it printed then.
+priv fn Worker.ended(mut w: Worker, mut buf: Vec<u8>) -> bool needs { app.sys.C } {
     let code: i32 = 127
     if w.shell >= 0 {
         let n: i64 = 1
@@ -643,18 +662,23 @@ priv fn Worker.ended(mut w: Worker, mut buf: Vec<u8>) -> Option<app.types.ToolRe
             if n > 0 { w.out.push(buf[0..n.to_u64()]) }
         }
         code = app.sys.C.proc_exit(w.shell)
-        if n == 0 || code < 0 { return .None }
+        if n == 0 || code < 0 { return false }
         app.sys.C.proc_close(w.shell)
         w.shell = -1
     }
-    .Some(app.shell.finish(std.mem.replace(mut w.out, app.shell.Output.new()), w.command, code, ""))
+    let r = app.shell.finish(std.mem.replace(mut w.out, app.shell.Output.new()), w.command, code, "")
+    w.take(r)
+    true
+}
+
+priv fn Worker.take(mut w: Worker, r: app.types.ToolResult) {
+    w.succeeded = r.ok
+    w.text = r.output.clone()
 }
 
 /// Takes the files of its patch from the lines of `git diff-tree --numstat`.
+@overflow(wrap)
 priv fn Worker.count(mut w: Worker, text: str) {
-    w.paths = []
-    w.added = 0
-    w.removed = 0
     for row in text.split("\n") {
         let cells = row.split("\t")
         if cells.len() != 3 { continue }
@@ -664,25 +688,25 @@ priv fn Worker.count(mut w: Worker, text: str) {
     }
 }
 
-priv fn check_done(mut f: Fleet, i: u64, ok: bool, text: str, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
-    if ok {
-        verdict(mut f, i, true, now)
+@overflow(wrap)
+priv fn check_done(mut f: Fleet, mut w: Worker) needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    if w.succeeded {
+        verdict(mut f, mut w, true)
         return
     }
-    let cut = text.floor_char_boundary(text.len().saturating_sub(CHECK_TEXT))
-    let end: str = text[cut..].clone()
-    if f.cfg.mode != .Full && f.cfg.sandbox != .Off {
-        let note = app.sandbox.note(.Work, f.cfg.sandbox == .Offline, end, true, f.team[i].cwd)
-        if !note.is_empty() { end.push("\nthe sandbox was in its way; it writes only in the project, temporary folders and caches (--full-access checks without)") }
+    let tail: view str = w.text[w.text.floor_char_boundary(w.text.len().saturating_sub(CHECK_TEXT))..]
+    let end = tail.to_owned()
+    if f.cfg.mode != .Full && f.cfg.sandbox != .Off && !app.sandbox.note(.Work, f.cfg.sandbox == .Offline, end, true, w.cwd).is_empty() {
+        end.push("\nthe sandbox was in its way; it writes only in the project, temporary folders and caches (--full-access checks without)")
     }
-    if f.team[i].tries <= f.o.retries {
-        f.team[i].tries += 1
-        let command = f.team[i].command.clone()
-        f.team[i].work("The check failed. Find the cause and repair it; do not weaken the check.\n\n$$ $command\n$end")
+    if w.tries <= f.o.retries {
+        w.tries += 1
+        let prompt = "The check failed. Find the cause and repair it; do not weaken the check.\n\n$$ ${w.command}\n$end"
+        w.work(prompt)
         return
     }
-    f.team[i].why = "the check failed${last_line(end)}\n$end"
-    verdict(mut f, i, false, now)
+    w.why = "the check failed${last_line(end)}\n$end"
+    verdict(mut f, mut w, false)
 }
 
 /// ": " and the last line that a command printed, or how it ended.
@@ -696,23 +720,23 @@ priv fn last_line(text: str) -> str {
 }
 
 /// The agent's work is over. From a copy it comes back as a patch, also when it did not pass.
-priv fn verdict(mut f: Fleet, i: u64, ok: bool, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+priv fn verdict(mut f: Fleet, mut w: Worker, ok: bool) needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     if !f.o.isolated {
-        finish(mut f, i, ok, now)
+        finish(mut f, mut w, ok)
         return
     }
-    let item = f.team[i].item
-    // The agent may have changed the settings of repositories in its copy, and git runs programs that they name.
-    let fence = fence_of(f, item)
-    f.team[i].passed = ok
-    f.team[i].paths = []
-    f.team[i].start(.Collecting, f.run[0].collect(item), "Writing the patch", "/", fence)
+    w.passed = ok
+    w.paths = []
+    w.added = 0
+    w.removed = 0
+    // Fenced, because the agent may have changed the settings of repositories in its copy, and git runs programs that they name.
+    start(f, mut w, .Collecting, f.run.collect(w.item))
 }
 
 /// Books what the last turn used and changed.
-priv fn bank(mut f: Fleet, i: u64) {
-    let u = f.team[i].agent.used
-    f.team[i].bank(u)
+priv fn bank(mut f: Fleet, mut w: Worker) {
+    let u = w.agent.used
+    w.bank(u)
     add_usage(mut f.spent, u)
 }
 
@@ -734,50 +758,52 @@ priv fn add_usage(mut u: app.types.Usage, v: app.types.Usage) {
 }
 
 /// Ends the agent and all it started.
-priv fn dismiss(mut f: Fleet, i: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
-    if f.team[i].stage == .Free { return }
-    bank(mut f, i)
-    if f.team[i].agent.phase == .Waiting || f.team[i].agent.phase == .Streaming { f.cut_off = true }
-    f.team[i].agent.cancel()
-    f.team[i].agent.jobs_stop_all()
-    if f.team[i].shell >= 0 { app.sys.C.proc_close(f.team[i].shell) }
-    let item = f.team[i].item
+priv fn dismiss(mut f: Fleet, mut w: Worker) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    if w.stage == .Free { return }
+    bank(mut f, mut w)
+    if w.agent.phase == .Waiting || w.agent.phase == .Streaming { f.cut_off = true }
+    w.agent.cancel()
+    w.agent.jobs_stop_all()
+    if w.shell >= 0 { app.sys.C.proc_close(w.shell) }
+    let item = w.item
     for h in mut f.files {
-        if h.last == item { h.holder = .None }
+        if h.last == item { h.held = false }
     }
-    if f.o.isolated { f.run[0].drop(item) }
-    f.team[i] = nobody(f)
+    if f.o.isolated { f.run.drop(item) }
+    w = nobody(f)
 }
 
-priv fn finish(mut f: Fleet, i: u64, ok: bool, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
-    let item = f.team[i].item
+@overflow(wrap)
+priv fn finish(mut f: Fleet, mut w: Worker, ok: bool) needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let item = w.item
     if ok { f.good += 1 } else { f.bad += 1 }
-    if ok || f.team[i].used.output > 0 {
+    if ok || w.used.output > 0 {
         f.same_errors = 0
     } else {
-        f.same_errors = if f.last_error == f.team[i].why { f.same_errors + 1 } else { 1 }
-        f.last_error = f.team[i].why.clone()
+        f.same_errors = if f.last_error == w.why { f.same_errors + 1 } else { 1 }
+        f.last_error = w.why.clone()
     }
-    write_journal(mut f, f.items[item].clone(), ok)
-    let size = f.team[i].added + f.team[i].removed
+    write_journal(mut f, item, ok)
+    let size = w.added + w.removed
     if f.o.race && ok && (f.winner is .None || size < f.size) {
         f.winner = .Some(item)
         f.size = size
     }
     if f.results {
-        let row = result_json(f, f.team[i], ok, now)
+        let row = result_json(f, w, ok)
         // Whoever read the results has gone.
         if app.sys.C.stdout_write(row) != 0 {
             f.stop = "Stopped, because nobody reads the results"
             f.code = 1
         }
     }
-    let line = done_line(f, f.team[i], ok, now)
-    dismiss(mut f, i)
+    let line = done_line(f, w, ok)
+    dismiss(mut f, mut w)
     say(mut f, line)
 }
 
-priv fn result_json(f: Fleet, w: Worker, ok: bool, now: u64) -> std.bytes.Bytes {
+@overflow(wrap)
+priv fn result_json(f: Fleet, w: Worker, ok: bool) -> std.bytes.Bytes {
     let out = app.record.open()
     app.record.text(mut out, "item", f.items[w.item])
     app.record.number(mut out, "line", f.lines[w.item])
@@ -799,16 +825,17 @@ priv fn result_json(f: Fleet, w: Worker, ok: bool, now: u64) -> std.bytes.Bytes 
     }
     out.push_byte(']')
     app.record.text(mut out, "patch", w.patch)
-    app.record.number(mut out, "duration_ms", now.saturating_sub(w.since))
+    app.record.number(mut out, "duration_ms", f.now.saturating_sub(w.since))
     out.push_str("}\n")
     out
 }
 
-priv fn last_words(a: app.agent.Agent) -> str {
+@overflow(wrap)
+priv fn last_words(a: app.agent.Agent) -> view str from { a } {
     let i = a.msgs.len()
     while i > 0 {
         i -= 1
-        if a.msgs[i].role == .Assistant && !a.msgs[i].text.is_empty() { return a.msgs[i].text.clone() }
+        if a.msgs[i].role == .Assistant && !a.msgs[i].text.is_empty() { return a.msgs[i].text }
     }
     ""
 }
@@ -816,83 +843,85 @@ priv fn last_words(a: app.agent.Agent) -> str {
 // ---- one pause for all when the gateway refuses
 
 /// An agent was refused, or its connection broke. All wait for the same moment and then ask one after the other.
-priv fn hold_back(mut f: Fleet, i: u64, now: u64) {
-    if f.team[i].refused {
-        if f.team[i].agent.retry_deadline >= f.opens { return }
+@overflow(wrap)
+priv fn hold_back(mut f: Fleet, mut w: Worker) {
+    if w.refused {
+        if w.agent.retry_deadline >= f.opens { return }
     } else {
-        f.team[i].refused = true
-        if now >= f.opens {
+        w.refused = true
+        if f.now >= f.opens {
             f.pauses += 1
             // The agent's own time is later when the server said how long to wait.
-            f.opens = std.num.max(now + std.num.min(LONGEST_PAUSE_MS, 500 << std.num.min(f.pauses, 8)), f.team[i].agent.retry_deadline)
+            f.opens = std.num.max(f.now + std.num.min(LONGEST_PAUSE_MS, 500 << std.num.min(f.pauses, 8)), w.agent.retry_deadline)
             f.turn = f.opens
             f.gap = std.num.min(f.gap * 2 + 8, 1000)
         }
     }
-    f.team[i].agent.retry_deadline = f.turn
+    w.agent.retry_deadline = f.turn
     f.turn += f.gap
 }
 
 /// Its next step would be a request.
-priv fn is_held(f: Fleet, w: Worker, now: u64) -> bool {
-    now < f.opens && w.agent.phase == .Tools
+priv fn is_held(f: Fleet, w: Worker) -> bool {
+    f.now < f.opens && w.agent.phase == .Tools
 }
 
 // ---- files: one agent at a time
 
-/// An agent wants something that needs a yes. Changes that the mode allows wait until no other agent works on the file.
-priv fn ask_file(mut f: Fleet, i: u64, call: app.types.ToolCall, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
-    let change = call.name == "write" || call.name == "edit"
-    if !change || app.permit.check(f.cfg.mode, call, f.cwd) != .Run {
-        f.team[i].agent.refuse(app.ask.NOT_APPROVED, "")
+/// An agent wants something that needs a yes. Changes that the mode allows wait for `grant`.
+priv fn ask_file(mut f: Fleet, mut w: Worker, call: app.types.ToolCall) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    w.whole = call.name == "write"
+    if !w.whole && call.name != "edit" || app.permit.check(f.cfg.mode, call, f.cwd) != .Run {
+        w.agent.refuse(app.ask.NOT_APPROVED, "")
         return
     }
     let path = app.files.resolve(app.json.text_at(call.args, "path") ?? "", f.cwd)
-    f.team[i].want = std.sys.Fs.resolve(path) ?? path
-    f.team[i].whole = call.name == "write"
-    f.team[i].want_ms = now
-    grant(mut f, i, now)
+    w.want = std.sys.Fs.resolve(path) ?? path
+    w.want_ms = f.now
 }
 
 /// The file tools tell the agent what others changed in a file that it knows; one that it does not know it must read first.
-priv fn grant(mut f: Fleet, i: u64, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
-    let me = f.team[i].item
-    let path = f.team[i].want.clone()
-    let at = f.files.find_index({ h => h.path == path }) ?? f.files.len()
+@overflow(wrap)
+priv fn grant(mut f: Fleet, mut team: [Worker], i: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    if team[i].want.is_empty() { return }
+    let me = team[i].item
+    let at: u64 = 0
+    while at < f.files.len() && f.files[at].path != team[i].want { at += 1 }
     let refusal = ""
-    if at < f.files.len() && f.files[at].last != me {
-        if f.files[at].holder is .Some(other) {
-            if !waits_for(f, other, me) { return }
+    if at == f.files.len() {
+        f.files.push(Held { path: team[i].want.clone(), last: me })
+    } else if f.files[at].last != me {
+        if f.files[at].held {
+            if !waits_for(f, team, f.files[at].last, me) { return }
             refusal = "Another agent works on this file and waits for one of yours. Leave this file as it is, and say in your answer what it needs."
-        } else if f.team[i].whole && !f.team[i].agent.undo.knows(path) {
+        } else if team[i].whole && !team[i].agent.undo.knows(team[i].want) {
             refusal = "Another agent has written this file in the meantime. Read it, then make your change and keep its text."
         }
     }
-    f.team[i].want = ""
-    f.team[i].until += now - f.team[i].want_ms
+    team[i].want = ""
+    team[i].until += f.now - team[i].want_ms
     if !refusal.is_empty() {
-        f.team[i].agent.refuse(refusal, "")
+        team[i].agent.refuse(refusal, "")
         return
     }
-    let held = Held { path: path, holder: .Some(me), last: me }
-    if at < f.files.len() { f.files[at] = held } else { f.files.push(held) }
-    f.team[i].agent.answer(0)
+    f.files[at].last = me
+    f.files[at].held = true
+    team[i].agent.answer(0)
 }
 
 /// Whether `item` waits for a file of `me`, directly or through others.
-priv fn waits_for(f: Fleet, item: u64, me: u64) -> bool {
+priv fn waits_for(f: Fleet, team: [Worker], item: u64, me: u64) -> bool {
     let at = item
-    for _ in 0..f.team.len() {
-        let next: Option<u64> = .None
-        for w in f.team {
+    for _ in 0..team.len() {
+        let next = at
+        for w in team {
             if w.item != at || w.want.is_empty() { continue }
             for h in f.files {
-                if h.path == w.want { next = h.holder }
+                if h.held && h.path == w.want { next = h.last }
             }
         }
-        let .Some(holder) = next else { return false }
-        if holder == me { return true }
-        at = holder
+        if next == me { return true }
+        at = next
     }
     false
 }
@@ -900,9 +929,9 @@ priv fn waits_for(f: Fleet, item: u64, me: u64) -> bool {
 // ---- the screen
 
 /// "name · what · 4 steps · 12s · $0.0021"; the name and what it does give way when it is narrow.
+@overflow(wrap)
 pub fn row(lead: str, name: str, what: str, steps: u64, ms: u64, cost: u64, cols: u64) -> str {
-    let tail = if steps == 1 { "1 step" } else { "$steps steps" }
-    tail.push(" · ${app.activity.time_text(ms)}")
+    let tail = "$steps step${if steps == 1 { "" } else { "s" }} · ${app.activity.time_text(ms)}"
     if cost > 0 { tail.push(" · ${app.activity.cost_text(cost)}") }
     let room = cols.saturating_sub(app.width.cells(lead) + app.width.cells(tail) + 6)
     let name = short_name(name, std.num.max(room.saturating_sub(app.width.cells(what)), room / 2))
@@ -940,84 +969,87 @@ priv fn say(mut f: Fleet, move line: str) needs { std.sys.Stdio } {
     std.sys.Stdio.write_err_bytes(out.view_of()) ?? ()
 }
 
-priv fn paint(mut f: Fleet, now: u64, last: bool) needs { app.sys.C, std.sys.Stdio } {
-    if !f.live || (!last && f.above.is_empty() && now < f.painted + PAINT_MS) { return }
-    f.painted = now
+@overflow(wrap)
+priv fn paint(mut f: Fleet, team: [Worker], last: bool) needs { app.sys.C, std.sys.Stdio } {
+    if !f.live || (!last && f.above.is_empty() && f.now < f.painted + PAINT_MS) { return }
+    f.painted = f.now
     let cols = f.scr.cols.saturating_sub(1)
     let rows: Vec<str> = []
     if !last {
         let busy: u64 = 0
         let most = std.num.max(f.scr.rows, 5) - 4
-        for w in f.team {
+        for w in team {
             if w.stage == .Free { continue }
             busy += 1
             if busy > most { continue }
             let cost = w.used.cost + w.agent.used.cost
-            rows.push(row("  ", f.items[w.item], doing(w), w.steps, now.saturating_sub(w.since), cost, cols))
+            rows.push(row("  ", f.items[w.item], doing(w), w.steps, f.now.saturating_sub(w.since), cost, cols))
         }
-        if busy > most { rows.push(app.style.paint(app.style.DIM, "  … and ${busy - most} more")) }
-        rows.push(app.width.fit(app.style.paint(app.style.DIM, "  ${totals(f, busy, now)}"), cols))
+        if busy > most { rows.push("${app.style.DIM}  … and ${busy - most} more${app.style.RESET}") }
+        rows.push(app.width.fit("${app.style.DIM}  ${totals(f, cost_now(f, team), busy)}${app.style.RESET}", cols))
     }
     rows.push("")
-    let above: Vec<str> = []
-    for line in std.mem.take(mut f.above) { above.push(app.width.fit(line, cols)) }
+    for line in mut f.above { line = app.width.fit(line, cols) }
     let out = std.bytes.Bytes.with_capacity(1024)
     let at = rows.len() - 1
-    f.scr.paint(app.screen.Frame { commit: above, live: rows, row: at, col: 0 }, mut out)
+    f.scr.paint(app.screen.Frame { commit: std.mem.take(mut f.above), live: rows, row: at, col: 0 }, mut out)
     std.sys.Stdio.write_err_bytes(out.view_of()) ?? ()
 }
 
 priv fn doing(w: Worker) -> str {
     if !w.want.is_empty() { return "Waiting for ${w.want}" }
     if w.refused { return "Waiting: ${w.agent.retry_why}" }
-    if w.doing.is_empty() { "Thinking" } else { w.doing.clone() }
+    match w.stage {
+        .Preparing => "Copying the project"
+        .Working => if w.doing.is_empty() { "Thinking" } else { w.doing.clone() }
+        .Checking => "Checking"
+        .Applying => "Applying the patch"
+        _ => "Writing the patch"
+    }
 }
 
-priv fn totals(f: Fleet, busy: u64, now: u64) -> str {
+@overflow(wrap)
+priv fn totals(f: Fleet, cost: u64, busy: u64) -> str {
     let out = "${f.good} of ${f.items.len()} ${if f.o.race { "passed" } else { "done" }}"
     if f.bad > 0 { out.push(" · ${f.bad} failed") }
     if busy > 0 { out.push(" · $busy running") }
-    out.push(" · ${app.activity.time_text(now.saturating_sub(f.started))}")
-    let cost = cost_now(f)
+    out.push(" · ${app.activity.time_text(f.now.saturating_sub(f.started))}")
     if cost > 0 { out.push(" · ${if f.cut_off { "at least " } else { "" }}${app.activity.cost_text(cost)}") }
-    if now < f.opens { out.push(" · the gateway refuses, next try in ${(f.opens - now) / 1000 + 1}s") }
+    if f.now < f.opens { out.push(" · the gateway refuses, next try in ${(f.opens - f.now) / 1000 + 1}s") }
     out
 }
 
-priv fn done_line(f: Fleet, w: Worker, ok: bool, now: u64) -> str {
-    let what = if ok { "" } else { w.why.split("\n")[0].clone() }
+@overflow(wrap)
+priv fn done_line(f: Fleet, w: Worker, ok: bool) -> str {
+    let what = if ok { "" } else { w.why[..w.why.find("\n") ?? w.why.len()].clone() }
     if ok && w.added + w.removed > 0 { what = "+${w.added} -${w.removed}" }
     if !ok && !w.patch.is_empty() && !f.o.race { what.push(" · its patch: ${w.patch}") }
-    let lead = if !f.live {
-        "[${f.good + f.bad}/${f.items.len()}] ${if ok { "ok" } else { "failed" }} "
-    } else if ok {
-        "${app.style.GREEN}✓${app.style.RESET} "
-    } else {
-        "${app.style.RED}✗${app.style.RESET} "
-    }
-    let line = row(if f.live { lead } else { "" }, f.items[w.item], what, w.steps, now.saturating_sub(w.since), w.used.cost, if f.live { f.scr.cols - 1 } else { 1000 })
-    if f.live { line } else { "$lead${app.style.plain(line)}" }
+    let lead = if f.live { "${if ok { "${app.style.GREEN}✓" } else { "${app.style.RED}✗" }}${app.style.RESET} " }
+        else { "[${f.good + f.bad}/${f.items.len()}] ${if ok { "ok" } else { "failed" }} " }
+    let cols = if f.live { f.scr.cols - 1 } else { 1000 + lead.len() }
+    let line = row(lead, f.items[w.item], what, w.steps, f.now.saturating_sub(w.since), w.used.cost, cols)
+    if f.live { line } else { app.style.plain(line) }
 }
 
-priv fn summary(mut f: Fleet, interrupted: bool) needs { app.sys.C, std.sys.Fs, std.sys.Stdio } {
-    let now = app.sys.C.now_ms()
-    let line = totals(f, 0, now)
+@overflow(wrap)
+priv fn summary(mut f: Fleet, team: [Worker]) needs { app.sys.C, std.sys.Fs, std.sys.Stdio } {
+    f.now = app.sys.C.now_ms()
+    let line = totals(f, f.spent.cost, 0)
     line.push(" (↑${app.activity.count_text(f.spent.input)} ↓${app.activity.count_text(f.spent.output)})")
     if f.o.race {
         say(mut f, line)
-        paint(mut f, now, true)
+        paint(mut f, team, true)
         return
     }
     let left = f.items.len() - f.good - f.bad
-    let why = if interrupted { "Interrupted" } else { f.stop.clone() }
-    if !why.is_empty() { line = "$why: $line" }
+    if !f.stop.is_empty() { line = "${f.stop}: $line" }
     say(mut f, line)
     if left + f.bad > 0 {
         say(mut f, "The same command with -c goes on with what is not done")
     } else if !f.journal.is_empty() {
-        std.sys.Fs.remove(f.journal) ?? ()
+        remove(f.journal)
     }
-    paint(mut f, now, true)
+    paint(mut f, team, true)
 }
 
 // ---- the end of a race
@@ -1025,48 +1057,53 @@ priv fn summary(mut f: Fleet, interrupted: bool) needs { app.sys.C, std.sys.Fs, 
 /// Shows the patch of the winner, and applies it after a yes.
 priv fn crown(mut f: Fleet, code: u8) -> u8 needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     let .Some(item) = f.winner else {
-        if f.bad > 0 { std.sys.Stdio.eprintln("The patches of the tries: ${f.run[0].patches}/${f.run[0].id}-*.patch") }
+        if f.bad > 0 { std.sys.Stdio.eprintln("The patches of the tries: ${f.run.patches}/${f.run.id}-*.patch") }
         return if code == 0 { 1 } else { code }
     }
     for n in 0..f.items.len() {
-        if n != item { std.sys.Fs.remove(f.run[0].patch(n)) ?? () }
+        if n != item { remove(f.run.patch(n)) }
     }
-    let path = f.run[0].patch(item)
+    let path = f.run.patch(item)
     let patch = std.sys.Fs.read_text(path) ?? ""
     if patch.is_empty() {
         std.sys.Stdio.eprintln("${f.items[item]} passed without a change")
         return 0
     }
     let shown = std.sys.Stdio.is_tty(1)
-    if shown && !f.o.json {
-        let out = std.bytes.Bytes.new()
-        let heads = patch.split("\n--- ")
-        // Only patches of several files name them.
-        let name: str = if heads.len() == 2 { patch[13..(patch.find(" b/") ?? 13)].clone() } else { "" }
-        if !name.is_empty() { out.push_str("${app.style.paint(app.style.BRIGHT, name)}\n") }
-        for line in app.diff.paint(patch, name, f.scr.cols, 2000) {
-            app.screen.put_row(mut out, line)
-            out.push_byte('\n')
-        }
-        let _ = app.sys.C.stdout_write(out)
-    } else if !f.o.json {
-        let _ = app.sys.C.stdout_write(patch)
-    }
-    let ask = shown && !f.o.yes && std.sys.Stdio.is_tty(0)
-    if !f.o.yes && !(ask && confirm("Apply the patch of ${f.items[item]}? [y/N] ")) {
+    if !f.o.json { show(f, patch, shown) }
+    if !f.o.yes && !(shown && std.sys.Stdio.is_tty(0) && confirm("Apply the patch of ${f.items[item]}? [y/N] ")) {
         std.sys.Stdio.eprintln("Not applied. The patch: $path")
         return 0
     }
-    let h = app.sys.C.proc_spawn(f.run[0].apply(item), "/")
+    let h = app.sys.C.proc_spawn(f.run.apply(item), "/")
     while h >= 0 && app.sys.C.proc_exit(h) < 0 { let _ = app.sys.C.wait(50) }
     if h < 0 || app.sys.C.proc_exit(h) != 0 {
         std.sys.Stdio.eprintln("Not applied: the same lines have changed since. The patch: $path")
         return 1
     }
-    std.sys.Fs.remove(path) ?? ()
+    remove(path)
     std.sys.Stdio.eprintln("Applied")
     0
 }
+
+/// The patch as it is, or painted on a terminal.
+priv fn show(f: Fleet, patch: str, painted: bool) needs { app.sys.C } {
+    if !painted {
+        let _ = app.sys.C.stdout_write(patch)
+        return
+    }
+    let out = std.bytes.Bytes.new()
+    // Only patches of several files name them.
+    let name: str = if patch.split("\n--- ").len() == 2 { patch[13..(patch.find(" b/") ?? 13)].clone() } else { "" }
+    if !name.is_empty() { out.push_str("${app.style.BRIGHT}$name${app.style.RESET}\n") }
+    for line in app.diff.paint(patch, name, f.scr.cols, 2000) {
+        app.screen.put_row(mut out, line)
+        out.push_byte('\n')
+    }
+    let _ = app.sys.C.stdout_write(out)
+}
+
+priv fn remove(path: str) needs { std.sys.Fs } { std.sys.Fs.remove(path) ?? () }
 
 priv fn confirm(question: str) -> bool needs { app.sys.C, std.sys.Stdio } {
     app.sys.C.forget_typed()
