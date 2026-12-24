@@ -18,7 +18,8 @@ pub struct Login { path: str = "", auth: str = AUTH, text: str = "{}" }
 
 pub fn load() -> Login needs { std.sys.Fs, std.sys.Env } {
     let l = Login { path: "${std.sys.Fs.resolve(app.home.path("")) ?? ""}/$NAME.json" }
-    l.text = std.sys.Fs.read_text(l.path) ?? "{}"
+    l.text = std.sys.Fs.read_text(l.path) ?? ""
+    if !app.json.is_object(l.text) { l.text = "{}" }
     let test_server = std.sys.Env.var("TYP0_CHATGPT") ?? ""
     if test_server.starts_with("http://127.0.0.1:") { l.auth = test_server }
     l
@@ -56,12 +57,19 @@ priv fn Login.clear(mut l: Login) -> bool needs { app.sys.C } {
 priv fn Login.take(mut l: Login, answer: str) -> bool needs { app.sys.C } {
     let access = app.json.text_at(answer, "access_token") ?? ""
     let refresh = app.json.text_at(answer, "refresh_token") ?? ""
-    if access.is_empty() || refresh.is_empty() { return false }
+    // It becomes a line of the request.
+    if access.is_empty() || refresh.is_empty() || access != app.login.visible(access) { return false }
     l.set("access", access)
     l.set("refresh", refresh)
     let lasts = std.num.min(app.json.num_at(answer, "expires_in") ?? 3600, 86400)
     l.text = app.json.with_field(l.text, "expires", "${app.sys.C.unix_ms() + lasts * 1000}") ?? "{}"
     true
+}
+
+/// `text` of OpenAI without the token that went there.
+priv fn Login.hide(l: Login, text: str) -> str {
+    let refresh = l.get("refresh")
+    if refresh.is_empty() { text.clone() } else { text.replace(refresh, "[key]") }
 }
 
 /// Milliseconds until its token ends.
@@ -72,12 +80,8 @@ pub fn server() -> app.providers.Route needs { std.sys.Fs, std.sys.Env } {
     let r = app.providers.Route { name: NAME, base: API, key: l.get("access"), responses: true }
     if l.auth != AUTH { r.base = "${l.auth}/v1" }
     if r.key.is_empty() { r.problem = "Not signed in to ChatGPT. Run /login $NAME." }
-    r.login = l
     r
 }
-
-/// The server refused the token before its time: the next request with this account asks for a new one.
-pub fn Login.distrust(mut l: Login) { l.set("expires", "") }
 
 priv fn post(url: str, form: str) -> app.net.Call needs { app.sys.C } {
     app.net.open(url, "Content-Type: application/x-www-form-urlencoded\nAccept: application/json\n", std.bytes.Bytes.from_vec(std.bytes.of_str(form)))
@@ -124,14 +128,15 @@ pub struct Renewal {
     pub why: str = ""
 }
 
-/// Opens a request with the token of the account, or first asks for a new token when that one ends soon. The old one is then good for nobody, so
-/// only one window asks, and the others read what it got.
-pub fn open(login: Login, url: str, headers: str, move body: std.bytes.Bytes) -> app.net.Call needs { app.sys.C } {
-    if login.left() > EARLY_MS { return app.net.open(url, headers, body) }
-    let fresh = login.clone()
-    let lock = fresh.lock()
-    if lock < 0 && login.left() > 0 { return app.net.open(url, headers, body) }
-    let r = Renewal { login: fresh, lock, url: url.clone(), headers: headers.clone(), old: login.get("access"), body: body }
+/// Opens a request with the token `old` in its headers, or first asks for a new one when that ends soon or was `refused`. The refresh token is
+/// good once, so only one window asks, and the others read what it got.
+pub fn open(old: str, refused: bool, url: str, headers: str, move body: std.bytes.Bytes) -> app.net.Call needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    let login = load()
+    let left = login.left()
+    if left > EARLY_MS && !refused { return app.net.open(url, headers, body) }
+    let lock = login.lock()
+    if lock < 0 && left > 0 && !refused { return app.net.open(url, headers, body) }
+    let r = Renewal { login, lock, url: url.clone(), headers: headers.clone(), old: old.clone(), body: body }
     if lock < 0 || r.login.get("refresh").is_empty() {
         r.why = if lock < 0 { "another window is renewing the ChatGPT sign-in" } else { "signed out of ChatGPT" }
         r.stop()
@@ -140,7 +145,7 @@ pub fn open(login: Login, url: str, headers: str, move body: std.bytes.Bytes) ->
     if r.login.left() > EARLY_MS && r.login.get("access") != r.old { return r.go_on() }
     let form = grant("refresh_token", r.login.get("client"))
     pair(mut form, "refresh_token", r.login.get("refresh"))
-    r.net = post("${login.auth}/api/accounts/oauth/token", form)
+    r.net = post("${r.login.auth}/api/accounts/oauth/token", form)
     app.net.later(r)
 }
 
@@ -150,7 +155,20 @@ priv fn Renewal.go_on(mut r: Renewal) -> app.net.Call needs { app.sys.C } {
     app.net.open(r.url, r.headers.replace(r.old, r.login.get("access")), std.mem.replace(mut r.body, std.bytes.Bytes.new()))
 }
 
-pub fn Renewal.stop(mut r: Renewal) needs { app.sys.C } {
+/// Nobody needs the request any more. But a new token that is on its way is waited for, 2 seconds at most: the old one may be used up by now.
+pub fn Renewal.abandon(mut r: Renewal) needs { app.sys.C } {
+    let until = app.sys.C.now_ms() + 2000
+    while r.net.is_open() && app.sys.C.now_ms() < until {
+        if finish(mut r.net, mut r.answer) is .Some(status) {
+            if status == 200 && r.login.take(std.text.from_utf8_lossy(r.answer.view_of())) { let _ = r.login.save() }
+            break
+        }
+        let _ = app.sys.C.wait(50)
+    }
+    r.stop()
+}
+
+priv fn Renewal.stop(mut r: Renewal) needs { app.sys.C } {
     if r.net.is_open() { r.net.close() }
     if r.lock >= 0 { app.sys.C.let_go(r.lock) }
     r.lock = -1
@@ -165,7 +183,7 @@ pub fn Renewal.poll(mut r: Renewal) -> Option<app.net.Call> needs { app.sys.C } 
         let _ = r.login.save()
         return .Some(r.go_on())
     }
-    r.why = if status < 0 { r.net.error() } else { app.stream.error_text("OpenAI", status, r.answer.view_of()).replace(r.login.get("refresh"), "[key]") }
+    r.why = if status < 0 { r.net.error() } else { r.login.hide(app.stream.error_text("OpenAI", status, r.answer.view_of())) }
     // These say that the sign-in is over; anything else may be better in a moment.
     if (status == 400 || status == 401) && (text.contains("invalid_grant") || text.contains("refresh_token") || text.contains("token_expired")) {
         let _ = r.login.clear()
@@ -190,7 +208,9 @@ priv fn finish(mut net: app.net.Call, mut answer: std.bytes.Bytes) -> Option<i32
 pub struct SignIn {
     login: Login = Login {}
     /// The address that starts it is on this computer, because the real one is too long for a terminal.
-    pub page: str = ""
+    page: str = ""
+    /// What the user reads, "" when the browser is done.
+    pub how: str = ""
     state: str = ""
     nonce: str = ""
     verifier: str = ""
@@ -214,6 +234,61 @@ priv fn url_text(bytes: [u8]) -> str {
     let out = std.bytes.Bytes.new()
     app.images.push_base64(mut out, bytes)
     (out.into_str() ?? "").replace("+", "-").replace("/", "_").replace("=", "")
+}
+
+/// SHA-256 of at most 55 bytes, which are one block. The one of the library is 10 KB larger.
+@overflow(wrap)
+priv fn sha256(text: str) -> Vec<u8> {
+    let w: [u32; 64] = [0; 64]
+    let n = text.len()
+    for i in 0..n { w[i / 4] |= text.byte(i).to_u32() << (24 - i % 4 * 8).to_u32() }
+    w[n / 4] |= 128u32 << (24 - n % 4 * 8).to_u32()
+    w[15] = (n * 8).to_u32()
+    let first: [u32; 8] = [0; 8]
+    let k: [u32; 64] = [0; 64]
+    let count: u64 = 0
+    let prime: u64 = 2
+    while count < 64 {
+        let d: u64 = 2
+        while prime % d != 0 { d += 1 }
+        if d == prime {
+            if count < 8 { first[count] = root(prime.to_f64(), 2.0) }
+            k[count] = root(prime.to_f64(), 3.0)
+            count += 1
+        }
+        prime += 1
+    }
+    let h = first
+    for i in 0..64 {
+        if i >= 16 {
+            let a = w[i - 15]
+            let b = w[i - 2]
+            w[i] = w[i - 16] + w[i - 7] + (turn(a, 7) ^ turn(a, 18) ^ a >> 3) + (turn(b, 17) ^ turn(b, 19) ^ b >> 10)
+        }
+        let a = h[0]
+        let e = h[4]
+        let t = h[7] + (turn(e, 6) ^ turn(e, 11) ^ turn(e, 25)) + (e & h[5] ^ ~e & h[6]) + k[i] + w[i]
+        let u = (turn(a, 2) ^ turn(a, 13) ^ turn(a, 22)) + (a & h[1] ^ a & h[2] ^ h[1] & h[2])
+        for j in 0..7 { h[7 - j] = h[6 - j] }
+        h[4] += t
+        h[0] = t + u
+    }
+    let out: Vec<u8> = []
+    for i in 0..32 { out.push(((h[i / 4] + first[i / 4]) >> (24 - i % 4 * 8).to_u32() & 255).to_u8()) }
+    out
+}
+
+@overflow(wrap)
+priv fn turn(x: u32, n: u32) -> u32 { x >> n | x << (32 - n) }
+
+/// The first 32 bits behind the point of the square or cube root of a prime: these are the constants of SHA-256.
+priv fn root(n: f64, power: f64) -> u32 {
+    let x = n
+    for _ in 0..60 {
+        let below = if power > 2.0 { x * x } else { x }
+        x = x - (x * below - n) / (power * below)
+    }
+    ((x * 4294967296.0).to_u64() & 0xffffffff).to_u32()
 }
 
 priv fn url_bytes(text: str) -> Vec<u8> {
@@ -246,6 +321,7 @@ pub fn sign_in() -> SignIn needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     let port = app.sys.C.door(1)
     s.back = "http://127.0.0.1:$port/auth/callback"
     s.page = "http://127.0.0.1:$port/${secret_code()[0..12]}"
+    s.how = "Say yes in your browser. If it did not open, go to ${s.page}\nWhen ${app.NAME} runs on another computer than the browser, connect with: ssh -L $port:127.0.0.1:$port"
     if std.sys.Env.var("SSH_CONNECTION") is .None {
         let _ = app.sys.C.proc_detach("open ${s.page} || xdg-open ${s.page}", "", "", "/dev/null")
     }
@@ -266,7 +342,7 @@ priv fn SignIn.address(s: SignIn) -> str {
     pair(mut out, "state", s.state)
     pair(mut out, "nonce", s.nonce)
     pair(mut out, "code_challenge_method", "S256")
-    pair(mut out, "code_challenge", url_text(std.crypto.sha256(s.verifier)))
+    pair(mut out, "code_challenge", url_text(sha256(s.verifier)))
     out
 }
 
@@ -299,7 +375,7 @@ pub fn SignIn.poll(mut s: SignIn) -> Option<str> needs { app.sys.C } {
         if s.leaving && !s.leave() { return .Some("") }
     }
     let status = finish(mut s.net, mut s.answer) ?? return .None
-    let why = if status < 0 { s.net.error() } else if status == 200 { "" } else { app.stream.error_text("OpenAI", status, s.answer.view_of()) }
+    let why = if status < 0 { s.net.error() } else if status == 200 { "" } else { s.login.hide(app.stream.error_text("OpenAI", status, s.answer.view_of())) }
     if s.leaving {
         if !s.login.clear() { why = "~/.${app.NAME}/$NAME.json cannot be written" }
         else if !why.is_empty() { why = "Signed out here, but OpenAI did not confirm it ($why). You can disconnect ${app.NAME} in the settings of ChatGPT." }
@@ -329,6 +405,7 @@ priv fn SignIn.wait_for_browser(mut s: SignIn) -> Option<str> needs { app.sys.C 
         app.sys.C.door_answer("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nThe rest happens in ${app.NAME}. You can close this page.")
         let _ = app.sys.C.door(0)
         s.page = ""
+        s.how = ""
         let why = app.login.visible(value_of(query, "error"))
         if !why.is_empty() { return .Some(if why == "access_denied" { "You did not allow it in the browser" } else { "OpenAI said $why" }) }
         // The first sign-in makes a client of its own for this account; later ones may leave it out, but not change it.
