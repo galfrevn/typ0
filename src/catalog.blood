@@ -53,9 +53,14 @@ pub fn Catalog.ask_context(mut c: Catalog, r: app.providers.Route) needs { app.s
 priv fn ask(mut c: Catalog, r: app.providers.Route) needs { app.sys.C } {
     if c.loaded.contains(r.name) || (!r.problem.is_empty() && !r.name.is_empty()) { return }
     for s in c.sources { if s.name == r.name { return } }
+    open(mut c, r, list_url(r), false)
+}
+
+/// Where the server lists its models.
+pub fn list_url(r: app.providers.Route) -> str {
     // Only its own list tells the context of LM Studio's models.
-    let path = if r.name == "lmstudio" && r.base.ends_with("/v1") { "${r.base[0..r.base.len() - 3]}/api/v0/models" } else { "${r.base}/models" }
-    open(mut c, r, path, false)
+    if r.name == "lmstudio" && r.base.ends_with("/v1") { return "${r.base[0..r.base.len() - 3]}/api/v0/models" }
+    "${r.base}/models${if r.name == "anthropic" { "?limit=1000" } else { "" }}"
 }
 
 pub fn open(mut c: Catalog, r: app.providers.Route, url: str, running: bool) needs { app.sys.C } {
@@ -133,14 +138,22 @@ priv fn take_models(mut c: Catalog, cfg: app.config.Config, s: Source, ok: bool)
         if s.name.is_empty() || !app.json.raw_at(cfg.providers, s.name).is_empty() { c.failed.push(s.name.clone()) }
         if s.name.is_empty() { return }
     }
-    let fresh = if ok { app.models.parse(s.body.view_of(), s.name) } else { [] }
+    c.put(cfg, s.name, if ok { app.models.parse(s.body.view_of(), s.name) } else { [] })
+    if ok && !is_local(s.base) { c.loaded.push(s.name.clone()) }
+}
+
+/// Asks the server again the next time: it may have another key now.
+pub fn Catalog.forget(mut c: Catalog, name: str) { c.loaded = [l.clone() for l in c.loaded if l != name] }
+
+/// These are the models of the provider now.
+pub fn Catalog.put(mut c: Catalog, cfg: app.config.Config, name: str, move fresh: Vec<app.types.Model>) {
     // What /api/ps told stays.
     for m in mut fresh { if m.context == 0 { m.context = c.context_of(m.id) } }
     let rest: Vec<app.types.Model> = []
     for m in move std.mem.take(mut c.models) {
-        if app.providers.name_of(cfg, m.id) != s.name { rest.push(m) }
+        if app.providers.name_of(cfg, m.id) != name { rest.push(m) }
     }
-    if s.name.is_empty() {
+    if name.is_empty() {
         // The user's own provider of the same name comes first.
         for m in move fresh { if app.providers.name_of(cfg, m.id).is_empty() { rest.push(m) } }
         c.models = rest
@@ -148,7 +161,6 @@ priv fn take_models(mut c: Catalog, cfg: app.config.Config, s: Source, ok: bool)
         std.Vec.append_move(mut fresh, move rest)
         c.models = fresh
     }
-    if ok && !is_local(s.base) { c.loaded.push(s.name.clone()) }
 }
 
 priv fn take_context(mut c: Catalog, s: Source) {

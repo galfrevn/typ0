@@ -905,7 +905,7 @@ static void late_key(void) {
     pid = open_session("late-yes", "", &fd);
     type(fd, "/mode ask\r");
     usleep(300000);
-    type(fd, "go\r/login\r");
+    type(fd, "go\r/login vercel\r");
     check(shows(fd, "Paste your API key", 5), "/login asks while a turn runs", seen);
     usleep(1500000);
     type(fd, "\33[200~vck_another-key\33[201~\r");
@@ -950,11 +950,14 @@ static void whose_key(void) {
     type(fd, "/logout\r");
     usleep(1500000);
     check(!strstr(file("whose-home/.typ0/config.json"), "vck_"), "no answer that comes late signs in again", file("whose-home/.typ0/config.json"));
-    type(fd, "/login anthropic sk-ant-a-key-that-is-for-somebody-else\r");
+    type(fd, "/login cohere co-a-key-that-is-for-somebody-else\r");
     check(shows(fd, "No provider has that name", 5), "a key for a name that is no provider goes nowhere", seen);
-    type(fd, "/login\r\33[200~ANTHROPIC_API_KEY=sk-ant-a-key-that-is-for-somebody-else\33[201~\r");
+    type(fd, "/login\r\33[200~COHERE_API_KEY=co-a-key-that-is-for-somebody-else\33[201~\r");
     check(shows(fd, "No provider has that name", 5), "nor does the line that sets it", seen);
-    type(fd, "\33[200~export DEEPSEEK_API_KEY=sk-a-key-of-deepseek-for-the-smoke-test\33[201~\r");
+    type(fd, "\33[200~sk-ant-a-key-that-is-pasted-at-the-wrong-question\33[201~\r");
+    check(shows(fd, "No answer from Anthropic", 5), "a key that says whose it is goes to no other server", seen);
+    usleep(500000);
+    type(fd, "/login\r\33[200~export DEEPSEEK_API_KEY=sk-a-key-of-deepseek-for-the-smoke-test\33[201~\r");
     check(shows(fd, "key saved", 5) && strstr(file("whose-home/.typ0/config.json"), "\"deepseek\":{\"api_key\":\"sk-a-key"), "the line of a provider that is known is for that one", file("whose-home/.typ0/config.json"));
     usleep(500000);
     type(fd, "/login\r");
@@ -975,7 +978,7 @@ static void whose_key(void) {
     usleep(300000);
     refusal = NULL;
     type(fd, "/login openrouter\r");
-    check(shows(fd, "API key for openrouter", 5), "esc leaves the question, however fast", seen);
+    check(shows(fd, "API key for OpenRouter", 5), "esc leaves the question, however fast", seen);
     type(fd, "continue\r");
     check(shows(fd, "goes out once the key works", 5), "a word is a prompt and no key", seen);
     check(!strstr(file("whose-home/.typ0/config.json"), "continue"), "nothing saves it", file("whose-home/.typ0/config.json"));
@@ -985,7 +988,7 @@ static void whose_key(void) {
     check(shows(fd, "Signed out", 5) && !strstr(file("whose-home/.typ0/config.json"), "sk-corp"), "/logout takes a name", file("whose-home/.typ0/config.json"));
     type(fd, "\25");
     close_session(pid, fd);
-    check(!strstr(keys_sent, "sk-ant-") && !strstr(keys_sent, "/v1/credits sk-") && !strstr(keys_sent, "/corp/chat/completions vck_"), "every key went to its own server", keys_sent);
+    check(!strstr(keys_sent, "co-a-key") && !strstr(keys_sent, "sk-ant-") && !strstr(keys_sent, "/v1/credits sk-") && !strstr(keys_sent, "/corp/chat/completions vck_"), "every key went to its own server", keys_sent);
     check(!strstr(last_request, "sk-corp"), "and none into a prompt", last_request);
     /* A turn that ends returns the prompts that waited for it, but not above a /login that is being written. */
     refusal = "402 Payment Required\r\n\r\n{}";
@@ -1002,7 +1005,7 @@ static void whose_key(void) {
     refusal = NULL;
     type(fd, "\25/mode ask\r");
     usleep(300000);
-    type(fd, "three\r/login\r");
+    type(fd, "three\r/login vercel\r");
     check(shows(fd, "Paste your API key", 5), "/login asks while a turn runs", seen);
     usleep(3000000);
     type(fd, "\33");
@@ -1072,12 +1075,46 @@ static void sign_in(void) {
     int fd;
     pid_t pid = open_session("login", "", &fd);
     type(fd, "/login\r");
-    check(shows(fd, "Paste your API key", 5), "/login asks for a key", seen);
+    check(shows(fd, "Another OpenAI-compatible server", 5), "/login shows the providers", seen);
     type(fd, "sk-smoke\r");
     check(shows(fd, "key saved", 10) && !strstr(seen, "sk-smoke"), "the key is saved and not shown", seen);
     type(fd, "\33[A");
     check(!shows(fd, "sk-smoke", 1), "the up arrow does not bring it back", seen);
     close_session(pid, fd);
+}
+
+/* A server of the user, from the list to its first answer, and in one line. */
+static void connect_server(void) {
+    char line[160], saved[160];
+    int fd;
+    models = "{\"data\":[{\"id\":\"embed-model\"},{\"id\":\"house-model\",\"max_model_len\":65536}]}";
+    first_reply = last_reply = ANSWER;
+    keys_sent[0] = 0;
+    pid_t pid = open_session("connect", "", &fd);
+    type(fd, "/connect\r");
+    check(shows(fd, "Another OpenAI-compatible server", 5), "/connect shows the providers", seen);
+    type(fd, "\33[A\r");
+    check(shows(fd, "The address of the server", 5), "the last one asks for an address", seen);
+    snprintf(line, sizeof line, "http://127.0.0.1:%d work", port);
+    type(fd, line);
+    check(shows(fd, line, 5), "which shows while it is typed", seen);
+    type(fd, "\r");
+    check(shows(fd, "API key for work", 5), "then for a key", seen);
+    type(fd, "\33[200~wk-a-key-of-the-smoke-test\33[201~\r");
+    check(shows(fd, "work/house-model", 10) && strstr(seen, "1 model") && !strstr(seen, "wk-a-key"), "then it lists the models that can chat", seen);
+    usleep(300000);
+    type(fd, "\r");
+    check(shows(fd, "Model set to house-model", 5), "enter takes one", seen);
+    type(fd, "hi\r");
+    check(shows(fd, "finished.", 10) && strstr(last_request, "\"model\":\"house-model\""), "and the prompt goes there", last_request);
+    snprintf(saved, sizeof saved, "{\"providers\":{\"work\":{\"base_url\":\"http://127.0.0.1:%d/v1\",\"api_key\":\"wk-a-key-of-the-smoke-test\"}},\"model\":\"work/house-model\"}", port);
+    check(strstr(file("connect-home/.typ0/config.json"), saved) != NULL, "the settings have the server, its key and the model", file("connect-home/.typ0/config.json"));
+    check(strstr(keys_sent, "/v1/models wk-a-key") && !strstr(keys_sent, "/chat/completions smoke"), "its key goes to it and the key of the gateway does not", keys_sent);
+    close_session(pid, fd);
+    ask("connect-line", "\"$TYP0\" login --url $TYP0_BASE_URL --name work wk-another -m house-model && cat ~/.typ0/config.json && exec \"$TYP0\" ask hello", ANSWER, ANSWER, 0, "one line does the same");
+    check(strstr(seen, "API key saved") && strstr(seen, "\"api_key\":\"wk-another\"}},\"model\":\"work/house-model\"") && strstr(last_request, "\"model\":\"house-model\""), "with the model that is the default from now on", seen);
+    ask("connect-nobody", "exec \"$TYP0\" login --name nobody nb-a-key-of-the-smoke-test", ANSWER, ANSWER, 2, "a name without an address is wrong usage");
+    models = MODELS;
 }
 
 static int refused_fd[2];
@@ -1136,7 +1173,7 @@ static const struct {
     {"headless", headless}, {"interactive", interactive}, {"keys", keys}, {"page", page}, {"moved", moved}, {"comment", comment}, {"long", long_reply}, {"undo", undo}, {"many", undo_many},
     {"diff", diff}, {"resume", resume}, {"bang", bang}, {"theme", theme}, {"earlier", earlier}, {"script", script}, {"upgrade", upgrade}, {"each", each}, {"secrets", secrets}, {"pr", pull_request},
     {"tricks", tricks}, {"git-settings", git_settings}, {"other-git", other_git}, {"strict", strict},
-    {"codes", codes}, {"doctor", doctor}, {"broken", broken}, {"responses", responses}, {"endless", endless}, {"login", sign_in}, {"address", address}, {"key", key}, {"late-key", late_key}, {"whose-key", whose_key}, {"starts", starts}, {"refused", refused},
+    {"codes", codes}, {"doctor", doctor}, {"broken", broken}, {"responses", responses}, {"endless", endless}, {"login", sign_in}, {"connect", connect_server}, {"address", address}, {"key", key}, {"late-key", late_key}, {"whose-key", whose_key}, {"starts", starts}, {"refused", refused},
 };
 
 int main(int argc, char **argv) {
