@@ -93,7 +93,7 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     let duration = if now >= start_ms { now - start_ms } else { 0 }
     let final_text = std.text.from_utf8_lossy(out.view_of())
     if args.json {
-        let obj = json_result(sid, final_text, ok, steps, agent.used, agent.results, duration)
+        let obj = json_result(sid, final_text, ok, steps, agent.used, agent.meter, agent.results, duration)
         write_out(obj)
         write_out("\n")
     } else {
@@ -228,12 +228,24 @@ priv fn decline_line(name: view str) needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln(line)
 }
 
+/// `part` of `whole` as a number with three decimals.
+priv fn push_rate(mut out: std.bytes.Bytes, part: u64, whole: u64) {
+    if whole == 0 || part >= whole {
+        out.push_byte(if part > 0 { '1' } else { '0' })
+        return
+    }
+    let digits = part * 1000 / whole
+    out.push_str(if digits < 10 { "0.00" } else if digits < 100 { "0.0" } else { "0." })
+    out.push_u64(digits)
+}
+
 priv fn json_result(
     sid: str,
     final_text: str,
     ok: bool,
     steps: u64,
     used: app.types.Usage,
+    meter: app.agent.Meter,
     results: Vec<app.types.ToolResult>,
     duration: u64,
 ) -> str {
@@ -254,6 +266,18 @@ priv fn json_result(
     out.push_u64(used.cached)
     out.push_str(",\"cost\":")
     out.push_u64(used.cost)
+    out.push_str("},\"cache\":{\"hit_rate\":")
+    push_rate(mut out, used.cached, used.input)
+    out.push_str(",\"missed\":")
+    out.push_u64(meter.missed)
+    out.push_str("},\"calls\":{\"total\":")
+    out.push_u64(meter.calls)
+    out.push_str(",\"failed\":")
+    out.push_u64(meter.failed)
+    out.push_str("},\"edits\":{\"total\":")
+    out.push_u64(meter.edits)
+    out.push_str(",\"first_try\":")
+    out.push_u64(meter.first_try)
     out.push_str("},\"files_changed\":[")
     let paths: Vec<str> = []
     for r in results {
