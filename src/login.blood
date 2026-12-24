@@ -1,41 +1,95 @@
-/// Asks the gateway about a key before it is saved.
+/// Reads a key as people paste it, and asks the gateway about it before it is saved.
 namespace app.login
 
 const LONGEST_MS: u64 = 10000
+pub const ASKING: str = "Asking the gateway"
+/// Where the dashboard of Vercel makes keys, for whatever team is signed in.
+pub const PAGE: str = "https://vercel.com/d?to=%2F%5Bteam%5D%2F%7E%2Fai-gateway%2Fapi-keys"
 
-pub struct Check { pub key: str = "", handle: i32 = -1, body: std.bytes.Bytes = std.bytes.Bytes.new(), until: u64 = 0 }
+pub struct Check { pub key: str = "", handle: i32 = -1, body: std.bytes.Bytes = std.bytes.Bytes.new(), pub since: u64 = 0 }
 
-pub struct Verdict { pub keep: bool = true, pub good: bool = true, pub text: str = "API key saved" }
+/// `text` is what there is to say, "" for nothing. A key that is not `good` may still be one to `keep`.
+pub struct Verdict { pub keep: bool = true, pub good: bool = true, pub text: str = "" }
+
+/// Saves the key unless it was refused; `text` then says all of it.
+pub fn Verdict.save(mut v: Verdict, name: str, key: str) needs { std.sys.Fs, std.sys.Env } {
+    let done = "API key not saved"
+    if v.keep {
+        if app.config.save_key(name, key) { done = "API key saved" }
+        else { v = Verdict { keep: false, good: false, text: "Could not write ~/.typ0/config.json" } }
+    }
+    v.text = "$done${if v.text.is_empty() { "" } else if v.good { " · " } else { ". " }}${v.text}"
+    if v.keep && name.is_empty() && app.config.load().key != key {
+        v.good = false
+        v.text.push("\nAI_GATEWAY_API_KEY or VERCEL_OIDC_TOKEN in the environment comes first at the next start.")
+    }
+}
+
+/// "KEY" for the gateway or "NAME KEY" for a provider: the name, which is "" for the gateway, and the key alone.
+pub fn read(cfg: app.config.Config, text: str) -> (str, str) {
+    let text = text.trim()
+    let name: str = text[0..text.find(" ") ?? text.len()].clone()
+    if app.providers.is_name(cfg, name) { (name.clone(), clean(text[name.len()..])) } else { ("", clean(text)) }
+}
+
+/// The key alone, also out of `export AI_GATEWAY_API_KEY="KEY"`.
+pub fn clean(text: str) -> str {
+    let key = visible(text)
+    let at = key.find("=") ?? return key
+    // What a key itself may have at its end is no value.
+    if at + 3 > key.len() { key } else { key[at + 1..].clone() }
+}
+
+/// Whether `text` may hold a key. "hello", a sentence and a command do not.
+pub fn is_secret(text: str) -> bool {
+    let words = text.trim().split(" ")
+    for word in words { if word.len() >= 20 || word.contains("=") { return true } }
+    words.len() == 1 && text.len() >= 8 && !text.starts_with("/")
+}
+
+/// `text` without what no key has: spaces, line breaks, quotes, and what pages add that nobody sees.
+pub fn visible(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b > ' ' && b < 0x7f && b != '"' && b != '\'' && b != '`' { out.push_byte(b) }
+    }
+    out.into_str() ?? ""
+}
 
 pub fn start(base: str, key: str) -> Check needs { app.sys.C } {
-    Check {
-        key: key.clone(), handle: app.sys.C.net_open("$base/credits", app.request.headers(key), ""),
-        until: std.u64.saturating_add(app.sys.C.now_ms(), LONGEST_MS),
-    }
+    Check { key: key.clone(), handle: app.sys.C.net_open("$base/credits", app.request.headers(key), ""), since: app.sys.C.now_ms() }
 }
 
 /// None while the answer is on its way. Only a clear no throws the key away.
 pub fn Check.poll(mut c: Check) -> Option<Verdict> needs { app.sys.C } {
-    let status = if c.handle < 0 { -1 } else { app.sys.C.net_status(c.handle) }
-    let late = app.sys.C.now_ms() >= c.until
-    if status == 200 && !late {
-        let buf: [u8; 4096] = [0; 4096]
-        loop {
-            let n = app.sys.C.net_read(c.handle, mut buf)
-            if n < 0 { break }
-            if n == 0 { return .None }
-            if c.body.len() < 65536 { c.body.push_bytes(buf[0..n.to_u64()]) }
-        }
-    } else if status == 0 && !late { return .None }
-    c.stop()
-    c.key = ""
-    if status == 401 || status == 403 {
-        return .Some(Verdict { keep: false, good: false, text: "The gateway did not accept this key, so it is not saved. Make one at https://vercel.com/ai-gateway" })
+    let late = app.sys.C.now_ms() >= c.since + LONGEST_MS
+    let buf: [u8; 4096] = [0; 4096]
+    while !late {
+        let n = app.sys.C.net_read(c.handle, mut buf)
+        if n == 0 { return .None }
+        if n < 0 { break }
+        if c.body.len() < 65536 { c.body.push_bytes(buf[0..n.to_u64()]) }
     }
-    if status <= 0 || late { return .Some(Verdict { good: false, text: "API key saved, but the gateway did not answer, so it is not checked" }) }
+    let status = if late { -1 } else { app.sys.C.net_status(c.handle) }
+    let n = if late { 0 } else { app.sys.C.net_error(c.handle, mut buf).to_u64() }
+    let why = if n > 0 { std.text.from_utf8_lossy(buf[0..n]) } else { "it took longer than 10 seconds" }
+    let key = std.mem.take(mut c.key)
+    c.stop()
+    if status < 0 { return .Some(Verdict { good: false, text: "No answer from the gateway: $why" }) }
+    if status != 200 && status != 404 {
+        // What the gateway says about a wrong key is meant for programs.
+        if status == 401 { c.body.clear() }
+        let said = app.stream.error_text("The gateway", status, c.body.view_of())
+        return .Some(Verdict { keep: status != 401 && status != 403, good: false, text: said.replace(key, "[key]") })
+    }
     let left = app.credits.text(c.body.view_of())
-    if left.starts_with("$$0.00") { return .Some(Verdict { good: false, text: "API key saved, but it has no credits left. Add some at https://vercel.com/ai-gateway" }) }
-    .Some(if left.is_empty() { Verdict {} } else { Verdict { text: "API key saved · $left" } })
+    if left.starts_with("$$0.00") {
+        // The free credits of a new account start with its first request.
+        if left.ends_with(" $$0.00 used") { return .Some(Verdict {}) }
+        return .Some(Verdict { good: false, text: "The account has no credits left. Add some at https://vercel.com/ai-gateway" })
+    }
+    .Some(Verdict { text: left })
 }
 
 pub fn Check.busy(c: Check) -> bool { !c.key.is_empty() }
@@ -43,4 +97,5 @@ pub fn Check.busy(c: Check) -> bool { !c.key.is_empty() }
 pub fn Check.stop(mut c: Check) needs { app.sys.C } {
     if c.handle >= 0 { app.sys.C.net_close(c.handle) }
     c.handle = -1
+    c.key = ""
 }

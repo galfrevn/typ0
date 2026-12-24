@@ -16,9 +16,8 @@ pub fn main() -> u8 {
             .Acp => app.acp.run(args, app.config.load())
             .Login => {
                 let cfg = app.config.load()
-                if args.prompt.is_empty() || app.providers.is_name(cfg, args.prompt) {
-                    app.tui.run(args, cfg, cwd())
-                } else { app_login(cfg, args.prompt) }
+                let (name, key) = app.login.read(cfg, args.prompt)
+                if key.is_empty() { app.tui.run(args, cfg, cwd()) } else { app_login(cfg, name, key) }
             }
             .Models => app_list_models(app.config.load()),
             .Sessions => app_list_sessions(),
@@ -65,15 +64,16 @@ priv fn app_list_models(cfg: app.config.Config) -> u8 needs { app.sys.C, std.sys
 }
 
 @inline(never)
-priv fn app_login(cfg: app.config.Config, text: str) -> u8 needs { app.sys.C, std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+priv fn app_login(cfg: app.config.Config, name: str, key: str) -> u8 needs { app.sys.C, std.sys.Fs, std.sys.Stdio, std.sys.Env } {
     let v = app.login.Verdict {}
-    if !text.contains(" ") {
-        let check = app.login.start(cfg.base, text)
+    if name.is_empty() {
+        std.sys.Stdio.eprintln(app.login.ASKING)
+        let check = app.login.start(cfg.base, key)
         while check.busy() {
             if check.poll() is .Some(answer) { v = answer } else { let _ = app.sys.C.wait(500) }
         }
     }
-    if v.keep && app.providers.save_key(cfg, text) is .None { v = app.login.Verdict { keep: false, good: false, text: "could not save the key" } }
+    v.save(name, key)
     if v.good { say("${v.text}\n") } else { std.sys.Stdio.eprintln("$NAME: ${v.text}") }
     if v.keep { 0 } else { 1 }
 }

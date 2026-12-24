@@ -29,7 +29,7 @@ typ0       # start
 typ0 -c    # or pick up where you left off
 ```
 
-Type `/login` once to save your key, then say what you want done. `@` adds a file, `!` runs a command, `/` lists the rest, and `ctrl+d` leaves. In scripts, use `ask`:
+The first time, it asks for your key and checks it; `/login` takes another one later. Then say what you want done. `@` adds a file, `!` runs a command, `/` lists the rest, and `ctrl+d` leaves. In scripts, use `ask`:
 
 ```sh
 git diff | typ0 ask "what could break here?"

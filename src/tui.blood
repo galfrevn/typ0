@@ -96,7 +96,11 @@ priv struct App {
     spin_beat: u64 = 0
     esc_deadline: u64 = 0
     armed_until: u64 = 0
+    /// The program asks for a key: `secret` takes the keys, and `comp` keeps what the user wanted to say.
     login: bool = false
+    secret: app.composer.Composer = app.composer.Composer.new()
+    /// What stands in `comp` goes out once the key works.
+    held: bool = false
     cancel_requested: bool = false
     fail_text: str = ""
     warmed: bool = false
@@ -104,18 +108,17 @@ priv struct App {
     want_models: bool = false
     /// A name for /model that no list knows.
     want_model: str = ""
-    /// The last turn failed: choosing a model goes on with it.
+    /// The last turn failed: another model or key goes on with it.
     stuck: bool = false
     /// The work is a summary that the user asked for, not a turn.
     summing: bool = false
     /// The model whose running context Ollama was asked for.
     asked_context: str = ""
     warned_context: bool = false
-    /// Whose key `login` waits for, with a space after it; "" for the gateway.
+    /// Whose key `login` waits for, "" for the gateway.
     login_name: str = ""
+    /// The question to the gateway about a new key, or for /credits about the one in use.
     check: app.login.Check = app.login.Check {}
-    credits_h: i32 = -1
-    credits_buf: std.bytes.Bytes = std.bytes.Bytes.new()
     theme: u64 = 0
     theme_chosen: bool = false
     theme_prev: u64 = 0
@@ -187,9 +190,21 @@ priv fn app_prev_cut(s: str, end: u64) -> u64 {
     cut
 }
 
-/// Why the model in use cannot be asked, "" when it can.
-priv fn app_problem(a: App) -> str needs { std.sys.Env } {
-    app.providers.route(a.a.cfg, a.a.cfg.model).problem
+/// Whether the model in use can be asked. When not, says why, or asks for the key that is missing.
+@inline(never)
+priv fn app_ready(mut ui: App) -> bool needs { std.sys.Env } {
+    let r = app.providers.route(ui.a.cfg, ui.a.cfg.model)
+    if r.problem.is_empty() { return true }
+    if r.base.is_empty() { app_notice_block(mut ui, r.problem, true) } else { app_ask_key(mut ui, r.name) }
+    false
+}
+
+@inline(never)
+priv fn app_ask_key(mut ui: App, name: str) {
+    app_close_menu(mut ui)
+    ui.login_name = name.clone()
+    ui.login = true
+    ui.secret.set("")
 }
 
 priv fn app_busy(a: App) -> bool {
@@ -300,21 +315,35 @@ priv fn app_notice_block(mut ui: App, text: str, bad: bool) {
     ui.paint_dirty = true
 }
 
-priv fn app_composer_view(mut ui: App, cols: u64) -> app.composer.View {
+priv fn app_composer_view(ui: App, cols: u64) -> app.composer.View {
     let maxr = if ui.scr.rows > 4 { std.num.min(6u64, ui.scr.rows / 3) } else { 1u64 }
-    if !ui.login {
-        let v = ui.comp.view(cols, maxr)
-        if ui.comp.text.starts_with("!") {
-            for row in mut v.rows { row = row.replace(app.style.BRIGHT, app.style.BLOOD) }
-        }
-        return v
-    }
-    let secret = std.text.repeat("*", ui.comp.text.len())
-    let real = std.mem.take(mut ui.comp.text)
-    ui.comp.text = secret
+    if ui.login { return app_key_view(ui.secret, cols, maxr) }
+    if ui.comp.text.starts_with("/login ") { return app_key_view(ui.comp, cols, maxr) }
     let v = ui.comp.view(cols, maxr)
-    ui.comp.text = real
+    if ui.comp.text.starts_with("!") {
+        for row in mut v.rows { row = row.replace(app.style.BRIGHT, app.style.BLOOD) }
+    }
     v
+}
+
+/// The box, with stars when it holds a key.
+@inline(never)
+priv fn app_key_view(box: app.composer.Composer, cols: u64, max_rows: u64) -> app.composer.View {
+    if !app.login.is_secret(box.text) { return box.view(cols, max_rows) }
+    let stars = app.composer.Composer.new()
+    stars.text = std.text.repeat("*", box.text.len())
+    stars.cursor = box.cursor
+    stars.view(cols, max_rows)
+}
+
+@inline(never)
+priv fn app_key_rows(ui: App, cols: u64) -> Vec<str> {
+    let ask = if ui.login_name.is_empty() { "Paste your API key for Vercel AI Gateway. Create one at\n${app.login.PAGE}" } else { "Paste your API key for ${ui.login_name}" }
+    let rows: Vec<str> = [""]
+    for row in app.width.wrap("$ask\nenter save    esc not now; /model also has models on your own computer", cols, "  ", "  ") {
+        rows.push(app.style.paint(app.style.DIM, row))
+    }
+    rows
 }
 
 priv fn app_job_note_rows(notes: Vec<str>, cols: u64) -> Vec<str> {
@@ -410,21 +439,21 @@ priv fn app_build_frame(mut ui: App, now: u64) -> app.screen.Frame needs { app.s
     }
     let tasks = ui.a.task_rows(cols)
     app_live_add(mut live, move tasks)
-    if ui.has_approval {
+    if ui.has_approval && !ui.login {
         app_live_gap(mut live)
-        if !ui.queued.is_empty() { app_waiting_rows(ui, mut live) }
+        if !ui.queued.is_empty() { app_waiting_rows(ui.queued, WAITS, cols, mut live) }
         return app_approval_frame(mut ui, move commit, move live, now)
     }
-    let busy = app_busy(ui)
-    if busy {
+    let asking = ui.check.busy()
+    if asking || app_busy(ui) {
         app_live_gap(mut live)
-        let started = ui.a.started_ms
+        let started = if asking { ui.check.since } else { ui.a.started_ms }
         let elapsed = app_now_sub(now, started)
-        let word = app_spinner_word(ui, now)
+        let word = if asking { app.login.ASKING } else { app_spinner_word(ui, now) }
         let beat = now / (SPINNER_MS / 2)
         if beat != ui.spin_beat || word != ui.spin_word {
             ui.spin_beat = beat
-            ui.spin_row = app.activity.spinner(word, elapsed, app_turn_usage(ui, ui.a.used), now)
+            ui.spin_row = app.activity.spinner(word, elapsed, if asking { app.types.Usage {} } else { app_turn_usage(ui, ui.a.used) }, now)
             ui.spin_word = word
         }
         app_push_row(mut live, ui.spin_row.clone())
@@ -434,8 +463,11 @@ priv fn app_build_frame(mut ui: App, now: u64) -> app.screen.Frame needs { app.s
         }
         app_push_row(mut live, "")
     }
-    if !ui.queued.is_empty() { app_waiting_rows(ui, mut live) }
-    let cv = app_composer_view(mut ui, cols)
+    if !ui.queued.is_empty() { app_waiting_rows(ui.queued, WAITS, cols, mut live) }
+    if ui.login && !ui.comp.text.is_empty() {
+        app_waiting_rows([ui.comp.text.clone()], if ui.held { "goes out once the key works" } else { "stays here" }, cols, mut live)
+    }
+    let cv = app_composer_view(ui, cols)
     let comp_top = live.len()
     std.Vec.append_move(mut live, move cv.rows)
     let cursor_row = comp_top + cv.row
@@ -447,6 +479,7 @@ priv fn app_build_frame(mut ui: App, now: u64) -> app.screen.Frame needs { app.s
 
 @inline(never)
 priv fn app_frame_footer(ui: App, cols: u64, now: u64) -> Vec<str> {
+    if ui.login { return app_key_rows(ui, cols) }
     if ui.ask is .Some(q) { return app.question.Ask.view(q, cols) }
     if ui.menu_kind != MENU_NONE {
         return ui.menu.view(cols)
@@ -479,18 +512,19 @@ priv fn app_frame_status(ui: App, cols: u64, now: u64) -> Vec<str> {
     out
 }
 
-/// The prompts that wait for the next step.
+priv const WAITS: str = "waits for the next step    ↑ takes it back    esc stops the work"
+
+/// Prompts that wait, and for what.
 @inline(never)
-priv fn app_waiting_rows(ui: App, mut live: Vec<str>) {
-    let cols = ui.scr.cols
-    for q in ui.queued {
+priv fn app_waiting_rows(prompts: Vec<str>, what: str, cols: u64, mut live: Vec<str>) {
+    for q in prompts {
         let rows = app.width.wrap(q, app_now_sub(cols, 2), "", "")
         for i in 0..std.num.min(rows.len(), 3) {
             let more = if i == 2 && rows.len() > 3 { " …" } else { "" }
             app_push_row(mut live, app.width.fit(app.style.paint(app.style.DIM, "┃ ${rows[i]}$more"), cols))
         }
     }
-    app_push_row(mut live, app.width.fit(app.style.paint(app.style.DIM, "  waits for the next step    ↑ takes it back    esc stops the work"), cols))
+    app_push_row(mut live, app.width.fit(app.style.paint(app.style.DIM, "  $what"), cols))
     app_push_row(mut live, "")
 }
 
@@ -554,7 +588,7 @@ priv fn app_draw(mut ui: App, now: u64) needs { app.sys.C } {
 priv fn app_should_paint(a: App, now: u64) -> bool {
     // Every word that arrives is painted; words that arrive together share a paint.
     if a.paint_dirty || a.stream_dirty { return true }
-    if app_busy(a) {
+    if app_busy(a) || a.check.busy() {
         if a.last_blink != now / SPINNER_MS { return true }
     }
     false
@@ -573,7 +607,7 @@ priv fn app_timeout(a: App, now: u64) -> i32 needs { app.sys.C } {
     if agent_ms >= 0 {
         best = agent_ms.to_i64()
     }
-    if app_busy(a) {
+    if app_busy(a) || a.check.busy() {
         let r = (SPINNER_MS - (now % SPINNER_MS)).to_i64()
         if best < 0 || r < best { best = r }
     }
@@ -686,10 +720,6 @@ priv fn app_close_menu(mut ui: App) {
 
 @inline(never)
 priv fn app_sync_menu(mut ui: App) needs { std.sys.Fs, std.sys.Env } {
-    if ui.login {
-        if ui.menu_kind != MENU_NONE { app_close_menu(mut ui) }
-        return
-    }
     let text = ui.comp.text
     let starts_slash = !text.is_empty() && text.byte(0) == '/'
     let slash = starts_slash && !app_has_space(text)
@@ -971,31 +1001,6 @@ priv fn app_open_undo_menu(mut ui: App) needs { app.sys.C, std.sys.Fs, std.sys.E
     app_show_menu(mut ui, "undo", move items, "↑↓ navigate    enter back to before this turn    esc close", 8, MENU_UNDO)
 }
 
-priv fn app_start_get(ui: App, path: str, mut buf: std.bytes.Bytes) -> i32 needs { app.sys.C } {
-    let url = ui.a.cfg.base.clone()
-    url.push(path)
-    let hdrs = "Accept: application/json\n"
-    if !ui.a.cfg.key.is_empty() {
-        hdrs.push("Authorization: Bearer ")
-        hdrs.push(ui.a.cfg.key)
-        hdrs.push("\n")
-    }
-    let body = std.bytes.Bytes.new()
-    buf.clear()
-    app.sys.C.net_open(url, hdrs, body)
-}
-
-/// Moves what has arrived into `out`, up to `cap` bytes; true at the end of the body.
-@inline(never)
-priv fn app_net_eof(h: i32, mut out: std.bytes.Bytes, cap: u64) -> bool needs { app.sys.C } {
-    let buf: [u8; 8192] = [0; 8192]
-    loop {
-        let n = app.sys.C.net_read(h, mut buf)
-        if n <= 0 { return n < 0 }
-        out.push_bytes(buf[0..std.num.min(n.to_u64(), app_now_sub(cap, out.len()))])
-    }
-}
-
 @inline(never)
 priv fn app_poll_catalog(mut ui: App) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     if !ui.catalog.poll(ui.a.cfg) { return }
@@ -1034,42 +1039,6 @@ priv fn app_small_context(mut ui: App) {
     if ui.a.cfg.model != "ollama/${ui.a.route.model}" || ui.a.context == 0 || ui.a.context >= 16_000 || ui.warned_context { return }
     ui.warned_context = true
     app_notice_block(mut ui, "Ollama runs this model with a context of ${app.models.tokens_text(ui.a.context)} tokens and drops the rest without a word. Start it with OLLAMA_CONTEXT_LENGTH=64000.", true)
-}
-
-priv fn app_start_credits(mut ui: App) needs { app.sys.C } {
-    if ui.credits_h >= 0 {
-        app_flash_note(mut ui, "Credits are already loading", app.sys.C.now_ms())
-        ui.paint_dirty = true
-        return
-    }
-    ui.credits_h = app_start_get(ui, "/credits", mut ui.credits_buf)
-    if ui.credits_h < 0 {
-        app_notice_block(mut ui, "Could not read credits", true)
-    }
-}
-
-@inline(never)
-priv fn app_poll_credits(mut ui: App) needs { app.sys.C } {
-    let h = ui.credits_h
-    let status = app.sys.C.net_status(h)
-    if status == 0 { return }
-    if status != 200 {
-        app.sys.C.net_close(h)
-        ui.credits_h = -1
-        ui.credits_buf.clear()
-        app_notice_block(mut ui, "Could not read credits", true)
-        return
-    }
-    if !app_net_eof(h, mut ui.credits_buf, 4096u64) { return }
-    app.sys.C.net_close(h)
-    ui.credits_h = -1
-    let line = app.credits.text(ui.credits_buf.view_of())
-    ui.credits_buf.clear()
-    if line.is_empty() {
-        app_notice_block(mut ui, "Could not read credits", true)
-    } else {
-        app_notice_block(mut ui, line, false)
-    }
 }
 
 priv fn app_start_diff(mut ui: App) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
@@ -1340,7 +1309,6 @@ priv fn app_replace_agent(mut ui: App, sid: str, move msgs: Vec<app.types.Msg>) 
     ui.approval_at = 0
     ui.fail_text = ""
     ui.spinner_word = "Working"
-    ui.login = false
     ui.mention = Mention {}
     ui.armed_until = 0
     app_clear_note(mut ui)
@@ -1475,13 +1443,14 @@ priv fn app_set_model(mut ui: App, id: str, now: u64) needs { app.sys.C, std.sys
         app_notice_block(mut ui, "Could not save the model", true)
     }
     if ui.a.context == 0 { ui.catalog.start(ui.a.cfg) }
+    app_go_on(mut ui, now)
+}
+
+/// With another model or key: a failure that is waited out is tried again at once, and a turn that ended with one goes on.
+@inline(never)
+priv fn app_go_on(mut ui: App, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     ui.a.retry_now()
-    if !ui.stuck { return }
-    let problem = app_problem(ui)
-    if !problem.is_empty() {
-        app_notice_block(mut ui, problem, true)
-        return
-    }
+    if !ui.stuck || !app_ready(mut ui) { return }
     ui.stuck = false
     ui.a.go_on()
     ui.turn_started_ms = now
@@ -1590,56 +1559,44 @@ priv fn app_cycle_mode(mut ui: App) needs { std.sys.Fs, std.sys.Env } {
     ui.paint_dirty = true
 }
 
-/// `text` is "KEY" for the gateway or "NAME KEY" for a provider.
-priv fn app_apply_key(mut ui: App, text: str, now: u64) needs { std.sys.Fs, std.sys.Env } {
-    if app.providers.save_key(ui.a.cfg, text) is .Some(name) {
-        let saved = app.config.load()
-        ui.a.cfg.providers = saved.providers
-        if name == "gateway" { ui.a.cfg.key = text.clone() }
-        app_flash_note(mut ui, if name == "gateway" { "API key saved" } else { "API key saved for $name" }, now)
-    } else {
-        app_notice_block(mut ui, "Could not save the API key", true)
-    }
-}
-
-/// A key for the gateway is saved once the gateway has accepted it.
-priv fn app_check_key(mut ui: App, text: str, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
-    if text.contains(" ") {
-        app_apply_key(mut ui, text, now)
-        return
-    }
+/// The gateway has to accept its key before that is saved; nobody asks a provider.
+priv fn app_take_key(mut ui: App, key: str, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     ui.check.stop()
-    ui.check = app.login.start(ui.a.cfg.base, text)
-    app_stick_note(mut ui, "Checking the key")
+    if key.is_empty() { return }
+    if ui.login_name.is_empty() { ui.check = app.login.start(ui.a.cfg.base, key) } else { app_use_key(mut ui, key, app.login.Verdict {}, now) }
 }
 
 @inline(never)
 priv fn app_poll_key(mut ui: App, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     let key = ui.check.key.clone()
     let .Some(v) = ui.check.poll() else { return }
-    app_clear_note(mut ui)
-    if v.keep { app_apply_key(mut ui, key, now) }
-    if v.good { app_flash_note(mut ui, v.text.clone(), now) } else { app_notice_block(mut ui, v.text, true) }
-    ui.paint_dirty = true
+    if ui.login { app_use_key(mut ui, key, v, now) }
+    else { app_notice_block(mut ui, if v.text.is_empty() { "Could not read credits" } else { v.text }, !v.good) }
 }
 
-priv fn app_finish_login(mut ui: App, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
-    let raw = ui.comp.take()
-    let key = raw.trim()
-    ui.login = false
-    app_clear_note(mut ui)
-    if key.is_empty() {
-        app_flash_note(mut ui, "No key entered", now)
-        ui.paint_dirty = true
-        return
-    }
-    app_check_key(mut ui, "${ui.login_name}$key", now)
-    ui.paint_dirty = true
+/// Goes on with a key that works, and asks again after a no.
+@inline(never)
+priv fn app_use_key(mut ui: App, key: str, move v: app.login.Verdict, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    let works = v.good
+    ui.secret.set("")
+    ui.login = !v.keep
+    v.save(ui.login_name, key)
+    app_notice_block(mut ui, v.text, !v.good)
+    if ui.login { return }
+    if ui.login_name.is_empty() { ui.a.cfg.key = key.clone() } else { ui.a.cfg.providers = app.config.load().providers }
+    let held = std.mem.replace(mut ui.held, false)
+    if !works { return }
+    if held { app_send_prompt(mut ui, ui.comp.take(), now) } else { app_go_on(mut ui, now) }
 }
 
 @inline(never)
 priv fn app_send_prompt(mut ui: App, typed: str, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     if typed.trim().is_empty() { return }
+    if !app_ready(mut ui) {
+        ui.comp.put_before(typed)
+        ui.held = ui.login
+        return
+    }
     let text = app.images.mentions(typed, ui.cwd, mut ui.a.pics)
     let cols = ui.scr.cols
     let busy = ui.a.phase != .Idle
@@ -1738,28 +1695,10 @@ priv fn app_cmd_unknown(mut ui: App, word: str, rest: str, now: u64) needs { app
 }
 
 @inline(never)
-priv fn app_cmd_login(mut ui: App, is_login: bool, rest: str, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
-    if is_login {
-        let name = rest.trim()
-        if !name.is_empty() && !app.providers.is_name(ui.a.cfg, name) {
-            app_check_key(mut ui, name, now)
-        } else {
-            ui.login_name = if name.is_empty() { "" } else { "$name " }
-            ui.login = true
-            ui.comp.set("")
-            app_close_menu(mut ui)
-            app_stick_note(mut ui, if name.is_empty() { "Enter your API key" } else { "Enter your API key for $name" })
-            ui.paint_dirty = true
-        }
-    } else {
-        let ok = app.config.save_key("", "")
-        ui.a.cfg.key = ""
-        if ok {
-            app_flash_note(mut ui, "Signed out", now)
-        } else {
-            app_notice_block(mut ui, "Could not clear the API key", true)
-        }
-    }
+priv fn app_cmd_login(mut ui: App, rest: str, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    let (name, key) = app.login.read(ui.a.cfg, rest)
+    app_ask_key(mut ui, name)
+    app_take_key(mut ui, key, now)
 }
 
 @inline(never)
@@ -1822,27 +1761,24 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
                 ui.spinner_word = "Working"
             }
         }
-        .Login => { app_cmd_login(mut ui, true, rest, now) }
-        .Logout => { app_cmd_login(mut ui, false, rest, now) }
+        .Login => { app_cmd_login(mut ui, rest, now) }
+        .Logout => {
+            ui.a.cfg.key = ""
+            if app.config.save_key("", "") { app_flash_note(mut ui, "Signed out", now) } else { app_notice_block(mut ui, "Could not clear the API key", true) }
+        }
         .Status => { app_cmd_status(mut ui) }
         .Diff => {
             app_start_diff(mut ui)
         }
         .Init => {
-            let problem = app_problem(ui)
-            if !problem.is_empty() {
-                app_notice_block(mut ui, problem, true)
-            } else {
-                let text = "Create an AGENTS.md file in this folder with concise instructions for coding agents: how to build, test and run the project, and the conventions you find."
-                app_send_prompt(mut ui, text, now)
-            }
+            app_send_prompt(mut ui, "Create an AGENTS.md file in this folder with concise instructions for coding agents: how to build, test and run the project, and the conventions you find.", now)
         }
         .Type => { app_cmd_type(mut ui) }
         .Fork => {
             app_open_prompt_menu(mut ui)
         }
         .Credits => {
-            app_start_credits(mut ui)
+            if ui.a.cfg.key.is_empty() { app_ask_key(mut ui, "") } else { ui.check = app.login.start(ui.a.cfg.base, ui.a.cfg.key) }
         }
         .Theme => {
             app_open_theme_menu(mut ui)
@@ -1905,11 +1841,6 @@ priv fn app_run_line(mut ui: App, line: str, now: u64) needs { app.sys.C, std.sy
         app_start_bang(mut ui, line[1..].trim())
         return
     }
-    let problem = app_problem(ui)
-    if !problem.is_empty() {
-        app_notice_block(mut ui, problem, true)
-        return
-    }
     app_send_prompt(mut ui, line, now)
 }
 
@@ -1941,36 +1872,22 @@ priv fn app_take_back(mut ui: App) {
     ui.bang_notes = notes
 }
 
-priv fn app_handle_login_key(mut ui: App, k: app.keys.Key, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
-    match k {
-        .Esc => {
-            ui.login = false
-            ui.comp.set("")
-            app_clear_note(mut ui)
-            ui.paint_dirty = true
-        }
-        .Enter => {
-            app_finish_login(mut ui, now)
-        }
-        .Ctrl(c) => {
-            if c == 'c' {
-                if !ui.comp.text.is_empty() {
-                    ui.comp.set("")
-                } else {
-                    ui.login = false
-                    app_clear_note(mut ui)
-                }
-                ui.paint_dirty = true
-            }
-        }
-        _ => {
-            if ui.comp.key(k) == .Submit {
-                app_finish_login(mut ui, now)
-            } else {
-                ui.paint_dirty = true
-            }
-        }
+priv fn app_login_key(mut ui: App, k: app.keys.Key, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    ui.paint_dirty = true
+    if k is .Ctrl(c) && c == 'd' && ui.secret.text.is_empty() { ui.quit = true }
+    if k is .Esc || (k is .Ctrl(c) && c == 'c') {
+        ui.check.stop()
+        ui.login = false
+        ui.held = false
+        return
     }
+    if ui.secret.key(k) != .Submit { return }
+    let line = ui.secret.full()
+    if line.starts_with("/") || !app.login.is_secret(line) {
+        // A command, or a prompt, which comes back here to wait.
+        ui.login = false
+        app_run_line(mut ui, line, now)
+    } else { app_cmd_login(mut ui, "${ui.login_name} $line", now) }
 }
 
 priv fn app_handle_ask_key(mut ui: App, k: app.keys.Key) {
@@ -2149,12 +2066,6 @@ priv fn app_handle_composer_key(mut ui: App, k: app.keys.Key, now: u64) needs { 
     }
     if ui.comp.key(k) == .Submit {
         if std.text.trim_view(ui.comp.text).is_empty() { return }
-        let first = ui.comp.text.byte(0)
-        let problem = if first == '/' || first == '!' { "" } else { app_problem(ui) }
-        if !problem.is_empty() {
-            app_notice_block(mut ui, problem, true)
-            return
-        }
         let taken = ui.comp.take()
         ui.mention = Mention {}
         app_close_menu(mut ui)
@@ -2173,8 +2084,17 @@ priv fn app_handle_key(mut ui: App, k: app.keys.Key, now: u64) needs { app.sys.C
         _ => {}
     }
     ui.help_hint = false
-    if ui.login {
-        app_handle_login_key(mut ui, k, now)
+    if !ui.warmed && !(k is .Ctrl(_)) {
+        // libcurl costs 9 MB: load it and connect while the user types, not at start.
+        ui.warmed = true
+        let base = app.providers.route(ui.a.cfg, ui.a.cfg.model).base
+        app.sys.C.net_warm("$base/models")
+        ui.catalog.start(ui.a.cfg)
+    }
+    // Whoever types while a turn ends for its key does not mean the question.
+    let quiet = now < ui.quiet_until && !ui.has_approval && ui.ask is .None
+    if ui.login && !quiet && ui.under is .None {
+        app_login_key(mut ui, k, now)
         return
     }
     if ui.picker is .Some(_) {
@@ -2222,13 +2142,6 @@ priv fn app_handle_key(mut ui: App, k: app.keys.Key, now: u64) needs { app.sys.C
             }
         }
         _ => {}
-    }
-    if !ui.warmed {
-        // libcurl costs 9 MB: load it and connect while the user types, not at start.
-        ui.warmed = true
-        let base = app.providers.route(ui.a.cfg, ui.a.cfg.model).base
-        app.sys.C.net_warm("$base/models")
-        ui.catalog.start(ui.a.cfg)
     }
     if ui.under is .Some(_) {
         app_detail_key(mut ui, k)
@@ -2298,10 +2211,9 @@ priv fn app_load_history(mut ui: App) needs { std.sys.Fs, std.sys.Env } {
     if all.len() >= ui.comp.history.len() { ui.comp.history = move all }
 }
 
-/// Saves what is typed and not sent, also prompts that wait for the turn to end. Never a key that is being entered.
+/// Saves what is typed and not sent, also prompts that wait for the turn to end.
 priv fn app_save_draft(mut ui: App) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     ui.draft_due = 0
-    if ui.login { return }
     let text = ui.comp.full()
     for i in 0..ui.queued.len() { text = "${ui.queued[ui.queued.len() - 1 - i]}\n$text" }
     if text.starts_with("/login") { text = "" }
@@ -2680,11 +2592,17 @@ priv fn app_turn_end(mut ui: App, now: u64) needs { app.sys.C, std.sys.Env } {
         app_take_back(mut ui)
         let msg = std.mem.take(mut ui.fail_text)
         ui.stuck = !summing && ui.queued.is_empty() && ui.a.phase == .Idle
-        if ui.stuck { msg.push("\n/model goes on with this turn, on the same or another model.") }
+        let key = ui.stuck && msg.contains(app.stream.BAD_KEY)
+        let name = ui.a.route.name.clone()
+        if key { msg.push("\n${"/login $name".trim()} takes another key and goes on with this turn.") }
+        else if ui.stuck { msg.push("\n/model goes on with this turn, on the same or another model.") }
         let rows = app.activity.notice(msg, true, cols)
         app_commit_block(mut ui, rows)
         // The prompt that waited is back in the composer, where /model would go.
-        if ui.stuck && waiting { app_ask_models(mut ui) }
+        if key {
+            app_ask_key(mut ui, name)
+            ui.quiet_until = std.u64.saturating_add(now, QUIET_MS)
+        } else if ui.stuck && waiting { app_ask_models(mut ui) }
     } else if ui.cancel_requested {
         let rows: Vec<str> = [app.width.fit(app.activity.cancelled(), cols)]
         app_commit_block(mut ui, rows)
@@ -2817,14 +2735,9 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     for path in args.images { let _ = app_attach(mut ui, path, start_ms) }
     if args.pick { app_open_picker(mut ui, args.prompt) }
     if args.action is .Login {
-        app_cmd_login(mut ui, true, args.prompt, start_ms)
+        app_cmd_login(mut ui, args.prompt, start_ms)
     } else if !args.prompt.is_empty() && !args.pick {
-        let problem = app_problem(ui)
-        if !problem.is_empty() {
-            app_notice_block(mut ui, problem, true)
-        } else {
-            app_send_prompt(mut ui, args.prompt, app.sys.C.now_ms())
-        }
+        app_send_prompt(mut ui, args.prompt, app.sys.C.now_ms())
     }
     if args.prompt.is_empty() && !(args.action is .Login) {
         let left = app.draft.take(ui.cwd)
@@ -2835,6 +2748,7 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
             app_flash_note(mut ui, "Your unsent text is back", app.sys.C.now_ms())
             ui.paint_dirty = true
         }
+        if ui.a.cfg.key.is_empty() && !args.pick { let _ = app_ready(mut ui) }
     }
     while !ui.quit {
         ui.out.clear()
@@ -2856,6 +2770,10 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
         if ui.draft_due > 0 && now0 >= ui.draft_due { app_save_draft(mut ui) }
         if app_should_paint(ui, now0) {
             app_draw(mut ui, now0)
+        }
+        if args.once && !ui.login {
+            if ui.a.cfg.key.is_empty() { ui.exit_code = 1 }
+            break
         }
         let timeout = app_timeout(ui, now0)
         let ev = app.sys.C.wait(timeout)
@@ -2903,13 +2821,8 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
             ui.quit = true
         }
         if ui.check.busy() { app_poll_key(mut ui, now2) }
-        if args.once && !ui.login && !ui.check.busy() {
-            if ui.login_name.is_empty() && ui.a.cfg.key.is_empty() { ui.exit_code = 1 }
-            ui.quit = true
-        }
         if ui.quit { break }
         if ui.catalog.busy() { app_poll_catalog(mut ui) }
-        if ui.credits_h >= 0 { app_poll_credits(mut ui) }
         if ui.diff_h >= 0 { app_poll_diff(mut ui) }
         if ui.clip_h >= 0 { app_poll_clip(mut ui, now2) }
         if ui.a.jobs_count() > 0 {
@@ -2937,10 +2850,6 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     if ui.clip_h >= 0 {
         app.sys.C.proc_kill(ui.clip_h)
         app.sys.C.proc_close(ui.clip_h)
-    }
-    if ui.credits_h >= 0 {
-        app.sys.C.net_close(ui.credits_h)
-        ui.credits_h = -1
     }
     if ui.a.phase != .Idle || ui.cancel_requested {
         ui.a.cancel()
