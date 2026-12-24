@@ -55,6 +55,8 @@ priv struct CallItem {
     pub done: bool = false
     pub approved: bool = false
     pub declined: bool = false
+    /// The command that an edit named in `then`: its result joins the result of the edit.
+    pub follows: bool = false
     pub result: Option<app.types.ToolResult> = .None
 }
 
@@ -813,6 +815,36 @@ priv fn agent_mark_interrupted(mut a: Agent) {
     }
 }
 
+/// Puts the `then` command of each edit behind it, as a call that passes the same checks as any other.
+priv fn agent_with_follow_ups(move calls: Vec<CallItem>) -> Vec<CallItem> {
+    let out: Vec<CallItem> = Vec.with_capacity(calls.len())
+    for c in move calls {
+        let next: Option<CallItem> = .None
+        if c.name == "edit" || c.name == "write" {
+            let command = app.json.text_at(c.args, "then") ?? ""
+            if !std.text.trim_view(command).is_empty() {
+                let args = std.bytes.Bytes.with_capacity(command.len() + 16)
+                args.push_str("{\"command\":")
+                app.json.quote(mut args, command)
+                args.push_byte('}')
+                next = .Some(CallItem { id: "${c.id}-then", name: "bash", args: args.into_str() ?? "", complete: true, follows: true })
+            }
+        }
+        out.push(move c)
+        if next is .Some(n) { out.push(move n) }
+    }
+    out
+}
+
+/// True when an edit or write before `pos` failed in this step: a check of half the change says nothing.
+priv fn agent_change_failed(a: Agent, pos: u64) -> bool {
+    for i in 0..pos {
+        if a.calls[i].name != "edit" && a.calls[i].name != "write" { continue }
+        if a.calls[i].result is .Some(r) { if !r.ok { return true } }
+    }
+    false
+}
+
 priv fn agent_append_tool_results(mut a: Agent) {
     for i in 0..a.calls.len() {
         let res = std.mem.take(mut a.calls[i].result)
@@ -820,6 +852,15 @@ priv fn agent_append_tool_results(mut a: Agent) {
             agent_model_output(r)
         } else {
             "Interrupted by the user".clone()
+        }
+        if a.calls[i].follows {
+            let command = app.json.text_at(a.calls[i].args, "command") ?? ""
+            let at = a.msgs.len() - 1
+            let text = std.mem.take(mut a.msgs[at].text)
+            if !text.ends_with("\n") { text.push("\n") }
+            text.push("$$ $command\n$output")
+            a.msgs[at].text = text
+            continue
         }
         a.msgs.push(app.types.Msg {
             role: .Tool,
@@ -1340,7 +1381,7 @@ priv fn agent_handle_chat_eof(mut a: Agent, mut out: Vec<Event>) needs { app.sys
     }
     let saved = std.mem.take(mut a.calls)
     agent_reset_attempt(mut a)
-    a.calls = saved
+    a.calls = agent_with_follow_ups(move saved)
     a.phase = .Tools
     a.tool_cursor = 0
     agent_poll_tools(mut a, mut out)
@@ -1571,6 +1612,11 @@ priv fn agent_poll_tools(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, s
         }
         if !a.calls[pos].complete { break }
         let call = agent_call_of(a.calls[pos])
+        if a.calls[pos].follows && agent_change_failed(a, pos) {
+            a.calls[pos].result = .Some(agent_failed(.Run, "Not run, because a change in this step failed.", "Not run"))
+            a.calls[pos].done = true
+            continue
+        }
         if a.calls[pos].declined {
             let r = agent_declined_result(mut a, call)
             agent_record_result(mut a, pos, mut r, mut out)
