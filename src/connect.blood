@@ -1,0 +1,389 @@
+/// One connection workflow, driven by either the inline CLI or the TUI.
+/// No terminal output, sleeps, or blocking OAuth calls belong here.
+namespace app.connect
+
+@derive(Copy, Eq)
+pub enum Phase { Providers, Methods, Endpoint, Model, Key, Starting, Waiting, Checking, LoadingModels, ChooseModel, Done, Error, Cancelled }
+
+pub struct Flow {
+    pub phase: Phase = .Providers
+    pub provider: str = ""
+    pub method: str = ""
+    pub route: str = ""
+    pub error: str = ""
+    pub notice: str = ""
+    pub url: str = ""
+    pub code: str = ""
+    pub verified: bool = false
+    pub cfg: app.config.Config = app.config.Config {}
+    pub discovery: app.discovery.Catalog = app.discovery.Catalog {}
+    key_route: str = "openai"
+    handle: i32 = -1
+    deadline: u64 = 0
+    next_poll: u64 = 0
+    interval: u64 = 5
+    oauth_pending: bool = false
+    allow_unverified: bool = false
+    read_bytes: u64 = 0
+    catalog: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+pub fn Flow.new(provider: str, method: str) -> Flow needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    let f = Flow {}
+    if !provider.is_empty() { select_provider(mut f, provider, method) }
+    else if !method.is_empty() { f.method = method.clone() }
+    f
+}
+
+pub fn Flow.items(f: Flow) -> Vec<app.menu.Item> {
+    if f.phase == .ChooseModel {
+        let items = f.discovery.items.clone()
+        for item in mut items {
+            if item.value == f.cfg.model { item.tail = "current" }
+            if f.discovery.stale { item.tail = "cached" }
+        }
+        items.push(app.menu.Item { name: "Refresh models", about: "Fetch once from the provider", value: "@refresh" })
+        return items
+    }
+
+    if f.phase == .Providers {
+        return [
+            app.menu.Item { name: "OpenAI", about: "ChatGPT sign-in or API key", value: "openai" },
+            app.menu.Item { name: "Anthropic", about: "Claude API key", value: "anthropic" },
+            app.menu.Item { name: "Google Gemini", about: "Gemini API key", value: "google" },
+            app.menu.Item { name: "Vercel AI Gateway", about: "Gateway API key", value: "gateway" },
+            app.menu.Item { name: "OpenRouter", about: "API key", value: "openrouter" },
+            app.menu.Item { name: "Groq", about: "API key", value: "groq" },
+            app.menu.Item { name: "DeepSeek", about: "API key", value: "deepseek" },
+            app.menu.Item { name: "Mistral", about: "API key", value: "mistral" },
+            app.menu.Item { name: "Together", about: "API key", value: "together" },
+            app.menu.Item { name: "xAI", about: "API key", value: "xai" },
+            app.menu.Item { name: "Custom endpoint", about: "OpenAI-compatible server", value: "custom" },
+        ]
+    }
+    if f.phase == .Methods {
+        return [
+            app.menu.Item { name: "Sign in with ChatGPT", about: "Browser device approval; subscription access", value: "oauth" },
+            app.menu.Item { name: "API key", about: "OpenAI Platform usage-based billing", value: "key" },
+        ]
+    }
+    if f.phase == .Error {
+        let items: Vec<app.menu.Item> = [
+            app.menu.Item { name: "Retry", about: "Try authentication again", value: "retry" },
+            app.menu.Item { name: "Back", about: "Change provider or method", value: "back" },
+            app.menu.Item { name: "Cancel", about: "Keep the previous connection", value: "cancel" },
+        ]
+        if f.allow_unverified {
+            items.push(app.menu.Item { name: "Save without verification", about: "Credential has not been verified", value: "save-unverified" })
+        }
+        return items
+    }
+    []
+}
+
+pub fn Flow.choose(mut f: Flow, value: str) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    if f.phase == .Providers {
+        let hint = f.method.clone()
+        select_provider(mut f, value, hint)
+    } else if f.phase == .Methods {
+        start_method(mut f, value)
+    } else if f.phase == .Error {
+        if value == "retry" { f.retry() }
+        else if value == "back" { f.back() }
+        else if value == "cancel" { f.cancel() }
+        else if value == "save-unverified" && f.allow_unverified { finish_key(mut f, false) }
+    }
+}
+
+priv fn set_error(mut f: Flow, message: str, allow_unverified: bool) {
+    f.error = message.clone()
+    f.allow_unverified = allow_unverified
+    f.phase = .Error
+}
+
+priv fn select_provider(mut f: Flow, name: str, method: str)
+needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    let normalized = app.provider.normalize(name)
+    if !app.provider.known(normalized) { set_error(mut f, "Unknown provider.", false); return }
+    f.key_route = if normalized == "responses" { "responses" } else { "openai" }
+    f.provider = if normalized == "codex" || normalized == "responses" { "openai" } else { normalized.clone() }
+    f.error = ""
+    f.notice = ""
+    let selected = if !method.is_empty() { method.clone() }
+        else if normalized == "codex" { "oauth" }
+        else if normalized == "responses" { "key" }
+        else { "" }
+    if f.provider == "openai" && selected.is_empty() {
+        f.phase = .Methods
+        return
+    }
+    start_method(mut f, if selected.is_empty() { "key" } else { selected })
+}
+
+priv fn start_method(mut f: Flow, method: str) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    if method != "key" && method != "oauth" {
+        set_error(mut f, "Choose key or oauth.", false)
+        return
+    }
+    if method == "oauth" && f.provider != "openai" {
+        set_error(mut f, "This provider supports API-key authentication only.", false)
+        return
+    }
+    f.method = method.clone()
+    f.route = if method == "oauth" { "codex" }
+        else if f.provider == "openai" { f.key_route.clone() }
+        else { f.provider.clone() }
+    f.cfg = app.config.load_for(f.route)
+    f.error = ""
+    f.allow_unverified = false
+    f.verified = false
+    if method == "oauth" {
+        let error = app.auth.start(1)
+        if !error.is_empty() { set_error(mut f, error, false); return }
+        f.phase = .Starting
+        f.oauth_pending = true
+        f.notice = "Starting ChatGPT sign-in..."
+    } else if f.route == "custom" {
+        f.phase = .Endpoint
+    } else if f.cfg.model.is_empty() && f.route != "custom" {
+        f.phase = .Model
+    } else {
+        f.phase = .Key
+    }
+}
+
+pub fn Flow.submit(mut f: Flow, text: str) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    if f.phase == .ChooseModel {
+        if text == "@refresh" || text == "/refresh" { f.load_models(); return }
+        if text.trim().is_empty() && f.discovery.items.is_empty() { f.notice = "Enter a model ID manually or /refresh to retry discovery."; return }
+        if text.trim().is_empty() && !f.discovery.items.is_empty() { f.submit(f.discovery.items[0].value.clone()); return }
+        if !text.trim().is_empty() {
+            let previous = f.cfg.model.clone()
+            let chosen = text.trim()
+            let items = f.items()
+            for i in 0..items.len() {
+                let number = i + 1
+                if chosen == "$number" { chosen = items[i].value.clone(); break }
+            }
+            f.cfg.model = chosen
+            f.cfg.model_from_env = false
+            if !app.config.save(f.cfg) {
+                f.cfg.model = previous
+                f.notice = "Connected, but could not save the model. Retry or press Esc to keep the default."
+                return
+            }
+        }
+        f.phase = .Done
+        return
+    }
+    if f.phase == .Endpoint {
+        let problem = app.config.check_base(text.trim())
+        if !problem.is_empty() { set_error(mut f, problem, false); return }
+        f.cfg.base = text.trim()
+        f.cfg.base_from_env = false
+        f.phase = .Key
+        return
+    }
+    if f.phase == .Model {
+        if text.trim().is_empty() { set_error(mut f, "Enter a model ID.", false); return }
+        f.cfg.model = text.trim()
+        f.cfg.model_from_env = false
+        f.phase = .Key
+        return
+    }
+    if f.phase != .Key { return }
+    f.cfg.key = text.trim()
+    if f.cfg.key.is_empty() && f.route != "custom" {
+        set_error(mut f, "Enter an API key.", false)
+        return
+    }
+    for i in 0..f.cfg.key.len() {
+        let byte = f.cfg.key.byte(i)
+        if byte < 32 || byte == 127 { set_error(mut f, "Invalid API key: control characters are not allowed.", false); return }
+    }
+    let problem = app.config.problem(f.cfg)
+    let missing_custom_model = f.route == "custom" && f.cfg.model.is_empty() && problem == "Select a model with --model or TYP0_MODEL."
+    if !problem.is_empty() && !missing_custom_model { set_error(mut f, problem, false); return }
+    let path = if f.route == "gateway" { "/credits" }
+        else if f.route == "openrouter" { "/key" }
+        else if f.route == "anthropic" && !f.cfg.base.ends_with("/v1") { "/v1/models" }
+        else { "/models" }
+    let url = std.text.concat(f.cfg.base, path)
+    let headers = app.request.headers_for(f.route, f.cfg.key, "").replace("Accept: text/event-stream", "Accept: application/json")
+    f.handle = app.sys.C.net_open(url, headers, "")
+    if f.handle < 0 { set_error(mut f, "Could not start the credential check.", true); return }
+    f.deadline = app.sys.C.now_ms() + 15_000
+    f.read_bytes = 0
+    f.catalog.clear()
+    f.notice = "Checking credentials..."
+    f.phase = .Checking
+}
+
+priv fn finish_key(mut f: Flow, verified: bool) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    if !app.config.activate_key(f.cfg) {
+        set_error(mut f, "Could not save the connection. The previous connection is unchanged.", false)
+        return
+    }
+    f.cfg = app.config.load_for(f.route)
+    f.verified = verified
+    f.notice = if verified { "Connected; credential check passed." } else { "Saved — not verified." }
+    if std.sys.Env.var_non_empty("TYP0_API_KEY") is .Some(_) {
+        f.notice.push(" TYP0_API_KEY still overrides the saved key.")
+    }
+    f.load_models()
+}
+
+pub fn Flow.poll(mut f: Flow, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    if f.phase == .LoadingModels {
+        f.discovery.poll(now)
+        if !f.discovery.busy {
+            f.notice = if f.discovery.error.is_empty() { "Models loaded from provider." }
+                else if f.discovery.stale { "${f.discovery.error} Showing previous session catalog; use Refresh models to retry." }
+                else { "${f.discovery.error} Refresh to retry, or enter a model ID manually." }
+            let prefix = if f.method == "oauth" { "Connected to OpenAI with ChatGPT." }
+                else if f.verified { "Connected; credential check passed." } else { "Saved — not verified." }
+            f.notice = "$prefix ${f.notice}"
+            f.phase = .ChooseModel
+        }
+        return
+    }
+    if f.phase == .Checking {
+        if now >= f.deadline {
+            app.sys.C.net_close(f.handle)
+            f.handle = -1
+            set_error(mut f, "Credential check timed out. Retry or explicitly save without verification.", true)
+            return
+        }
+        let status = app.sys.C.net_status(f.handle)
+        if status == 0 { return }
+        if status != 200 {
+            app.sys.C.net_close(f.handle)
+            f.handle = -1
+            let rejected = status == 401 || status == 403
+            set_error(mut f, if rejected { "The provider rejected this credential. Your previous connection is unchanged." }
+                else { "Credential check failed (HTTP $status)." }, !rejected)
+            return
+        }
+        let buf: [u8; 4096] = [0; 4096]
+        loop {
+            let n = app.sys.C.net_read(f.handle, mut buf)
+            if n == 0 { return }
+            if n < 0 {
+                let complete = app.sys.C.net_status(f.handle) == 200
+                app.sys.C.net_close(f.handle)
+                f.handle = -1
+                if !complete { set_error(mut f, "Credential check connection failed.", true); return }
+                f.catalog.clear()
+                finish_key(mut f, true)
+                return
+            }
+            f.read_bytes += n.to_u64()
+            if f.read_bytes > 4_194_304 {
+                app.sys.C.net_close(f.handle)
+                f.handle = -1
+                set_error(mut f, "Credential check response was too large.", true)
+                return
+            }
+            f.catalog.push_bytes(buf[0..n.to_u64()])
+        }
+    }
+    if f.phase != .Starting && f.phase != .Waiting { return }
+    if !f.oauth_pending {
+        if now < f.next_poll { return }
+        let error = app.auth.start(2)
+        if !error.is_empty() { set_error(mut f, error, false); return }
+        f.oauth_pending = true
+    }
+    let result = app.auth.result()
+    if !result.ready { return }
+    f.oauth_pending = false
+    if result.rc == -11 {
+        f.next_poll = now + f.interval * 1000
+        return
+    }
+    if result.rc != 0 {
+        app.auth.cancel()
+        set_error(mut f, if result.third.is_empty() { "ChatGPT authentication failed." } else { result.third }, false)
+        return
+    }
+    if f.phase == .Starting {
+        f.code = result.first
+        f.url = result.second
+        f.interval = std.num.max(1u64, std.num.min(30u64, std.text.parse_u64(result.third) ?? 5))
+        f.next_poll = now + f.interval * 1000
+        f.notice = "Waiting for browser approval. Press o to open the URL; Esc cancels."
+        f.phase = .Waiting
+        return
+    }
+    let before = app.config.snapshot()
+    if !app.config.save(f.cfg) {
+        app.auth.cancel()
+        set_error(mut f, "Could not save the connection settings.", false)
+        return
+    }
+    let error = app.auth.commit()
+    if !error.is_empty() {
+        let restored = app.config.restore(before)
+        app.auth.cancel()
+        set_error(mut f, if restored { error } else { "Could not activate or restore connection settings; check file permissions." }, false)
+        return
+    }
+    f.cfg.key = result.first
+    f.cfg.account_id = result.second
+    f.verified = true
+    f.notice = "Connected to OpenAI with ChatGPT."
+    f.load_models()
+}
+
+pub fn Flow.retry(mut f: Flow) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    f.notice = ""
+    if f.route.is_empty() {
+        if f.provider.is_empty() { f.phase = .Providers; f.error = "" }
+        else { let provider = f.provider.clone(); select_provider(mut f, provider, "") }
+        return
+    }
+    if f.method == "oauth" {
+        app.auth.cancel()
+        start_method(mut f, "oauth")
+    } else if f.route == "custom" && f.cfg.base.is_empty() { f.phase = .Endpoint; f.error = "" }
+    else if f.cfg.model.is_empty() && f.route != "custom" { f.phase = .Model; f.error = "" }
+    else { f.phase = .Key; f.cfg.key = ""; f.error = "" }
+}
+
+pub fn Flow.back(mut f: Flow) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    if f.phase == .ChooseModel || f.phase == .LoadingModels { f.discovery.cancel(); f.phase = .Done; return }
+    close_pending(mut f)
+    f.cfg.key = ""
+    f.error = ""
+    f.notice = ""
+    f.code = ""
+    f.url = ""
+    f.method = ""
+    if f.phase != .Methods && f.provider == "openai" { f.phase = .Methods }
+    else { f.phase = .Providers; f.provider = "" }
+}
+
+pub fn Flow.cancel(mut f: Flow) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    if f.phase == .ChooseModel || f.phase == .LoadingModels { f.discovery.cancel(); f.phase = .Done; return }
+    close_pending(mut f)
+    f.cfg.key = ""
+    f.code = ""
+    f.url = ""
+    f.phase = .Cancelled
+}
+
+priv fn close_pending(mut f: Flow) needs { app.sys.C } {
+    f.discovery.cancel()
+    if f.handle >= 0 { app.sys.C.net_close(f.handle); f.handle = -1 }
+    if f.method == "oauth" { app.auth.cancel() }
+    f.oauth_pending = false
+    f.catalog.clear()
+}
+
+pub fn Flow.load_models(mut f: Flow) needs { app.sys.C } {
+    f.discovery.start(f.cfg)
+    f.phase = .LoadingModels
+    f.notice = "Loading models..."
+    f.url = ""
+    f.code = ""
+}

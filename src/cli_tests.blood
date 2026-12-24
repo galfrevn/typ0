@@ -1,0 +1,58 @@
+namespace app.cli
+
+test "provider flag selects a direct provider without consuming the prompt" {
+    let args = parse(["--provider", "openai", "ask", "hello"])
+    assert args.action is .Ask
+    assert args.provider == "openai"
+    assert args.prompt == "hello"
+}
+
+test "provider inline option accepts a documented alias" {
+    let args = parse(["ask", "--provider=gemini", "hello"])
+    assert args.action is .Ask
+    assert args.provider == "google"
+}
+
+test "unknown provider is rejected before a request" {
+    let args = parse(["--provider", "../../credentials", "ask", "hello"])
+    assert args.action is .Bad(_)
+}
+
+test "missing provider flag value is rejected" {
+    assert parse(["--provider"]).action is .Bad(_)
+}
+
+test "provider login keeps only its key as the credential" {
+    let args = parse(["login", "openai", "synthetic-key"])
+    assert args.action is .Login
+    assert args.provider == "openai"
+    assert args.prompt == "synthetic-key"
+}
+
+test "legacy single key login is preserved" {
+    let args = parse(["login", "synthetic-key"])
+    assert args.action is .Login
+    assert args.provider == ""
+    assert args.prompt == "synthetic-key"
+}
+
+test "conflicting login provider selections are rejected" {
+    assert parse(["--provider", "anthropic", "login", "openai", "synthetic-key"]).action is .Bad(_)
+}
+
+test "logout cannot accept a credential or path" {
+    assert parse(["logout", "../openai"]).action is .Bad(_)
+    assert parse(["logout", "openai", "synthetic-key"]).action is .Bad(_)
+}
+
+test "end of options protects provider-like prompt text" {
+    let args = parse(["ask", "--", "--provider", "openai"])
+    assert args.action is .Ask
+    assert args.provider == ""
+    assert args.prompt == "--provider openai"
+}
+
+test "providers is a command with no positional arguments" {
+    assert parse(["providers"]).action is .Providers
+    assert parse(["providers", "unexpected"]).action is .Bad(_)
+}

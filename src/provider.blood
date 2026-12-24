@@ -1,0 +1,493 @@
+/// Provider registry: names, defaults, endpoints, auth headers and protocol helpers.
+/// Gateway stays byte-for-byte compatible; direct providers use their own wire format.
+namespace app.provider
+
+@derive(Copy, Eq) pub enum Protocol { Gateway, Chat, Anthropic, Gemini, Responses }
+
+/// Canonical provider names and their accepted aliases, in listing order.
+priv const NAMES: str = "gateway       AI_GATEWAY_API_KEY / VERCEL_OIDC_TOKEN  gateway\nopenai        OPENAI_API_KEY  chat completions\nresponses     OPENAI_API_KEY  responses\nanthropic     ANTHROPIC_API_KEY  messages\ngoogle (gemini)  GOOGLE_GENERATIVE_AI_API_KEY / GEMINI_API_KEY / GOOGLE_API_KEY  Gemini\nopenrouter    OPENROUTER_API_KEY  chat completions\ngroq          GROQ_API_KEY  chat completions\ndeepseek      DEEPSEEK_API_KEY  chat completions\nmistral       MISTRAL_API_KEY  chat completions\ntogether      TOGETHER_API_KEY  chat completions\nxai (x-ai)    XAI_API_KEY  chat completions\ncustom (openai-compatible)  TYP0_API_KEY (optional)  chat completions\ncodex (chatgpt)  ChatGPT sign-in  responses\n"
+
+/// Canonical name for aliases, or a normalized lowercase name for anything else.
+@overflow(wrap)
+pub fn normalize(name: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(name.len())
+    let n: u64 = name.len()
+    let i: u64 = 0
+    while i < n {
+        let c: u8 = name.byte(i)
+        if c > ' ' && c != 127 {
+            b.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+        }
+        i += 1
+    }
+    let s: str = b.into_str() ?? ""
+    if s == "vercel" || s == "ai-gateway" { return "gateway" }
+    if s == "gemini" || s == "google-ai" || s == "google-genai" { return "google" }
+    if s == "chatgpt" || s == "openai-codex" || s == "codex-oauth" { return "codex" }
+    if s == "x-ai" || s == "x.ai" { return "xai" }
+    if s == "anthropic-ai" { return "anthropic" }
+    if s == "openai-compatible" || s == "compatible" { return "custom" }
+    s
+}
+
+/// True for every provider the registry knows.
+@overflow(wrap)
+pub fn known(name: str) -> bool {
+    let s: str = normalize(name)
+    if s.is_empty() { return false }
+    if s.contains(",") || s.contains(" ") || s.contains("/") || s.contains("\n") { return false }
+    s == "gateway" || s == "openai" || s == "anthropic" || s == "google" ||
+    s == "openrouter" || s == "groq" || s == "deepseek" || s == "mistral" ||
+    s == "together" || s == "xai" || s == "custom" || s == "codex" || s == "responses"
+}
+
+/// Provider names, credential variables, and protocols.
+pub fn listing() -> str { NAMES }
+
+/// The wire protocol a provider speaks.
+@overflow(wrap)
+pub fn protocol(name: str) -> Protocol {
+    let s: str = normalize(name)
+    if s == "gateway" { return .Gateway }
+    if s == "anthropic" { return .Anthropic }
+    if s == "google" { return .Gemini }
+    if s == "codex" || s == "responses" { return .Responses }
+    .Chat
+}
+
+/// Default base URL. Empty for `custom`, which must supply one.
+@overflow(wrap)
+pub fn default_base(name: str) -> str {
+    match normalize(name) {
+        "gateway" => "https://ai-gateway.vercel.sh/v1",
+        "openai" => "https://api.openai.com/v1",
+        "anthropic" => "https://api.anthropic.com",
+        "google" => "https://generativelanguage.googleapis.com/v1beta",
+        "openrouter" => "https://openrouter.ai/api/v1",
+        "groq" => "https://api.groq.com/openai/v1",
+        "deepseek" => "https://api.deepseek.com",
+        "mistral" => "https://api.mistral.ai/v1",
+        "together" => "https://api.together.xyz/v1",
+        "xai" => "https://api.x.ai/v1",
+        "codex" => "https://chatgpt.com/backend-api/codex",
+        "responses" => "https://api.openai.com/v1",
+        _ => "",
+    }
+}
+
+/// A stable, mainstream default model id for the provider.
+@overflow(wrap)
+pub fn default_model(name: str) -> str {
+    match normalize(name) {
+        "gateway" => "anthropic/claude-sonnet-5.6",
+        "openai" => "gpt-4.1",
+        "anthropic" => "claude-sonnet-4-20250514",
+        "google" => "gemini-2.5-flash",
+        "openrouter" => "openai/gpt-4.1",
+        "groq" => "llama-3.3-70b-versatile",
+        "deepseek" => "deepseek-chat",
+        "mistral" => "mistral-small-latest",
+        "together" => "meta-llama/Llama-3.3-70B-Instruct-Turbo",
+        "xai" => "grok-3",
+        "codex" => "gpt-6-luna",
+        "responses" => "gpt-4.1",
+        _ => "",
+    }
+}
+
+/// Primary environment variable carrying the provider's credential, or "" when none.
+@overflow(wrap)
+pub fn key_env(name: str) -> str {
+    match normalize(name) {
+        "gateway" => "AI_GATEWAY_API_KEY",
+        "openai" | "responses" => "OPENAI_API_KEY",
+        "anthropic" => "ANTHROPIC_API_KEY",
+        "google" => "GOOGLE_GENERATIVE_AI_API_KEY",
+        "openrouter" => "OPENROUTER_API_KEY",
+        "groq" => "GROQ_API_KEY",
+        "deepseek" => "DEEPSEEK_API_KEY",
+        "mistral" => "MISTRAL_API_KEY",
+        "together" => "TOGETHER_API_KEY",
+        "xai" => "XAI_API_KEY",
+        _ => "",
+    }
+}
+
+/// Secondary environment variable accepted for a provider, or "" when none.
+@overflow(wrap)
+pub fn alt_key_env(name: str) -> str {
+    let s: str = normalize(name)
+    if s == "gateway" { return "VERCEL_OIDC_TOKEN" }
+    if s == "google" { return "GOOGLE_API_KEY" }
+    ""
+}
+
+/// The model name as the provider expects it: no `<provider>/` prefix on direct APIs.
+/// The gateway keeps qualified names like `anthropic/claude-sonnet-5.6`.
+@overflow(wrap)
+pub fn model_id(name: str, model: str) -> str {
+    let s: str = normalize(name)
+    if s == "gateway" || s == "custom" || s == "openrouter" { return model.clone() }
+    let want: str = if s == "codex" { "codex/" }
+        else if s == "responses" { "openai/" }
+        else { std.text.concat(s, "/") }
+    if model.starts_with(want) {
+        let rest: view str = model[want.len()..]
+        return rest.to_owned()
+    }
+    if s == "google" {
+        if model.starts_with("models/") {
+            let rest: view str = model[7..]
+            return rest.to_owned()
+        }
+    }
+    model.clone()
+}
+
+/// Full POST URL for a provider, given the configured base and model.
+@overflow(wrap)
+pub fn endpoint(name: str, base: str, model: str) -> str {
+    let s: str = normalize(name)
+    let b: str = trim_slash(if base.is_empty() { default_base(s) } else { base })
+    let id: str = model_id(s, model)
+    match protocol(s) {
+        .Gateway | .Chat => std.text.concat(b, "/chat/completions"),
+        .Anthropic => {
+            if b.ends_with("/v1") { std.text.concat(b, "/messages") }
+            else { std.text.concat(b, "/v1/messages") }
+        },
+        .Gemini => {
+            let root: str = if b.ends_with("/v1beta") || b.ends_with("/v1") {
+                b.clone()
+            } else if b.contains("generativelanguage.googleapis.com") {
+                std.text.concat(b, "/v1beta")
+            } else {
+                b.clone()
+            }
+            std.text.concat(std.text.concat(root, "/models/"), "${id}:streamGenerateContent?alt=sse")
+        },
+        .Responses => {
+            if b.ends_with("/responses") { b }
+            else { std.text.concat(b, "/responses") }
+        },
+    }
+}
+
+/// `"Name: value\n"` request headers for a provider. `account_id` is only used by codex.
+@overflow(wrap)
+pub fn headers(name: str, key: str, account_id: str) -> str {
+    let out: str = std.text.with_capacity(180 + key.len() + account_id.len())
+    let s: str = normalize(name)
+    let safe: str = if !key.is_empty() && !has_line_break(key) { key } else { "" }
+    match s {
+        "anthropic" => {
+            out.push("Content-Type: application/json\nAccept: text/event-stream\n")
+            append_key(mut out, "x-api-key", safe)
+            out.push("anthropic-version: 2023-06-01\n")
+        },
+        "google" => {
+            out.push("Content-Type: application/json\nAccept: text/event-stream\n")
+            append_key(mut out, "x-goog-api-key", safe)
+        },
+        "codex" => {
+            out.push("Content-Type: application/json\nAccept: text/event-stream\n")
+            append_key(mut out, "Authorization", std.text.concat("Bearer ", safe))
+            out.push("OpenAI-Beta: responses=experimental\n")
+            out.push("originator: typ0\n")
+            if !account_id.is_empty() && !has_line_break(account_id) {
+                append_key(mut out, "ChatGPT-Account-Id", account_id)
+            }
+        },
+        _ => {
+            out.push("Content-Type: application/json\nAccept: text/event-stream\n")
+            if !safe.is_empty() {
+                append_key(mut out, "Authorization", std.text.concat("Bearer ", safe))
+            }
+            if s == "gateway" {
+                out.push("X-Title: ")
+                out.push(app.NAME)
+                out.push_byte('\n')
+            }
+        },
+    }
+    out
+}
+
+/// OpenAI function tool array text converted to the provider's `tools` value text.
+/// Returns "" when there are no tools, so callers can omit the field.
+@overflow(wrap)
+pub fn tools_for(name: str, openai_tools: str) -> str {
+    if openai_tools.len() < 3 { return "" }
+    let s: str = normalize(name)
+    if protocol(s) is .Gateway | .Chat { return openai_tools.clone() }
+    let bytes: [u8] = openai_tools
+    let items_opt = app.json.array_items(bytes, 0, bytes.len)
+    let .Some(items) = items_opt else { return "" }
+    if items.len() == 0 { return "" }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(openai_tools.len() + 64)
+    match protocol(s) {
+        .Anthropic => {
+            out.push_byte('[')
+            let first: bool = true
+            for item in items {
+                if !first { out.push_byte(',') }
+                first = false
+                write_flat_tool(mut out, bytes, item.0, item.1, "input_schema")
+            }
+            out.push_byte(']')
+        },
+        .Gemini => {
+            out.push_str("[{\"functionDeclarations\":[")
+            let first: bool = true
+            for item in items {
+                if !first { out.push_byte(',') }
+                first = false
+                write_flat_tool(mut out, bytes, item.0, item.1, "parameters")
+            }
+            out.push_str("]}]")
+        },
+        .Responses => {
+            out.push_byte('[')
+            let first: bool = true
+            for item in items {
+                if !first { out.push_byte(',') }
+                first = false
+                write_responses_tool(mut out, bytes, item.0, item.1)
+            }
+            out.push_byte(']')
+        },
+        _ => openai_tools,
+    }
+    out.into_str() ?? ""
+}
+
+/// True when OpenAI Chat Completions on this provider accepts `stream_options.include_usage`.
+@overflow(wrap)
+pub fn accepts_usage_option(name: str) -> bool {
+    let s: str = normalize(name)
+    s == "gateway" || s == "openai" || s == "openrouter" || s == "deepseek" ||
+    s == "together" || s == "xai"
+}
+
+priv fn append_key(mut out: str, key: str, value: str) {
+    out.push(key)
+    out.push(": ")
+    out.push(value)
+    out.push_byte('\n')
+}
+
+priv fn has_line_break(s: str) -> bool {
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if b == '\n' || b == '\r' { return true }
+    }
+    false
+}
+
+@overflow(wrap)
+priv fn trim_slash(s: str) -> str {
+    let n: u64 = s.len()
+    let end: u64 = 0
+    while end < n && s.byte(n - 1u64 - end) == '/' { end += 1u64 }
+    let cut: u64 = n - end
+    let view: view str = s[0..cut]
+    view.to_owned()
+}
+
+/// Writes `{"name":...,"description":...,"<schema_key>":<parameters>}` from a
+/// `{"type":"function","function":{...}}` tool item, or passes a flat tool through.
+@overflow(wrap)
+priv fn write_flat_tool(
+    mut out: std.bytes.Bytes, src: [u8], start: u64, end: u64, schema_key: str,
+) {
+    let item: [u8] = src[start..end]
+    out.push_byte('{')
+    let pos: u64 = 0
+    let first: bool = true
+    let found: bool = false
+    loop {
+        let step_opt = app.json.next_field(item, pos)
+        let .Some(step) = step_opt else { break }
+        let .Some(f) = step.0 else { break }
+        pos = step.1
+        if app.json.key_is(item, f.key_start, f.key_end, "function") {
+            if !first { out.push_byte(',') }
+            write_function(mut out, item, f.val_start, f.val_end, schema_key, false)
+            found = true
+            break
+        }
+        let keep: bool = app.json.key_is(item, f.key_start, f.key_end, "name") ||
+            app.json.key_is(item, f.key_start, f.key_end, "description") ||
+            app.json.key_is(item, f.key_start, f.key_end, "parameters") ||
+            app.json.key_is(item, f.key_start, f.key_end, "input_schema")
+        if !keep { continue }
+        if !first { out.push_byte(',') }
+        first = false
+        if app.json.key_is(item, f.key_start, f.key_end, "parameters") ||
+            app.json.key_is(item, f.key_start, f.key_end, "input_schema") {
+            app.json.quote(mut out, schema_key)
+        } else {
+            out.push_bytes(item[f.key_start..f.key_end])
+        }
+        out.push_byte(':')
+        out.push_bytes(item[f.val_start..f.val_end])
+    }
+    if !found && first {
+        out.push_str("\"name\":\"\",\"description\":\"\"")
+        out.push_byte(',')
+        app.json.quote(mut out, schema_key)
+        out.push_str(":{\"type\":\"object\"}")
+    }
+    out.push_byte('}')
+}
+
+@overflow(wrap)
+priv fn write_responses_tool(mut out: std.bytes.Bytes, src: [u8], start: u64, end: u64) {
+    let item: [u8] = src[start..end]
+    out.push_str("{\"type\":\"function\",")
+    let pos: u64 = 0
+    let first: bool = true
+    let found: bool = false
+    loop {
+        let step_opt = app.json.next_field(item, pos)
+        let .Some(step) = step_opt else { break }
+        let .Some(f) = step.0 else { break }
+        pos = step.1
+        if app.json.key_is(item, f.key_start, f.key_end, "function") {
+            write_function(mut out, item, f.val_start, f.val_end, "parameters", false)
+            found = true
+            break
+        }
+        let keep: bool = app.json.key_is(item, f.key_start, f.key_end, "name") ||
+            app.json.key_is(item, f.key_start, f.key_end, "description") ||
+            app.json.key_is(item, f.key_start, f.key_end, "parameters")
+        if !keep { continue }
+        if !first { out.push_byte(',') }
+        first = false
+        out.push_bytes(item[f.key_start..f.val_end])
+    }
+    if !found && first {
+        out.push_str("\"name\":\"\",\"parameters\":{}")
+    }
+    out.push_byte('}')
+}
+
+/// Copies name, description and parameters from a function object, renaming
+/// `parameters` to `schema_key` when needed.
+@overflow(wrap)
+priv fn write_function(
+    mut out: std.bytes.Bytes, src: [u8], start: u64, end: u64,
+    schema_key: str, with_type: bool,
+) {
+    let fun: [u8] = src[start..end]
+    let pos: u64 = 0
+    let first: bool = true
+    if with_type {
+        out.push_str("\"type\":\"function\"")
+        first = false
+    }
+    loop {
+        let step_opt = app.json.next_field(fun, pos)
+        let .Some(step) = step_opt else { break }
+        let .Some(f) = step.0 else { break }
+        pos = step.1
+        let is_param: bool = app.json.key_is(fun, f.key_start, f.key_end, "parameters")
+        let is_schema: bool = app.json.key_is(fun, f.key_start, f.key_end, "input_schema")
+        let copy: bool = app.json.key_is(fun, f.key_start, f.key_end, "name") ||
+            app.json.key_is(fun, f.key_start, f.key_end, "description") || is_param || is_schema
+        if !copy { continue }
+        if !first { out.push_byte(',') }
+        first = false
+        if is_param || is_schema {
+            app.json.quote(mut out, schema_key)
+        } else {
+            out.push_bytes(fun[f.key_start..f.key_end])
+        }
+        out.push_byte(':')
+        out.push_bytes(fun[f.val_start..f.val_end])
+    }
+    if first {
+        out.push_str("\"name\":\"\",\"description\":\"\"")
+        out.push_byte(',')
+        app.json.quote(mut out, schema_key)
+        out.push_str(":{\"type\":\"object\"}")
+    }
+}
+
+test "registry names, aliases and defaults" {
+    assert app.provider.normalize("Gemini") == "google"
+    assert app.provider.normalize("ChatGPT") == "codex"
+    assert app.provider.normalize("X-AI") == "xai"
+    assert app.provider.normalize(" openai ") == "openai"
+    assert app.provider.known("google")
+    assert app.provider.known("custom")
+    assert !app.provider.known("no-such-provider")
+    assert !app.provider.known("a/b")
+    assert app.provider.protocol("gateway") == .Gateway
+    assert app.provider.protocol("anthropic") == .Anthropic
+    assert app.provider.protocol("google") == .Gemini
+    assert app.provider.protocol("codex") == .Responses
+    assert app.provider.protocol("groq") == .Chat
+    assert app.provider.default_base("anthropic") == "https://api.anthropic.com"
+    assert app.provider.default_model("google") == "gemini-2.5-flash"
+    assert app.provider.key_env("openai") == "OPENAI_API_KEY"
+    assert app.provider.default_base("custom") == ""
+    assert app.provider.default_model("custom") == ""
+    assert app.provider.listing().contains("openrouter")
+    assert app.provider.listing().contains("gemini")
+    assert app.provider.listing().contains("chatgpt")
+}
+
+test "model ids keep qualified names only where valid" {
+    assert app.provider.model_id("gateway", "anthropic/claude-sonnet-5.6") == "anthropic/claude-sonnet-5.6"
+    assert app.provider.model_id("openrouter", "anthropic/claude-sonnet-4-20250514") == "anthropic/claude-sonnet-4-20250514"
+    assert app.provider.model_id("openrouter", "openrouter/auto") == "openrouter/auto"
+    assert app.provider.model_id("anthropic", "anthropic/claude-test-1") == "claude-test-1"
+    assert app.provider.model_id("openai", "gpt-4.1") == "gpt-4.1"
+    assert app.provider.model_id("google", "google/gemini-2.5-flash") == "gemini-2.5-flash"
+    assert app.provider.model_id("google", "models/gemini-2.5-flash") == "gemini-2.5-flash"
+}
+
+test "endpoints append the native path" {
+    assert app.provider.endpoint("openai", "http://127.0.0.1:9/v1", "gpt-4.1") ==
+        "http://127.0.0.1:9/v1/chat/completions"
+    assert app.provider.endpoint("anthropic", "http://127.0.0.1:9", "claude-test-1") ==
+        "http://127.0.0.1:9/v1/messages"
+    assert app.provider.endpoint("anthropic", "http://127.0.0.1:9/v1/", "claude-test-1") ==
+        "http://127.0.0.1:9/v1/messages"
+    assert app.provider.endpoint("google", "http://127.0.0.1:9", "gemini-test-1") ==
+        "http://127.0.0.1:9/models/gemini-test-1:streamGenerateContent?alt=sse"
+    assert app.provider.endpoint("codex", "http://127.0.0.1:9/v1", "codex-test-1") ==
+        "http://127.0.0.1:9/v1/responses"
+    assert app.provider.endpoint("codex", "", "gpt-6-luna") ==
+        "https://chatgpt.com/backend-api/codex/responses"
+}
+
+test "provider headers carry the right auth and refuse line breaks" {
+    let a: str = app.provider.headers("anthropic", "key-a", "")
+    assert a.contains("x-api-key: key-a\n")
+    assert a.contains("anthropic-version: 2023-06-01\n")
+    assert !a.contains("Bearer")
+    let g: str = app.provider.headers("google", "key-g", "")
+    assert g.contains("x-goog-api-key: key-g\n")
+    let c: str = app.provider.headers("codex", "key-c", "acct-1")
+    assert c.contains("Authorization: Bearer key-c\n")
+    assert c.contains("ChatGPT-Account-Id: acct-1\n")
+    assert c.contains("OpenAI-Beta: responses=experimental\n")
+    assert app.provider.headers("gateway", "key-gw", "").contains("X-Title: ")
+    let bad: str = app.provider.headers("openai", "bad\nInjected: yes", "")
+    assert !bad.contains("Injected")
+}
+
+test "tool schemas convert for native protocols" {
+    let src: str = "[{\"type\":\"function\",\"function\":{\"name\":\"bash\",\"description\":\"Run\",\"parameters\":{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"}},\"required\":[\"command\"]}}}]"
+    let a: str = app.provider.tools_for("anthropic", src)
+    assert a.contains("\"name\":\"bash\",\"description\":\"Run\",\"input_schema\":{\"type\":\"object\"")
+    assert !a.contains("\"function\":")
+    let g: str = app.provider.tools_for("google", src)
+    assert g.contains("[{\"functionDeclarations\":[{\"name\":\"bash\"")
+    assert g.contains("\"parameters\":{\"type\":\"object\"")
+    let r: str = app.provider.tools_for("codex", src)
+    assert r.contains("{\"type\":\"function\",\"name\":\"bash\",\"description\":\"Run\",\"parameters\":{\"type\":\"object\"")
+    assert app.provider.tools_for("openai", src) == src
+}

@@ -1,4 +1,5 @@
-/// Builds the body of POST {base}/chat/completions for Vercel AI Gateway (OpenAI-compatible).
+/// Builds the POST request body and headers for each provider protocol.
+/// Gateway output is unchanged; direct providers use their native wire format.
 namespace app.request
 
 pub struct Options {
@@ -8,13 +9,38 @@ pub struct Options {
     pub max_output: u64 = 0
     /// JSON array text from `app.tools.schemas()`, or "" for none.
     pub tools: str = ""
+    /// Canonical provider name from `app.provider`.
+    pub provider: str = "gateway"
 }
 
 priv const CONTENT_PARTS_OPEN: str = "[{\"type\":\"text\",\"text\":"
 priv const CACHE_CONTROL: str = ",\"cache_control\":{\"type\":\"ephemeral\"}"
+priv const ANTHROPIC_MAX_TOKENS: u64 = 8192
 
 /// Writes over `out`, which the next step can use again.
 pub fn body(mut out: std.bytes.Bytes, msgs: [app.types.Msg], o: Options) {
+    match app.provider.protocol(o.provider) {
+        .Gateway => body_gateway(mut out, msgs, o),
+        .Chat => body_chat(mut out, msgs, o),
+        .Anthropic => body_anthropic(mut out, msgs, o),
+        .Gemini => body_gemini(mut out, msgs, o),
+        .Responses => body_responses(mut out, msgs, o),
+    }
+}
+
+/// "Name: value\n" lines: content type, accept, authorization and app attribution.
+pub fn headers(key: str) -> str {
+    app.provider.headers("gateway", key, "")
+}
+
+/// Provider-aware headers; `account_id` is used only by the codex provider.
+pub fn headers_for(provider: str, key: str, account_id: str) -> str {
+    app.provider.headers(provider, key, account_id)
+}
+
+/// Unchanged gateway body: POST {base}/chat/completions for Vercel AI Gateway.
+@overflow(wrap)
+priv fn body_gateway(mut out: std.bytes.Bytes, msgs: [app.types.Msg], o: Options) {
     let anthropic: bool = o.model.starts_with("anthropic/")
     let last: Option<u64> = last_break(msgs)
     out.clear()
@@ -45,31 +71,210 @@ pub fn body(mut out: std.bytes.Bytes, msgs: [app.types.Msg], o: Options) {
     out.push_str(",\"providerOptions\":{\"gateway\":{\"caching\":\"auto\"}}}")
 }
 
-/// "Name: value\n" lines: content type, accept, authorization and app attribution.
-pub fn headers(key: str) -> str {
-    let cap: u64 = std.u64.saturating_add(180, key.len())
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cap)
-    out.push_str("Content-Type: application/json\n")
-    out.push_str("Accept: text/event-stream\n")
-    if !key.is_empty() && !has_line_break(key) {
-        out.push_str("Authorization: Bearer ")
-        out.push_str(key)
-        out.push_byte('\n')
+/// Standard OpenAI Chat Completions, without any gateway-only fields.
+@overflow(wrap)
+priv fn body_chat(mut out: std.bytes.Bytes, msgs: [app.types.Msg], o: Options) {
+    let name: str = app.provider.normalize(o.provider)
+    let id: str = app.provider.model_id(name, o.model)
+    out.clear()
+    out.reserve(cap_body(msgs, o))
+    out.push_str("{\"model\":")
+    app.json.quote(mut out, id)
+    out.push_str(",\"messages\":[")
+    for i in 0..msgs.len() {
+        if i > 0 { out.push_byte(',') }
+        write_msg(mut out, msgs[i], false, false)
     }
-    out.push_str("X-Title: ")
-    out.push_str(app.NAME)
-    out.push_byte('\n')
-    out.into_str() ?? ""
+    out.push_str("],\"stream\":true")
+    if app.provider.accepts_usage_option(name) {
+        out.push_str(",\"stream_options\":{\"include_usage\":true}")
+    }
+    if !o.tools.is_empty() {
+        out.push_str(",\"tools\":")
+        out.push_str(o.tools)
+    }
+    if o.max_output > 0 {
+        out.push_str(",\"max_tokens\":")
+        out.push_u64(o.max_output)
+    }
+    out.push_byte('}')
 }
 
-priv fn has_line_break(s: str) -> bool {
-    for i in 0..s.len() {
-        let b: u8 = s.byte(i)
-        if b == '\n' || b == '\r' {
-            return true
+/// Native Anthropic Messages: max_tokens, system blocks, tool_use/tool_result parts.
+@overflow(wrap)
+priv fn body_anthropic(mut out: std.bytes.Bytes, msgs: [app.types.Msg], o: Options) {
+    let id: str = app.provider.model_id("anthropic", o.model)
+    let sys: str = system_text(msgs)
+    let last: Option<u64> = last_break(msgs)
+    let limit: u64 = if o.max_output > 0 { o.max_output } else { ANTHROPIC_MAX_TOKENS }
+    out.clear()
+    out.reserve(cap_body(msgs, o))
+    out.push_str("{\"model\":")
+    app.json.quote(mut out, id)
+    if !sys.is_empty() {
+        out.push_str(",\"system\":[{\"type\":\"text\",\"text\":")
+        app.json.quote(mut out, sys)
+        out.push_str(CACHE_CONTROL)
+        out.push_str("}]")
+    }
+    out.push_str(",\"max_tokens\":")
+    out.push_u64(limit)
+    out.push_str(",\"messages\":[")
+    let first: bool = true
+    let i: u64 = 0
+    while i < msgs.len() {
+        if msgs[i].role is .System { i += 1; continue }
+        let role: str = if msgs[i].role is .Assistant { "assistant" } else { "user" }
+        if !first { out.push_byte(',') }
+        first = false
+        out.push_str("{\"role\":")
+        app.json.quote(mut out, role)
+        out.push_str(",\"content\":[")
+        let pf: bool = true
+        let mark: bool = role == "user" && is_at(last, i)
+        while i < msgs.len() && !(msgs[i].role is .System) && anth_same(msgs[i].role, role) {
+            let next: u64 = i + 1
+            let last_of_group: bool = next >= msgs.len() || msgs[next].role is .System ||
+                !anth_same(msgs[next].role, role)
+            write_anthropic_part(mut out, mut pf, msgs[i], mark && last_of_group)
+            i += 1
+        }
+        out.push_str("]}")
+    }
+    out.push_str("],\"stream\":true")
+    let tools: str = app.provider.tools_for("anthropic", o.tools)
+    if !tools.is_empty() {
+        out.push_str(",\"tools\":")
+        out.push_str(tools)
+    }
+    out.push_byte('}')
+}
+
+/// Native Gemini: systemInstruction, contents with functionCall/functionResponse.
+@overflow(wrap)
+priv fn body_gemini(mut out: std.bytes.Bytes, msgs: [app.types.Msg], o: Options) {
+    let sys: str = system_text(msgs)
+    out.clear()
+    out.reserve(cap_body(msgs, o))
+    out.push_byte('{')
+    if !sys.is_empty() {
+        out.push_str("\"systemInstruction\":{\"parts\":[{\"text\":")
+        app.json.quote(mut out, sys)
+        out.push_str("}]},")
+    }
+    out.push_str("\"contents\":[")
+    let first: bool = true
+    let i: u64 = 0
+    while i < msgs.len() {
+        if msgs[i].role is .System { i += 1; continue }
+        let role: str = if msgs[i].role is .Assistant { "model" } else { "user" }
+        if !first { out.push_byte(',') }
+        first = false
+        out.push_str("{\"role\":")
+        app.json.quote(mut out, role)
+        out.push_str(",\"parts\":[")
+        let pf: bool = true
+        while i < msgs.len() && !(msgs[i].role is .System) && gem_same(msgs[i].role, role) {
+            write_gemini_part(mut out, mut pf, msgs[i], msgs, i)
+            i += 1
+        }
+        out.push_str("]}")
+    }
+    out.push_byte(']')
+    let tools: str = app.provider.tools_for("google", o.tools)
+    if !tools.is_empty() {
+        out.push_str(",\"tools\":")
+        out.push_str(tools)
+    }
+    if o.max_output > 0 {
+        out.push_str(",\"generationConfig\":{\"maxOutputTokens\":")
+        out.push_u64(o.max_output)
+        out.push_byte('}')
+    }
+    out.push_byte('}')
+}
+
+/// OpenAI Responses / Codex: instructions, input items and flat function tools.
+@overflow(wrap)
+priv fn body_responses(mut out: std.bytes.Bytes, msgs: [app.types.Msg], o: Options) {
+    let name: str = app.provider.normalize(o.provider)
+    let id: str = app.provider.model_id(name, o.model)
+    let sys: str = system_text(msgs)
+    out.clear()
+    out.reserve(cap_body(msgs, o))
+    out.push_str("{\"model\":")
+    app.json.quote(mut out, id)
+    out.push_str(",\"stream\":true,\"store\":false")
+    if !sys.is_empty() {
+        out.push_str(",\"instructions\":")
+        app.json.quote(mut out, sys)
+    } else if name == "codex" {
+        out.push_str(",\"instructions\":\"You are a helpful assistant.\"")
+    }
+    out.push_str(",\"input\":[")
+    let first: bool = true
+    for m in msgs {
+        if m.role is .System { continue }
+        match m.role {
+            .User => {
+                if !first { out.push_byte(',') }
+                first = false
+                out.push_str("{\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":")
+                app.json.quote(mut out, m.text)
+                out.push_str("}]}")
+            },
+            .Assistant => {
+                if !m.text.is_empty() {
+                    if !first { out.push_byte(',') }
+                    first = false
+                    out.push_str("{\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":")
+                    app.json.quote(mut out, m.text)
+                    out.push_str("}]}")
+                }
+                for c in m.calls {
+                    if !first { out.push_byte(',') }
+                    first = false
+                    out.push_str("{\"type\":\"function_call\",\"call_id\":")
+                    app.json.quote(mut out, c.id)
+                    out.push_str(",\"name\":")
+                    app.json.quote(mut out, c.name)
+                    out.push_str(",\"arguments\":")
+                    app.json.quote(mut out, if app.json.is_object(c.args) { c.args } else { "{}" })
+                    out.push_byte('}')
+                }
+            },
+            .Tool => {
+                if !first { out.push_byte(',') }
+                first = false
+                out.push_str("{\"type\":\"function_call_output\",\"call_id\":")
+                app.json.quote(mut out, m.call_id)
+                out.push_str(",\"output\":")
+                app.json.quote(mut out, m.text)
+                out.push_byte('}')
+            },
+            .System => {},
         }
     }
-    false
+    out.push_byte(']')
+    let tools: str = app.provider.tools_for(name, o.tools)
+    if !tools.is_empty() {
+        out.push_str(",\"tools\":")
+        out.push_str(tools)
+    }
+    if !o.effort.is_empty() {
+        out.push_str(",\"reasoning\":{\"effort\":")
+        app.json.quote(mut out, o.effort)
+        out.push_byte('}')
+    }
+    if o.max_output > 0 {
+        out.push_str(",\"max_output_tokens\":")
+        out.push_u64(o.max_output)
+    }
+    out.push_str(",\"parallel_tool_calls\":true")
+    if name == "codex" {
+        out.push_str(",\"include\":[\"reasoning.encrypted_content\"]")
+    }
+    out.push_byte('}')
 }
 
 priv fn last_break(msgs: [app.types.Msg]) -> Option<u64> {
@@ -87,6 +292,47 @@ priv fn is_at(last: Option<u64>, i: u64) -> bool {
         .Some(j) => j == i,
         .None => false,
     }
+}
+
+@overflow(wrap)
+priv fn system_text(msgs: [app.types.Msg]) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for m in msgs {
+        if m.role is .System && !m.text.is_empty() {
+            if out.len() > 0 { out.push_str("\n\n") }
+            out.push_str(m.text)
+        }
+    }
+    out.into_str() ?? ""
+}
+
+priv fn anth_same(role: app.types.Role, want: str) -> bool {
+    if want == "assistant" { return role is .Assistant }
+    !(role is .Assistant | .System)
+}
+
+priv fn gem_same(role: app.types.Role, want: str) -> bool {
+    if want == "model" { return role is .Assistant }
+    !(role is .Assistant | .System)
+}
+
+@overflow(wrap)
+priv fn tool_name_for(msgs: [app.types.Msg], call_id: str, stop: u64) -> str {
+    let i: u64 = 0
+    while i < stop {
+        if msgs[i].role is .Assistant {
+            for c in msgs[i].calls {
+                if c.id == call_id { return c.name.clone() }
+            }
+        }
+        i += 1
+    }
+    "tool"
+}
+
+priv fn part_sep(mut out: std.bytes.Bytes, mut first: bool) {
+    if !first { out.push_byte(',') }
+    first = false
 }
 
 priv fn write_msg(mut out: std.bytes.Bytes, m: app.types.Msg, anthropic: bool, mark_last: bool) {
@@ -157,17 +403,227 @@ priv fn write_content(mut out: std.bytes.Bytes, text: str, parts: bool, mark: bo
     }
 }
 
+/// Writes one content block of an Anthropic message.
+@overflow(wrap)
+priv fn write_anthropic_part(
+    mut out: std.bytes.Bytes, mut first: bool, m: app.types.Msg, mark: bool,
+) {
+    match m.role {
+        .User => {
+            part_sep(mut out, mut first)
+            out.push_str("{\"type\":\"text\",\"text\":")
+            app.json.quote(mut out, m.text)
+            if mark { out.push_str(CACHE_CONTROL) }
+            out.push_byte('}')
+        },
+        .Tool => {
+            part_sep(mut out, mut first)
+            out.push_str("{\"type\":\"tool_result\",\"tool_use_id\":")
+            app.json.quote(mut out, m.call_id)
+            out.push_str(",\"content\":")
+            app.json.quote(mut out, m.text)
+            if mark { out.push_str(CACHE_CONTROL) }
+            out.push_byte('}')
+        },
+        .Assistant => {
+            if !m.text.is_empty() {
+                part_sep(mut out, mut first)
+                out.push_str("{\"type\":\"text\",\"text\":")
+                app.json.quote(mut out, m.text)
+                out.push_byte('}')
+            }
+            for c in m.calls {
+                part_sep(mut out, mut first)
+                out.push_str("{\"type\":\"tool_use\",\"id\":")
+                app.json.quote(mut out, c.id)
+                out.push_str(",\"name\":")
+                app.json.quote(mut out, c.name)
+                out.push_str(",\"input\":")
+                if app.json.is_object(c.args) {
+                    out.push_str(c.args)
+                } else {
+                    out.push_str("{}")
+                }
+                out.push_byte('}')
+            }
+        },
+        .System => {},
+    }
+}
+
+/// Writes one part of a Gemini content entry.
+@overflow(wrap)
+priv fn write_gemini_part(
+    mut out: std.bytes.Bytes, mut first: bool, m: app.types.Msg,
+    msgs: [app.types.Msg], at: u64,
+) {
+    match m.role {
+        .User => {
+            part_sep(mut out, mut first)
+            out.push_str("{\"text\":")
+            app.json.quote(mut out, m.text)
+            out.push_byte('}')
+        },
+        .Tool => {
+            part_sep(mut out, mut first)
+            out.push_str("{\"functionResponse\":{\"name\":")
+            app.json.quote(mut out, tool_name_for(msgs, m.call_id, at))
+            out.push_str(",\"response\":{\"result\":")
+            app.json.quote(mut out, m.text)
+            out.push_str("}}}")
+        },
+        .Assistant => {
+            if !m.text.is_empty() {
+                part_sep(mut out, mut first)
+                out.push_str("{\"text\":")
+                app.json.quote(mut out, m.text)
+                out.push_byte('}')
+            }
+            for c in m.calls {
+                part_sep(mut out, mut first)
+                out.push_str("{\"functionCall\":{\"name\":")
+                app.json.quote(mut out, c.name)
+                out.push_str(",\"args\":")
+                if app.json.is_object(c.args) {
+                    out.push_str(c.args)
+                } else {
+                    out.push_str("{}")
+                }
+                out.push_byte('}')
+                if !c.thought_signature.is_empty() {
+                    out.push_str(",\"thoughtSignature\":")
+                    app.json.quote(mut out, c.thought_signature)
+                }
+                out.push_byte('}')
+            }
+        },
+        .System => {},
+    }
+}
+
 @overflow(wrap)
 priv fn cap_body(msgs: [app.types.Msg], o: Options) -> u64 {
     let n: u64 = 256 + o.model.len() + o.tools.len() + o.effort.len()
     for m in msgs {
         n += 96 + m.text.len() + m.call_id.len()
         for c in m.calls {
-            n += 64 + c.id.len() + c.name.len() + c.args.len()
+            n += 64 + c.id.len() + c.name.len() + c.args.len() + c.thought_signature.len()
         }
     }
     // Bodies grow with every step: few sizes let the allocator hand out the same block again.
     let cap: u64 = 16384
     while cap < n { cap *= 2 }
     cap
+}
+
+test "gateway body unchanged" {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let msgs: [app.types.Msg] = [
+        app.types.Msg { role: .System, text: "be brief" },
+        app.types.Msg { role: .User, text: "hi" },
+    ]
+    let o = app.request.Options { model: "anthropic/claude-sonnet-5.6", tools: "" }
+    app.request.body(mut out, msgs, o)
+    let got: str = out.to_str() ?? ""
+    assert got.contains("\"providerOptions\":{\"gateway\":{\"caching\":\"auto\"}}")
+    assert got.contains("\"stream_options\":{\"include_usage\":true}")
+}
+
+test "chat body omits gateway fields and strips prefix" {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let msgs: [app.types.Msg] = [app.types.Msg { role: .User, text: "hi" }]
+    let o = app.request.Options { model: "openai/gpt-4.1", provider: "openai" }
+    app.request.body(mut out, msgs, o)
+    let got: str = out.to_str() ?? ""
+    assert got.contains("\"model\":\"gpt-4.1\"")
+    assert got.contains("\"stream\":true")
+    assert got.contains("\"stream_options\":{\"include_usage\":true}")
+    assert got == "{\"model\":\"gpt-4.1\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":true,\"stream_options\":{\"include_usage\":true}}"
+    assert !got.contains("providerOptions")
+    assert !got.contains("cache_control")
+}
+
+test "anthropic body converts tools and messages" {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let msgs: [app.types.Msg] = [
+        app.types.Msg { role: .System, text: "sys" },
+        app.types.Msg { role: .User, text: "run" },
+        app.types.Msg { role: .Assistant, text: "", calls: [app.types.ToolCall {
+            id: "toolu_1", name: "bash", args: "{\"command\":\"echo hi\"}",
+        }] },
+        app.types.Msg { role: .Tool, text: "hi\n", call_id: "toolu_1" },
+    ]
+    let tools: str = "[{\"type\":\"function\",\"function\":{\"name\":\"bash\",\"description\":\"Run\",\"parameters\":{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"}}}}}]"
+    let o = app.request.Options {
+        model: "anthropic/claude-test-1", tools: tools, provider: "anthropic",
+    }
+    app.request.body(mut out, msgs, o)
+    let got: str = out.to_str() ?? ""
+    assert got.contains("\"model\":\"claude-test-1\"")
+    assert got.contains("\"system\":[{\"type\":\"text\",\"text\":\"sys\"")
+    assert got.contains("\"max_tokens\":8192")
+    assert got.contains("\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"bash\",\"input\":{\"command\":\"echo hi\"}")
+    assert got.contains("\"type\":\"tool_result\",\"tool_use_id\":\"toolu_1\",\"content\":\"hi\\n\"")
+    assert got.contains("\"name\":\"bash\",\"description\":\"Run\",\"input_schema\":{\"type\":\"object\"")
+    assert got.ends_with("}]}")
+    assert !got.contains("providerOptions")
+}
+
+test "gemini body converts function response" {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let msgs: [app.types.Msg] = [
+        app.types.Msg { role: .System, text: "sys" },
+        app.types.Msg { role: .User, text: "run" },
+        app.types.Msg { role: .Assistant, text: "", calls: [app.types.ToolCall {
+            id: "c1", name: "bash", args: "{\"command\":\"echo hi\"}",
+        }] },
+        app.types.Msg { role: .Tool, text: "hi\n", call_id: "c1" },
+    ]
+    let o = app.request.Options { model: "gemini-test-1", provider: "google" }
+    app.request.body(mut out, msgs, o)
+    let got: str = out.to_str() ?? ""
+    assert got.contains("\"systemInstruction\":{\"parts\":[{\"text\":\"sys\"}]}")
+    assert got.contains("\"role\":\"model\"")
+    assert got.contains("\"functionCall\":{\"name\":\"bash\",\"args\":{\"command\":\"echo hi\"}}")
+    assert got.contains("\"functionResponse\":{\"name\":\"bash\",\"response\":{\"result\":\"hi\\n\"}}")
+}
+
+test "gemini signatures are siblings of their function calls" {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let msgs: [app.types.Msg] = [
+        app.types.Msg { role: .Assistant, text: "", calls: [
+            app.types.ToolCall { id: "a", name: "bash", args: "{}", thought_signature: "opaque-1" },
+            app.types.ToolCall { id: "b", name: "bash", args: "{\"x\":1}", thought_signature: "opaque-2" },
+            app.types.ToolCall { id: "c", name: "bash", args: "{}" },
+        ] },
+    ]
+    app.request.body(mut out, msgs, app.request.Options { model: "gemini-test", provider: "google" })
+    let got: str = out.to_str() ?? ""
+    assert got.contains("{\"functionCall\":{\"name\":\"bash\",\"args\":{}},\"thoughtSignature\":\"opaque-1\"}")
+    assert got.contains("{\"functionCall\":{\"name\":\"bash\",\"args\":{\"x\":1}},\"thoughtSignature\":\"opaque-2\"}")
+    assert got.contains("{\"functionCall\":{\"name\":\"bash\",\"args\":{}}}")
+}
+
+test "responses body converts input and tools" {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let msgs: [app.types.Msg] = [
+        app.types.Msg { role: .System, text: "sys" },
+        app.types.Msg { role: .User, text: "run" },
+        app.types.Msg { role: .Assistant, text: "", calls: [app.types.ToolCall {
+            id: "call_1", name: "bash", args: "{\"command\":\"echo hi\"}",
+        }] },
+        app.types.Msg { role: .Tool, text: "hi\n", call_id: "call_1" },
+    ]
+    let tools: str = "[{\"type\":\"function\",\"function\":{\"name\":\"bash\",\"description\":\"Run\",\"parameters\":{\"type\":\"object\"}}}]"
+    let o = app.request.Options {
+        model: "codex-test-1", tools: tools, effort: "medium", provider: "codex",
+    }
+    app.request.body(mut out, msgs, o)
+    let got: str = out.to_str() ?? ""
+    assert got.contains("\"instructions\":\"sys\"")
+    assert got.contains("\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"echo hi\\\"}\"")
+    assert got.contains("\"type\":\"function_call_output\",\"call_id\":\"call_1\",\"output\":\"hi\\n\"")
+    assert got.contains("\"tools\":[{\"type\":\"function\",\"name\":\"bash\",\"description\":\"Run\",\"parameters\":{\"type\":\"object\"}}]")
+    assert got.contains("\"reasoning\":{\"effort\":\"medium\"}")
+    assert got.contains("\"include\":[\"reasoning.encrypted_content\"]")
 }

@@ -1,0 +1,102 @@
+/// Native device authorization for the ChatGPT provider.
+namespace app.auth
+
+pub struct JobResult {
+    pub ready: bool,
+    pub rc: i32,
+    pub first: str,
+    pub second: str,
+    pub third: str,
+}
+
+pub fn start(kind: i32) -> str needs { app.sys.C } {
+    let out: [u8; 16384] = [0; 16384]
+    let rc = app.sys.C.auth_job_start(kind, mut out)
+    if rc == 0 { return "" }
+    let message = field(out, 2)
+    if message.is_empty() { "Could not start ChatGPT login." } else { message }
+}
+
+pub fn result() -> JobResult needs { app.sys.C } {
+    let out: [u8; 16384] = [0; 16384]
+    let rc = app.sys.C.auth_job_result(mut out)
+    if rc == 1 { return JobResult { ready: false, rc: 0, first: "", second: "", third: "" } }
+    JobResult { ready: true, rc: rc, first: field(out, 0), second: field(out, 1), third: field(out, 2) }
+}
+
+pub fn commit() -> str needs { app.sys.C } {
+    let out: [u8; 16384] = [0; 16384]
+    let rc = app.sys.C.auth_job_commit(mut out)
+    if rc == 0 { return "" }
+    let message = field(out, 2)
+    if message.is_empty() { "Could not save ChatGPT credentials." } else { message }
+}
+
+pub fn cancel() needs { app.sys.C } { app.sys.C.auth_job_cancel() }
+pub fn open_url(url: str) -> bool needs { app.sys.C } { app.sys.C.auth_open_url(url) == 0 }
+
+priv fn field(buf: [u8], index: u64) -> str {
+    let start: u64 = 0
+    let part: u64 = 0
+    let i: u64 = 0
+    while i < buf.len() {
+        if buf[i] == 0 {
+            if part == index { return std.text.from_utf8_lossy(buf[start..i]) }
+            part += 1
+            start = i + 1
+        }
+        i += 1
+    }
+    ""
+}
+
+/// Refresh a cached session without prompting.
+pub fn prepare(mut cfg: app.config.Config) -> str needs { app.sys.C } {
+    if cfg.provider != "codex" { return "" }
+    let out: [u8; 16384] = [0; 16384]
+    let rc = app.sys.C.auth_prepare("", mut out)
+    if rc != 0 {
+        let error = field(out, 2)
+        return if error.is_empty() { "ChatGPT authentication failed. Run `typ0 login codex`." } else { error }
+    }
+    cfg.key = field(out, 0)
+    cfg.account_id = field(out, 1)
+    ""
+}
+
+/// Show a code and wait for approval on the user's browser.
+pub fn login() -> u8 needs { app.sys.C } {
+    let out: [u8; 16384] = [0; 16384]
+    let rc = app.sys.C.auth_device_begin("", mut out)
+    if rc != 0 {
+        let message = field(out, 2)
+        let text = "ChatGPT login failed: $message\n"
+        let _ = app.sys.C.stdout_write(text)
+        return 1
+    }
+    let code = field(out, 0)
+    let url = field(out, 1)
+    let interval = std.text.parse_u64(field(out, 2)) ?? 5
+    let text = "Open $url and enter code $code\nWaiting for approval...\n"
+    let _ = app.sys.C.stdout_write(text)
+    while true {
+        let wait = if interval > 30 { 30 } else { interval }
+        app.sys.C.auth_wait(wait.to_i32())
+        let result = app.sys.C.auth_device_poll("", mut out)
+        if result == -11 { continue }
+        if result == 0 {
+            let _ = app.sys.C.stdout_write("Signed in to ChatGPT.\n")
+            return 0
+        }
+        let message = field(out, 2)
+        let text = "ChatGPT login failed: $message\n"
+        let _ = app.sys.C.stdout_write(text)
+        app.sys.C.auth_cancel()
+        return 1
+    }
+    1
+}
+
+pub fn logout() -> bool needs { app.sys.C } {
+    app.sys.C.auth_logout("") == 0
+}

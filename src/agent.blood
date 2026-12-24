@@ -43,6 +43,7 @@ priv struct CallItem {
     pub id: str = ""
     pub name: str = ""
     pub args: str = ""
+    pub thought_signature: str = ""
     pub complete: bool = false
     pub begun: bool = false
     pub done: bool = false
@@ -546,7 +547,7 @@ priv fn agent_reset_attempt(mut a: Agent) {
     a.text_end_sent = false
     a.calls.clear()
     a.tool_cursor = 0
-    a.sd = app.stream.Decoder.new()
+    a.sd = app.stream.Decoder.new_for(a.cfg.provider)
     a.decoded.clear()
     a.http_body.clear()
     a.script = .None
@@ -602,6 +603,10 @@ priv fn agent_reopen_job(mut a: Agent, mut out: Vec<Event>, job: Job) needs { ap
 }
 
 priv fn agent_open_net(mut a: Agent, job: Job) -> str needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    let problem = app.config.problem(a.cfg)
+    if !problem.is_empty() { return problem }
+    let auth_error = app.auth.prepare(mut a.cfg)
+    if !auth_error.is_empty() { return auth_error }
     let now = app.sys.C.now_ms()
     if job == .Chat {
         let idle = if a.last_req_ms > 0 && now > a.last_req_ms { now - a.last_req_ms } else { 0 }
@@ -615,7 +620,7 @@ priv fn agent_open_net(mut a: Agent, job: Job) -> str needs { app.sys.C, std.sys
     let tools: str = if job == .Compact {
         ""
     } else {
-        let base = app.tools.schemas()
+        let base = app.tools.schemas_for(a.cfg.provider)
         let extra = if !a.hub.is_empty() && app.mcp.Hub.any(a.hub[0]) { app.mcp.schema(a.hub[0]) } else { "" }
         if extra.len() > 0 && base.len() > 1 {
             let out = std.bytes.Bytes.with_capacity(base.len() + extra.len() + 2)
@@ -629,6 +634,7 @@ priv fn agent_open_net(mut a: Agent, job: Job) -> str needs { app.sys.C, std.sys
         }
     }
     let opts = app.request.Options {
+        provider: a.cfg.provider.clone(),
         model: a.cfg.model.clone(),
         effort: a.cfg.effort.clone(),
         tools: tools,
@@ -637,8 +643,8 @@ priv fn agent_open_net(mut a: Agent, job: Job) -> str needs { app.sys.C, std.sys
     if job == .Compact { a.msgs.push(app.types.Msg { role: .User, text: app.compact.request() }) }
     app.request.body(mut a.body, a.msgs, opts)
     a.msgs.truncate(n)
-    let headers = app.request.headers(a.cfg.key)
-    let url = std.text.concat(a.cfg.base, "/chat/completions")
+    let headers = app.request.headers_for(a.cfg.provider, a.cfg.key, a.cfg.account_id)
+    let url = app.provider.endpoint(a.cfg.provider, a.cfg.base, a.cfg.model)
     let h = app.sys.C.net_open(url, headers, a.body)
     if h < 0 { return "Network error" }
     a.net_h = h
@@ -840,7 +846,7 @@ priv fn agent_interrupt_calls(mut a: Agent) needs { std.sys.Fs, std.sys.Env } {
 }
 
 priv fn agent_call_of(c: CallItem) -> app.types.ToolCall {
-    app.types.ToolCall { id: c.id.clone(), name: c.name.clone(), args: c.args.clone() }
+    app.types.ToolCall { id: c.id.clone(), name: c.name.clone(), args: c.args.clone(), thought_signature: c.thought_signature.clone() }
 }
 
 priv fn agent_act_of(name: str) -> app.types.Act {
@@ -1094,6 +1100,16 @@ priv fn agent_process_events(mut a: Agent, mut out: Vec<Event>) needs { app.sys.
                     for i in 0..a.calls.len() {
                         if a.calls[i].index == index {
                             a.calls[i].args.push(part.clone())
+                            break
+                        }
+                    }
+                }
+            }
+            .CallMeta { index, thought_signature } => {
+                if chat {
+                    for i in 0..a.calls.len() {
+                        if a.calls[i].index == index {
+                            a.calls[i].thought_signature = thought_signature.clone()
                             break
                         }
                     }
@@ -1664,6 +1680,9 @@ priv fn agent_begin_fetch(cfg: app.config.Config, call: app.types.ToolCall, slot
     let failed = "Search failed"
     let why = "Could not search the web"
     if search {
+        if cfg.provider != "gateway" {
+            return .Err(agent_failed(.Fetch, "search_web requires the gateway provider; fetch and configured MCP search tools remain available.", failed))
+        }
         match app.websearch.request(call.args, cfg.base) {
             .Ok(pair) => {
                 url = pair.0.clone()
@@ -1886,6 +1905,9 @@ priv fn agent_poll_mcp(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, std
 priv fn agent_start_task(mut a: Agent, pos: u64, call: app.types.ToolCall, mut out: Vec<Event>)
 needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     let cfg = app.config.Config {
+        provider: a.cfg.provider.clone(),
+        account_id: a.cfg.account_id.clone(),
+        error: a.cfg.error.clone(),
         model: a.cfg.model.clone(),
         effort: a.cfg.effort.clone(),
         mode: a.cfg.mode,

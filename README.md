@@ -21,7 +21,7 @@ It runs on macOS (Apple silicon) and Linux (x86_64 and arm64, with glibc and lib
 
 ## Start
 
-typ0 talks to models through the [Vercel AI Gateway](https://vercel.com/ai-gateway), so you need a key from there.
+typ0 defaults to [Vercel AI Gateway](https://vercel.com/ai-gateway). You can also connect directly to OpenAI, Anthropic, Google Gemini, OpenRouter, Groq, DeepSeek, Mistral, Together, xAI, or a custom OpenAI-compatible endpoint. ChatGPT subscription access uses a separate Codex sign-in.
 
 ```sh
 cd your-project
@@ -29,12 +29,16 @@ typ0       # start
 typ0 -c    # or pick up where you left off
 ```
 
-Type `/login` once to save your key, then say what you want done. `@` adds a file, `!` runs a command, `/` lists the rest, and `ctrl+d` leaves. In scripts, use `ask`:
+Type `/login` (or `/connect`) to choose a provider, select an authentication method, and connect. API keys use masked entry; ChatGPT sign-in stays inside the TUI. Choose a model, then say what you want done. `@` adds a file, `!` runs a command, `/` lists the rest, and `ctrl+d` leaves. In scripts, use `ask`:
 
 ```sh
 typ0 ask "why does the build fail?"
 typ0 ask --json "summarize the open TODOs"
 ```
+
+Run `typ0 login` for the same provider/method wizard in your terminal, or use `typ0 login openai --method key` and `typ0 login openai --method oauth` as shortcuts. Successful login saves the default provider; start `typ0` to chat. Environment keys and `/provider <name>` also remain available. See [PROVIDERS.md](PROVIDERS.md) for connection checks, overrides, and authentication details.
+
+See [providers and authentication](PROVIDERS.md) for key variables, custom endpoints, credential storage, and verification commands.
 
 ## What it does
 

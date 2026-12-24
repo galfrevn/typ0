@@ -1,16 +1,23 @@
-/// Settings in ~/.typ0/config.json and the gateway key.
+/// Settings in ~/.typ0/config.json and isolated provider credentials.
 namespace app.config
 
 pub struct Config {
+    pub provider: str = "gateway"
+    pub account_id: str = ""
+    pub error: str = ""
+    pub model_from_env: bool = false
+    pub base_from_env: bool = false
     pub model: str = "anthropic/claude-sonnet-5.6"
     pub effort: str = ""
     pub mode: app.types.Mode = .Auto
     pub base: str = "https://ai-gateway.vercel.sh/v1"
     pub key: str = ""
+    /// A credential explicitly selected in the connection wizard beats ambient provider variables.
+    pub prefer_saved_key: bool = false
     pub theme: str = ""
 }
 
-/// The file, then the environment: AI_GATEWAY_API_KEY, VERCEL_OIDC_TOKEN, TYP0_MODEL, TYP0_BASE_URL.
+/// Read persisted settings without applying environment overrides.
 @inline(never)
 @overflow(wrap)
 priv fn file_config() -> Config needs { std.sys.Fs, std.sys.Env } {
@@ -25,12 +32,38 @@ priv fn file_config() -> Config needs { std.sys.Fs, std.sys.Env } {
 
 @overflow(wrap)
 pub fn load() -> Config needs { std.sys.Fs, std.sys.Env } {
+    load_for("")
+}
+
+/// A provider override never inherits another provider's key or endpoint.
+@overflow(wrap)
+pub fn load_for(name: str) -> Config needs { std.sys.Fs, std.sys.Env } {
     let cfg = file_config()
+    let selected = if !name.is_empty() { name.clone() }
+        else { std.sys.Env.var_non_empty("TYP0_PROVIDER") ?? cfg.provider.clone() }
+    let selected = app.provider.normalize(selected)
+    if selected != cfg.provider {
+        cfg.model = app.provider.default_model(selected)
+        cfg.base = app.provider.default_base(selected)
+        cfg.error = ""
+    }
+    // The old top-level key belongs exclusively to the gateway.
+    if selected != "gateway" { cfg.key = "" }
+    cfg.provider = selected
+    cfg.prefer_saved_key = false
+    if credential_path(cfg.provider) is .Some(path) {
+        if read_file(path) is .Some(text) {
+            if parse_text(text) is .Some(saved) {
+                cfg.key = saved.key
+                cfg.prefer_saved_key = saved.prefer_saved_key
+            }
+        }
+    }
     apply_env(mut cfg)
     cfg
 }
 
-/// Writes model, effort, mode and theme, keeping unknown fields.
+/// Writes explicit settings, keeping unknown fields and temporary overrides out.
 @overflow(wrap)
 pub fn save(c: Config) -> bool needs { std.sys.Fs, std.sys.Env } {
     write_config(c, false, "")
@@ -41,6 +74,77 @@ pub fn save(c: Config) -> bool needs { std.sys.Fs, std.sys.Env } {
 pub fn save_key(key: str) -> bool needs { std.sys.Fs, std.sys.Env } {
     let cfg = file_config()
     write_config(cfg, true, key)
+}
+
+/// Keys are isolated by provider; unknown names cannot become file paths.
+@overflow(wrap)
+pub fn save_provider_key(provider: str, key: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    store_provider_key(provider, key, false)
+}
+
+@overflow(wrap)
+priv fn store_provider_key(provider: str, key: str, selected: bool) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let name = app.provider.normalize(provider)
+    if !app.provider.known(name) || name == "codex" { return false }
+    let .Some(path) = credential_path(name) else { return false }
+    if !make_parent(path) { return false }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"api_key\":")
+    app.json.quote(mut out, key)
+    if selected { out.push_str(",\"prefer_saved_key\":true") }
+    out.push_str("}\n")
+    if !write_private(path, out.view_of()) { return false }
+    // Remove the legacy fallback on gateway logout, too.
+    if name == "gateway" && key.is_empty() { return save_key("") }
+    true
+}
+
+/// Save settings first, then atomically replace the key. A failed replacement restores settings.
+pub fn activate_key(c: Config) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let before = snapshot()
+    if !save(c) { return false }
+    if store_provider_key(c.provider, c.key, true) { return true }
+    let _ = restore(before)
+    false
+}
+
+pub fn snapshot() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let .Some(path) = config_path() else { return .None }
+    read_file(path)
+}
+
+pub fn restore(before: Option<str>) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let .Some(path) = config_path() else { return false }
+    let text = before ?? "{}\n"
+    write_private(path, text)
+}
+
+@overflow(wrap)
+priv fn credential_path(name: str) -> Option<str> needs { std.sys.Env } {
+    if !app.provider.known(name) { return .None }
+    let .Some(home) = std.sys.home_dir() else { return .None }
+    .Some("${home}/.typ0/providers/${name}.json")
+}
+
+pub fn key_error(c: Config) -> str {
+    if c.provider == "codex" { return "Not signed in. Run `typ0 login codex`." }
+    let env = app.provider.key_env(c.provider)
+    "No API key for ${c.provider}. Run `typ0 login ${c.provider}` or set $env (or TYP0_API_KEY)."
+}
+
+pub fn ready(c: Config) -> bool {
+    problem(c).is_empty() && (!c.key.is_empty() || c.provider == "custom")
+}
+
+pub fn problem(c: Config) -> str {
+    if !c.error.is_empty() { return c.error.clone() }
+    if c.base.is_empty() { return "Set TYP0_BASE_URL to the provider's API base URL." }
+    if c.model.is_empty() { return "Select a model with --model or TYP0_MODEL." }
+    for i in 0..c.key.len() {
+        let b = c.key.byte(i)
+        if b < 32 || b == 127 { return "Invalid API key: control characters are not allowed." }
+    }
+    ""
 }
 
 /// The saved theme name; TYP0_THEME overrides it.
@@ -66,13 +170,22 @@ priv fn write_config(c: Config, key_mode: bool, key: str) -> bool needs { std.sy
     }
     if !make_parent(path) { return false }
     let old: str = read_file(path) ?? ""
+    let saved = parse_text(old) ?? Config {}
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(old.len() + 128u64)
     out.push_byte('{')
     let first: bool = true
     if key_mode {
         if !key.is_empty() { append_str_field(mut out, mut first, "api_key", key) }
     } else {
-        append_str_field(mut out, mut first, "model", c.model)
+        append_str_field(mut out, mut first, "provider", c.provider)
+        let model = if c.model_from_env {
+            if saved.provider == c.provider { saved.model.clone() } else { app.provider.default_model(c.provider) }
+        } else { c.model.clone() }
+        let base = if c.base_from_env {
+            if saved.provider == c.provider { saved.base.clone() } else { app.provider.default_base(c.provider) }
+        } else { c.base.clone() }
+        append_str_field(mut out, mut first, "model", model)
+        if !base.is_empty() { append_str_field(mut out, mut first, "base_url", base) }
         append_str_field(mut out, mut first, "effort", c.effort)
         append_str_field(mut out, mut first, "mode", mode_file(c.mode))
         if !c.theme.is_empty() { append_str_field(mut out, mut first, "theme", c.theme) }
@@ -186,6 +299,8 @@ priv fn append_old_fields(
         pos = step.1
         let skip: bool = (skip_settings
             && (app.json.key_is(bytes, f.key_start, f.key_end, "model")
+                || app.json.key_is(bytes, f.key_start, f.key_end, "provider")
+                || app.json.key_is(bytes, f.key_start, f.key_end, "base_url")
                 || app.json.key_is(bytes, f.key_start, f.key_end, "effort")
                 || app.json.key_is(bytes, f.key_start, f.key_end, "mode")
                 || app.json.key_is(bytes, f.key_start, f.key_end, "theme")))
@@ -205,13 +320,21 @@ priv fn parse_text(text: str) -> Option<Config> {
     let bytes: [u8] = text
     let cfg: Config = Config {}
     let pos: u64 = 0
+    let has_model = false
+    let has_base = false
     loop {
         let step_opt = app.json.next_field(bytes, pos)
         let .Some(step) = step_opt else { return .None }
-        let .Some(f) = step.0 else { return .Some(cfg) }
+        let .Some(f) = step.0 else {
+            if !has_model { cfg.model = app.provider.default_model(cfg.provider) }
+            if !has_base { cfg.base = app.provider.default_base(cfg.provider) }
+            return .Some(cfg)
+        }
         pos = step.1
-        if app.json.key_is(bytes, f.key_start, f.key_end, "model") {
-            if app.json.string_span(bytes, f.val_start, f.val_end) is .Some(v) { cfg.model = v }
+        if app.json.key_is(bytes, f.key_start, f.key_end, "provider") {
+            if app.json.string_span(bytes, f.val_start, f.val_end) is .Some(v) { cfg.provider = app.provider.normalize(v) }
+        } else if app.json.key_is(bytes, f.key_start, f.key_end, "model") {
+            if app.json.string_span(bytes, f.val_start, f.val_end) is .Some(v) { cfg.model = v; has_model = true }
         } else if app.json.key_is(bytes, f.key_start, f.key_end, "effort") {
             if app.json.string_span(bytes, f.val_start, f.val_end) is .Some(v) { cfg.effort = v }
         } else if app.json.key_is(bytes, f.key_start, f.key_end, "mode") {
@@ -220,10 +343,14 @@ priv fn parse_text(text: str) -> Option<Config> {
             }
         } else if app.json.key_is(bytes, f.key_start, f.key_end, "base_url") {
             if app.json.string_span(bytes, f.val_start, f.val_end) is .Some(v) {
+                has_base = true
                 if normalize_base(v) is .Some(b) { cfg.base = b }
+                else { cfg.error = "Invalid base_url: use HTTPS or loopback HTTP." }
             }
         } else if app.json.key_is(bytes, f.key_start, f.key_end, "api_key") {
             if app.json.string_span(bytes, f.val_start, f.val_end) is .Some(v) { cfg.key = v }
+        } else if app.json.key_is(bytes, f.key_start, f.key_end, "prefer_saved_key") {
+            cfg.prefer_saved_key = app.json.bool_at(text, "prefer_saved_key") ?? false
         } else if app.json.key_is(bytes, f.key_start, f.key_end, "theme") {
             if app.json.string_span(bytes, f.val_start, f.val_end) is .Some(v) { cfg.theme = v }
         }
@@ -240,16 +367,30 @@ priv fn parse_mode(s: str) -> Option<app.types.Mode> {
 
 @overflow(wrap)
 priv fn apply_env(mut c: Config) needs { std.sys.Env } {
-    if std.sys.Env.var_non_empty("AI_GATEWAY_API_KEY") is .Some(v) {
-        c.key = v
-    } else if std.sys.Env.var_non_empty("VERCEL_OIDC_TOKEN") is .Some(v) {
-        c.key = v
+    let env = app.provider.key_env(c.provider)
+    if !c.prefer_saved_key || c.key.is_empty() {
+        if c.provider == "gateway" {
+            if std.sys.Env.var_non_empty("VERCEL_OIDC_TOKEN") is .Some(v) { c.key = v }
+        }
+        if c.provider == "google" {
+            if std.sys.Env.var_non_empty("GOOGLE_API_KEY") is .Some(v) { c.key = v }
+            if std.sys.Env.var_non_empty("GEMINI_API_KEY") is .Some(v) { c.key = v }
+        }
+        if !env.is_empty() {
+            if std.sys.Env.var_non_empty(env) is .Some(v) { c.key = v }
+        }
+    }
+    if c.provider != "codex" {
+        if std.sys.Env.var_non_empty("TYP0_API_KEY") is .Some(v) { c.key = v }
     }
     if std.sys.Env.var_non_empty("TYP0_MODEL") is .Some(v) {
         c.model = v
+        c.model_from_env = true
     }
     if std.sys.Env.var_non_empty("TYP0_BASE_URL") is .Some(v) {
-        if normalize_base(v) is .Some(b) { c.base = b }
+        c.base_from_env = true
+        if normalize_base(v) is .Some(b) { c.base = b; c.error = "" }
+        else { c.error = "Invalid TYP0_BASE_URL: use HTTPS or loopback HTTP." }
     }
     if std.sys.Env.var_non_empty("TYP0_THEME") is .Some(v) {
         c.theme = v
@@ -263,6 +404,10 @@ priv fn normalize_base(s: str) -> Option<str> {
     while n > 0u64 && s.byte(n - 1u64) == '/' { n -= 1u64 }
     let part: view str = s[0..n]
     .Some(part.to_owned())
+}
+
+pub fn check_base(s: str) -> str {
+    if valid_base(s) { "" } else { "Use HTTPS or loopback HTTP without credentials, query, or fragment." }
 }
 
 @overflow(wrap)
@@ -284,7 +429,19 @@ priv fn valid_base(s: str) -> bool {
         }
         if end == start { return false }
         let host: view str = s[start..end]
-        return host == "127.0.0.1" || host_is_localhost(host)
+        if !(host == "127.0.0.1" || host_is_localhost(host)) { return false }
+        if end == n || s.byte(end) == '/' { return true }
+        if s.byte(end) != ':' { return false }
+        let port: u64 = 0
+        let digits: u64 = 0
+        for i in (end + 1)..n {
+            let b = s.byte(i)
+            if b == '/' { break }
+            if b < '0' || b > '9' || digits >= 5 { return false }
+            port = port * 10 + (b - '0').to_u64()
+            digits += 1
+        }
+        return digits > 0 && port > 0 && port <= 65535
     }
     false
 }
@@ -293,7 +450,7 @@ priv fn valid_base(s: str) -> bool {
 priv fn base_bad(s: str) -> bool {
     for i in 0..s.len() {
         let b: u8 = s.byte(i)
-        if b <= ' ' || b == 127 { return true }
+        if b <= ' ' || b == 127 || b == '@' || b == '?' || b == '#' || b == '\\' { return true }
     }
     false
 }

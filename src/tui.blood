@@ -1,7 +1,6 @@
 /// The interactive program: one loop that waits, reads keys, polls the agent and paints.
 namespace app.tui
 
-priv const DEFAULT_BASE: str = "https://ai-gateway.vercel.sh/v1"
 priv const SPINNER_MS: u64 = 500
 priv const NOTE_MS: u64 = 3000
 priv const EXIT_ARM_MS: u64 = 2000
@@ -25,6 +24,7 @@ priv const MENU_HELP: u8 = 7
 priv const MENU_PROMPTS: u8 = 8
 priv const MENU_THEME: u8 = 9
 priv const MENU_JOBS: u8 = 10
+priv const MENU_CONNECT: u8 = 11
 
 priv struct Mention {
     at: u64 = 0
@@ -77,8 +77,10 @@ priv struct App {
     esc_deadline: u64 = 0
     armed_until: u64 = 0
     login: bool = false
+    connection: app.connect.Flow = app.connect.Flow {}
     cancel_requested: bool = false
     fail_text: str = ""
+    model_catalog: app.discovery.Catalog = app.discovery.Catalog {}
     cat_h: i32 = -1
     warmed: bool = false
     catalog: Vec<app.types.Model> = []
@@ -144,7 +146,7 @@ priv fn app_prev_cut(s: str, end: u64) -> u64 {
 }
 
 priv fn app_has_key(a: App) -> bool {
-    !(a.a.cfg.key.is_empty() && a.a.cfg.base == DEFAULT_BASE)
+    app.config.ready(a.a.cfg)
 }
 
 priv fn app_busy(a: App) -> bool {
@@ -255,12 +257,13 @@ priv fn app_notice_block(mut ui: App, text: str, bad: bool) {
 }
 
 priv fn app_key_notice(mut ui: App) {
-    app_notice_block(mut ui, "No API key set. Run /login to save one or set AI_GATEWAY_API_KEY.", true)
+    let problem = app.config.problem(ui.a.cfg)
+    app_notice_block(mut ui, if problem.is_empty() { app.config.key_error(ui.a.cfg) } else { problem }, true)
 }
 
 priv fn app_composer_view(mut ui: App, cols: u64) -> app.composer.View {
     let maxr = if ui.scr.rows > 4 { std.num.min(6u64, ui.scr.rows / 3) } else { 1u64 }
-    if !ui.login {
+    if !ui.login || ui.connection.phase != .Key {
         let v = ui.comp.view(cols, maxr)
         if ui.comp.text.starts_with("!") {
             for row in mut v.rows { row = row.replace(app.style.BRIGHT, app.style.BLOOD) }
@@ -431,6 +434,15 @@ priv fn app_frame_footer(ui: App, cols: u64, now: u64) -> Vec<str> {
     if ui.menu_kind != MENU_NONE {
         return ui.menu.view(cols)
     }
+    if ui.login {
+        let rows: Vec<str> = []
+        if !ui.note_text.is_empty() { rows.push(app.width.fit(ui.note_text, cols)) }
+        let notice = if ui.connection.notice == ui.note_text { "" } else { ui.connection.notice.clone() }
+        for text in [notice, ui.connection.url.clone(), ui.connection.code.clone()] {
+            if !text.is_empty() { rows.push(app.width.fit(text, cols)) }
+        }
+        return rows
+    }
     app_frame_status(ui, cols, now)
 }
 
@@ -507,6 +519,7 @@ priv fn app_min_due(best: i64, due: u64, now: u64) -> i64 {
 priv fn app_timeout(a: App, now: u64) -> i32 needs { app.sys.C } {
     if a.cancel_requested { return 0 }
     if a.walking { return 0 }
+    if a.login || a.model_catalog.busy { return 50 }
     let best: i64 = -1
     let agent_ms = app.agent.Agent.timeout_ms(a.a)
     if agent_ms >= 0 {
@@ -637,10 +650,7 @@ priv fn app_close_menu(mut ui: App) {
 
 @inline(never)
 priv fn app_sync_menu(mut ui: App) needs { std.sys.Fs, std.sys.Env } {
-    if ui.login {
-        if ui.menu_kind != MENU_NONE { app_close_menu(mut ui) }
-        return
-    }
+    if ui.login { return }
     let text = ui.comp.text
     let starts_slash = !text.is_empty() && text.byte(0) == '/'
     let slash = starts_slash && !app_has_space(text)
@@ -699,13 +709,14 @@ priv fn app_open_models_menu(mut ui: App) {
                 found = true
             }
             items.push(app.menu.Item {
-                name: m.id.clone(),
+                name: if ui.model_catalog.items.get_view(i) is .Some(item) { item.name.clone() } else { m.id.clone() },
                 about: "${app.models.tokens_text(m.context)} context",
                 tail: "${app.models.tokens_text(m.max_output)} output",
                 value: m.id.clone(),
             })
         }
     }
+    items.push(app.menu.Item { name: "Refresh models", about: "Fetch catalog from provider", value: "@refresh" })
     app_show_menu(mut ui, "models", move items, "", 5, MENU_MODELS)
     if found { ui.menu.at = current }
 }
@@ -814,14 +825,10 @@ priv fn app_open_prompt_menu(mut ui: App) {
 }
 
 priv fn app_start_get(ui: App, path: str, mut buf: std.bytes.Bytes) -> i32 needs { app.sys.C } {
+    if !app.config.problem(ui.a.cfg).is_empty() { return -1 }
     let url = ui.a.cfg.base.clone()
     url.push(path)
-    let hdrs = "Accept: application/json\n"
-    if !ui.a.cfg.key.is_empty() {
-        hdrs.push("Authorization: Bearer ")
-        hdrs.push(ui.a.cfg.key)
-        hdrs.push("\n")
-    }
+    let hdrs = app.request.headers_for(ui.a.cfg.provider, ui.a.cfg.key, ui.a.cfg.account_id)
     let body = std.bytes.Bytes.new()
     buf.clear()
     app.sys.C.net_open(url, hdrs, body)
@@ -839,51 +846,41 @@ priv fn app_net_eof(h: i32, mut out: std.bytes.Bytes, cap: u64) -> bool needs { 
 }
 
 priv fn app_start_catalog(mut ui: App) needs { app.sys.C } {
-    if ui.cat_h >= 0 { return }
-    let h = app_start_get(ui, "/models", mut ui.cat_buf)
-    ui.cat_h = h
-    if h < 0 && ui.want_models {
+    if ui.model_catalog.busy { return }
+    ui.model_catalog.start(ui.a.cfg)
+    if !ui.model_catalog.busy && ui.want_models {
         ui.want_models = false
         app_clear_note(mut ui)
-        app_notice_block(mut ui, "Could not load models", true)
+        app_notice_block(mut ui, ui.model_catalog.error, true)
     }
 }
 
 @inline(never)
 priv fn app_poll_catalog(mut ui: App) needs { app.sys.C } {
-    if ui.cat_h < 0 { return }
-    let h = ui.cat_h
-    let status = app.sys.C.net_status(h)
-    if status == 0 { return }
-    if status != 200 {
-        app.sys.C.net_close(h)
-        ui.cat_h = -1
-        if ui.want_models {
-            ui.want_models = false
-            app_notice_block(mut ui, "Could not load models", true)
-        }
-        return
+    if !ui.model_catalog.busy { return }
+    ui.model_catalog.poll(app.sys.C.now_ms())
+    if ui.model_catalog.busy { return }
+    ui.catalog.clear()
+    for item in ui.model_catalog.items {
+        let model = app.types.Model { id: item.value.clone(), context: 0, max_output: 0, price_in: 0, price_out: 0, reasoning: false }
+        for detail in ui.model_catalog.details { if detail.id == model.id { model = detail.clone() } }
+        ui.catalog.push(model)
     }
-    if !app_net_eof(h, mut ui.cat_buf, MAX_BODY_BYTES) { return }
-    app.sys.C.net_close(h)
-    ui.cat_h = -1
-    ui.catalog = app.models.parse(ui.cat_buf.view_of())
-    ui.cat_buf.clear()
-    ui.paint_dirty = true
     if ui.want_models {
         ui.want_models = false
         app_clear_note(mut ui)
-        if ui.catalog.len() == 0 {
-            app_notice_block(mut ui, "No models in the catalog", true)
-        } else {
-            app_open_models_menu(mut ui)
-        }
-    } else {
-        app_sync_context(mut ui)
+        if !ui.model_catalog.error.is_empty() { app_notice_block(mut ui, ui.model_catalog.error, true) }
+        if !ui.catalog.is_empty() { app_open_models_menu(mut ui) }
     }
+    ui.paint_dirty = true
 }
 
+
 priv fn app_start_credits(mut ui: App) needs { app.sys.C } {
+    if ui.a.cfg.provider != "gateway" {
+        app_notice_block(mut ui, "Credits are available only for the gateway provider.", false)
+        return
+    }
     if ui.credits_h >= 0 {
         app_flash_note(mut ui, "Credits are already loading", app.sys.C.now_ms())
         ui.paint_dirty = true
@@ -1069,6 +1066,11 @@ priv fn app_replace_agent(mut ui: App, sid: str, move msgs: Vec<app.types.Msg>) 
     if ui.a.phase != .Idle || ui.cancel_requested { ui.a.cancel() }
     let old = ui.a.cfg
     let cfg = app.config.Config {
+        provider: old.provider.clone(),
+        account_id: old.account_id.clone(),
+        error: old.error.clone(),
+        model_from_env: old.model_from_env,
+        base_from_env: old.base_from_env,
         model: old.model.clone(),
         effort: old.effort.clone(),
         mode: old.mode,
@@ -1155,6 +1157,7 @@ priv fn app_set_approval_none(mut ui: App) {
 
 priv fn app_set_model(mut ui: App, id: str, now: u64) needs { std.sys.Fs, std.sys.Env } {
     ui.a.cfg.model = id.clone()
+    ui.a.cfg.model_from_env = false
     app_sync_context(mut ui)
     if app.config.save(ui.a.cfg) {
         let shown = app.models.short_name(id)
@@ -1222,7 +1225,13 @@ priv fn app_menu_accept(mut ui: App, now: u64) needs { app.sys.C, std.sys.Fs, st
     app_close_menu(mut ui)
     if !has { return }
     match kind {
-        MENU_MODELS => { app_set_model(mut ui, value, now) }
+        MENU_MODELS => {
+            if value == "@refresh" {
+                ui.want_models = true
+                app_stick_note(mut ui, "Loading models")
+                app_start_catalog(mut ui)
+            } else { app_set_model(mut ui, value, now) }
+        }
         MENU_SESSIONS => { if !value.is_empty() { app_load_session(mut ui, value) } }
         MENU_EFFORT => { app_set_effort(mut ui, value, now) }
         MENU_MODE => {
@@ -1259,27 +1268,50 @@ priv fn app_cycle_mode(mut ui: App) needs { std.sys.Fs, std.sys.Env } {
     ui.paint_dirty = true
 }
 
-priv fn app_apply_key(mut ui: App, key: str, now: u64) needs { std.sys.Fs, std.sys.Env } {
-    ui.a.cfg.key = key.clone()
-    if app.config.save_key(key) {
-        app_flash_note(mut ui, "API key saved", now)
-    } else {
-        app_notice_block(mut ui, "Could not save the API key", true)
-    }
-}
-
-priv fn app_finish_login(mut ui: App, now: u64) needs { std.sys.Fs, std.sys.Env } {
-    let raw = ui.comp.take()
-    let key = raw.trim()
-    ui.login = false
+/// Refresh only when the connection phase changes, preserving menu filtering.
+priv fn app_connection_view(mut ui: App, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    ui.comp.set("")
+    app_close_menu(mut ui)
     app_clear_note(mut ui)
-    if key.is_empty() {
-        app_flash_note(mut ui, "No key entered", now)
+    let phase = ui.connection.phase
+    if phase == .Done || phase == .Cancelled {
+        ui.login = false
+        if phase == .Done {
+            ui.model_catalog.cancel()
+            ui.model_catalog.items.clear()
+            if ui.cat_h >= 0 { app.sys.C.net_close(ui.cat_h); ui.cat_h = -1 }
+            if ui.credits_h >= 0 { app.sys.C.net_close(ui.credits_h); ui.credits_h = -1 }
+            ui.catalog.clear()
+            ui.a.context = 0
+            std.mem.swap(mut ui.a.cfg, mut ui.connection.cfg)
+            app_notice_block(mut ui, "${ui.connection.notice} Provider: ${ui.a.cfg.provider}. Model: ${ui.a.cfg.model}.", false)
+        } else { app_flash_note(mut ui, "Login cancelled; previous connection kept", now) }
+        ui.connection = app.connect.Flow {}
         ui.paint_dirty = true
         return
     }
-    app_apply_key(mut ui, key, now)
+    if phase == .Providers || phase == .Methods || phase == .Error || phase == .ChooseModel {
+        let title = if phase == .Providers { "Choose a provider" }
+            else if phase == .Methods { "Choose an authentication method" }
+            else if phase == .ChooseModel { "Choose model · ${ui.connection.notice}" }
+            else { ui.connection.error.clone() }
+        app_show_menu(mut ui, title, move ui.connection.items(), "↑↓ navigate · type to filter · Enter select · Esc back · Ctrl+C cancel", 6, MENU_CONNECT)
+    } else {
+        let prompt = if phase == .Key { if ui.connection.route == "custom" { "API key (input hidden) · Enter for no key · Esc back" } else { "API key (input hidden) · Enter submit · Esc back" } }
+            else if phase == .Endpoint { "API endpoint · Enter submit · Esc back" }
+            else if phase == .Model { "Model ID · Enter submit · Esc back" }
+            else if phase == .ChooseModel { "Choose model [${ui.connection.cfg.model}] · Enter keeps default" }
+            else { ui.connection.notice.clone() }
+        app_stick_note(mut ui, prompt)
+    }
     ui.paint_dirty = true
+}
+
+priv fn app_poll_connection(mut ui: App, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    if !ui.login { return }
+    let before = ui.connection.phase
+    ui.connection.poll(now)
+    if before != ui.connection.phase { app_connection_view(mut ui, now) }
 }
 
 @inline(never)
@@ -1364,25 +1396,27 @@ priv fn app_cmd_unknown(mut ui: App, word: str, rest: str, now: u64) needs { app
 
 @inline(never)
 priv fn app_cmd_login(mut ui: App, is_login: bool, rest: str, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    if app_busy(ui) {
+        app_notice_block(mut ui, "Wait for the current turn before changing connections.", true)
+        return
+    }
     if is_login {
-        if !rest.is_empty() {
-            let key = rest.trim()
-            app_apply_key(mut ui, key, now)
-        } else {
-            ui.login = true
-            ui.comp.set("")
-            app_close_menu(mut ui)
-            app_stick_note(mut ui, "Enter your API key")
-            ui.paint_dirty = true
+        if !rest.is_empty() && !app.provider.known(app.provider.normalize(rest.trim())) {
+            app_notice_block(mut ui, "Use /login [provider]; enter secrets only in the masked prompt.", true)
+            return
         }
+        ui.connection = app.connect.Flow.new(rest.trim(), "")
+        ui.login = true
+        app_connection_view(mut ui, now)
     } else {
-        let ok = app.config.save_key("")
-        ui.a.cfg.key = ""
+        let ok = if ui.a.cfg.provider == "codex" { app.auth.logout() }
+            else { app.config.save_provider_key(ui.a.cfg.provider, "") }
+        let reloaded = app.config.load_for(ui.a.cfg.provider)
+        ui.a.cfg.key = reloaded.key
+        ui.a.cfg.account_id = ""
         if ok {
-            app_flash_note(mut ui, "Signed out", now)
-        } else {
-            app_notice_block(mut ui, "Could not clear the API key", true)
-        }
+            app_flash_note(mut ui, if ui.a.cfg.key.is_empty() { "Saved credential removed" } else { "Saved credential removed; environment credential is still active" }, now)
+        } else { app_notice_block(mut ui, "Could not clear credentials", true) }
     }
 }
 
@@ -1390,6 +1424,32 @@ priv fn app_cmd_login(mut ui: App, is_login: bool, rest: str, now: u64) needs { 
 priv fn app_run_command(mut ui: App, cmd: app.commands.Command, rest: str, now: u64)
 needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     match cmd {
+        .Providers => { app_notice_block(mut ui, app.provider.listing(), false) }
+        .Provider => {
+            if rest.is_empty() {
+                app_notice_block(mut ui, "Current provider: ${ui.a.cfg.provider}. Use /provider <name> or /providers.", false)
+            } else if app_busy(ui) {
+                app_notice_block(mut ui, "Wait for the current turn before changing providers.", true)
+            } else {
+                let name = app.provider.normalize(rest.trim())
+                if !app.provider.known(name) {
+                    app_notice_block(mut ui, "Unknown provider. Use /providers.", true)
+                } else {
+                    ui.model_catalog.cancel()
+            ui.model_catalog.items.clear()
+            if ui.cat_h >= 0 { app.sys.C.net_close(ui.cat_h); ui.cat_h = -1 }
+                    if ui.credits_h >= 0 { app.sys.C.net_close(ui.credits_h); ui.credits_h = -1 }
+                    ui.catalog.clear()
+                    ui.a.context = 0
+                    ui.a.cfg = app.config.load_for(name)
+                    let auth_error = app.auth.prepare(mut ui.a.cfg)
+                    let _ = app.config.save(ui.a.cfg)
+                    app_notice_block(mut ui, "Provider: ${ui.a.cfg.provider}. Model: ${ui.a.cfg.model}.", false)
+                    if !auth_error.is_empty() { app_notice_block(mut ui, auth_error, true) }
+                    else if !app_has_key(ui) { app_key_notice(mut ui) }
+                }
+            }
+        }
         .Help => {
             let rows = app.commands.help_rows(ui.scr.cols)
             app_commit_block(mut ui, rows)
@@ -1534,35 +1594,47 @@ priv fn app_cancel_turn(mut ui: App) needs { app.sys.C, std.sys.Fs, std.sys.Env 
 }
 
 priv fn app_handle_login_key(mut ui: App, k: app.keys.Key, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
-    match k {
-        .Esc => {
-            ui.login = false
-            ui.comp.set("")
-            app_clear_note(mut ui)
-            ui.paint_dirty = true
-        }
-        .Enter => {
-            app_finish_login(mut ui, now)
-        }
-        .Ctrl(c) => {
-            if c == 'c' {
-                if !ui.comp.text.is_empty() {
-                    ui.comp.set("")
-                } else {
-                    ui.login = false
-                    app_clear_note(mut ui)
-                }
-                ui.paint_dirty = true
-            }
-        }
-        _ => {
-            if ui.comp.key(k) == .Submit {
-                app_finish_login(mut ui, now)
-            } else {
-                ui.paint_dirty = true
-            }
-        }
+    if k is .Ctrl(c) && c == 'c' {
+        ui.connection.cancel()
+        app_connection_view(mut ui, now)
+        return
     }
+    if k is .Esc {
+        if ui.connection.phase == .Providers || ui.connection.phase == .Starting
+            || ui.connection.phase == .Waiting || ui.connection.phase == .Checking || ui.connection.phase == .LoadingModels {
+            ui.connection.cancel()
+        } else { ui.connection.back() }
+        app_connection_view(mut ui, now)
+        return
+    }
+    if ui.menu_kind == MENU_CONNECT {
+        if k is .Enter || k is .Newline {
+            if ui.connection.phase == .ChooseModel {
+                let value = if ui.menu.selected() is .Some(item) { item.value.clone() } else { ui.menu.filter.clone() }
+                ui.connection.submit(value)
+                app_connection_view(mut ui, now)
+            } else if ui.menu.selected() is .Some(item) {
+                ui.connection.choose(item.value)
+                app_connection_view(mut ui, now)
+            }
+        } else { app_handle_menu_key(mut ui, k, now) }
+        return
+    }
+    let phase = ui.connection.phase
+    if phase == .Starting || phase == .Waiting || phase == .Checking || phase == .LoadingModels {
+        if k is .Text(t) && t == "o" && !ui.connection.url.is_empty() {
+            if !app.auth.open_url(ui.connection.url) {
+                app_notice_block(mut ui, "Could not open browser; open the displayed URL manually.", true)
+            }
+        }
+        return
+    }
+    if k is .Enter || k is .Newline || ui.comp.key(k) == .Submit {
+        let text = ui.comp.take()
+        ui.connection.submit(text)
+        app_connection_view(mut ui, now)
+    }
+    ui.paint_dirty = true
 }
 
 priv fn app_handle_ask_key(mut ui: App, k: app.keys.Key) {
@@ -1803,7 +1875,6 @@ priv fn app_handle_key(mut ui: App, key: app.keys.Key, now: u64) needs { app.sys
         // libcurl costs 9 MB: load it and connect while the user types, not at start.
         ui.warmed = true
         app.sys.C.net_warm("${ui.a.cfg.base}/models")
-        app_start_catalog(mut ui)
     }
     if ui.detail_open {
         app_detail_key(mut ui, k)
@@ -2270,16 +2341,18 @@ fn app_term_size() -> (u64, u64) needs { app.sys.C } {
 
 pub fn run(args: app.cli.Args, move cfg: app.config.Config, cwd: str) -> u8
 needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
-    if app.sys.C.is_tty(1) == 0 || app.sys.C.term_raw() < 0 {
-        std.sys.Stdio.eprintln(HINT_TEXT)
-        return 2
-    }
     let mut_cfg = cfg
-    if !args.model.is_empty() { mut_cfg.model = args.model.clone() }
+    if !args.model.is_empty() { mut_cfg.model = args.model.clone(); mut_cfg.model_from_env = true }
     if !args.effort.is_empty() { mut_cfg.effort = args.effort.clone() }
     match args.mode {
         .Some(m) => { mut_cfg.mode = m }
         .None => {}
+    }
+    let problem = app.config.problem(mut_cfg)
+    if !problem.is_empty() && !(args.action is .Login) { std.sys.Stdio.eprintln(problem); return 1 }
+    if app.sys.C.is_tty(1) == 0 || app.sys.C.term_raw() < 0 {
+        std.sys.Stdio.eprintln(HINT_TEXT)
+        return 2
     }
     let start_ms = app.sys.C.now_ms()
     let start_unix = app.sys.C.unix_ms()
@@ -2397,6 +2470,7 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
             ui.quit = true
         }
         if ui.quit { break }
+        app_poll_connection(mut ui, now2)
         app_poll_catalog(mut ui)
         app_poll_credits(mut ui)
         app_poll_diff(mut ui)
@@ -2415,6 +2489,8 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
             app_draw(mut ui, now2)
         }
     }
+    ui.model_catalog.cancel()
+    if ui.login { ui.connection.cancel() }
     if ui.diff_h >= 0 {
         app.sys.C.proc_kill(ui.diff_h)
         app.sys.C.proc_close(ui.diff_h)

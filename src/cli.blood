@@ -1,12 +1,14 @@
 /// Command line arguments.
 namespace app.cli
 
-pub enum Action { Tui, Ask, Help, Version, Login, Models, Sessions, Bad(str) }
+pub enum Action { Tui, Ask, Help, Version, Login, Logout, Providers, Models, Sessions, Bad(str) }
 
 pub struct Args {
     pub action: Action
     pub prompt: str = ""
     pub model: str = ""
+    pub provider: str = ""
+    pub method: str = ""
     pub effort: str = ""
     pub mode: Option<app.types.Mode> = .None
     pub resume: str = ""
@@ -21,6 +23,8 @@ pub fn parse(argv: Vec<str>) -> Args {
     let options_done = false
     let words: Vec<str> = []
     let model = ""
+    let provider = ""
+    let method = ""
     let effort = ""
     let mode: Option<app.types.Mode> = .None
     let resume = ""
@@ -49,6 +53,8 @@ pub fn parse(argv: Vec<str>) -> Args {
                 else if name == "-e" || name == "--effort" { kind = 7 }
                 else if name == "--mode" { kind = 8 }
                 else if name == "-r" || name == "--resume" { kind = 9 }
+                else if name == "-p" || name == "--provider" { kind = 10 }
+                else if name == "--method" { kind = 11 }
                 if kind == 0 {
                     action = .Bad(bad_suggest(name, closest(name)))
                     done = true
@@ -98,6 +104,18 @@ pub fn parse(argv: Vec<str>) -> Args {
                             break
                         }
                         effort = value.to_owned()
+                    } else if kind == 10 {
+                        provider = app.provider.normalize(value)
+                        if !app.provider.known(provider) {
+                            action = .Bad("unknown provider $value; run `typ0 providers`")
+                            done = true
+                            break
+                        }
+                    } else if kind == 11 {
+                        if value != "key" && value != "oauth" {
+                            return Args { action: .Bad("--method must be key or oauth") }
+                        }
+                        method = value.to_owned()
                     } else if kind == 8 {
                         if value == "auto" {
                             mode = .Some(app.types.Mode.Auto)
@@ -125,11 +143,15 @@ pub fn parse(argv: Vec<str>) -> Args {
                 command = 3
             } else if arg == "sessions" {
                 command = 4
+            } else if arg == "logout" {
+                command = 5
+            } else if arg == "providers" {
+                command = 6
             } else {
                 words.push(arg.clone())
             }
         } else {
-            if command == 3 || command == 4 {
+            if command == 3 || command == 4 || command == 6 {
                 action = .Bad(bad_msg("unexpected argument ", arg))
                 done = true
                 break
@@ -139,9 +161,30 @@ pub fn parse(argv: Vec<str>) -> Args {
         i += 1
     }
     if done { return Args { action: action } }
+    if !method.is_empty() && command != 2 {
+        return Args { action: .Bad("--method is only valid with login") }
+    }
     let prompt = ""
+    let first_word: u64 = 0
+    if (command == 2 || command == 5) && words.len() > 0 {
+        let candidate = app.provider.normalize(words[0])
+        if app.provider.known(candidate) {
+            if !provider.is_empty() && provider != candidate {
+                return Args { action: .Bad("conflicting provider selections") }
+            }
+            provider = candidate
+            first_word = 1
+        }
+        if command == 5 && (first_word == 0 || words.len() > 1) {
+            return Args { action: .Bad("usage: typ0 logout [provider]") }
+        }
+        if command == 2 && words.len() > first_word + 1 {
+            return Args { action: .Bad("usage: typ0 login [provider] [key]") }
+        }
+    }
     for i in 0..words.len() {
-        if i > 0 { prompt.push(" ") }
+        if i < first_word { continue }
+        if i > first_word { prompt.push(" ") }
         prompt.push(words[i])
     }
     if command == 1 {
@@ -155,11 +198,17 @@ pub fn parse(argv: Vec<str>) -> Args {
         action = .Models
     } else if command == 4 {
         action = .Sessions
+    } else if command == 5 {
+        action = .Logout
+    } else if command == 6 {
+        action = .Providers
     }
     Args {
         action: action
         prompt: prompt
         model: model
+        provider: provider
+        method: method
         effort: effort
         mode: mode
         resume: resume
@@ -169,7 +218,7 @@ pub fn parse(argv: Vec<str>) -> Args {
 }
 
 pub fn help_text() -> str {
-    "usage:\n  [options] [prompt]      start interactive; send the prompt if given\n  ask [prompt...]         run one request; no prompt or \"-\" reads stdin\n  login [key]             save the gateway API key\n  models                  list available models\n  sessions                list saved sessions\n\noptions:\n  -m, --model <id>        model to use\n  -e, --effort <level>    low, medium or high\n      --mode <mode>       auto, ask or full\n      --full-access       same as --mode full\n  -c, --continue          continue the last session\n  -r, --resume <id>       continue the session with this id\n      --json              print machine-readable output\n  -h, --help              show this help and exit\n  -v, -V, --version       print the version and exit\n      --                  end options; later words are prompt text\n\nA prompt is one or more words; quote it to keep it together.\nOption values may follow the option (--model id) or use = (--model=id).\n"
+    "usage:\n  [options] [prompt]      start interactive; send the prompt if given\n  ask [prompt...]         run one request; no prompt or \"-\" reads stdin\n  login [provider]       connect interactively; choose provider and method\n  login [provider] [key] save a key without verification (legacy)\n  login codex            sign in with ChatGPT\n  logout [provider]      remove saved credentials (environment keys remain)\n  providers              list supported providers and key variables\n  models                  list available models\n  sessions                list saved sessions\n\noptions:\n  -p, --provider <name>   gateway, openai, anthropic, google, codex, etc.\n  -m, --model <id>        model to use\n  -e, --effort <level>    low, medium or high\n      --method <method>   key or oauth (login only)\n      --mode <mode>       auto, ask or full\n      --full-access       same as --mode full\n  -c, --continue          continue the last session\n  -r, --resume <id>       continue the session with this id\n      --json              print machine-readable output\n  -h, --help              show this help and exit\n  -v, -V, --version       print the version and exit\n      --                  end options; later words are prompt text\n\nEnvironment: TYP0_PROVIDER, TYP0_MODEL, TYP0_BASE_URL, TYP0_API_KEY.\nA prompt is one or more words; quote it to keep it together.\nOption values may follow the option (--model id) or use = (--model=id).\n"
 }
 
 @overflow(wrap)
@@ -229,9 +278,9 @@ priv fn distance(a: str, b: str) -> u64 {
 @overflow(wrap)
 priv fn closest(name: str) -> str {
     let options = [
-        "--help", "--version", "--model", "--effort", "--mode",
+        "--help", "--version", "--model", "--effort", "--mode", "--provider", "--method",
         "--full-access", "--continue", "--resume", "--json",
-        "-h", "-v", "-V", "-m", "-e", "-c", "-r",
+        "-h", "-v", "-V", "-m", "-e", "-c", "-r", "-p",
     ]
     let best = 0
     let best_d = distance(name, options[0])

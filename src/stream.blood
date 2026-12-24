@@ -8,8 +8,32 @@ priv struct CallTrack {
     name: str = ""
 }
 
+/// Anthropic content block index -> emitted CallStart index.
+priv struct BlockTrack {
+    index: u64
+    call_index: u64
+}
+
+/// OpenAI Responses item_id -> emitted CallStart index and whether deltas arrived.
+priv struct ItemTrack {
+    item_id: str
+    call_index: u64
+    args_seen: bool = false
+}
+
 pub struct Decoder {
     pub buf: std.bytes.Bytes
+    priv protocol: app.provider.Protocol = .Gateway
+    priv event_name: str = ""
+    priv blocks: Vec<BlockTrack> = []
+    priv items: Vec<ItemTrack> = []
+    priv next_call: u64 = 0
+    priv stop_reason: str = ""
+    priv used_in: u64 = 0
+    priv used_out: u64 = 0
+    priv used_cached: u64 = 0
+    priv finished: bool = false
+    priv failed: bool = false
     priv pending_lf: bool = false
     priv data: std.bytes.Bytes = std.bytes.Bytes.new()
     priv has_data: bool = false
@@ -27,6 +51,11 @@ priv struct Scan {
 }
 
 pub fn Decoder.new() -> Decoder { Decoder { buf: std.bytes.Bytes.new() } }
+
+/// Decoder for a provider's native SSE protocol.
+pub fn Decoder.new_for(provider: str) -> Decoder {
+    Decoder { buf: std.bytes.Bytes.new(), protocol: app.provider.protocol(provider) }
+}
 
 /// Feeds any slice of the response body and appends the events it completes.
 pub fn Decoder.feed(mut d: Decoder, data: [u8], mut out: Vec<app.types.StreamEvent>) {
@@ -70,6 +99,10 @@ priv fn Decoder.flush_eof(mut d: Decoder, mut out: Vec<app.types.StreamEvent>) {
     }
     d.pending_lf = false
     d.dispatch(mut out)
+    if !d.finished && !d.failed {
+        d.failed = true
+        out.push(.Failed("Provider stream ended before completion"))
+    }
 }
 
 priv fn process_line(mut d: Decoder, line: [u8], mut out: Vec<app.types.StreamEvent>) {
@@ -78,6 +111,13 @@ priv fn process_line(mut d: Decoder, line: [u8], mut out: Vec<app.types.StreamEv
         return
     }
     if line[0] == ':' { return }
+    if d.protocol is .Anthropic | .Responses && line.len() > 6 &&
+        line[0] == 'e' && line[1] == 'v' && line[2] == 'e' &&
+        line[3] == 'n' && line[4] == 't' && line[5] == ':' {
+        let from: u64 = if line[6] == ' ' { 7 } else { 6 }
+        d.event_name = std.text.from_utf8_lossy(line[from..line.len()])
+        return
+    }
     let colon: u64 = std.bytes.find_byte(line, 0, line.len(), ':')
     if !(colon == 4 && line[0] == 'd' && line[1] == 'a' && line[2] == 't' && line[3] == 'a') {
         return
@@ -97,10 +137,17 @@ priv fn Decoder.dispatch(mut d: Decoder, mut out: Vec<app.types.StreamEvent>) {
     if !d.has_data { return }
     let moved: std.bytes.Bytes = std.mem.replace(mut d.data, std.bytes.Bytes.new())
     let payload: [u8] = moved.view_of()
-    if payload.len() > 0 && !is_done(payload) { parse_event(mut d, payload, mut out) }
+    if payload.len() > 0 && !is_done(payload) {
+        let before: u64 = out.len()
+        parse_event(mut d, payload, mut out)
+        for i in before..out.len() {
+            if out[i] is .Failed(_) { d.failed = true }
+        }
+    }
     moved.clear()
     d.data = move moved
     d.has_data = false
+    d.event_name = ""
 }
 
 priv fn is_ws(b: u8) -> bool {
@@ -389,6 +436,16 @@ priv fn Scan.cost_micros(mut s: Scan) -> u64 {
 }
 
 priv fn parse_event(mut d: Decoder, src: [u8], mut out: Vec<app.types.StreamEvent>) {
+    let proto: app.provider.Protocol = d.protocol
+    match proto {
+        .Gateway | .Chat => parse_chat_event(mut d, src, mut out),
+        .Anthropic => parse_anthropic(mut d, src, mut out),
+        .Gemini => parse_gemini(mut d, src, mut out),
+        .Responses => parse_responses(mut d, src, mut out),
+    }
+}
+
+priv fn parse_chat_event(mut d: Decoder, src: [u8], mut out: Vec<app.types.StreamEvent>) {
     let s: Scan = Scan.start(src)
     let n: u64 = src.len()
     if s.at >= n || src[s.at] != '{' { return }
@@ -404,6 +461,405 @@ priv fn parse_event(mut d: Decoder, src: [u8], mut out: Vec<app.types.StreamEven
         } else {
             s.skip()
         }
+    }
+}
+
+/// Decoded string at a top-level key of the object in `src[start..end]`.
+priv fn obj_str(src: [u8], start: u64, end: u64, key: str) -> str {
+    if start >= end || end > src.len() || src[start] != '{' { return "" }
+    let obj: [u8] = src[start..end]
+    let pos: u64 = 0
+    loop {
+        let step_opt = app.json.next_field(obj, pos)
+        let .Some(step) = step_opt else { return "" }
+        let .Some(f) = step.0 else { return "" }
+        pos = step.1
+        if app.json.key_is(obj, f.key_start, f.key_end, key) {
+            return app.json.string_span(obj, f.val_start, f.val_end) ?? ""
+        }
+    }
+}
+
+/// Non-negative integer at a top-level key of the object in `src[start..end]`.
+priv fn obj_uint(src: [u8], start: u64, end: u64, key: str) -> u64 {
+    if start >= end || end > src.len() || src[start] != '{' { return 0 }
+    let obj: [u8] = src[start..end]
+    let pos: u64 = 0
+    loop {
+        let step_opt = app.json.next_field(obj, pos)
+        let .Some(step) = step_opt else { return 0 }
+        let .Some(f) = step.0 else { return 0 }
+        pos = step.1
+        if app.json.key_is(obj, f.key_start, f.key_end, key) {
+            return app.json.number_span(obj, f.val_start, f.val_end) ?? 0
+        }
+    }
+}
+
+/// Raw JSON text of an object-valued top-level key in `src[start..end]`.
+priv fn obj_object(src: [u8], start: u64, end: u64, key: str) -> str {
+    if start >= end || end > src.len() || src[start] != '{' { return "" }
+    let obj: [u8] = src[start..end]
+    let pos: u64 = 0
+    loop {
+        let step_opt = app.json.next_field(obj, pos)
+        let .Some(step) = step_opt else { return "" }
+        let .Some(f) = step.0 else { return "" }
+        pos = step.1
+        if app.json.key_is(obj, f.key_start, f.key_end, key) {
+            if f.val_start < f.val_end && (obj[f.val_start] == '{' || obj[f.val_start] == '[') {
+                return std.text.from_utf8_lossy(obj[f.val_start..f.val_end])
+            }
+            return ""
+        }
+    }
+}
+
+/// Event name from the SSE `event:` line, or the JSON `type` field.
+priv fn event_kind(d: Decoder, src: [u8], key: str) -> str {
+    if !d.event_name.is_empty() { return d.event_name.clone() }
+    if src.len() > 0 && src[0] == '{' {
+        return obj_str(src, 0, src.len(), key)
+    }
+    ""
+}
+
+/// Accumulates usage without double-counting cumulative or incremental reports.
+priv fn note_usage(
+    mut d: Decoder, input: u64, output: u64, cached: u64,
+    mut out: Vec<app.types.StreamEvent>,
+) {
+    let di: u64 = if input > d.used_in { input - d.used_in } else { 0 }
+    let do_: u64 = if output > d.used_out { output - d.used_out } else { 0 }
+    let dc: u64 = if cached > d.used_cached { cached - d.used_cached } else { 0 }
+    if di > 0 { d.used_in = input }
+    if do_ > 0 { d.used_out = output }
+    if dc > 0 { d.used_cached = cached }
+    if di > 0 || do_ > 0 || dc > 0 {
+        out.push(.Used(app.types.Usage { input: di, output: do_, cached: dc, cost: 0 }))
+    }
+}
+
+priv fn emit_finish(mut d: Decoder, reason: str, mut out: Vec<app.types.StreamEvent>) {
+    if d.finished { return }
+    d.finished = true
+    out.push(.Finish(reason.clone()))
+}
+
+priv fn ant_call(mut d: Decoder, block: u64, id: str, name: str, mut out: Vec<app.types.StreamEvent>) -> u64 {
+    let i: u64 = 0
+    while i < d.blocks.len() {
+        if d.blocks[i].index == block { return d.blocks[i].call_index }
+        i += 1
+    }
+    let idx: u64 = d.next_call
+    d.next_call += 1
+    d.blocks.push(BlockTrack { index: block, call_index: idx })
+    out.push(.CallStart { index: idx, id: id.clone(), name: name.clone() })
+    idx
+}
+
+priv fn ant_block_call(d: Decoder, block: u64) -> Option<u64> {
+    let i: u64 = 0
+    while i < d.blocks.len() {
+        if d.blocks[i].index == block { return .Some(d.blocks[i].call_index) }
+        i += 1
+    }
+    .None
+}
+
+/// Anthropic Messages SSE events.
+@overflow(wrap)
+priv fn parse_anthropic(mut d: Decoder, src: [u8], mut out: Vec<app.types.StreamEvent>) {
+    let kind: str = event_kind(d, src, "type")
+    if kind == "message_start" {
+        let msg: str = obj_object(src, 0, src.len(), "message")
+        if msg.len() > 0 {
+            let b: [u8] = msg
+            let usage: str = obj_object(b, 0, b.len, "usage")
+            if usage.len() > 0 {
+                let u: [u8] = usage
+                note_usage(mut d, obj_uint(u, 0, u.len, "input_tokens"), 0,
+                    obj_uint(u, 0, u.len, "cache_read_input_tokens"), mut out)
+            }
+        }
+    } else if kind == "content_block_start" {
+        let block: u64 = obj_uint(src, 0, src.len(), "index")
+        let cb: str = obj_object(src, 0, src.len(), "content_block")
+        if cb.len() == 0 { return }
+        let b: [u8] = cb
+        if obj_str(b, 0, b.len, "type") == "tool_use" {
+            let id: str = obj_str(b, 0, b.len, "id")
+            let name: str = obj_str(b, 0, b.len, "name")
+            let idx: u64 = ant_call(mut d, block, id, name, mut out)
+            let args: str = obj_object(b, 0, b.len, "input")
+            if args.len() > 0 && args != "{}" { out.push(.CallArgs { index: idx, part: args }) }
+        }
+    } else if kind == "content_block_delta" {
+        let block: u64 = obj_uint(src, 0, src.len(), "index")
+        let delta: str = obj_object(src, 0, src.len(), "delta")
+        if delta.len() == 0 { return }
+        let b: [u8] = delta
+        let dt: str = obj_str(b, 0, b.len, "type")
+        if dt == "text_delta" {
+            let text: str = obj_str(b, 0, b.len, "text")
+            if text.len() > 0 { out.push(.Text(text)) }
+        } else if dt == "thinking_delta" {
+            let text: str = obj_str(b, 0, b.len, "thinking")
+            if text.len() > 0 { out.push(.Reasoning(text)) }
+        } else if dt == "input_json_delta" {
+            if ant_block_call(d, block) is .Some(idx) {
+                let part: str = obj_str(b, 0, b.len, "partial_json")
+                if part.len() > 0 { out.push(.CallArgs { index: idx, part: part }) }
+            }
+        }
+    } else if kind == "message_delta" {
+        let delta: str = obj_object(src, 0, src.len(), "delta")
+        if delta.len() > 0 {
+            let b: [u8] = delta
+            let reason: str = obj_str(b, 0, b.len, "stop_reason")
+            if !reason.is_empty() { d.stop_reason = reason }
+        }
+        let usage: str = obj_object(src, 0, src.len(), "usage")
+        if usage.len() > 0 {
+            let u: [u8] = usage
+            note_usage(mut d, 0, obj_uint(u, 0, u.len, "output_tokens"), 0, mut out)
+        }
+    } else if kind == "message_stop" {
+        let reason: str = if d.stop_reason.is_empty() { "stop" } else { d.stop_reason.clone() }
+        emit_finish(mut d, reason, mut out)
+    } else if kind == "error" {
+        let err: str = obj_object(src, 0, src.len(), "error")
+        if err.len() > 0 {
+            let b: [u8] = err
+            let msg: str = obj_str(b, 0, b.len, "message")
+            if !msg.is_empty() {
+                out.push(.Failed(msg))
+            } else {
+                let t: str = obj_str(b, 0, b.len, "type")
+                if !t.is_empty() { out.push(.Failed(t)) }
+            }
+        }
+    }
+}
+
+/// Gemini `streamGenerateContent?alt=sse` chunks.
+@overflow(wrap)
+priv fn parse_gemini(mut d: Decoder, src: [u8], mut out: Vec<app.types.StreamEvent>) {
+    let pos: u64 = 0
+    loop {
+        let step_opt = app.json.next_field(src, pos)
+        let .Some(step) = step_opt else { return }
+        let .Some(f) = step.0 else { return }
+        pos = step.1
+        if app.json.key_is(src, f.key_start, f.key_end, "candidates") &&
+            f.val_start < f.val_end && src[f.val_start] == '[' {
+            if app.json.array_items(src, f.val_start, f.val_end) is .Some(items) {
+                for item in items {
+                    parse_gemini_candidate(mut d, src, item.0, item.1, mut out)
+                }
+            }
+        } else if app.json.key_is(src, f.key_start, f.key_end, "usageMetadata") &&
+            f.val_start < f.val_end && src[f.val_start] == '{' {
+            let b: [u8] = src[f.val_start..f.val_end]
+            note_usage(mut d, obj_uint(b, 0, b.len, "promptTokenCount"),
+                obj_uint(b, 0, b.len, "candidatesTokenCount"),
+                obj_uint(b, 0, b.len, "cachedContentTokenCount"), mut out)
+        } else if app.json.key_is(src, f.key_start, f.key_end, "error") {
+            let msg: str = obj_str(src, f.val_start, f.val_end, "message")
+            if !msg.is_empty() { out.push(.Failed(msg)) }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn parse_gemini_candidate(
+    mut d: Decoder, src: [u8], start: u64, end: u64,
+    mut out: Vec<app.types.StreamEvent>,
+) {
+    let obj: [u8] = src[start..end]
+    let pos: u64 = 0
+    loop {
+        let step_opt = app.json.next_field(obj, pos)
+        let .Some(step) = step_opt else { return }
+        let .Some(f) = step.0 else { return }
+        pos = step.1
+        if app.json.key_is(obj, f.key_start, f.key_end, "content") &&
+            f.val_start < f.val_end && obj[f.val_start] == '{' {
+            let parts: str = obj_object(obj, f.val_start, f.val_end, "parts")
+            if parts.len() > 0 {
+                let b: [u8] = parts
+                let items_opt = app.json.array_items(b, 0, b.len)
+                if items_opt is .Some(items) {
+                    for item in items {
+                        parse_gemini_part(mut d, b, item.0, item.1, mut out)
+                    }
+                }
+            }
+        } else if app.json.key_is(obj, f.key_start, f.key_end, "finishReason") {
+            let raw: str = app.json.string_span(obj, f.val_start, f.val_end) ?? ""
+            if !raw.is_empty() {
+                let reason: str = if raw == "MAX_TOKENS" { "length" }
+                    else if raw == "STOP" { "stop" }
+                    else if raw == "SAFETY" || raw == "RECITATION" { "content_filter" }
+                    else { raw }
+                emit_finish(mut d, reason, mut out)
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn parse_gemini_part(
+    mut d: Decoder, src: [u8], start: u64, end: u64,
+    mut out: Vec<app.types.StreamEvent>,
+) {
+    if start >= end || src[start] != '{' { return }
+    let b: [u8] = src[start..end]
+    let thought: bool = app.json.bool_at(std.text.from_utf8_lossy(src[start..end]), "thought") ?? false
+    let text: str = obj_str(b, 0, b.len, "text")
+    if !text.is_empty() {
+        if thought { out.push(.Reasoning(text)) } else { out.push(.Text(text)) }
+    }
+    let call: str = obj_object(b, 0, b.len, "functionCall")
+    if call.len() > 0 {
+        let signature: str = obj_str(b, 0, b.len, "thoughtSignature")
+        let c: [u8] = call
+        let name: str = obj_str(c, 0, c.len, "name")
+        let idx: u64 = d.next_call
+        d.next_call += 1
+        let id: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16)
+        id.push_str("call_")
+        id.push_u64(idx)
+        out.push(.CallStart { index: idx, id: id.into_str() ?? "", name: name })
+        if !signature.is_empty() {
+            out.push(.CallMeta { index: idx, thought_signature: signature })
+        }
+        let args: str = obj_object(c, 0, c.len, "args")
+        if args.len() > 0 { out.push(.CallArgs { index: idx, part: args }) }
+    }
+}
+
+priv fn resp_item(d: Decoder, item_id: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < d.items.len() {
+        if item_id.len() > 0 && d.items[i].item_id == item_id {
+            return .Some(d.items[i].call_index)
+        }
+        i += 1
+    }
+    if item_id.is_empty() && d.items.len() == 1 { return .Some(d.items[0].call_index) }
+    .None
+}
+
+priv fn resp_seen(d: Decoder, item_id: str) -> bool {
+    let i: u64 = 0
+    while i < d.items.len() {
+        if d.items[i].item_id == item_id { return d.items[i].args_seen }
+        i += 1
+    }
+    false
+}
+
+priv fn resp_mark(mut d: Decoder, item_id: str) {
+    let i: u64 = 0
+    while i < d.items.len() {
+        if d.items[i].item_id == item_id { d.items[i].args_seen = true; return }
+        i += 1
+    }
+}
+
+/// OpenAI Responses / Codex SSE events.
+@overflow(wrap)
+priv fn parse_responses(mut d: Decoder, src: [u8], mut out: Vec<app.types.StreamEvent>) {
+    let kind: str = event_kind(d, src, "type")
+    if kind == "response.output_text.delta" {
+        let text: str = obj_str(src, 0, src.len(), "delta")
+        if text.len() > 0 { out.push(.Text(text)) }
+    } else if kind == "response.reasoning_summary_text.delta" ||
+        kind == "response.reasoning_text.delta" {
+        let text: str = obj_str(src, 0, src.len(), "delta")
+        if text.len() > 0 { out.push(.Reasoning(text)) }
+    } else if kind == "response.output_item.added" {
+        let item: str = obj_object(src, 0, src.len(), "item")
+        if item.len() == 0 { return }
+        let b: [u8] = item
+        if obj_str(b, 0, b.len, "type") != "function_call" { return }
+        let id: str = obj_str(b, 0, b.len, "call_id")
+        let fallback_id: str = obj_str(b, 0, b.len, "id")
+        let cid: str = if id.is_empty() { fallback_id } else { id }
+        let name: str = obj_str(b, 0, b.len, "name")
+        let item_id: str = obj_str(b, 0, b.len, "id")
+        let idx: u64 = d.next_call
+        d.next_call += 1
+        d.items.push(ItemTrack { item_id: item_id, call_index: idx, args_seen: false })
+        out.push(.CallStart { index: idx, id: cid, name: name })
+        let args: str = obj_str(b, 0, b.len, "arguments")
+        if args.len() > 0 {
+            d.items[d.items.len() - 1u64].args_seen = true
+            out.push(.CallArgs { index: idx, part: args })
+        }
+    } else if kind == "response.function_call_arguments.delta" {
+        let item_id: str = obj_str(src, 0, src.len(), "item_id")
+        if resp_item(d, item_id) is .Some(idx) {
+            resp_mark(mut d, item_id)
+            let part: str = obj_str(src, 0, src.len(), "delta")
+            if part.len() > 0 { out.push(.CallArgs { index: idx, part: part }) }
+        }
+    } else if kind == "response.function_call_arguments.done" {
+        let item_id: str = obj_str(src, 0, src.len(), "item_id")
+        if !resp_seen(d, item_id) && resp_item(d, item_id) is .Some(idx) {
+            resp_mark(mut d, item_id)
+            let part: str = obj_str(src, 0, src.len(), "arguments")
+            if part.len() > 0 { out.push(.CallArgs { index: idx, part: part }) }
+        }
+    } else if kind == "response.output_item.done" {
+        let item: str = obj_object(src, 0, src.len(), "item")
+        if item.len() == 0 { return }
+        let b: [u8] = item
+        if obj_str(b, 0, b.len, "type") != "function_call" { return }
+        let item_id: str = obj_str(b, 0, b.len, "id")
+        if !resp_seen(d, item_id) && resp_item(d, item_id) is .Some(idx) {
+            resp_mark(mut d, item_id)
+            let args: str = obj_str(b, 0, b.len, "arguments")
+            if args.len() > 0 { out.push(.CallArgs { index: idx, part: args }) }
+        }
+    } else if kind == "response.completed" {
+        let resp: str = obj_object(src, 0, src.len(), "response")
+        if resp.len() > 0 {
+            let b: [u8] = resp
+            let usage: str = obj_object(b, 0, b.len, "usage")
+            if usage.len() > 0 {
+                let u: [u8] = usage
+                let details: str = obj_object(u, 0, u.len, "input_tokens_details")
+                let cached: u64 = 0
+                if details.len() > 0 {
+                    let dd: [u8] = details
+                    cached = obj_uint(dd, 0, dd.len, "cached_tokens")
+                }
+                note_usage(mut d, obj_uint(u, 0, u.len, "input_tokens"),
+                    obj_uint(u, 0, u.len, "output_tokens"), cached, mut out)
+            }
+            let status: str = obj_str(b, 0, b.len, "status")
+            let reason: str = if status == "incomplete" { "length" }
+                else if d.next_call > 0 { "tool_calls" }
+                else { "stop" }
+            emit_finish(mut d, reason, mut out)
+        }
+    } else if kind == "response.failed" {
+        let resp: str = obj_object(src, 0, src.len(), "response")
+        if resp.len() > 0 {
+            let b: [u8] = resp
+            let err: str = obj_object(b, 0, b.len, "error")
+            if err.len() > 0 {
+                let e: [u8] = err
+                let msg: str = obj_str(e, 0, e.len, "message")
+                if !msg.is_empty() { out.push(.Failed(msg)) }
+            }
+        }
+    } else if kind == "error" {
+        let msg: str = obj_str(src, 0, src.len(), "message")
+        if !msg.is_empty() { out.push(.Failed(msg)) }
     }
 }
 
@@ -446,7 +902,7 @@ priv fn parse_choice(
             parse_delta(mut s, src, mut d, mut out)
         } else if key_is(src, k.0, k.1, "finish_reason") {
             let reason: str = s.value_str()
-            if reason.len() > 0 { out.push(.Finish(reason)) }
+            if reason.len() > 0 { emit_finish(mut d, reason, mut out) }
         } else {
             s.skip()
         }
@@ -682,12 +1138,12 @@ pub fn error_text(status: i32, body: [u8]) -> str {
 }
 
 priv fn status_lead(status: i32) -> str {
-    if status == 401 { return "The gateway did not accept the key" }
+    if status == 401 { return "The provider did not accept the key" }
     if status == 402 { return "Out of credits" }
     if status == 429 { return "Rate limited" }
-    if status >= 500 && status <= 599 { return "The gateway had a problem" }
+    if status >= 500 && status <= 599 { return "The provider had a problem" }
     let out: str = std.text.with_capacity(44)
-    out.push("The gateway returned status ")
+    out.push("The provider returned status ")
     if status < 0 {
         out.push_byte('-')
         out.push_u64((0i64 - status.to_i64()).to_u64())
@@ -750,4 +1206,149 @@ priv fn first_chars(raw: [u8], limit: u64) -> str {
     if at >= s.len() { return s }
     let head: str = s[0..at].clone()
     head
+}
+
+@overflow(wrap)
+priv fn test_summary(evs: [app.types.StreamEvent]) -> str {
+    let out = ""
+    for ev in evs {
+        match ev {
+            .Text(s) => { out.push("T:"); out.push(s); out.push("|") },
+            .Reasoning(s) => { out.push("R:"); out.push(s); out.push("|") },
+            .CallStart { index, id, name } => {
+                out.push("S:")
+                out.push_u64(index)
+                out.push(":")
+                out.push(id)
+                out.push(":")
+                out.push(name)
+                out.push("|")
+            },
+            .CallArgs { index, part } => {
+                out.push("A:")
+                out.push_u64(index)
+                out.push(":")
+                out.push(part)
+                out.push("|")
+            },
+            .CallMeta { index, thought_signature } => {
+                out.push("M:")
+                out.push_u64(index)
+                out.push(":")
+                out.push(thought_signature)
+                out.push("|")
+            },
+            .Finish(reason) => { out.push("F:"); out.push(reason); out.push("|") },
+            .Used(u) => {
+                out.push("U:")
+                out.push_u64(u.input)
+                out.push("/")
+                out.push_u64(u.output)
+                out.push("/")
+                out.push_u64(u.cached)
+                out.push("|")
+            },
+            .Failed(m) => { out.push("E:"); out.push(m); out.push("|") },
+        }
+    }
+    out
+}
+
+test "anthropic messages stream emits one tool call and usage" {
+    let d = app.stream.Decoder.new_for("anthropic")
+    let evs: Vec<app.types.StreamEvent> = []
+    let sse: str = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":11,\"output_tokens\":1}}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"bash\",\"input\":{}}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"command\\\":\\\"echo ok\\\"}\"}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":16}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+    app.stream.Decoder.feed(mut d, sse, mut evs)
+    let got: str = test_summary(evs)
+    assert got.contains("U:11/0/0|")
+    assert got.contains("S:0:toolu_1:bash|")
+    assert got.contains("A:0:{\"command\":\"echo ok\"}|")
+    assert !got.contains("A:0:{}|")
+    assert got.contains("U:0/16/0|")
+    assert got.contains("F:tool_use|")
+}
+
+test "truncated responses stream fails at EOF" {
+    let d = app.stream.Decoder.new_for("responses")
+    let evs: Vec<app.types.StreamEvent> = []
+    let sse: str = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n"
+    app.stream.Decoder.feed(mut d, sse, mut evs)
+    app.stream.Decoder.feed(mut d, b"", mut evs)
+    assert test_summary(evs) == "T:partial|E:Provider stream ended before completion|"
+}
+
+test "gemini signed tool calls preserve signatures by index" {
+    let d = app.stream.Decoder.new_for("google")
+    let evs: Vec<app.types.StreamEvent> = []
+    let sse: str = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"thoughtSignature\":\"opaque-one\",\"functionCall\":{\"name\":\"bash\",\"args\":{}}},{\"thoughtSignature\":\"opaque-two\",\"functionCall\":{\"name\":\"bash\",\"args\":{\"x\":1}}}]},\"finishReason\":\"STOP\"}]}\n\n"
+    app.stream.Decoder.feed(mut d, sse, mut evs)
+    let got: str = test_summary(evs)
+    assert got.contains("S:0:call_0:bash|M:0:opaque-one|")
+    assert got.contains("S:1:call_1:bash|M:1:opaque-two|")
+}
+
+test "anthropic text and error events" {
+    let d = app.stream.Decoder.new_for("anthropic")
+    let evs: Vec<app.types.StreamEvent> = []
+    let sse: str = "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hello\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"hmm\"}}\n\nevent: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n"
+    app.stream.Decoder.feed(mut d, sse, mut evs)
+    let got: str = test_summary(evs)
+    assert got.contains("T:hello|")
+    assert got.contains("R:hmm|")
+    assert got.contains("E:Overloaded|")
+}
+
+test "gemini stream decodes function calls and usage" {
+    let d = app.stream.Decoder.new_for("google")
+    let evs: Vec<app.types.StreamEvent> = []
+    let sse: str = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"bash\",\"args\":{\"command\":\"echo ok\"}}}]},\"finishReason\":\"MAX_TOKENS\"}],\"usageMetadata\":{\"promptTokenCount\":10,\"candidatesTokenCount\":5}}\n\n"
+    app.stream.Decoder.feed(mut d, sse, mut evs)
+    let got: str = test_summary(evs)
+    assert got.contains("S:0:call_0:bash|")
+    assert got.contains("A:0:{\"command\":\"echo ok\"}|")
+    assert got.contains("F:length|")
+    assert got.contains("U:10/5/0|")
+}
+
+test "responses stream emits arguments once" {
+    let d = app.stream.Decoder.new_for("codex")
+    let evs: Vec<app.types.StreamEvent> = []
+    let sse: str = "data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_1\",\"name\":\"bash\",\"arguments\":\"\"}}\n\ndata: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_1\",\"delta\":\"{\\\"command\\\":\\\"echo ok\\\"}\"}\n\ndata: {\"type\":\"response.function_call_arguments.done\",\"item_id\":\"fc_1\",\"arguments\":\"{\\\"command\\\":\\\"echo ok\\\"}\"}\n\ndata: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_1\",\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"echo ok\\\"}\"}}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n"
+    app.stream.Decoder.feed(mut d, sse, mut evs)
+    let got: str = test_summary(evs)
+    assert got.contains("S:0:call_1:bash|")
+    assert got.count("A:0:{\"command\":\"echo ok\"}|") == 1u64
+    assert got.contains("F:tool_calls|")
+}
+
+test "responses interleaved tool arguments stay with their items" {
+    let d = app.stream.Decoder.new_for("responses")
+    let evs: Vec<app.types.StreamEvent> = []
+    let sse: str = "data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"function_call\",\"id\":\"fc_a\",\"call_id\":\"call_a\",\"name\":\"first\"}}\n\ndata: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"function_call\",\"id\":\"fc_b\",\"call_id\":\"call_b\",\"name\":\"second\"}}\n\ndata: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_b\",\"delta\":\"{\\\"b\\\":2}\"}\n\ndata: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_a\",\"delta\":\"{\\\"a\\\":1}\"}\n\ndata: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"unknown\",\"delta\":\"wrong\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n"
+    app.stream.Decoder.feed(mut d, sse, mut evs)
+    assert test_summary(evs) == "S:0:call_a:first|S:1:call_b:second|A:1:{\"b\":2}|A:0:{\"a\":1}|F:tool_calls|"
+}
+
+test "responses text and usage" {
+    let d = app.stream.Decoder.new_for("responses")
+    let evs: Vec<app.types.StreamEvent> = []
+    let sse: str = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hello\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":12,\"output_tokens\":3,\"input_tokens_details\":{\"cached_tokens\":4}}}}\n\n"
+    app.stream.Decoder.feed(mut d, sse, mut evs)
+    let got: str = test_summary(evs)
+    assert got.contains("T:hello|")
+    assert got.contains("U:12/3/4|")
+    assert got.contains("F:stop|")
+}
+
+test "chat completions stream still decodes" {
+    let d = app.stream.Decoder.new()
+    let evs: Vec<app.types.StreamEvent> = []
+    let sse: str = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2}}\n\ndata: [DONE]\n\n"
+    app.stream.Decoder.feed(mut d, sse, mut evs)
+    let got: str = test_summary(evs)
+    assert got.contains("T:hi|")
+    assert got.contains("U:3/2/0|")
+    assert got.contains("F:stop|")
+    let err: str = app.stream.error_text(401, b"{\"error\":{\"message\":\"bad key\"}}")
+    assert err.contains("provider")
 }

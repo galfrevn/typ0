@@ -1,0 +1,168 @@
+/// One bounded, on-demand catalog request. Cached choices live only in memory
+/// and are discarded when the endpoint or authenticated identity changes.
+namespace app.discovery
+
+priv const CODEX_CATALOG_VERSION: str = "0.178.0"
+
+pub struct Catalog {
+    pub items: Vec<app.menu.Item> = []
+    pub details: Vec<app.types.Model> = []
+    pending_details: Vec<app.types.Model> = []
+    pub busy: bool = false
+    pub error: str = ""
+    pub stale: bool = false
+    handle: i32 = -1
+    deadline: u64 = 0
+    identity: str = ""
+    url: str = ""
+    headers: str = ""
+    body: std.bytes.Bytes = std.bytes.Bytes.new()
+    pending: Vec<app.menu.Item> = []
+    pages: u64 = 0
+}
+
+pub fn Catalog.cancel(mut c: Catalog) needs { app.sys.C } {
+    if c.handle >= 0 { app.sys.C.net_close(c.handle); c.handle = -1 }
+    c.busy = false
+    c.body.clear()
+    c.pending.clear()
+    c.pending_details.clear()
+}
+
+pub fn Catalog.start(mut c: Catalog, cfg: app.config.Config) needs { app.sys.C } {
+    c.cancel()
+    let identity = "${cfg.provider}\n${cfg.base}\n${cfg.account_id}\n${cfg.key}"
+    if identity != c.identity { c.items.clear(); c.details.clear() }
+    c.identity = identity
+    c.error = ""
+    c.stale = false
+    c.pages = 0
+    if !cfg.error.is_empty() { failed(mut c, cfg.error); return }
+    let problem = app.config.check_base(cfg.base)
+    if !problem.is_empty() { failed(mut c, problem); return }
+    for i in 0..cfg.key.len() {
+        let byte = cfg.key.byte(i)
+        if byte < 32 || byte == 127 { failed(mut c, "Invalid API key: control characters are not allowed."); return }
+    }
+    c.url = "${cfg.base}/models"
+    if cfg.provider == "anthropic" && !cfg.base.ends_with("/v1") { c.url = "${cfg.base}/v1/models" }
+    // typ0's existing device login uses the Codex backend, not the newer
+    // public token-sharing flow. Keep discovery on its inference origin.
+    if cfg.provider == "codex" { c.url.push("?client_version=$CODEX_CATALOG_VERSION") }
+    c.headers = app.request.headers_for(cfg.provider, cfg.key, cfg.account_id).replace("Accept: text/event-stream", "Accept: application/json")
+    c.deadline = app.sys.C.now_ms() + 15_000
+    c.busy = true
+    open_page(mut c, c.url.clone())
+}
+
+priv fn failed(mut c: Catalog, error: str) needs { app.sys.C } {
+    c.cancel()
+    c.error = error.clone()
+    c.stale = !c.items.is_empty()
+}
+
+priv fn open_page(mut c: Catalog, url: str) needs { app.sys.C } {
+    c.body.clear()
+    c.pages += 1
+    c.handle = app.sys.C.net_open(url, c.headers, "")
+    if c.handle < 0 { failed(mut c, "Could not start model discovery.") }
+}
+
+pub fn Catalog.poll(mut c: Catalog, now: u64) needs { app.sys.C } {
+    if !c.busy { return }
+    if now >= c.deadline { failed(mut c, "Model discovery timed out."); return }
+    let status = app.sys.C.net_status(c.handle)
+    if status == 0 { return }
+    if status != 200 {
+        if status == 401 || status == 403 { c.items.clear(); c.details.clear() }
+        failed(mut c, "Could not load models (HTTP $status).")
+        return
+    }
+    let bytes: [u8; 8192] = [0; 8192]
+    loop {
+        let n = app.sys.C.net_read(c.handle, mut bytes)
+        if n == 0 { return }
+        if n < 0 { break }
+        if c.body.len() + n.to_u64() > 4_194_304 { failed(mut c, "Model catalog was too large."); return }
+        c.body.push_bytes(bytes[0..n.to_u64()])
+    }
+    let complete = app.sys.C.net_status(c.handle) == 200
+    app.sys.C.net_close(c.handle)
+    c.handle = -1
+    if !complete { failed(mut c, "Model catalog response was interrupted."); return }
+    let text = c.body.to_str() ?? ""
+    let .Some(items) = parse(c.body.view_of()) else { failed(mut c, "Invalid model catalog response."); return }
+    for detail in app.models.parse(c.body.view_of()) { c.pending_details.push(detail.clone()) }
+    for item in items {
+        let duplicate = false
+        for existing in c.pending { if existing.value == item.value { duplicate = true } }
+        if !duplicate { c.pending.push(item.clone()) }
+        if c.pending.len() > 5000 { failed(mut c, "Model catalog contained too many entries."); return }
+    }
+    let page_token = app.json.text_at(text, "nextPageToken") ?? ""
+    if (app.json.bool_at(text, "has_more") ?? false) || !page_token.is_empty() {
+        let cursor = if page_token.is_empty() { app.json.text_at(text, "last_id") ?? "" } else { page_token.clone() }
+        if cursor.is_empty() || c.pages >= 20 { failed(mut c, "Model catalog pagination did not complete."); return }
+        let encoded: [u8; 4096] = [0; 4096]
+        let raw: [u8] = cursor
+        if app.sys.C.auth_encode_url(raw, mut encoded) != 0 { failed(mut c, "Invalid model pagination cursor."); return }
+        let end: u64 = 0
+        while end < 4096 && encoded[end] != 0 { end += 1 }
+        let value = std.text.from_utf8_lossy(encoded[0..end])
+        let separator = if c.url.contains("?") { "&" } else { "?" }
+        let parameter = if page_token.is_empty() { "after" } else { "pageToken" }
+        open_page(mut c, "${c.url}${separator}${parameter}=$value")
+        return
+    }
+    c.items = std.mem.take(mut c.pending)
+    c.details = std.mem.take(mut c.pending_details)
+    c.body.clear()
+    c.busy = false
+    if c.items.is_empty() { c.error = "The provider returned no selectable models." }
+}
+
+/// Plain API lists and native ChatGPT catalogs are deliberately distinct.
+pub fn parse(body: [u8]) -> Option<Vec<app.menu.Item>> {
+    let out: Vec<app.menu.Item> = []
+    let pos: u64 = 0
+    let found = false
+    loop {
+        let .Some(step) = app.json.next_field(body, pos) else { return .None }
+        let .Some(f) = step.0 else { return if found { .Some(out) } else { .None } }
+        pos = step.1
+        if !app.json.key_is(body, f.key_start, f.key_end, "data") && !app.json.key_is(body, f.key_start, f.key_end, "models") { continue }
+        found = true
+        let .Some(entries) = app.json.array_items(body, f.val_start, f.val_end) else { return .None }
+        for entry in entries {
+            let raw: str = std.text.from_utf8_slice(body[entry.0..entry.1]) ?? return .None
+            let slug = app.json.text_at(raw, "slug") ?? ""
+            if !slug.is_empty() && (app.json.text_at(raw, "visibility") ?? "") != "list" { continue }
+            let id = if !slug.is_empty() { slug.clone() } else { app.json.text_at(raw, "id") ?? (app.json.text_at(raw, "name") ?? "") }
+            if id.starts_with("models/") { id = id[7..].clone() }
+            if id.is_empty() { return .None }
+            let label = app.json.text_at(raw, "display_name") ?? id.clone()
+            out.push(app.menu.Item { name: label, about: if slug.is_empty() { "" } else { id.clone() }, value: id })
+        }
+    }
+}
+
+test "API catalog retains new IDs and server ordering without a bundled list" {
+    let items = parse(b"{\"data\":[{\"id\":\"new-server-model\"},{\"id\":\"another-model\"}]}") ?? []
+    assert items.len() == 2
+    assert items[0].value == "new-server-model"
+    assert items[1].value == "another-model"
+}
+
+test "ChatGPT catalog uses visible slugs and display names" {
+    let items = parse(b"{\"models\":[{\"slug\":\"hidden\",\"visibility\":\"hide\"},{\"slug\":\"account-model\",\"display_name\":\"My account model\",\"visibility\":\"list\"}]}") ?? []
+    assert items.len() == 1
+    assert items[0].value == "account-model"
+    assert items[0].name == "My account model"
+}
+
+test "empty catalog and malformed response are different outcomes" {
+    assert parse(b"{\"data\":[]}") is .Some(_)
+    assert parse(b"{\"error\":{}}") is .None
+    assert parse(b"{\"data\":[{}]}") is .None
+    assert parse(b"not json") is .None
+}

@@ -199,6 +199,7 @@ pub fn load(id: str) -> Option<Vec<app.types.Msg>> needs { std.sys.Fs, std.sys.E
                     id: c.id.clone(),
                     name: c.name.clone(),
                     args: c.args.clone(),
+                    thought_signature: c.thought_signature.clone(),
                 })
             }
         }
@@ -466,6 +467,8 @@ priv fn push_messages(mut out: std.bytes.Bytes, msgs: [app.types.Msg]) {
                 app.json.quote(mut out, c.name)
                 out.push_bytes(b",\"args\":")
                 app.json.quote(mut out, c.args)
+                out.push_bytes(b",\"thought_signature\":")
+                app.json.quote(mut out, c.thought_signature)
                 out.push_byte('}')
                 first = false
             }
@@ -514,9 +517,26 @@ priv fn parse_calls(line: [u8], items: Vec<(u64, u64)>) -> Vec<app.types.ToolCal
         let id: str = app.json.text_at(raw, "id") ?? ""
         let name: str = app.json.text_at(raw, "name") ?? ""
         let args: str = app.json.text_at(raw, "args") ?? ""
-        out.push(app.types.ToolCall { id, name, args })
+        let thought_signature: str = app.json.text_at(raw, "thought_signature") ?? ""
+        out.push(app.types.ToolCall { id, name, args, thought_signature })
     }
     out
+}
+
+test "session preserves signatures and reads old calls" {
+    let msgs: [app.types.Msg] = [
+        app.types.Msg { role: .Assistant, text: "", calls: [
+            app.types.ToolCall { id: "a", name: "bash", args: "{}", thought_signature: "opaque\"sig" },
+        ] },
+    ]
+    let out = std.bytes.Bytes.new()
+    push_messages(mut out, msgs)
+    let serialized: str = out.to_str() ?? ""
+    let .Some(parsed) = parse_line(serialized) else { assert false; return }
+    assert parsed.calls.len() == 1
+    assert parsed.calls[0].thought_signature == "opaque\"sig"
+    let .Some(old) = parse_line("{\"role\":\"assistant\",\"calls\":[{\"id\":\"old\",\"name\":\"bash\",\"args\":\"{}\"}]}") else { assert false; return }
+    assert old.calls[0].thought_signature == ""
 }
 
 @overflow(wrap)

@@ -1,0 +1,195 @@
+/// Inline terminal driver for the shared connection flow.
+namespace app.connect_cli
+
+priv fn write(text: str) needs { app.sys.C } {
+    let _ = app.sys.C.stdout_write(text)
+}
+
+priv fn menu_phase(f: app.connect.Flow) -> bool {
+    f.phase is .Providers || f.phase is .Methods || f.phase is .Error
+}
+
+priv fn render(f: app.connect.Flow) needs { app.sys.C } {
+    if f.phase is .Providers { write("\r\nChoose a provider:\r\n") }
+    else if f.phase is .Methods { write("\r\nChoose an authentication method:\r\n") }
+    else if f.phase is .Error { write("\r\n${f.error}\r\n") }
+    if menu_phase(f) {
+        let items = f.items()
+        for i in 0..items.len() {
+            let item = items[i]
+            let number = i + 1
+            write("  ${number}. ${item.name}")
+            if !item.about.is_empty() { write(" — ${item.about}") }
+            write("\r\n")
+        }
+        write("Enter number or name (Esc to go back): ")
+    } else if f.phase is .Endpoint {
+        write("\r\nAPI endpoint (Esc to go back): ")
+    } else if f.phase is .Model {
+        write("\r\nModel (Esc to go back): ")
+    } else if f.phase is .ChooseModel {
+        let items = f.items()
+        for i in 0..std.num.min(items.len(), 30u64) {
+            let number = i + 1
+            write("\r\n  ${number}. ${items[i].name}")
+        }
+        write("\r\nChoose model (number, model ID, /refresh; Enter selects first): ")
+    } else if f.phase is .Key {
+        write(if f.route == "custom" { "\r\nAPI key (input hidden; Enter for no key; Esc to go back): " } else { "\r\nAPI key (input hidden; Esc to go back): " })
+    } else if f.phase is .Starting {
+        write("\r\nStarting authentication… (Esc to cancel)\r\n")
+    } else if f.phase is .Waiting {
+        write("\r\nContinue authentication")
+        if !f.url.is_empty() { write(" at ${f.url}") }
+        write("\r\n")
+        if !f.code.is_empty() { write("Code: ${f.code}\r\n") }
+        write("Press o to open the URL, Esc to cancel.\r\n")
+    } else if f.phase is .LoadingModels {
+        write("\r\nLoading models… (Esc keeps the connection)\r\n")
+    } else if f.phase is .Checking {
+        write("\r\nChecking credentials… (Esc to cancel)\r\n")
+    }
+    if !f.notice.is_empty() { write("\r\n${f.notice}\r\n") }
+}
+
+priv fn menu_value(f: app.connect.Flow, input: str) -> str {
+    let items = f.items()
+    for i in 0..items.len() {
+        let item = items[i]
+        let number = i + 1
+        if input == "${number}" || input == item.name || input == item.value {
+            if item.value.is_empty() { return item.name.clone() }
+            return item.value.clone()
+        }
+    }
+    ""
+}
+
+priv fn remove_last(s: str) -> str {
+    if s.is_empty() { return "" }
+    let at = s.len() - 1
+    while at > 0 && (s.byte(at) & 0xc0) == 0x80 { at -= 1 }
+    s[0..at].clone()
+}
+
+/// Does not use the alternate screen. Raw mode prevents secret echo and is
+/// restored explicitly on both completion and cancellation.
+pub fn run(provider: str, method: str) -> u8
+needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    if app.sys.C.is_tty(0) == 0 || app.sys.C.is_tty(1) == 0 {
+        std.sys.Stdio.eprintln("Interactive login requires a terminal on stdin and stdout.")
+        return 2
+    }
+    if app.sys.C.term_raw() < 0 {
+        std.sys.Stdio.eprintln("Unable to enter terminal mode for interactive login.")
+        return 2
+    }
+    let flow = app.connect.Flow.new(provider, method)
+    let parser = app.keys.Parser.new()
+    let input: str = ""
+    let dirty = true
+    let last_url: str = ""
+    let last_code: str = ""
+    let last_notice: str = ""
+    loop {
+        if flow.phase is .Done {
+            if flow.verified { write("\r\nConnected ${flow.provider} (${flow.method}).\r\n") }
+            else { write("\r\nSaved ${flow.provider} (${flow.method}); not yet verified.\r\n") }
+            if !flow.cfg.model.is_empty() { write("Default model: ${flow.cfg.model}\r\n") }
+            write("Choose a model with /model in the app, or --model on the command line.\r\n")
+            app.sys.C.term_exit("", 0)
+            return 0
+        }
+        if flow.phase is .Cancelled {
+            write("\r\nLogin cancelled.\r\n")
+            app.sys.C.term_exit("", 130)
+            return 130
+        }
+        if dirty {
+            render(flow)
+            dirty = false
+            last_url = flow.url.clone()
+            last_code = flow.code.clone()
+            last_notice = flow.notice.clone()
+        }
+        let ev = app.sys.C.wait(50)
+        if (ev & app.sys.EV_QUIT) != 0 {
+            flow.cancel()
+            continue
+        }
+        let keys = Vec.new<app.keys.Key>()
+        if (ev & app.sys.EV_STDIN) != 0 {
+            let buf: [u8; 1024] = [0; 1024]
+            let n = app.sys.C.stdin_read(mut buf)
+            if n < 0 {
+                flow.cancel()
+                continue
+            }
+            if n > 0 { parser.feed(buf[0..n.to_u64()], mut keys) }
+        } else if parser.pending() {
+            parser.flush(mut keys)
+        }
+        for key in keys {
+            if key is .Ctrl(c) && c == 'c' {
+                input = ""
+                flow.cancel()
+                dirty = true
+                break
+            }
+            if key is .Esc {
+                input = ""
+                if flow.phase is .Starting || flow.phase is .Waiting || flow.phase is .Checking || flow.phase is .LoadingModels {
+                    flow.cancel()
+                } else {
+                    flow.back()
+                }
+                dirty = true
+                break
+            }
+            if flow.phase is .Starting || flow.phase is .Waiting || flow.phase is .Checking || flow.phase is .LoadingModels {
+                if key is .Text(text) {
+                    if text == "o" && !flow.url.is_empty() {
+                        if !app.auth.open_url(flow.url) { write("\r\nCould not open browser; use the URL above.\r\n") }
+                    }
+                }
+                continue
+            }
+            if key is .Backspace {
+                if !input.is_empty() {
+                    input = remove_last(input)
+                    if !(flow.phase is .Key) { write("\x08 \x08") }
+                }
+            } else if key is .Text(text) {
+                input.push(text)
+                if !(flow.phase is .Key) { write(text) }
+            } else if key is .Paste(text) {
+                input.push(text)
+                if !(flow.phase is .Key) { write(text) }
+            } else if key is .Enter || key is .Newline {
+                write("\r\n")
+                if menu_phase(flow) {
+                    let value = menu_value(flow, input)
+                    if value.is_empty() { write("Please choose an item from the list.\r\n") }
+                    else { flow.choose(value) }
+                } else {
+                    flow.submit(input)
+                }
+                input = ""
+                dirty = true
+                break
+            }
+        }
+        if flow.phase is .Starting || flow.phase is .Waiting || flow.phase is .Checking || flow.phase is .LoadingModels {
+            let was_starting = flow.phase is .Starting
+            let was_waiting = flow.phase is .Waiting
+            let was_checking = flow.phase is .Checking || flow.phase is .LoadingModels
+            flow.poll(app.sys.C.now_ms())
+            if (was_starting && !(flow.phase is .Starting))
+                || (was_waiting && !(flow.phase is .Waiting))
+                || (was_checking && !(flow.phase is .Checking || flow.phase is .LoadingModels))
+                || flow.url != last_url || flow.code != last_code || flow.notice != last_notice {
+                dirty = true
+            }
+        }
+    }
+}
