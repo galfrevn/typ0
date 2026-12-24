@@ -2,36 +2,33 @@
 namespace app.draft
 
 /// One file per folder.
-priv fn place(cwd: str) -> Option<str> needs { std.sys.Env } {
-    let .Some(home) = std.sys.home_dir() else { return .None }
+@overflow(wrap)
+priv fn place(cwd: str) -> str needs { std.sys.Env } {
     let h: u64 = 14695981039346656037
-    for i in 0..cwd.len() { h = (h ^ cwd.byte(i).to_u64()).wrapping_mul(1099511628211) }
-    .Some("$home/.${app.NAME}/drafts/$h.json")
+    for i in 0..cwd.len() { h = (h ^ cwd.byte(i).to_u64()) * 1099511628211 }
+    app.home.path("drafts/$h.json")
 }
 
 /// Saves `text`; "" removes what this program saved.
 pub fn save(cwd: str, text: str) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
-    let .Some(path) = place(cwd) else { return }
-    if text.trim().is_empty() {
-        if owner(path) == std.os.current_pid().to_u64() { std.sys.Fs.remove(path) ?? () }
+    let path = place(cwd)
+    let me = std.os.current_pid().to_u64()
+    if text.trim_view().is_empty() {
+        if (app.json.num_at(std.sys.Fs.read_text(path) ?? "", "pid") ?? 0) == me { std.sys.Fs.remove(path) ?? () }
         return
     }
-    std.sys.Fs.make_dir_all(std.path.parent(path) ?? return) ?? return
+    let _ = app.home.folder("drafts")
     let out = std.bytes.Bytes.with_capacity(text.len() + 64)
-    out.push_str("{\"pid\":${std.os.current_pid()},\"text\":")
-    app.json.quote(mut out, text)
+    out.push_byte('{')
+    app.record.number(mut out, "pid", me)
+    app.record.text(mut out, "text", text)
     out.push_str("}\n")
     let _ = app.config.write_private(path, out.view_of())
 }
 
-priv fn owner(path: str) -> u64 needs { std.sys.Fs } {
-    app.json.num_at(std.sys.Fs.read_text(path) ?? "", "pid") ?? 0
-}
-
 /// The draft that a window of this folder left behind, or "". One that is still open keeps its own.
 pub fn take(cwd: str) -> str needs { app.sys.C, std.sys.Fs, std.sys.Env } {
-    let .Some(path) = place(cwd) else { return "" }
-    let saved = std.sys.Fs.read_text(path) ?? return ""
+    let saved = std.sys.Fs.read_text(place(cwd)) ?? return ""
     // SOON: proc_born
     let text = app.json.text_at(saved, "text") ?? ""
     save(cwd, text)

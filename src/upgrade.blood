@@ -1,129 +1,80 @@
-/// `upgrade`: puts the newest release in the place of the installed one.
+/// `upgrade`: runs install.sh of the newest release, and takes it back when the new program does not answer.
 namespace app.upgrade
 
-priv const API: str = "https://api.github.com/repos/galfrevn/typ0"
-priv const WEB: str = "https://github.com/galfrevn/typ0"
-priv const INSTALL: str = "curl -fsSL https://github.com/galfrevn/typ0/releases/latest/download/install.sh | sh"
-priv const NOTES_MAX: u64 = 30
+priv const API: str = "https://api.github.com/repos/galfrevn/typ0/releases/latest"
+priv const WEB: str = "https://github.com/galfrevn/typ0/releases"
+/// $1 is the installed file, $2 the folder of the release, $3 its version, $4 how curl may connect. install.sh finds the
+/// newest release itself, checks SHA256SUMS and renames.
+priv const REPLACE: str = r#"set -eu
+curl -q -fsSL $4 "$2/install.sh" -o "$1.sh" || { rm -f "$1.sh"; exit 1; }
+cp -p "$1" "$1.old"
+[ -n "$4" ] || export TYP0_BASE_URL="$2"
+sh "$1.sh" >&2 || { rm -f "$1.sh" "$1.old"; echo "nothing was changed"; exit 1; }
+if [ "$("$1" --version)" = "typ0 $3" ]; then rm "$1.sh" "$1.old"; exit; fi
+mv -f "$1.old" "$1"; rm -f "$1.sh"; echo "the new version does not run here, the old one is back"; exit 1"#
 
 pub fn run() -> u8 needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
-    match replace() {
-        .Ok(text) => {
-            std.sys.Stdio.write_out("$text\n") ?? ()
-            0
-        },
-        .Err(why) => {
-            std.sys.Stdio.eprintln("${app.NAME}: $why")
-            1
-        },
-    }
+    let place = "${std.sys.home_dir() ?? ""}/.local/bin/${app.NAME}"
+    let why = not_installed(place)
+    let text = if why.is_empty() { replace(place, mut why) } else { "" }
+    if why.is_empty() { std.sys.Stdio.write_out("$text\n") ?? () } else { std.sys.Stdio.eprintln("${app.NAME}: $why") }
+    if why.is_empty() { 0 } else { 1 }
 }
 
-/// The installed file, when it is one that install.sh wrote.
-priv fn installed() -> Result<str, str> needs { std.sys.Fs, std.sys.Env } {
-    let .Some(home) = std.sys.home_dir() else { return .Err("HOME is not set") }
-    let place = "$home/.local/bin/${app.NAME}"
+/// Why the running program is not one that install.sh put into its place, or "".
+priv fn not_installed(place: str) -> str needs { std.sys.Fs, std.sys.Env } {
     // Shells say here which file they started.
     let own = std.sys.Env.var("_") ?? ""
     if !own.ends_with("/${app.NAME}") || !(std.sys.Fs.exists(own) ?? false) { own = place.clone() }
-    let st = std.sys.Fs.lstat(own) ?? return .Err("$place does not exist. Install with:\n  $INSTALL")
-    if st.kind is .Symlink { return .Err("$own is a link to ${std.sys.Fs.resolve(own) ?? "another file"}, so it is not replaced. Upgrade where it was built.") }
-    if (std.sys.Fs.resolve(own) ?? own) != (std.sys.Fs.resolve(place) ?? place) {
-        return .Err("$own was not put there by install.sh, so it is not replaced. Upgrade it the way it came, or install a copy with:\n  $INSTALL")
-    }
-    .Ok(place)
+    let real = std.sys.Fs.resolve(own) ?? ""
+    let st = std.sys.Fs.lstat(own)
+        ?? return "$place does not exist; install with: curl -fsSL $WEB/latest/download/install.sh | sh"
+    if st.kind is .Symlink { return "$own is a link to $real and is not replaced; upgrade where that was built" }
+    if real != (std.sys.Fs.resolve(place) ?? "") { return "install.sh did not put $own there, so it is not replaced; upgrade it the way it came" }
+    ""
 }
 
-priv fn replace() -> Result<str, str> needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
-    let place = installed()?
+priv fn replace(place: str, mut why: str) -> str needs { app.sys.C, std.sys.Env, std.sys.Stdio } {
     let api = API.clone()
-    let web = WEB.clone()
-    let curl = "curl -q -fsSL --proto =https --proto-redir =https --tlsv1.2 --connect-timeout 30 --max-time 300 --retry 2"
-    if std.sys.Env.var_non_empty("TYP0_RELEASES") is .Some(fake) {
-        // For tests, from this machine only.
-        if !fake.starts_with("http://127.0.0.1:") { return .Err("TYP0_RELEASES must be on http://127.0.0.1") }
-        api = fake.clone()
-        web = fake
-        curl = "curl -q -fsSL --max-time 10"
+    let web = "$WEB/download"
+    let https = "--proto =https --proto-redir =https --tlsv1.2"
+    let test_server = std.sys.Env.var("TYP0_RELEASES") ?? ""
+    if test_server.starts_with("http://127.0.0.1:") {
+        api = "$test_server/latest"
+        web = "$test_server/download"
+        https = ""
     }
-    let listed = app.command.run("$curl ${app.command.word("$api/releases?per_page=30")}", "")
-    if listed.0 != 0 { return .Err("could not ask for the newest release: ${app.command.first_line(listed.1)}") }
-    let newest = app.VERSION
-    let notes = ""
-    let list = listed.1.trim()
-    for item in app.json.array_items(list, 0, list.len()) ?? [] {
-        let release: str = list[item.0..item.1].clone()
-        let version = (app.json.text_at(release, "tag_name") ?? "").replace("v", "")
-        let test_only = (app.json.bool_at(release, "prerelease") ?? true) || (app.json.bool_at(release, "draft") ?? true)
-        if test_only || !newer(version, app.VERSION) { continue }
-        if newer(version, newest) { newest = version.clone() }
-        notes.push("\n$version\n${app.json.text_at(release, "body") ?? ""}\n")
+    let latest = app.command.run("curl -q -fsSL $https --connect-timeout 30 --max-time 60 $api", "")
+    let tag = app.json.text_at(latest.1, "tag_name") ?? ""
+    if latest.0 != 0 || !is_tag(tag) {
+        why = "could not ask for the newest release: ${app.command.first_line(latest.1)}"
+        return ""
     }
-    if newest == app.VERSION { return .Ok("${app.NAME} ${app.VERSION} is the newest version") }
-    std.sys.Stdio.eprintln("fetching ${app.NAME} $newest")
-    let made = app.command.run("mktemp -d", "")
-    let dir = made.1.trim()
-    if made.0 != 0 || !dir.starts_with("/") { return .Err("could not make a temporary folder") }
-    let result = fetch_and_check(curl, "$web/releases/download/v$newest", dir, newest, place)
-    for e in std.sys.Fs.list(dir) ?? [] { std.sys.Fs.remove("$dir/${e.name}") ?? () }
-    std.sys.Fs.remove(dir) ?? ()
-    let _ = result?
-    .Ok("${app.NAME} $newest is in place of ${app.VERSION}\n${shown(notes)}")
+    let version: str = tag[1..].clone()
+    if number(version) <= number(app.VERSION) { return "${app.NAME} ${app.VERSION} is the newest version" }
+    std.sys.Stdio.eprintln("fetching ${app.NAME} $version")
+    let done = app.command.run("sh -c ${app.command.word(REPLACE)} upgrade ${app.command.word(place)} $web/$tag $version ${app.command.word(https)}", "")
+    if done.0 != 0 {
+        why = done.1.trim()
+        return ""
+    }
+    let notes = "${app.NAME} $version is in place of ${app.VERSION}\n"
+    for line in (app.json.text_at(latest.1, "body") ?? "").split("\n") { notes.push("${app.picker.clean(line)}\n") }
+    notes
 }
 
-/// Downloads, compares with SHA256SUMS, lets the new program say its version, and only then renames it over the old one.
-priv fn fetch_and_check(curl: str, from: str, dir: str, version: str, place: str) -> Result<str, str>
-needs { app.sys.C, std.sys.Fs } {
-    let host = match app.command.run("uname -sm", "").1.trim() {
-        "Darwin arm64" => "macos-arm64",
-        "Linux x86_64" => "linux-x86_64",
-        "Linux aarch64" | "Linux arm64" => "linux-arm64",
-        other => return .Err("there is no release for $other"),
+/// "v0.0.5": it becomes part of a command.
+priv fn is_tag(tag: str) -> bool {
+    for i in 0..tag.len() {
+        let c = tag.byte(i)
+        if (c < '0' || c > '9') && c != '.' && (i > 0 || c != 'v') { return false }
     }
-    let asset = "${app.NAME}-$host"
-    for name in [asset.clone(), "SHA256SUMS"] {
-        let got = app.command.run("$curl -o ${app.command.word("$dir/$name")} ${app.command.word("$from/$name")}", "")
-        if got.0 != 0 { return .Err("could not download $name: ${app.command.first_line(got.1)}") }
-    }
-    let sum = app.command.run("shasum -a 256 $asset 2>/dev/null || sha256sum $asset", dir)
-    let sums = std.sys.Fs.read_text("$dir/SHA256SUMS") ?? ""
-    // The programs above print the line as it stands in SHA256SUMS.
-    let line = sum.1.trim()
-    if sum.0 != 0 || line.len() != 64 + 2 + asset.len() { return .Err("could not check the download; shasum or sha256sum is needed") }
-    if !"\n$sums".contains("\n$line\n") { return .Err("the download does not match SHA256SUMS; nothing was changed") }
-    let staged = "$place.new"
-    let copied = app.command.run("cp ${app.command.word("$dir/$asset")} ${app.command.word(staged)} && chmod 755 ${app.command.word(staged)} && ${app.command.word(staged)} --version", dir)
-    if copied.0 != 0 || copied.1.trim() != "${app.NAME} $version" {
-        std.sys.Fs.remove(staged) ?? ()
-        return .Err("the new version does not run here (${app.command.first_line(copied.1)}); nothing was changed")
-    }
-    std.sys.Fs.rename(staged, place) ?? return .Err("could not replace $place; nothing was changed")
-    .Ok("")
+    tag.starts_with("v") && tag.len() < 24
 }
 
-/// Whether version `a` comes after `b`; false for anything but numbers and dots.
-priv fn newer(a: str, b: str) -> bool {
-    let left = a.split(".")
-    let right = b.split(".")
-    if left.len() != 3 { return false }
-    for part in left { let _ = std.text.parse_u64(part) ?? return false }
-    for i in 0..3 {
-        let x = std.text.parse_u64(left[i]) ?? 0
-        let y = if i < right.len() { std.text.parse_u64(right[i]) ?? 0 } else { 0 }
-        if x != y { return x > y }
-    }
-    false
-}
-
-priv fn shown(notes: str) -> str {
-    let out = ""
-    let rows: u64 = 0
-    for line in notes.split("\n") {
-        let text = app.picker.clean(line)
-        if text.trim().is_empty() && out.ends_with("\n\n") { continue }
-        rows += 1
-        if rows > NOTES_MAX { return "$out…\n$WEB/releases" }
-        out.push("$text\n")
-    }
-    out.trim_end()
+/// "0.1.12" as 1012.
+priv fn number(version: str) -> u64 {
+    let n: u64 = 0
+    for part in version.split(".") { n = n * 1000 + std.num.min(std.text.parse_u64(part) ?? 0, 999) }
+    n
 }

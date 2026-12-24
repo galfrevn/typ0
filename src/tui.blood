@@ -28,6 +28,7 @@ priv const MENU_HELP: u8 = 7
 priv const MENU_PROMPTS: u8 = 8
 priv const MENU_THEME: u8 = 9
 priv const MENU_JOBS: u8 = 10
+priv const MENU_HISTORY: u8 = 11
 
 priv struct Mention {
     at: u64 = 0
@@ -137,7 +138,6 @@ priv struct App {
     exit_code: u8 = 0
     pending_eof: bool = false
     prompts_loaded: bool = false
-    prompt_search: Option<app.prompts.Search> = .None
     picker: Option<app.picker.Picker> = .None
     /// The input as it is on disk, and when to save it next, 0 for not at all.
     draft: str = ""
@@ -380,11 +380,6 @@ priv fn app_build_frame(mut ui: App, now: u64) -> app.screen.Frame needs { app.s
     let stream_tail = app.markdown.Live.tail(ui.live, cols)
     if ui.has_committed && !ui.gap_above && !(ui.stream_block && stream_tail.len() > 0) {
         app_push_row(mut live, "")
-    }
-    if ui.prompt_search is .Some(search) {
-        let top = live.len()
-        app_live_add(mut live, app.prompts.Search.view(search, cols))
-        return app.screen.Frame { commit: commit, live: live, row: top, col: std.num.min(cols, 2 + app.width.cells(search.query)) }
     }
     if std.mem.take(mut ui.picker) is .Some(p) {
         let top = live.len()
@@ -1489,6 +1484,7 @@ priv fn app_menu_accept(mut ui: App, now: u64) needs { app.sys.C, std.sys.Fs, st
                 }
             }
         }
+        MENU_HISTORY => ui.comp.set(value),
         MENU_PROMPTS => { app_fork_prompt(mut ui, value, now) }
         MENU_JOBS => {
             let id = std.text.parse_u64(value) ?? 0
@@ -2101,10 +2097,6 @@ priv fn app_handle_key(mut ui: App, key: app.keys.Key, now: u64) needs { app.sys
         app_detail_key(mut ui, k)
         return
     }
-    if ui.prompt_search is .Some(_) {
-        app_search_key(mut ui, k)
-        return
-    }
     if now < ui.quiet_until {
         // Whoever types in this moment has not seen the panel yet.
         ui.quiet_until = std.u64.saturating_add(now, TYPING_MS)
@@ -2128,7 +2120,11 @@ priv fn app_handle_key(mut ui: App, key: app.keys.Key, now: u64) needs { app.sys
             if c == 'r' {
                 app_close_menu(mut ui)
                 app_load_history(mut ui)
-                ui.prompt_search = .Some(app.prompts.Search.new(ui.comp.history))
+                let items: Vec<app.menu.Item> = []
+                for text in ui.comp.history { items.push(app.menu.Item { name: app.picker.clean(text), about: "", value: text.clone() }) }
+                items.reverse()
+                app_show_menu(mut ui, "earlier prompts", move items, "type to search     enter take it     esc close", 9, MENU_HISTORY)
+                ui.menu.anywhere = true
                 ui.paint_dirty = true
                 return
             }
@@ -2178,16 +2174,6 @@ priv fn app_save_draft(mut ui: App) needs { app.sys.C, std.sys.Fs, std.sys.Env }
     ui.draft = text
 }
 
-priv fn app_search_key(mut ui: App, k: app.keys.Key) {
-    ui.paint_dirty = true
-    let .Some(search) = std.mem.take(mut ui.prompt_search) else { return }
-    if k is .Esc { return }
-    if app.prompts.Search.key(mut search, k) is .Some(text) {
-        ui.comp.set(text)
-        return
-    }
-    ui.prompt_search = .Some(search)
-}
 
 /// Writes the prompt in $VISUAL or $EDITOR.
 @inline(never)
