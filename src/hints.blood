@@ -6,10 +6,11 @@ const HREAD: u64 = 524288
 const SPAN_MAX: u64 = 80
 const HHEAD: str = "[added automatically]\n"
 const HSRC: str = " rs c h cc cpp cxx hpp hh hxx m mm go py js jsx ts tsx mjs cjs java kt rb php cs swift scala sh bash zsh lua pl r sql dart ex exs erl hs ml clj vue svelte blood html css scss "
-const HPY: str = " .py /__init__.py "
-const HRS: str = " .rs /mod.rs "
-const HC: str = " .h .hpp .hh .hxx .c .cc .cpp .cxx "
-const HWEB: str = " .ts .tsx .js .jsx .mjs .cjs .json .css .html .vue .svelte .rb /index.ts /index.tsx /index.js /index.jsx /index.mjs /index.cjs "
+// What to try after a name, the bare name first.
+const HPY: str = " .py /__init__.py"
+const HRS: str = " .rs /mod.rs"
+const HC: str = " .h .hpp .hh .hxx .c .cc .cpp .cxx"
+const HWEB: str = " .ts .tsx .js .jsx .mjs .cjs .json .css .html .vue .svelte .rb /index.ts /index.tsx /index.js /index.jsx /index.mjs /index.cjs"
 
 @overflow(wrap)
 pub fn after(call: app.types.ToolCall, result: app.types.ToolResult, cwd: str, seen: Vec<str>) -> str
@@ -33,58 +34,16 @@ needs { std.sys.Fs, std.sys.Env } {
 @overflow(wrap)
 priv fn h_start() -> std.bytes.Bytes {
     let b = std.bytes.Bytes.with_capacity(HM)
-    b.push_bytes(b"[added automatically]\n")
+    b.push_str(HHEAD)
     b
 }
 
 @overflow(wrap)
-priv fn h_numstr(x: u64, mut buf: [u8; 20]) -> u64 {
-    let i: u64 = 20
-    let n = x
-    if n == 0 { i -= 1; buf[i] = '0' } else {
-        while n > 0 && i > 0 {
-            i -= 1
-            buf[i] = '0' + (n % 10).to_u8()
-            n = n / 10
-        }
-    }
-    i
+priv fn h_done(move out: std.bytes.Bytes) -> str {
+    if out.len() <= HHEAD.len() { "" } else { out.into_str_lossy() }
 }
 
-@overflow(wrap)
-priv fn h_hdr(mut out: std.bytes.Bytes, rel: view str, a: u64, dash: bool, b: u64) {
-    let rb: [u8] = rel
-    let left = if out.len() < HM { HM - out.len() } else { 0 }
-    if left <= 1 { return }
-    let cap = left - 1
-    if cap <= rb.len {
-        let k = if cap < rb.len { std.bytes.utf8_safe_prefix_len(rb, cap) } else { rb.len }
-        out.push_bytes(rb[0..k])
-    } else {
-        out.push_bytes(rb)
-        out.push_byte(':')
-        let rem = cap - rb.len - 1
-        let ba: [u8; 20] = [0; 20]
-        let st = h_numstr(a, mut ba)
-        let nb = 20 - st
-        let take = if rem < nb { rem } else { nb }
-        out.push_bytes(ba[st..st + take])
-        rem -= take
-        if dash && rem > 0 {
-            out.push_byte('-')
-            rem -= 1
-            if rem > 0 {
-                let bb: [u8; 20] = [0; 20]
-                let sb = h_numstr(b, mut bb)
-                let mb = 20 - sb
-                let tb = if rem < mb { rem } else { mb }
-                out.push_bytes(bb[sb..sb + tb])
-            }
-        }
-    }
-    out.push_byte('\n')
-}
-
+// One line, cut so that `out` stays within HM.
 @overflow(wrap)
 priv fn h_row(mut out: std.bytes.Bytes, s: [u8]) {
     let left = HM - out.len()
@@ -321,73 +280,59 @@ priv fn h_grep(result: app.types.ToolResult, base: str, seen: Vec<str>) -> str
 needs { std.sys.Fs, std.sys.Env } {
     if !result.ok { return "" }
     let ob: [u8] = result.output
-    let pst: [u64; 6] = [0; 6]
-    let pen: [u64; 6] = [0; 6]
-    let pnum: [u64; 6] = [0; 6]
-    let fst: [u64; 3] = [0; 3]
-    let fen: [u64; 3] = [0; 3]
-    let np: u64 = 0
-    let nf: u64 = 0
+    // The matches: where their paths are in the output, and their line numbers.
+    let from: [u64; 6] = [0; 6]
+    let to: [u64; 6] = [0; 6]
+    let num: [u64; 6] = [0; 6]
+    let count: u64 = 0
+    let files: u64 = 0
     let pos: u64 = 0
     while pos < ob.len {
         let a = pos
         let b = std.bytes.next_line(ob, mut pos)
         let i = std.bytes.find_byte(ob, a, b, ':')
-        if i > a && i + 1 < b && ob[i + 1] >= '0' && ob[i + 1] <= '9' {
-            let (n, j) = h_digits(ob, i + 1)
-            if j < b && ob[j] == ':' {
-                if np >= 6 { return "" }
-                let fi = nf
-                for k in 0..nf {
-                    if std.bytes.eq(ob[fst[k]..fen[k]], ob[a..i]) { fi = k; break }
-                }
-                if fi == nf {
-                    if nf >= 3 { return "" }
-                    fst[nf] = a
-                    fen[nf] = i
-                    nf += 1
-                }
-                pst[np] = a
-                pen[np] = i
-                pnum[np] = n
-                np += 1
-            }
-        }
+        if i == a || i == b { continue }
+        let (n, j) = h_digits(ob, i + 1)
+        if j == i + 1 || j >= b || ob[j] != ':' { continue }
+        let first = h_first(ob, from, to, count, ob[a..i]) == count
+        if count == 6 || (first && files == 3) { return "" }
+        if first { files += 1 }
+        from[count] = a
+        to[count] = i
+        num[count] = n
+        count += 1
     }
     let out = h_start()
     let fb = std.bytes.Bytes.new()
-    for fi in 0..nf {
-        let abs = app.files.resolve(result.output[fst[fi]..fen[fi]].clone(), base)
-        if h_usable(abs, base, seen) == 0 { continue }
-        if !h_load(abs, HREAD, mut fb) { continue }
+    for f in 0..count {
+        let path = ob[from[f]..to[f]]
+        if h_first(ob, from, to, f, path) < f { continue }
+        let abs = app.files.resolve(result.output[from[f]..to[f]].clone(), base)
+        if h_usable(abs, base, seen) == 0 || !h_load(abs, HREAD, mut fb) { continue }
         let text: [u8] = fb.view_of()
-        let ds: [u64; 6] = [0; 6]
-        let de: [u64; 6] = [0; 6]
-        let nd: u64 = 0
-        for j in 0..np {
-            if !std.bytes.eq(ob[pst[j]..pen[j]], ob[fst[fi]..fen[fi]]) { continue }
-            if pnum[j] == 0 { continue }
-            let r = h_span(text, pnum[j] - 1)
-            let (s, e) = r
+        let shown: [u64; 6] = [0; 6]
+        for j in f..count {
+            if num[j] == 0 || !std.bytes.eq(ob[from[j]..to[j]], path) { continue }
+            let (s, e) = h_span(text, num[j] - 1)
             // More than a screen or two is a table, a class or a whole file, and would not even reach the match.
             if s == 0 || e - s > SPAN_MAX { continue }
             let dup = false
-            for k in 0..nd {
-                if ds[k] == s && de[k] == e { dup = true; break }
-            }
-            if !dup && nd < 6 {
-                ds[nd] = s
-                de[nd] = e
-                nd += 1
-            }
-        }
-        let rel = h_inside(abs, base)
-        for d in 0..nd {
-            h_hdr(mut out, rel, ds[d], true, de[d])
-            h_putnums(mut out, text, ds[d] - 1, de[d] - 1)
+            for k in f..j { if shown[k] == s { dup = true } }
+            if dup { continue }
+            shown[j] = s
+            h_row(mut out, "${h_inside(abs, base)}:$s-$e")
+            h_putnums(mut out, text, s - 1, e - 1)
         }
     }
-    if out.len() <= HHEAD.len() { "" } else { out.into_str_lossy() }
+    h_done(move out)
+}
+
+// The first of the paths in `text` that is this one, or `count`.
+@overflow(wrap)
+priv fn h_first(text: [u8], from: [u64; 6], to: [u64; 6], count: u64, path: [u8]) -> u64 {
+    let k: u64 = 0
+    while k < count && !std.bytes.eq(text[from[k]..to[k]], path) { k += 1 }
+    k
 }
 
 @overflow(wrap)
@@ -460,7 +405,7 @@ needs { std.sys.Fs, std.sys.Env } {
             if ln > nl { continue }
             let off = if ln > 6 { ln - 6 } else { 1 }
             let ee = if off + 11 < nl { off + 11 } else { nl }
-            h_hdr(mut out, rel, ln, false, 0)
+            h_row(mut out, "$rel:$ln")
             h_putnums(mut out, text, off - 1, ee - 1)
             dabs[nd] = abs
             dln[nd] = ln
@@ -468,7 +413,7 @@ needs { std.sys.Fs, std.sys.Env } {
         }
         le = if ls > 0 { ls - 1 } else { 0 }
     }
-    if out.len() <= HHEAD.len() { "" } else { out.into_str_lossy() }
+    h_done(move out)
 }
 
 @overflow(wrap)
@@ -523,57 +468,24 @@ needs { std.sys.Fs, std.sys.Env } {
     out.into_str_lossy()
 }
 
+// Names the file that `name`, seen in a file in `dir`, stands for in `row`; false when there is none.
 @overflow(wrap)
-priv fn h_resolve(mut row: std.bytes.Bytes, root: view str, self_abs: str, cwd: str, seen: Vec<str>, exts: str) -> bool
+priv fn h_try(mut row: std.bytes.Bytes, dir: view str, name: [u8], self_abs: str, base: str, seen: Vec<str>, exts: str) -> bool
 needs { std.sys.Fs, std.sys.Env } {
-    if root.len() == 0 { return false }
-    let cand = root.to_owned()
-    let i: u64 = 0
-    while true {
-        let sz = h_flen(cand)
-        if sz > 0 {
-            if cand != self_abs && h_usable(cand, cwd, seen) > 0 {
-                let rel = h_inside(cand, cwd)
-                let rb: [u8] = rel
-                if !h_has(row.view_of(), rb) {
-                    row.push_bytes(b" ")
-                    row.push_bytes(rel)
-                    row.push_bytes(b" (")
-                    row.push_u64(sz)
-                    row.push_bytes(b" bytes)")
-                }
-            }
-            return true
+    let root = std.text.from_utf8_lossy(name)
+    if !root.starts_with("/") { root = "$dir/$root" }
+    root = std.path.normalize(root)
+    for ext in exts.split(" ") {
+        let path = "$root$ext"
+        let size = h_flen(path)
+        if size == 0 { continue }
+        if path != self_abs && h_usable(path, base, seen) > 0 {
+            let rel = h_inside(path, base)
+            if !h_has(row.view_of(), rel) { row.push_str(" $rel ($size bytes)") }
         }
-        while i < exts.len() && exts.byte(i) == ' ' { i += 1 }
-        if i >= exts.len() { return false }
-        let s = i
-        while i < exts.len() && exts.byte(i) != ' ' { i += 1 }
-        cand = root.to_owned()
-        cand.push(exts[s..i])
+        return true
     }
     false
-}
-
-@overflow(wrap)
-priv fn h_norm(dir: view str, p: [u8]) -> str {
-    let b = if p.len > 0 && p[0] == '/' {
-        std.bytes.Bytes.with_capacity(p.len)
-    } else {
-        let pre = std.bytes.Bytes.with_capacity(dir.len() + p.len + 1)
-        pre.push_bytes(dir)
-        pre.push_byte('/')
-        pre
-    }
-    b.push_bytes(p)
-    std.path.normalize(b.into_str_lossy())
-}
-
-@overflow(wrap)
-priv fn h_try(mut row: std.bytes.Bytes, dir: view str, tok: [u8], self_abs: str, base: str, seen: Vec<str>, exts: str) -> bool
-needs { std.sys.Fs, std.sys.Env } {
-    let p = h_norm(dir, tok)
-    h_resolve(mut row, p, self_abs, base, seen, exts)
 }
 
 @overflow(wrap)
@@ -589,7 +501,7 @@ needs { std.sys.Fs, std.sys.Env } {
             while i < tb.len && !h_ident(tb[i]) { i += 1 }
             let s = i
             while i < tb.len && h_ident(tb[i]) { i += 1 }
-            if i > s && !std.bytes.eq(tb[s..i], b"from") && !std.bytes.eq(tb[s..i], b"import") && !std.bytes.eq(tb[s..i], b"as") {
+            if i > s && !app.highlight.one_of(tb[s..i], b" from import as ") {
                 let tok = tb[s..i]
                 let ok = h_try(mut row, dir, tok, self_abs, base, seen, HPY)
                 if !ok && dir != base {

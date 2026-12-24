@@ -86,17 +86,16 @@ pub fn for_light() -> u64 { LIGHT }
 
 @overflow(wrap)
 pub fn truecolor() -> bool needs { std.sys.Env } {
-    let ct = std.sys.Env.var("COLORTERM") ?? ""
-    ascii_has(ct, "truecolor") || ascii_has(ct, "24bit")
+    let ct = std.text.ascii_lower_str(std.sys.Env.var("COLORTERM") ?? "")
+    ct.contains("truecolor") || ct.contains("24bit")
 }
 
 @overflow(wrap)
 pub fn find(name: str) -> Option<u64> {
-    let i: u64 = 0
-    while i < COUNT {
-        if name_matches(name, NAMES[i]) { return .Some(i) }
-        i += 1
-    }
+    let b: [u8] = name
+    let t = trim_bytes(b)
+    let wanted = std.text.ascii_lower_str(name[t.0..t.1].clone()).replace("-", " ").replace("_", " ")
+    for i in 0..COUNT { if wanted == NAMES[i] { return .Some(i) } }
     .None
 }
 
@@ -245,77 +244,23 @@ pub fn is_light(reply: [u8]) -> Option<bool> {
     let start = t.0
     let end = t.1
     if end <= start { return .None }
-    let len = end - start
-    if len >= 5 && reply[start] == 0x1b && reply[start + 1] == ']'
-        && reply[start + 2] == '1' && reply[start + 3] == '1' && reply[start + 4] == ';' {
-        if len >= 6 && reply[end - 1] == 0x07 {
-            return rgb_light(reply, start + 5, end - 1)
-        }
-        if len >= 7 && reply[end - 1] == '\\' && reply[end - 2] == 0x1b {
-            return rgb_light(reply, start + 5, end - 2)
-        }
+    if std.bytes.starts_with(reply[start..end], b"\x1b]11;") {
+        if reply[end - 1] == 0x07 { return rgb_light(reply, start + 5, end - 1) }
+        if reply[end - 1] == '\\' && reply[end - 2] == 0x1b { return rgb_light(reply, start + 5, end - 2) }
         return .None
     }
-    if len >= 4 && is_rgb_prefix(reply, start) {
-        return rgb_light(reply, start, end)
-    }
+    if is_rgb(reply, start, end) { return rgb_light(reply, start, end) }
     fgbg_light(reply, start, end)
 }
 
 @overflow(wrap)
-priv fn norm_char(c: u8) -> u8 {
-    if c >= 'A' && c <= 'Z' {
-        c + 32
-    } else if c == '-' || c == '_' {
-        ' '
-    } else {
-        c
-    }
+priv fn is_rgb(b: [u8], from: u64, to: u64) -> bool {
+    to >= from + 4 && std.bytes.eq_ignore_ascii_case(b, from, from + 4, "rgb:")
 }
 
 @overflow(wrap)
 priv fn is_ws(c: u8) -> bool {
     c == ' ' || c == '\t' || c == '\r' || c == '\n'
-}
-
-@overflow(wrap)
-priv fn name_matches(s: str, target: str) -> bool {
-    let n = s.len()
-    let a: u64 = 0
-    while a < n && is_ws(s.byte(a)) { a += 1 }
-    let b: u64 = n
-    while b > a && is_ws(s.byte(b - 1)) { b -= 1 }
-    if b - a != target.len() { return false }
-    let i = a
-    let j: u64 = 0
-    while i < b {
-        if norm_char(s.byte(i)) != norm_char(target.byte(j)) { return false }
-        i += 1
-        j += 1
-    }
-    true
-}
-
-@overflow(wrap)
-priv fn ascii_has(s: str, word: str) -> bool {
-    let n = s.len()
-    let m = word.len()
-    if m == 0 || m > n { return false }
-    let i: u64 = 0
-    while i + m <= n {
-        let j: u64 = 0
-        let ok = true
-        while j < m {
-            if norm_char(s.byte(i + j)) != norm_char(word.byte(j)) {
-                ok = false
-                break
-            }
-            j += 1
-        }
-        if ok { return true }
-        i += 1
-    }
-    false
 }
 
 @overflow(wrap)
@@ -339,13 +284,7 @@ priv fn trim_bytes(b: [u8]) -> (u64, u64) {
 }
 
 @overflow(wrap)
-priv fn is_rgb_prefix(b: [u8], at: u64) -> bool {
-    norm_char(b[at]) == 'r' && norm_char(b[at + 1]) == 'g'
-        && norm_char(b[at + 2]) == 'b' && b[at + 3] == ':'
-}
-
-@overflow(wrap)
-priv fn hex_digit(c: u8) -> u8 {
+pub fn hex_digit(c: u8) -> u8 {
     if c >= '0' && c <= '9' {
         c - '0'
     } else if c >= 'a' && c <= 'f' {
@@ -359,34 +298,25 @@ priv fn hex_digit(c: u8) -> u8 {
 
 @overflow(wrap)
 priv fn rgb_light(b: [u8], from: u64, to: u64) -> Option<bool> {
-    if to - from < 4 || !is_rgb_prefix(b, from) { return .None }
-    let at: u64 = from + 4
-    let comps: [u64; 3] = [0, 0, 0]
-    let ci: u64 = 0
-    while ci < 3 {
-        let val: u64 = 0
-        let digits: u64 = 0
-        while at < to && digits < 4 {
-            let h = hex_digit(b[at])
-            if h == 255 { break }
-            val = val * 16 + h.to_u64()
-            at += 1
-            digits += 1
-        }
-        if digits == 0 || (at < to && hex_digit(b[at]) != 255) { return .None }
-        comps[ci] = if digits == 4 { val }
-            else if digits == 3 { val * 16 + val / 273 }
-            else if digits == 2 { val * 257 }
-            else { val * 4369 }
-        ci += 1
-        if ci < 3 {
-            if at >= to || b[at] != '/' { return .None }
+    if !is_rgb(b, from, to) { return .None }
+    let at = from + 3
+    let light: u64 = 0
+    for weight in [299u64, 587, 114] {
+        if at >= to || b[at] != (if weight == 299 { ':' } else { '/' }) { return .None }
+        at += 1
+        // One to four digits, on a scale up to `full`.
+        let value: u64 = 0
+        let full: u64 = 1
+        while at < to && hex_digit(b[at]) != 255 && full < 65536 {
+            value = value * 16 + hex_digit(b[at]).to_u64()
+            full *= 16
             at += 1
         }
+        if full == 1 { return .None }
+        light += value * 65535 / (full - 1) * weight
     }
     if at != to { return .None }
-    let lum = (comps[0] * 299 + comps[1] * 587 + comps[2] * 114) / 1000
-    .Some(lum > 32768)
+    .Some(light / 1000 > 32768)
 }
 
 @overflow(wrap)
