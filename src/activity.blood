@@ -236,13 +236,13 @@ pub fn tool_group(results: Vec<app.types.ToolResult>, running: bool, cols: u64) 
 pub fn live_group(calls: Vec<app.types.ToolCall>, begun: Vec<app.types.ToolCall>, results: Vec<app.types.ToolResult>, output: str, skip_id: str, cols: u64) -> Vec<str> {
     let rows: Vec<str> = []
     if cols == 0 || calls.len() == 0 { return rows }
-    let shown = if calls.len() > 6 { 5u64 } else { calls.len() }
-    let idx: u64 = 0
+    let open = [c.clone() for c in calls if c.id != skip_id && !results.any({ r => r.id == c.id })]
+    let n = results.len() + open.len()
+    if n == 0 { return rows }
+    let shown = if n > 6 { 5u64 } else { n }
     let told = false
-    for c in calls.clone() {
-        if !skip_id.is_empty() && c.id == skip_id { continue }
-        if idx >= shown { break }
-        let glyph = if idx + 1 == shown && calls.len() <= 6 { "└ " } else { "├ " }
+    for idx in 0..shown {
+        let glyph = if idx + 1 == n { "└ " } else { "├ " }
         if idx < results.len() {
             let r = results[idx]
             let b = std.bytes.Bytes.with_capacity(r.label.len() + 32)
@@ -251,6 +251,7 @@ pub fn live_group(calls: Vec<app.types.ToolCall>, begun: Vec<app.types.ToolCall>
             let extra = activity_extra(r, cols, 12)
             std.Vec.append_move(mut rows, move extra)
         } else {
+            let c = open[idx - results.len()]
             let live = false
             for b in begun { if b.id == c.id { live = true } }
             let what = app.tools.doing(c)
@@ -263,11 +264,7 @@ pub fn live_group(calls: Vec<app.types.ToolCall>, begun: Vec<app.types.ToolCall>
                 output_rows(output, cols, LIVE_ROWS, mut rows)
             }
         }
-        idx += 1
     }
-    let n: u64 = 0
-    for c in calls { if skip_id.is_empty() || c.id != skip_id { n += 1 } }
-    if n == 0 { return rows }
     if n > shown {
         let b = std.bytes.Bytes.with_capacity(40)
         b.push_str(app.style.DIM); b.push_str("└ ")
@@ -323,7 +320,7 @@ pub fn turn_summary(results: Vec<app.types.ToolResult>, elapsed_ms: u64, u: app.
             }
             added = std.u64.saturating_add(added, r.added)
             removed = std.u64.saturating_add(removed, r.removed)
-            if r.act == .Run {
+            if r.act == .Run && !r.label.starts_with("Declined ") {
                 commands = std.u64.saturating_add(commands, 1)
             }
         }

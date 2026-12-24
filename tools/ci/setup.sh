@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Installs what tools/build.sh needs on a GitHub runner: LLVM and the pinned Blood toolchain. Every download is checked against a hash kept here.
 set -euo pipefail
-llvm=22
+llvm=23
 llvm_key=8b2a587ffd672c4687e7581dad4b2f6c1bb2ad6b480cd9771ba2ff48e0b8c75d
 blood=0.0.20
 case "$(uname -sm)" in
