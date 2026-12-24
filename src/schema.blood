@@ -51,26 +51,28 @@ pub fn extract(answer: str) -> str {
 priv fn is_json(text: str) -> bool { app.json.validate(text) is .None }
 
 /// Why `value` does not fit, or "".
-pub fn check(schema: str, value: str) -> str { fit(schema, schema, value, "the answer", 0) }
+pub fn check(schema: str, value: str) -> str { fit(schema, schema, value, "the answer", 0, "") }
 
-priv fn fit(root: str, schema: str, value: str, at: str, depth: u64) -> str {
+/// `refs` are the references that led here from the same value. One that comes again would go round for ever.
+priv fn fit(root: str, schema: str, value: str, at: str, depth: u64, refs: str) -> str {
     if depth > MAX_DEPTH { return "$at is nested too deeply" }
     if schema == "false" { return "$at is not allowed" }
     let rules = fields(schema)
     for f in rules {
-        let why = broken(root, rules, f.0, f.1, value, at, depth + 1)
+        let why = broken(root, rules, f.0, f.1, value, at, depth + 1, refs)
         if !why.is_empty() { return why }
     }
     ""
 }
 
 /// Why `value` breaks one rule, or "".
-priv fn broken(root: str, rules: Vec<(str, str)>, key: str, rule: str, value: str, at: str, depth: u64) -> str {
+priv fn broken(root: str, rules: Vec<(str, str)>, key: str, rule: str, value: str, at: str, depth: u64, refs: str) -> str {
     let why = ""
     let object = value.starts_with("{")
     let list = value.starts_with("[")
     if key == "$$ref" {
-        why = if resolve(root, string(rule)) is .Some(target) { fit(root, target, value, at, depth) } else { "the schema has no $rule" }
+        if refs.contains(rule) { return "the schema leads from $rule back to itself, so $at cannot be checked" }
+        why = if resolve(root, string(rule)) is .Some(target) { fit(root, target, value, at, depth, "$refs$rule") } else { "the schema has no $rule" }
     } else if key == "type" {
         let types: Vec<str> = if rule.starts_with("[") { items(rule) } else { [rule.clone()] }
         why = "$at must be of type ${rule.replace("\"", "")}"
@@ -83,7 +85,7 @@ priv fn broken(root: str, rules: Vec<(str, str)>, key: str, rule: str, value: st
         let good: u64 = 0
         let all = items(rule)
         for s in all {
-            let one = fit(root, s, value, at, depth)
+            let one = fit(root, s, value, at, depth, refs)
             if one.is_empty() { good += 1 } else { why = one }
         }
         if key == "anyOf" && good > 0 || key == "oneOf" && good == 1 { why = "" }
@@ -91,17 +93,17 @@ priv fn broken(root: str, rules: Vec<(str, str)>, key: str, rule: str, value: st
     } else if key == "properties" && object {
         let have = fields(value)
         for p in fields(rule) {
-            if get(have, p.0) is .Some(v) { if why.is_empty() { why = fit(root, p.1, v, "$at.${p.0}", depth) } }
+            if get(have, p.0) is .Some(v) { if why.is_empty() { why = fit(root, p.1, v, "$at.${p.0}", depth, "") } }
         }
     } else if key == "required" && object {
         let have = fields(value)
         for name in items(rule) { if get(have, string(name)) is .None { why = "$at needs the field $name" } }
     } else if key == "additionalProperties" && object {
         let known = fields(get(rules, "properties") ?? "{}")
-        for f in fields(value) { if get(known, f.0) is .None && why.is_empty() { why = fit(root, rule, f.1, "$at.${f.0}", depth) } }
+        for f in fields(value) { if get(known, f.0) is .None && why.is_empty() { why = fit(root, rule, f.1, "$at.${f.0}", depth, "") } }
     } else if key == "items" && list {
         let have = items(value)
-        for i in 0..have.len() { if why.is_empty() { why = fit(root, rule, have[i], "$at[$i]", depth) } }
+        for i in 0..have.len() { if why.is_empty() { why = fit(root, rule, have[i], "$at[$i]", depth, "") } }
     } else if is_limit(key) {
         let n: Option<i64> = .None
         if key.ends_with("Items") { if list { n = .Some(items(value).len().to_i64() * 1_000_000) } }
