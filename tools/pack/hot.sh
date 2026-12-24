@@ -7,6 +7,8 @@
 #        hot.sh order ORDER_FILE    prints the order file by groups. Each but the first starts with a function that shrink2 makes up: typ0_part_N, or
 #                                   typ0_page_N if it needs pages of its own, or typ0_later_N if its constants do, too, as they are unpacked later
 #        hot.sh pages PROGRAM       prints for the packer where the groups start after the first one, a slash, and where mix_unpack is
+#        hot.sh uses MAP ASSEMBLY   prints for the packer which constants each function can get at, also by way of others and of data: the address of
+#                                   the function, that of the constant, and its size. MAP is what the linker writes with -map
 #        hot.sh list PROGRAM        prints the list that `record` writes
 set -eu
 here="$(dirname "$0")"
@@ -28,6 +30,44 @@ names='
 
 if [ "$1" = record ]; then
     RECORD=1 exec "$here/../build.sh"
+elif [ "$1" = uses ]; then
+    awk '
+        function offset(hex, i, n) {
+            for (i = length(hex) - 7; i <= length(hex); i++) n = n * 16 + index("123456789ABCDEF", substr(hex, i, 1))
+            return n
+        }
+        function reach(name, k, names, n) {
+            if (seen[name] == code || (name in runs && name != code)) return
+            seen[name] = code
+            if (name in at && name != code) print at[code], at[name], size[name]
+            n = split(uses[name], names, "\n")
+            for (k = 1; k < n; k++) reach(names[k])
+        }
+        NR == FNR {
+            if (/^0x.*\] /) { name = $0; sub(/^[^]]*\] /, "", name); at[name] = offset($1); size[name] = offset($2) }
+            next
+        }
+        /^\t\.(section|text)/ { in_code = /text/; next }
+        /^[^ \t.;#].*:/ {
+            name = $0
+            sub(/:[^:]*$/, "", name)
+            gsub(/"/, "", name)
+            if (name ~ /^L/) next # a place in a function, or a table of jumps, which the packer sees
+            current = name
+            if (in_code) runs[name] = 1
+            next
+        }
+        /@(GOT)?PAGE/ || /^\t\.(quad|long)\t.*[_l"]/ {
+            name = $0
+            sub(/@.*/, "", name)
+            sub(/^\t\.(quad|long)\t/, "", name)
+            sub(/.*[ \t\[]/, "", name)
+            sub(/[-+][0-9]+$/, "", name)
+            gsub(/"/, "", name)
+            uses[current] = uses[current] name "\n"
+        }
+        END { for (code in runs) if (code in at) reach(code) }' "$2" "$3"
+    exit
 elif [ "$1" = list ]; then
     work="$(mktemp -d)"
     trap 'rm -rf "$work"' EXIT

@@ -1,6 +1,6 @@
 /* Turns a program into the payload of a launcher (macos.c, linux.c), and a linked launcher into the file to ship. pack.sh runs it.
-   usage: pack macos PROGRAM PAYLOAD CUTS   CUTS: where the groups of code start after the first, a slash, and where mix_unpack is, as
-                                            hot.sh prints them
+   usage: pack macos PROGRAM PAYLOAD CUTS USES   CUTS: where the groups of code start after the first, a slash, and where mix_unpack is; USES:
+                                                 a file with the constants that each function can get at; both as hot.sh prints them
           pack macos-finish LAUNCHER        drops what the launcher does not need and signs it
           pack linux PROGRAM PAYLOAD
           pack linux-finish LAUNCHER        cuts what no segment has */
@@ -239,8 +239,31 @@ static void add_constants(block_list *l, const program *p, const uint8_t *times,
     }
 }
 
+static uint32_t block_with(const block_list *l, uint32_t at) {
+    uint32_t i = 0;
+    while (i < l->n && at - l->table[i].at >= rounded_up(l->table[i].raw, PAGE)) i++;
+    return i;
+}
+
+/* find_uses guesses where things end and which pointers belong together. This knows it from the compiler, and stops a build with a guess that is
+   wrong: the kernel would fail on such constants, and other threads could read them half unpacked. */
+static void check_uses(const block_list *l, const program *p, uint32_t needed, const char *path) {
+    FILE *f = fopen(path, "r");
+    unsigned code, at, size;
+    if (!f) die("cannot open the uses");
+    while (fscanf(f, "%u %u %u", &code, &at, &size) == 3) {
+        if (at < p->constants.at || at >= p->constants.at + p->constants.size) continue;
+        for (uint32_t page = at & ~(p->page - 1); page < at + size; page += p->page) {
+            uint32_t i = block_with(l, page);
+            if (i >= needed && i >= block_with(l, code)) die("code would run before its constants are there");
+        }
+    }
+    if (!feof(f)) die("cannot read the uses");
+    fclose(f);
+}
+
 /* Makes the blocks in the order that layout.h gives, packs them and writes the payload. */
-static void write_payload(program *p, const char *cuts, const char *out) {
+static void write_payload(program *p, const char *cuts, const char *uses, const char *out) {
     static block_list l;
     struct pack h = p->h;
     const uint32_t page = p->page, code_end = p->code.at + p->code.size;
@@ -277,6 +300,7 @@ static void write_payload(program *p, const char *cuts, const char *out) {
         if (group < GROUPS_AHEAD) h.ahead[group] = l.n;
     }
     h.nblocks = l.n;
+    check_uses(&l, p, h.needed, uses);
     /* The mixer learns from the code before. More of it packs up to 1% better, but each mixed block then takes 3 ms more to unpack. */
     h.learned = p->x86 ? CODE : h.ahead[KEYS];
     h.learned_end = h.mixed;
@@ -443,7 +467,7 @@ static int read_pointers(const mach_program *p, const uint8_t *image, uint32_t s
     return n;
 }
 
-static void pack_macos(const char *in, const char *out, const char *cuts) {
+static void pack_macos(const char *in, const char *out, const char *cuts, const char *uses) {
     mach_program m = read_mach(in);
     uint32_t writable = (uint32_t)(m.writable->vmaddr - m.text->vmaddr);
     program p = {.page = 0x4000, .h = {.size = writable + (uint32_t)m.writable->vmsize, .writable = writable, .entry = m.entry, .inits = m.inits.at, .inits_size = m.inits.size}};
@@ -471,7 +495,7 @@ static void pack_macos(const char *in, const char *out, const char *cuts) {
         add_name(&p, name);
     }
     if (!has_sigaction) die("the program does not import sigaction, so it could take the faults on packed code away from the launcher");
-    write_payload(&p, cuts, out);
+    write_payload(&p, cuts, uses, out);
 }
 
 static void put_network(bytes *b, uint64_t v, int n) {
@@ -702,7 +726,7 @@ static void pack_linux(const char *in, const char *out) {
 
 int main(int argc, char **argv) {
 #ifdef __APPLE__
-    if (argc == 5 && !strcmp(argv[1], "macos")) return pack_macos(argv[2], argv[3], argv[4]), 0;
+    if (argc == 6 && !strcmp(argv[1], "macos")) return pack_macos(argv[2], argv[3], argv[4], argv[5]), 0;
     if (argc == 3 && !strcmp(argv[1], "macos-finish")) return finish_macos(argv[2]), 0;
 #endif
     if (argc == 4 && !strcmp(argv[1], "linux")) return pack_linux(argv[2], argv[3]), 0;

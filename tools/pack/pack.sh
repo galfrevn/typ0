@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Packs a program into one file that unpacks itself in memory.
-# usage: pack.sh macos PROGRAM OUT CUTS               CUTS as printed by hot.sh
+# usage: pack.sh macos PROGRAM OUT CUTS [USES]        CUTS as printed by hot.sh, and a file with the uses that it prints
 #        pack.sh linux-x86_64|linux-arm64 PROGRAM OUT  with clang in CC and ld.lld in LD_LLD, if they are not on the path
 set -euo pipefail
 here="$(dirname "$0")"
@@ -10,7 +10,7 @@ trap 'rm -rf "$work"' EXIT
 "${CC:-cc}" -std=gnu11 -O2 -fwrapv -Wall -Wextra -o "$work/pack" "$here/pack.c" -lm
 case "$kind" in
 macos)
-    "$work/pack" macos "$in" "$work/payload" "${4:-}"
+    "$work/pack" macos "$in" "$work/payload" "${4:-}" "${5:-/dev/null}"
     cc -target arm64-apple-macosx15.0 -Os -fwrapv -Wall -Wextra -fno-vectorize -fno-slp-vectorize -fno-unroll-loops -fno-unwind-tables -Wno-unused-function \
         -fno-asynchronous-unwind-tables -fno-stack-protector -fno-builtin \
         -Wl,-dead_strip -Wl,-x -Wl,-no_function_starts -Wl,-no_exported_symbols -Wl,-no_source_version -Wl,-no_adhoc_codesign \

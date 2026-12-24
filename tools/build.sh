@@ -89,6 +89,7 @@ else
     tool order "$work/small.o" "$work/similar.txt"
     parts=("$work/bind.o")
     if [ "$(uname -s)" = Darwin ]; then
+        link+=("-Wl,-map,$work/map")
         # The launcher finds a part of itself in the program.
         tools/pack/hot.sh order "$work/similar.txt" > "$work/groups.txt"
         "$work/shrink2" order "$work/small.ll" "$work/ordered.ll" "$work/groups.txt"
@@ -108,12 +109,13 @@ else
             exit
         fi
         pages="$(tools/pack/hot.sh pages "$out")"
+        tools/pack/hot.sh uses "$work/map" "$work/final.s" > "$work/uses"
         strip "$out" 2>/dev/null
     fi
 fi
 
 if [ "$(uname -s)" = Darwin ]; then
-    tools/pack/pack.sh macos "$out" build/typ0 "${pages:-}"
+    tools/pack/pack.sh macos "$out" build/typ0 "${pages:-}" "${work:+$work/uses}"
 else
     cc="$llvm/clang" lld="$llvm/ld.lld"
     [ -x "$cc" ] || cc=clang
