@@ -151,7 +151,7 @@ static void unpack(struct shared *s, uint32_t i, struct worker *w) {
 #if defined(__x86_64__)
     const struct x86_layout layout = {pack.code, pack.globals};
     if (!unpack_instructions(&s->model, src + 1, n - 1, (uint8_t *)w->words, b->words * 4)) fail();
-    if (x86_assemble(s->ops, &layout, w->words, b->words, to, b->at + pack.address) != to + b->raw) fail();
+    if (x86_assemble(s->ops, &layout, w->words, b->words, to, b->raw, b->at + pack.address) != to + b->raw) fail();
 #else
     if (!unpack_instructions(&s->model, src + 1, n - 1, to, b->raw)) fail();
     unfilter(s->file, b->at, b->at + b->raw);

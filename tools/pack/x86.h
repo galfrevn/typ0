@@ -23,6 +23,10 @@ struct x86_op {
     uint8_t opcode, kind, immediate; /* immediate: its size in bytes */
     uint8_t prefix, map, group;      /* group: 8 plus what the opcode keeps where others have a register, or 0 */
     uint8_t wide, form;              /* form: 0, an empty REX, VEX, or VEX with 256 bits */
+    /* the same again for the short way to assemble it */
+    uint32_t tail;                   /* the bytes between REX and operands */
+    uint8_t tail_bits, prefix_bits;
+    uint8_t up, down;                /* the shifts that get the value out of the word */
 };
 enum { X86_REX = 1, X86_VEX = 2, X86_VEX_256 = 3 };
 
@@ -31,13 +35,61 @@ struct x86_layout { uint32_t code, size; };
 
 static inline int32_t x86_signed(uint32_t v, uint32_t bits) { return (int32_t)(v << (32 - bits)) >> (32 - bits); }
 
-/* Writes the instructions of n words for the address pc, and returns their end. Not a byte more, as the next block may be there already. */
-static uint8_t *x86_assemble(const struct x86_op *ops, const struct x86_layout *layout, const uint32_t *w, uint32_t n, uint8_t *out, uint32_t pc) {
+/* Writes the instructions of n words for the address pc, `size` bytes, and returns their end. Not a byte more, as the next block may be there
+   already. */
+static uint8_t *x86_assemble(const struct x86_op *ops, const struct x86_layout *layout, const uint32_t *w, uint32_t n, uint8_t *out, uint32_t size,
+                             uint32_t pc) {
     uint8_t *o = out;
     uint32_t wider = 0, immediate = 0, has_wider = 0, has_immediate = 0;
     for (const uint32_t *end = w + n; w < end; w++) {
         const struct x86_op *op = &ops[*w >> 21];
         uint32_t v = *w & 0x1fffff, kind = op->kind;
+        /* The short way, for nearly all of them: puts the bytes together in a register, with few branches to guess wrong. */
+        if (kind <= X86_MEMORY_8 && op->form < X86_VEX && !(has_wider | has_immediate) && out + size - o >= 16) {
+            uint32_t reg = v & 15, base = v >> 5 & 15, rex = op->wide << 3, bits = op->prefix_bits, tail = op->tail, tail_bits = op->tail_bits;
+            int32_t value = (int32_t)(v << op->up) >> op->down;
+            uint32_t distance_size = 0;
+            uint64_t code = op->prefix;
+            if (kind >= X86_REGISTERS) {
+                reg = op->group ? op->group & 7 : reg;
+                uint32_t operands = (reg & 7) << 3 | (base & 7);
+                rex |= (reg >> 3) << 2 | base >> 3;
+                if (kind == X86_REGISTERS) {
+                    operands |= 0xc0;
+                } else {
+                    value *= kind == X86_MEMORY_8 ? 8 : 1;
+                    distance_size = value == (int8_t)value ? (value || (base & 7) == 5) : 4;
+                    operands |= distance_size == 4 ? 0x80 : distance_size << 6;
+                }
+                tail |= operands << tail_bits;
+                tail_bits += 8;
+            } else {
+                uint32_t low = kind == X86_LOW || kind == X86_LOW_VALUE;
+                rex |= low ? reg >> 3 : 0;
+                tail |= (low ? reg & 7 : 0) << (tail_bits - 8);
+            }
+            code |= (uint64_t)(0x40 | rex) << bits;
+            uint32_t with_rex = bits + 8;
+            int has_rex = rex | op->form;
+            code = has_rex ? code : op->prefix;
+            bits = has_rex ? with_rex : bits;
+            code |= (uint64_t)tail << bits;
+            bits += tail_bits;
+            __builtin_memcpy(o, &code, 8);
+            o += bits / 8;
+            if (kind >= X86_MEMORY) {
+                *o = 0x24;
+                o += (base & 7) == 4;
+                __builtin_memcpy(o, &value, 4);
+                o += distance_size;
+                value = x86_signed(v & (op->group ? 31 : 0), 5);
+            } else if (kind == X86_CALL) {
+                value -= (int32_t)(pc + (uint32_t)(o - out) + 4);
+            }
+            __builtin_memcpy(o, &value, 4);
+            o += op->immediate;
+            continue;
+        }
         if (kind >= X86_WIDER) {
             if (kind == X86_WIDER) wider = v, has_wider = 1;
             else if (kind == X86_IMMEDIATE) immediate = v, has_immediate = 1;
@@ -47,9 +99,8 @@ static uint8_t *x86_assemble(const struct x86_op *ops, const struct x86_layout *
             }
             continue;
         }
-        static const uint8_t place[X86_WIDER] = {0, 0, 5, 0, 0, 10, 10, 10, 16, 0}, width[X86_WIDER] = {21, 21, 16, 21, 21, 11, 11, 11, 5, 21};
         uint32_t reg = v & 15, base = v >> 5 & 15, index = 0, scale = 0, third = 0, low = kind == X86_LOW || kind == X86_LOW_VALUE;
-        uint32_t bits = width[kind], raw = v >> place[kind];
+        uint32_t bits = 32 - op->down, raw = v << op->up >> op->down;
         int32_t value = has_wider ? x86_signed(wider << bits | raw, bits < 11 ? bits + 21 : 32) : x86_signed(raw, bits), last = value, distance = value;
         uint32_t modrm = 0, distance_size = 0, rex = op->wide << 3;
         if (kind >= X86_REGISTERS) {

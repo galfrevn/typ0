@@ -108,6 +108,19 @@ static uint32_t op_word(x86_table *t, const struct x86_op *op, uint32_t v) {
     if (i == t->n) t->op[t->n++] = *op;
     return (uint32_t)i << 21 | (v & 0x1fffff);
 }
+
+static void fill_op(struct x86_op *op) {
+    static const uint8_t place[X86_WIDER] = {0, 0, 5, 0, 0, 10, 10, 10, 16, 0}, width[X86_WIDER] = {21, 21, 16, 21, 21, 11, 11, 11, 5, 21};
+    uint8_t bytes[4] = {0x0f, op->map == 2 ? 0x38 : 0x3a};
+    int n = op->map > 1 ? 2 : op->map;
+    bytes[n++] = op->opcode;
+    memcpy(&op->tail, bytes, (size_t)n);
+    op->tail_bits = (uint8_t)(n * 8);
+    op->prefix_bits = op->prefix ? 8 : 0;
+    op->up = (uint8_t)(32 - place[op->kind] - width[op->kind]);
+    op->down = (uint8_t)(32 - width[op->kind]);
+}
+
 static uint32_t special_word(x86_table *t, uint8_t kind, uint32_t v) { return op_word(t, &(struct x86_op){.kind = kind}, v); }
 static int fits(int64_t v, int bits) { return v >= -(1ll << (bits - 1)) && v < 1ll << (bits - 1); }
 
@@ -172,6 +185,7 @@ static int put_instruction(x86_table *t, const instruction *x, uint32_t pc, uint
         v |= ((uint32_t)value & ((1u << bits) - 1)) << place;
     }
     *own = n;
+    fill_op(&op);
     w[n] = op_word(t, &op, v);
     if (w[n++] == NO_OP) return 0;
     if (x->immediate_size == 8) {
@@ -202,7 +216,7 @@ static int put_words(x86_table *t, const uint8_t *code, int size, uint32_t pc, u
         memcpy(in, code + at, size - at < 16 ? (size_t)(size - at) : 16);
         step = read_instruction(in, size - at, &x) ? x.size : 1;
         if (x.size == step) k = put_instruction(t, &x, pc + (uint32_t)at, w, &own);
-        if (k && (x86_assemble(t->op, &t->layout, w, (uint32_t)k, back, pc + (uint32_t)at) != back + step || memcmp(back, in, (size_t)step))) k = 0;
+        if (k && (x86_assemble(t->op, &t->layout, w, (uint32_t)k, back, sizeof back, pc + (uint32_t)at) != back + step || memcmp(back, in, (size_t)step))) k = 0;
         if (k && !t->closed) t->uses[w[own] >> 21]++;
         if (!k) k = put_bytes(t, in, step, w);
         for (int i = 0; i < k; i++) starts[n] = at, words[n++] = w[i];

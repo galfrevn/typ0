@@ -5,8 +5,8 @@
 #include <stdint.h>
 
 enum {
-    BIG_BITS = 10,  /* precision of the big tables */
-    SMALL_BITS = 9, /* and of the small ones: parts of an instruction, offsets, lengths, and the sizes in tables */
+    BIG_BITS = 9,   /* precision of the big tables */
+    SMALL_BITS = 8, /* and of the small ones: parts of an instruction, offsets, lengths, and the sizes in tables */
     SMALL_SYMBOLS = 64,
     BIG_TABLES = 64,
     SMALL_TABLES = 160,

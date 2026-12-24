@@ -21,7 +21,8 @@ macos)
 linux-*)
     if [ "$kind" = linux-x86_64 ]; then target=x86_64 emulation=elf_x86_64; else target=aarch64 emulation=aarch64linux; fi
     flags=(-target "$target-unknown-linux-gnu" -O2 -Wall -Wextra -ffreestanding -fno-builtin -fno-stack-protector -fno-vectorize
-        -fno-slp-vectorize -fno-unroll-loops -fno-asynchronous-unwind-tables -fno-unwind-tables -fno-ident -fno-pic -fno-pie -c)
+        -fno-slp-vectorize -fno-unroll-loops -fno-asynchronous-unwind-tables -fno-unwind-tables -fno-pic -fno-pie -c)
+    [ "$target" = aarch64 ] && flags+=(-mno-outline-atomics) # those would come from a library
     "$work/pack" linux "$in" "$work/payload"
     printf '.section .payload,"a"\n.globl payload\n.p2align 4\npayload:\n.incbin "%s"\n' "$work/payload" > "$work/payload.S"
     cat > "$work/link.ld" <<'END'

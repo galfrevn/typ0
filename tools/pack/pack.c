@@ -403,7 +403,7 @@ static void pack_linux(const char *in, const char *out) {
             for (b = a + BLOCK_WORDS < n ? a + BLOCK_WORDS : n; b < n && starts[b] == starts[b - 1]; b--) {}
             uint32_t at = from + (uint32_t)starts[a], raw = (uint32_t)(starts[b] - starts[a]);
             uint8_t *back = need(raw + 16);
-            if (x86_assemble(t.op, &t.layout, words + a, (uint32_t)(b - a), back, at + h.address) != back + raw || memcmp(back, file.p + at, raw)) die("a block does not assemble back");
+            if (x86_assemble(t.op, &t.layout, words + a, (uint32_t)(b - a), back, raw, at + h.address) != back + raw || memcmp(back, file.p + at, raw)) die("a block does not assemble back");
             free(back);
             add_linux_block(&l, words + a, at, raw, (uint32_t)(b - a));
         }
