@@ -1114,6 +1114,12 @@ priv fn app_bang_rows(output: str, cols: u64) -> Vec<str> {
     rows
 }
 
+/// For the next prompt: what the user did here. Names of files and output of commands cannot end the block and speak as the user.
+@inline(never)
+priv fn app_note_command(mut ui: App, text: str) {
+    ui.bang_notes.push("<user-command>\n${text.replace("</user-command", "<\\/user-command").trim_end()}\n</user-command>\n")
+}
+
 @inline(never)
 priv fn app_finish_bang(mut ui: App, code: i32) needs { std.sys.Fs, std.sys.Env } {
     let o = app.shell.Output.new()
@@ -1123,7 +1129,7 @@ priv fn app_finish_bang(mut ui: App, code: i32) needs { std.sys.Fs, std.sys.Env 
     let r = app.shell.finish(move o, command, code, "")
     app.shell.shorten(mut r, command, ui.a.session, "user")
     app_commit_block(mut ui, app_bang_rows(r.output, ui.scr.cols))
-    ui.bang_notes.push("<user-command>\n$$ $command\n${r.output}\n</user-command>\n")
+    app_note_command(mut ui, "$$ $command\n${r.output}")
     ui.paint_dirty = true
 }
 
@@ -1660,7 +1666,7 @@ priv fn app_recall_files(mut ui: App) needs { app.sys.C, std.sys.Fs, std.sys.Env
     let saved = app.session.saved_at(ui.a.session)
     ui.a.undo.recall(ui.a.msgs, saved, ui.cwd)
     let untold = ui.a.undo.log.untold(saved / 1_000_000)
-    if !untold.is_empty() { ui.bang_notes = "<user-command>\n$untold</user-command>\n" }
+    if !untold.is_empty() { app_note_command(mut ui, untold) }
 }
 
 /// Takes back the last turns' file changes, or brings them back, and lets the model know with the next prompt.
@@ -1676,7 +1682,7 @@ priv fn app_cmd_undo(mut ui: App, rest: str, redo: bool) needs { app.sys.C, std.
         .Ok(text) => {
             app_notice_block(mut ui, if redo { text } else { "$text\n/redo brings it back" }, false)
             let now_as = if redo { "/redo\nThese files are again as you left them:" } else { "/undo\nThese files are no longer as you left them:" }
-            ui.bang_notes.push("<user-command>\n$now_as\n$text\n</user-command>\n")
+            app_note_command(mut ui, "$now_as\n$text")
         },
         .Err(why) => app_notice_block(mut ui, why, true),
     }
