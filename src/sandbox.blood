@@ -574,11 +574,21 @@ priv fn names(dir: str) -> Vec<str> needs { std.sys.Fs } {
     out
 }
 
-/// Everything outside of the home folder, except other home folders and other disks in a strict fence.
+priv fn no_links(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for e in std.sys.Fs.list(dir) ?? [] { if !(e.kind is .Symlink) { out.push(e.name.clone()) } }
+    out
+}
+
+/// Where people keep their own files.
+priv const PERSONAL: str = ":/root:/home:/mnt:/media:/run/media:"
+
+/// Everything outside of the home folder, except other home folders and other disks in a strict fence: not even beside the workspace,
+/// which has rules of its own. A link would open where it leads, as /home to /var/home, and what may be read there has its own rule.
 priv fn read_around(mut out: std.bytes.Bytes, dir: str, p: Plan) needs { std.sys.Fs } {
-    for name in names(dir) {
+    for name in no_links(dir) {
         let path = std.path.join(dir, name)
-        if path == p.home || (p.strict && path == p.ws) { continue }
+        if path == p.home || (p.strict && (path == p.ws || PERSONAL.contains(":$path:"))) { continue }
         if p.home.starts_with("$path/") || (p.strict && p.ws.starts_with("$path/")) {
             read_around(mut out, path, p)
         } else if path == "/run" {
@@ -586,9 +596,7 @@ priv fn read_around(mut out: std.bytes.Bytes, dir: str, p: Plan) needs { std.sys
         } else if path == "/dev" || path == "/run/user" {
             // Terminals and the services of the session. The devices that commands need are named below.
             continue
-        } else if !p.strict || !(path == "/root" || path == "/home" || path == "/mnt" || path == "/media" || dir == "/home") {
-            entry(mut out, 'r', path)
-        }
+        } else { entry(mut out, 'r', path) }
     }
 }
 
@@ -695,7 +703,7 @@ priv fn landlock(mut out: std.bytes.Bytes, p: Plan) needs { std.sys.Fs, std.sys.
     entry(mut out, 'l', "/")
     read_around(mut out, "/", p)
     if !p.strict {
-        for name in names(p.home) {
+        for name in no_links(p.home) {
             if !name.starts_with(".") && name != "snap" { entry(mut out, if p.holds_home { 'w' } else { 'r' }, std.path.join(p.home, name)) }
         }
         for rel in CACHES.split(":") { cache(mut out, p.home, rel) }
