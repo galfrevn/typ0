@@ -229,10 +229,10 @@ pub fn prompts(msgs: Vec<app.types.Msg>) -> Vec<app.menu.Item> {
     while i > 0u64 {
         i = i - 1u64
         if msgs.get_view(i) is .Some(m) {
-            if m.role == app.types.Role.User && !m.text.is_empty() && !m.text.starts_with(app.rules.TAG) && !m.text.starts_with(app.compact.SUMMARY_NOTE) {
+            if m.role == app.types.Role.User && !m.text.is_empty() && !is_note(m.text) && !m.text.starts_with(app.compact.SUMMARY_NOTE) {
                 let idx: str = std.text.with_capacity(20u64)
                 std.text.push_u64(mut idx, i)
-                out.push(app.menu.Item { name: first_line_cut(m.text), about: "", tail: "", value: idx })
+                out.push(app.menu.Item { name: title_line(m.text), about: "", tail: "", value: idx })
             }
         }
     }
@@ -354,26 +354,24 @@ priv fn title_of(msgs: [app.types.Msg]) -> str {
     ""
 }
 
-/// The first line of a prompt that says something: not the output of "!" commands, no marks of Markdown.
-priv fn title_line(text: str) -> str {
+/// Whether a user message holds nothing of the user: rules of the project, or news of jobs.
+pub fn is_note(text: str) -> bool { text.starts_with(app.rules.TAG) || text.starts_with("Background job update:") }
+
+/// Where the user's own words begin in a message: behind what "!" and /undo did before them.
+pub fn own_from(text: str) -> u64 {
     let from: u64 = 0
-    while text[from..].starts_with("<user-command>") {
-        from = (text.find_from("</user-command>", from) ?? break) + 15
-        while from < text.len() && text.byte(from) == '\n' { from += 1 }
-    }
-    let rest: str = text[from..].clone()
-    for line in rest.split("\n") {
+    while text[from..].starts_with("<user-command>\n") { from = (text.find_from("\n</user-command>\n", from) ?? break) + 17 }
+    from
+}
+
+/// The first line of a prompt that says something: not the output of "!" commands, no marks of Markdown.
+pub fn title_line(text: str) -> str {
+    for line in text[own_from(text)..].clone().split("\n") {
         let start: u64 = 0
         while start < line.len() && (line.byte(start) <= ' ' || line.byte(start) == '#' || line.byte(start) == '`') { start += 1 }
         if start < line.len() { return cut_chars(line[start..].trim(), TITLE_CHARS) }
     }
     ""
-}
-
-@overflow(wrap)
-pub fn first_line_cut(text: str) -> str {
-    let line: view str = text[..text.find("\n") ?? text.len()]
-    cut_chars(line[..line.find("\r") ?? line.len()].clone(), TITLE_CHARS)
 }
 
 @overflow(wrap)
@@ -524,6 +522,8 @@ priv fn read_head_fd(fd: std.os.Fd) -> Option<Info> needs { std.sys.Fs } {
     let title: str = app.json.text_at(text, "title") ?? ""
     let at_ms: u64 = app.json.num_at(text, "at_ms") ?? 0u64
     let named = app.json.bool_at(text, "named") ?? false
+    // 0.0.5 took the first line of a message for the title, whatever it was.
+    if title == "<user-command>" { title = "" }
     if !named && title.len() < TITLE_MIN {
         let more = next_prompt(data, hit, title)
         if !more.is_empty() { title = if title.is_empty() { more } else { "$title · $more" } }
@@ -531,7 +531,7 @@ priv fn read_head_fd(fd: std.os.Fd) -> Option<Info> needs { std.sys.Fs } {
     .Some(Info { id, title, cwd, at_ms, named })
 }
 
-/// A longer prompt than `title` among the first lines of a session.
+/// A longer prompt than `title`, or any when there is none, among the first lines of a session.
 priv fn next_prompt(data: [u8], from: u64, title: str) -> str {
     let at = from + 1
     while at < data.len() {
@@ -540,7 +540,7 @@ priv fn next_prompt(data: [u8], from: u64, title: str) -> str {
         let line = std.text.from_utf8_slice(data[at..end]) ?? ""
         if line.starts_with("{\"role\":\"user\"") {
             let text = title_line(app.json.text_at(line, "text") ?? "")
-            if text.len() >= TITLE_MIN { return text }
+            if text.len() >= TITLE_MIN || (title.is_empty() && !text.is_empty()) { return text }
         }
         at = end + 1
     }
