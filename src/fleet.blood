@@ -569,8 +569,8 @@ priv fn serve(mut f: Fleet, mut w: Worker) needs { app.sys.C, std.sys.Fs, std.sy
     }
     if w.stage == .Ready && !f.applying {
         f.applying = true
-        f.before = app.checkpoint.keep(f.run.targets(w.item), PATCH_BYTES)
-        start(f, mut w, .Applying, f.run.apply(w.item))
+        let command = apply(mut f, w.item)
+        start(f, mut w, .Applying, command)
     }
     if w.stage != .Working {
         if w.stage != .Ready { serve_shell(mut f, mut w) }
@@ -656,6 +656,12 @@ priv fn serve_shell(mut f: Fleet, mut w: Worker) needs { app.sys.C, std.sys.Fs, 
         }
     }
     finish(mut f, mut w, ok)
+}
+
+/// The command that puts the patch in.
+priv fn apply(mut f: Fleet, item: u64) -> str needs { app.sys.C, std.sys.Fs } {
+    f.before = app.checkpoint.keep(f.run.targets(item), PATCH_BYTES)
+    f.run.apply(item)
 }
 
 /// After a patch that did not go in: puts back what is missing, and says what could not be.
@@ -1116,8 +1122,7 @@ priv fn crown(mut f: Fleet, code: u8) -> u8 needs { app.sys.C, std.sys.Fs, std.s
         std.sys.Stdio.eprintln("Not applied. The patch: $path")
         return 0
     }
-    f.before = app.checkpoint.keep(f.run.targets(item), PATCH_BYTES)
-    let h = app.sys.C.proc_spawn(f.run.apply(item), "/")
+    let h = app.sys.C.proc_spawn(apply(mut f, item), "/")
     let end: i32 = -1
     while h >= 0 {
         end = app.sys.C.proc_exit(h)
@@ -1125,7 +1130,7 @@ priv fn crown(mut f: Fleet, code: u8) -> u8 needs { app.sys.C, std.sys.Fs, std.s
         let _ = app.sys.C.wait(50)
     }
     if end != 0 {
-        std.sys.Stdio.eprintln("Not applied: the same lines have changed since, or a file cannot be written${lost(mut f)}. The patch: $path")
+        std.sys.Stdio.eprintln("Not applied: the patch does not fit any more or cannot be written${lost(mut f)}. The patch: $path")
         return 1
     }
     remove(path)
