@@ -986,10 +986,12 @@ static void whose_key(void) {
     usleep(200000);
     type(fd, "\25/logout corp\r");
     check(shows(fd, "Signed out", 5) && !strstr(file("whose-home/.typ0/config.json"), "sk-corp"), "/logout takes a name", file("whose-home/.typ0/config.json"));
+    type(fd, "\25\33[200~sk-or-v1-a-key-that-is-pasted-as-a-prompt\33[201~\r");
+    check(shows(fd, "No answer from OpenRouter", 5) && !strstr(seen, "sk-or-"), "a key that is sent as a prompt is for its provider, and does not show", seen);
     type(fd, "\25");
     close_session(pid, fd);
     check(!strstr(keys_sent, "co-a-key") && !strstr(keys_sent, "sk-ant-") && !strstr(keys_sent, "/v1/credits sk-") && !strstr(keys_sent, "/corp/chat/completions vck_"), "every key went to its own server", keys_sent);
-    check(!strstr(last_request, "sk-corp"), "and none into a prompt", last_request);
+    check(!strstr(last_request, "sk-corp") && !strstr(last_request, "sk-or-"), "and none into a prompt", last_request);
     /* A turn that ends returns the prompts that waited for it, but not above a /login that is being written. */
     refusal = "402 Payment Required\r\n\r\n{}";
     pause_ms = 1000;
