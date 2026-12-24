@@ -147,13 +147,18 @@ function Loop() {
 }
 
 const fits: [string, ReactNode][] = [
-  ["edits", <>diffs, syntax checks, <code>/undo</code></>],
+  ["edits", <>diffs, syntax checks</>],
+  ["undo", <><code>/undo</code> and <code>/redo</code>, in a git repository for commands too</>],
+  ["sandbox", <>commands stay in your project, away from your keys</>],
   ["permissions", <><code>auto</code>, <code>ask</code>, <code>full</code></>],
-  ["models", <>any on the Vercel AI Gateway</>],
-  ["subagents", <>in parallel</>],
-  ["extend", <>skills, MCP</>],
-  ["sessions", <>resume, fork, compact</>],
-  ["scripts", <><code>typ0 ask</code>, text or JSON</>],
+  ["models", <>any on the Vercel AI Gateway, Ollama, your own server</>],
+  ["many at once", <><code>typ0 each</code>, one agent per line. <code>typ0 race</code>, the first that passes wins</>],
+  ["git", <><code>typ0 commit</code>, <code>typ0 pr</code></>],
+  ["sees", <>pictures, PDFs, notebooks</>],
+  ["extend", <>skills, MCP, editors over ACP</>],
+  ["sessions", <>search, resume, fork, compact</>],
+  ["scripts", <><code>typ0 ask</code>, text, JSON or your schema</>],
+  ["looks", <>21 themes</>],
 ]
 
 function Fits() {
