@@ -1,346 +1,48 @@
 /// Prompt history: ~/.typ0/prompts.jsonl, one JSON line per prompt.
 namespace app.prompts
 
-priv const MAX_LINES: u64 = 1000u64
-priv const MAX_CHARS: u64 = 1000u64
-priv const MAX_BYTES: u64 = 8_388_608u64
+priv const FILE: str = "prompts.jsonl"
+priv const MAX_LINES: u64 = 1000
+priv const MAX_CHARS: u64 = 1000
+priv const MAX_BYTES: u64 = 8_388_608
 
-@overflow(wrap)
-priv fn prompts_dir() -> Option<str> needs { std.sys.Env } {
-    let .Some(home) = std.sys.home_dir() else { return .None }
-    if home.is_empty() { return .Some(".typ0") }
-    let sep = if home.ends_with("/") { "" } else { "/" }
-    .Some("${home}${sep}.typ0")
-}
-
-@overflow(wrap)
-priv fn prompts_path() -> Option<str> needs { std.sys.Env } {
-    match prompts_dir() {
-        .Some(dir) => .Some(std.path.join(dir, "prompts.jsonl")),
-        .None => .None,
-    }
-}
-
-@overflow(wrap)
-priv fn ensure_dir(path: str, mode: u32) -> bool needs { std.sys.Fs } {
-    let ok: bool = try {
-        std.sys.Fs.create_dir_mode(path, mode)?
-        true
-    } catch {
-        std.sys.IoError { .. } => false,
-    }
-    if ok { return true }
-    let made: bool = try {
-        std.sys.Fs.make_dir_all(path)?
-        true
-    } catch {
-        std.sys.IoError { .. } => false,
-    }
-    made || (std.sys.Fs.exists(path) ?? false)
-}
-
-@overflow(wrap)
-priv fn write_private(path: str, bytes: [u8]) -> bool needs { std.sys.Fs } {
-    let staged: std.sys.AtomicFile = try {
-        std.sys.AtomicFile.create(path, 384u32)?
-    } catch {
-        std.sys.IoError { .. } => return false,
-    }
-    let wrote: bool = try {
-        std.sys.AtomicFile.write_all(staged, bytes)?
-        true
-    } catch {
-        std.sys.IoError { .. } => false,
-    }
-    if !wrote {
-        std.sys.AtomicFile.abort(move staged)
-        return false
-    }
-    try {
-        std.sys.AtomicFile.commit(move staged)?
-        true
-    } catch {
-        std.sys.IoError { .. } => false,
-    }
-}
-
-@overflow(wrap)
-priv fn clip_chars(s: str, limit: u64) -> str {
-    let at: u64 = 0
-    let count: u64 = 0
-    while at < s.len() && count < limit {
-        at += std.text.decode_char(s, at).len
-        count += 1
-    }
-    if at >= s.len() { return s.clone() }
-    s[0..at].clone()
-}
-
-/// Decodes one history line; only entries with a non-empty prompt count.
-@overflow(wrap)
-priv fn parse_line(line: str) -> Option<(str, str)> {
-    let bytes: [u8] = line
-    let cwd: str = ""
-    let text: str = ""
-    let pos: u64 = 0
-    loop {
-        let step_opt = app.json.next_field(bytes, pos)
-        let .Some(step) = step_opt else { return .None }
-        let .Some(f) = step.0 else { break }
-        pos = step.1
-        if app.json.key_is(bytes, f.key_start, f.key_end, "cwd") {
-            if app.json.string_span(bytes, f.val_start, f.val_end) is .Some(v) { cwd = v }
-        } else if app.json.key_is(bytes, f.key_start, f.key_end, "text") {
-            if app.json.string_span(bytes, f.val_start, f.val_end) is .Some(v) { text = v }
-        }
-    }
-    if text.is_empty() { return .None }
-    .Some((cwd, text))
+priv fn saved() -> str needs { std.sys.Fs, std.sys.Env } {
+    let bytes = std.sys.Fs.read_regular_bounded(app.home.path(FILE), MAX_BYTES) ?? return ""
+    bytes.to_str() ?? ""
 }
 
 /// History oldest first, this folder's prompts last so Up finds them first.
 @overflow(wrap)
 pub fn load(cwd: str, cap: u64) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
     let out: Vec<str> = []
-    if cap == 0 { return out }
-    let .Some(path) = prompts_path() else { return out }
-    let raw: str = try {
-        let b = std.sys.Fs.read_regular_bounded(path, MAX_BYTES)?
-        b.to_str()?
-    } catch {
-        std.sys.IoError { .. } => return out,
-        std.Malformed { .. } => return out,
-    }
     let mine: Vec<str> = []
-    let other: Vec<str> = []
-    let i: u64 = 0
-    let start: u64 = 0
-    while i <= raw.len() {
-        if i == raw.len() || raw.byte(i) == '\n' {
-            if i > start {
-                let line = raw[start..i]
-                if parse_line(line) is .Some(pair) {
-                    if pair.0 == cwd { mine.push(pair.1) } else { other.push(pair.1) }
-                }
-            }
-            start = i + 1
-        }
-        i += 1
+    for line in saved().split("\n") {
+        let text = app.json.text_at(line, "text") ?? ""
+        if text.is_empty() { continue }
+        if (app.json.text_at(line, "cwd") ?? "") == cwd { mine.push(text) } else { out.push(text) }
     }
-    let n_other = other.len()
-    let total = n_other + mine.len()
-    let skip = if total > cap { total - cap } else { 0 }
-    let idx: u64 = 0
-    for v in other {
-        if idx >= skip { out.push(v.clone()) }
-        idx += 1
-    }
-    idx = n_other
-    for v in mine {
-        if idx >= skip { out.push(v.clone()) }
-        idx += 1
-    }
+    std.Vec.append_move(mut out, move mine)
+    if out.len() > cap { out.drop_front(out.len() - cap) }
     out
-}
-
-@overflow(wrap)
-priv fn push_line(mut out: std.bytes.Bytes, cwd: str, text: str) {
-    out.push_bytes(b"{\"cwd\":")
-    app.json.quote(mut out, cwd)
-    out.push_bytes(b",\"text\":")
-    app.json.quote(mut out, text)
-    out.push_bytes(b"}\n")
-}
-
-priv const SEARCH_ROWS: u64 = 8u64
-
-pub struct Search {
-    pub items: Vec<str> = []
-    pub query: str = ""
-    pub matches: Vec<u64> = []
-    pub at: u64 = 0
-}
-
-@overflow(wrap)
-priv fn ascii_lower(b: u8) -> u8 {
-    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
-}
-
-@overflow(wrap)
-priv fn find_ci(s: str, q: str, from: u64) -> Option<u64> {
-    if q.len() == 0 || q.len() > s.len() { return .None }
-    let i = from
-    while i + q.len() <= s.len() {
-        let ok = true
-        let j: u64 = 0
-        while j < q.len() {
-            if ascii_lower(s.byte(i + j)) != ascii_lower(q.byte(j)) { ok = false; break }
-            j += 1
-        }
-        if ok { return .Some(i) }
-        i += 1
-    }
-    .None
-}
-
-@overflow(wrap)
-priv fn Search.refill(mut s: Search) {
-    s.matches.clear()
-    let empty = s.query.len() == 0
-    let i = s.items.len()
-    while i > 0 {
-        i -= 1
-        if empty || find_ci(s.items[i], s.query, 0) is .Some(_) { s.matches.push(i) }
-    }
-    if s.at >= s.matches.len() { s.at = if s.matches.len() > 0 { s.matches.len() - 1 } else { 0 } }
-}
-
-@overflow(wrap)
-pub fn Search.new(items: [str]) -> Search {
-    let s = Search {}
-    for x in items { s.items.push(x.clone()) }
-    s.refill()
-    s
-}
-
-@overflow(wrap)
-pub fn Search.key(mut s: Search, k: app.keys.Key) -> Option<str> {
-    match k {
-        .Text(t) => {
-            if t.len() > 0 {
-                s.query.push(t.replace("\n", " "))
-                s.at = 0
-                s.refill()
-            }
-        },
-        .Backspace => {
-            if s.query.len() > 0 {
-                let at = std.text.floor_char_boundary(s.query, s.query.len() - 1)
-                let q = s.query[0..at].clone()
-                s.query = q
-                s.at = 0
-                s.refill()
-            }
-        },
-        .Up => {
-            if s.at > 0 { s.at -= 1 }
-        },
-        .Down => {
-            if s.at + 1 < s.matches.len() { s.at += 1 }
-        },
-        .Enter => {
-            if s.at < s.matches.len() {
-                let idx = s.matches[s.at]
-                if idx < s.items.len() { return .Some(s.items[idx].clone()) }
-            }
-        },
-        _ => {}
-    }
-    .None
-}
-
-@overflow(wrap)
-priv fn search_clean(s: str) -> str {
-    let bytes: [u8] = s
-    let n: u64 = bytes.len
-    let out = std.bytes.Bytes.with_capacity(n)
-    let i: u64 = 0
-    while i < n {
-        let c = bytes[i]
-        if c < 0x20 || c == 0x7f {
-            i += 1
-        } else if c == 0xc2 && i + 1 < n && bytes[i + 1] >= 0x80 && bytes[i + 1] <= 0x9f {
-            i += 2
-        } else {
-            out.push_byte(c)
-            i += 1
-        }
-    }
-    out.into_str_lossy()
-}
-
-@overflow(wrap)
-priv fn Search.flat_line(s: Search, idx: u64) -> str {
-    if idx >= s.items.len() { return "" }
-    let item = s.items[idx]
-    search_clean(item.replace("\n", " ").replace("\t", " "))
-}
-
-@overflow(wrap)
-priv fn Search.highlight(s: Search, text: str) -> str {
-    if s.query.len() == 0 { return text.clone() }
-    let .Some(h) = find_ci(text, s.query, 0) else { return text.clone() }
-    let out: str = ""
-    if h > 0 { out.push(text[0..h]) }
-    out.push(app.style.BOLD)
-    out.push(text[h..h + s.query.len()])
-    out.push(app.style.RESET)
-    if h + s.query.len() < text.len() { out.push(text[h + s.query.len()..text.len()]) }
-    out
-}
-
-@overflow(wrap)
-pub fn Search.view(s: Search, cols: u64) -> Vec<str> {
-    let rows: Vec<str> = []
-    let head = "  "
-    head.push(search_clean(s.query))
-    rows.push(app.width.fit(head, cols))
-    if s.matches.len() == 0 { return rows }
-    let first = if s.at >= SEARCH_ROWS { s.at - SEARCH_ROWS + 1 } else { 0 }
-    let last = if first + SEARCH_ROWS < s.matches.len() { first + SEARCH_ROWS } else { s.matches.len() }
-    for k in first..last {
-        let idx = s.matches[k]
-        let line = if k == s.at { "> " } else { "  " }
-        if k == s.at { line.push(app.style.BRIGHT) }
-        let flat = s.flat_line(idx)
-        line.push(s.highlight(flat))
-        if k == s.at { line.push(app.style.RESET) }
-        rows.push(app.width.fit(line, cols))
-    }
-    rows
 }
 
 @overflow(wrap)
 pub fn add(cwd: str, text: str) needs { std.sys.Fs, std.sys.Env } {
-    if std.text.trim_view(text).is_empty() { return }
-    let clipped = clip_chars(text, MAX_CHARS)
-    let .Some(path) = prompts_path() else { return }
-    let .Some(base) = prompts_dir() else { return }
-    if !ensure_dir(base, 448u32) { return }
-    let lock_path: str = std.path.join(base, ".prompts.lock")
-    let lfd: std.os.Fd = try {
-        std.sys.Fs.open_mode_os(std.path.OsPath.from_str(lock_path), std.sys.OpenHow.ReadWriteCreate, 384u32)?
-    } catch {
-        std.sys.IoError { .. } => return,
+    if std.text.trim_view(text).is_empty() || app.home.folder("").is_empty() { return }
+    let .Some(lock) = app.home.lock(".prompts.lock") else { return }
+    defer std.sys.Fs.close_quiet(move lock)
+    let old = saved()
+    let from = old.len()
+    // Back over the lines that stay.
+    for _ in 0..MAX_LINES {
+        if from == 0 { break }
+        from = app.text.last(old[0..from - 1], "\n") ?? 0
     }
-    defer std.sys.Fs.close_quiet(move lfd)
-    let locked: bool = try {
-        std.sys.Fs.lock(lfd, std.os.FlockMode.Exclusive)?
-        true
-    } catch {
-        std.sys.IoError { .. } => false,
-    }
-    if !locked { return }
-    let old: str = try {
-        let b = std.sys.Fs.read_regular_bounded(path, MAX_BYTES)?
-        b.to_str()?
-    } catch {
-        std.sys.IoError { .. } => "",
-        std.Malformed { .. } => "",
-    }
-    let lines: u64 = 0
-    for i in 0..old.len() {
-        if old.byte(i) == '\n' { lines += 1 }
-    }
-    let over = if lines >= MAX_LINES { lines - (MAX_LINES - 1) } else { 0 }
-    let cut: u64 = 0
-    while cut < old.len() && over > 0 {
-        if old.byte(cut) == '\n' { over -= 1 }
-        cut += 1
-    }
-    let cap = old.len() + clipped.len() + 64
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cap)
-    if cut < old.len() { out.push_str(old[cut..old.len()]) }
-    push_line(mut out, cwd, clipped)
-    let _ = write_private(path, out.view_of())
+    let out = std.bytes.Bytes.with_capacity(old.len() + text.len() + 64)
+    out.push_str(old[(if from > 0 { from + 1 } else { 0 })..])
+    out.push_byte('{')
+    app.record.text(mut out, "cwd", cwd)
+    app.record.text(mut out, "text", app.session.cut_chars(text, MAX_CHARS))
+    out.push_str("}\n")
+    let _ = app.config.write_private(app.home.path(FILE), out.view_of())
 }

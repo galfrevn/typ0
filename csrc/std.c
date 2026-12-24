@@ -153,34 +153,27 @@ STD(void, vec_free, "rt.buf_free_sized", void *at, u64 cap, u64 item) { give(at,
 
 // ---- text
 
-enum : u64 { INLINE = 0x80, BORROWED = 0xB000000000000000, NONE = 0xC000000000000000 };  // NONE: a str that is not there
-#define IS_INLINE(cap) ((int64_t)(cap) < (int64_t)0xA000000000000000)
+// Blood can keep a short text inside its header. Here no text is made that way, which saves the test at every place that reads one;
+// tools/shrink.blood removes those tests and stops the build when something still makes such a text.
+enum : u64 { BORROWED = 0xB000000000000000, NONE = 0xC000000000000000 };  // NONE: a str that is not there
 
 static u64 text_room(u64 len) { return len > 4096 ? doubled(len) : len; }
 
 // A new str from two pieces.
 static void join(Buf *out, const u8 *a, u64 n, const u8 *b, u64 m) {
-    u64 len = n + m;
-    Buf s = {0, 0, 0};
-    u8 *to = (u8 *)&s;
-    if (len > 23) {
-        s.cap = text_room(len);
-        s.len = len;
-        to = s.at = take(&s.cap, 1);
-    } else if (len) {
-        s.cap = (INLINE | len) << 56;
+    Buf s = {0, n + m, 0};
+    if (s.len) {
+        s.cap = text_room(s.len);
+        s.at = take(&s.cap, 1);
+        memcpy(s.at, a, n);
+        memcpy(s.at + n, b, m);
     }
-    memcpy(to, a, n);
-    memcpy(to + n, b, m);
     *out = s;
 }
 
 typedef struct { const u8 *at; u64 len; } Text;
 
-static Text text_of(const Buf *s) {
-    if (IS_INLINE(s->cap)) return (Text){(const u8 *)s, s->cap >> 56 & 31};
-    return (Text){s->at, s->len};
-}
+static Text text_of(const Buf *s) { return (Text){s->at, s->len}; }
 
 STD(void, str_join, "rt.str_join", Buf *out, LENT const Buf *a, LENT const Buf *b) {
     Text x = text_of(a), y = text_of(b);
@@ -211,7 +204,7 @@ STD(void, str_slice, "rt.str_slice_v2", Buf *out, LENT const Buf *from, u64 star
     Text s = text_of(from);
     if (start > end || end > s.len || !at_char(s, start) || !at_char(s, end)) TRAP();
     u64 len = end - start;
-    if (len && borrow && (!from->cap || (!IS_INLINE(from->cap) && s.len > 23))) *out = (Buf){(u8 *)s.at + start, len, from->cap ? BORROWED : 0};
+    if (len && borrow && (!from->cap || s.len > 23)) *out = (Buf){(u8 *)s.at + start, len, from->cap ? BORROWED : 0};
     else join(out, s.at + start, len, 0, 0);
 }
 
