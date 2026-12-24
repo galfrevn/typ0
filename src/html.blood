@@ -3,8 +3,11 @@ namespace app.html
 
 const TRUNC_NOTE: str = "\n[truncated]"
 const PARSE_CAP: u64 = 65536
-priv const ENT_NAMES: str = "amp lt gt quot apos nbsp copy reg trade hellip mdash ndash lsquo rsquo ldquo rdquo bull middot times divide laquo raquo euro pound yen cent deg plusmn sect para frac12 sup2 check cross"
-priv const ENT_CP: [u32; 34] = [38, 60, 62, 34, 39, 32, 169, 174, 8482, 8230, 8212, 8211, 8216, 8217, 8220, 8221, 8226, 183, 215, 247, 171, 187, 8364, 163, 165, 162, 176, 177, 167, 182, 189, 178, 10003, 10007]
+// Named entities, each followed by its character.
+priv const ENTITIES: str = "amp&|lt<|gt>|quot\"|apos'|nbsp |copy©|reg®|trade™|hellip…|mdash—|ndash–|lsquo‘|rsquo’|ldquo“|rdquo”|bull•|middot·|times×|divide÷|laquo«|raquo»|euro€|pound£|yen¥|cent¢|deg°|plusmn±|sect§|para¶|frac12½|sup2²|check✓|cross✗"
+
+// Tags that start a new line.
+priv const BLOCKS: [u8] = b" li tr p div section article main header aside blockquote ul ol table figure form fieldset dl dt dd hr address details summary "
 
 struct Parser {
     out: std.bytes.Bytes
@@ -107,29 +110,16 @@ priv fn run(mut p: Parser, page: [u8]) {
                 at = skip_comment(page, at + 4)
                 continue
             }
-            let end = find_byte(page, at + 1, n, '>')
+            let end = std.bytes.find_byte(page, at + 1, n, '>')
             if end >= n {
-                if p.in_pre {
-                    emit_pre_text(mut p, page, at, n)
-                } else if p.in_title {
-                    p.title.push_bytes(page[at..n])
-                } else if !p.in_head {
-                    emit_text(mut p, page, at, n)
-                }
+                emit(mut p, page, at, n)
                 break
             }
-            let next = handle_tag(mut p, page, at + 1, end, end + 1)
-            at = next
+            at = handle_tag(mut p, page, at + 1, end)
             continue
         }
-        let next = find_byte(page, at, n, '<')
-        if p.in_pre {
-            emit_pre_text(mut p, page, at, next)
-        } else if p.in_title {
-            p.title.push_bytes(page[at..next])
-        } else if !p.in_head {
-            emit_text(mut p, page, at, next)
-        }
+        let next = std.bytes.find_byte(page, at, n, '<')
+        emit(mut p, page, at, next)
         at = next
     }
 }
@@ -146,240 +136,105 @@ priv fn skip_comment(page: [u8], from: u64) -> u64 {
     n
 }
 
-priv fn find_byte(page: [u8], from: u64, to: u64, c: u8) -> u64 {
-    let at = from
-    while at < to {
-        if page[at] == c {
-            return at
-        }
-        at += 1
-    }
-    to
-}
+// The last byte written, or a line break at the start.
+priv fn last(p: Parser) -> u8 { if p.out.len() > 0 { p.out.byte(p.out.len() - 1) } else { '\n' } }
 
 priv fn block_break(mut p: Parser) {
     p.space_pending = false
-    if p.out.len() > 0 && p.out.byte(p.out.len() - 1) != '\n' {
-        p.out.push_byte('\n')
-    }
+    if last(p) != '\n' { p.out.push_byte('\n') }
 }
 
 priv fn flush_space(mut p: Parser) {
-    if p.space_pending {
-        p.space_pending = false
-        if p.out.len() > 0 {
-            let last = p.out.byte(p.out.len() - 1)
-            if last != '\n' && last != ' ' {
-                p.out.push_byte(' ')
-            }
-        }
-    }
-}
-
-priv fn emit_text(mut p: Parser, page: [u8], from: u64, to: u64) {
-    let at = from
-    while at < to {
-        let c = page[at]
-        if is_ws(c) {
-            if p.out.len() > 0 && p.out.byte(p.out.len() - 1) != '\n' {
-                p.space_pending = true
-            }
-            at += 1
-        } else if c == '&' {
-            let pair = parse_entity(page, at, to)
-            let cp = pair.0
-            let used = pair.1
-            if used > 0 {
-                if cp == 32 {
-                    if p.out.len() > 0 && p.out.byte(p.out.len() - 1) != '\n' {
-                        p.space_pending = true
-                    }
-                } else {
-                    flush_space(mut p)
-                    push_utf8(mut p.out, cp)
-                }
-                at += used
-            } else {
-                flush_space(mut p)
-                p.out.push_byte('&')
-                at += 1
-            }
-        } else {
-            flush_space(mut p)
-            p.out.push_byte(c)
-            at += 1
-        }
-    }
-}
-
-priv fn emit_pre_text(mut p: Parser, page: [u8], from: u64, to: u64) {
-    let at = from
-    while at < to {
-        let c = page[at]
-        if c == '&' {
-            let pair = parse_entity(page, at, to)
-            let cp = pair.0
-            let used = pair.1
-            if used > 0 {
-                push_utf8(mut p.out, cp)
-                at += used
-            } else {
-                p.out.push_byte('&')
-                at += 1
-            }
-        } else if c == '\r' {
-            at += 1
-        } else {
-            p.out.push_byte(c)
-            at += 1
-        }
-    }
+    if p.space_pending && last(p) != '\n' && last(p) != ' ' { p.out.push_byte(' ') }
     p.space_pending = false
 }
 
-priv fn handle_tag(mut p: Parser, page: [u8], start: u64, end: u64, after: u64) -> u64 {
-    let ns = skip_ws_fwd(page, start, end)
-    let named_entity = trim_ws_end(page, ns, end)
-    if ns >= named_entity {
-        return after
+priv fn emit(mut p: Parser, page: [u8], from: u64, to: u64) {
+    if p.in_title && !p.in_pre { p.title.push_bytes(page[from..to]) }
+    else if p.in_pre || !p.in_head { emit_text(mut p, page, from, to, p.in_pre) }
+}
+
+// Text with its entities, and unless it is preformatted with runs of blanks as one space.
+priv fn emit_text(mut p: Parser, page: [u8], from: u64, to: u64, pre: bool) {
+    let at = from
+    while at < to {
+        let c = page[at]
+        let e = if c == '&' { entity_at(page, at, to) } else { (0u32, 1u64) }
+        at += e.1
+        if pre {
+            if c == '\r' { continue }
+        } else {
+            if is_ws(c) || e.0 == 32 {
+                if last(p) != '\n' { p.space_pending = true }
+                continue
+            }
+            if p.space_pending { flush_space(mut p) }
+        }
+        if e.0 == 0 { p.out.push_byte(c) } else { p.out.push_str(std.text.from_scalar(e.0)) }
     }
-    let first = page[ns]
-    if first == '!' || first == '?' {
-        return after
-    }
-    let closing = first == '/'
-    let ns2 = if closing {
-        skip_ws_fwd(page, ns + 1, named_entity)
-    } else {
-        ns
-    }
-    let ne2 = named_entity
-    if ne2 > ns2 && page[ne2 - 1] == '/' {
-        ne2 = trim_ws_end(page, ns2, ne2 - 1)
-    }
-    let name_end = tag_name_end(page, ns2, ne2)
-    if name_end == ns2 {
-        return after
-    }
-    let is_title = eq_ci_range(page, ns2, name_end, "title")
-    let is_head = eq_ci_range(page, ns2, name_end, "head")
-    let is_pre = eq_ci_range(page, ns2, name_end, "pre")
+    if pre { p.space_pending = false }
+}
+
+// The tag between `start` and the `>` at `end`; returns where to go on.
+priv fn handle_tag(mut p: Parser, page: [u8], start: u64, end: u64) -> u64 {
+    let after = end + 1
+    let from = skip_ws_fwd(page, start, end)
+    let to = trim_ws_end(page, from, end)
+    if from >= to { return after }
+    let closing = page[from] == '/'
+    if closing { from = skip_ws_fwd(page, from + 1, to) }
+    if to > from && page[to - 1] == '/' { to = trim_ws_end(page, from, to - 1) }
+    let name_end = tag_name_end(page, from, to)
+    if name_end == from || page[from] == '!' || page[from] == '?' { return after }
+    let name = std.text.ascii_lower_str(std.text.from_utf8_lossy(page[from..name_end]))
     if p.in_title {
-        if closing && is_title {
+        if closing && name == "title" {
             p.in_title = false
             flush_title(mut p)
         }
         return after
     }
+    if name == "title" {
+        if !closing && !p.title_done { p.in_title = true }
+        return after
+    }
+    if name == "head" && !closing { p.in_head = true }
     if p.in_head {
-        if closing && is_head {
-            p.in_head = false
-        } else if !closing && !p.title_done && is_title {
-            p.in_title = true
-        }
+        if name == "head" && closing { p.in_head = false }
         return after
     }
-    if closing && is_title {
-        return after
-    }
-    if !closing {
-        if tag_in(page, ns2, name_end, "script style svg nav footer") {
-            return skip_raw_close(page, after, page[ns2..name_end])
-        }
-        if is_head {
-            p.in_head = true
-            return after
-        }
-        if is_title && !p.title_done {
-            p.in_title = true
-            return after
-        }
-        if is_pre {
-            block_break(mut p)
-            p.out.push_str("```\n")
-            p.space_pending = false
-            p.in_pre = true
-            return after
-        }
-    } else if is_pre {
-        if p.in_pre {
-            p.in_pre = false
-            if p.out.len() > 0 && p.out.byte(p.out.len() - 1) != '\n' {
-                p.out.push_byte('\n')
-            }
-            p.out.push_str("```")
-            block_break(mut p)
-        }
+    if !closing && app.highlight.one_of(name, b" script style svg nav footer ") { return skip_raw_close(page, after, name) }
+    if name == "pre" {
+        if closing && !p.in_pre { return after }
+        block_break(mut p)
+        p.out.push_str("```\n")
+        p.in_pre = !closing
         return after
     }
     if p.in_pre {
-        if !closing && eq_ci_range(page, ns2, name_end, "br") {
-            p.out.push_byte('\n')
-        }
+        if !closing && name == "br" { p.out.push_byte('\n') }
         return after
     }
-    let lvl = heading_level(page, ns2, name_end)
-    if lvl > 0 {
-        if !closing {
-            block_break(mut p)
-            let k: u64 = 0
-            while k < lvl {
-                p.out.push_byte('#')
-                k += 1
-            }
-            p.out.push_byte(' ')
-        } else {
-            block_break(mut p)
-        }
-        return after
-    }
+    let level: u64 = if name_end - from == 2 && page[from] == 'h' && page[from + 1] >= '1' && page[from + 1] <= '6' { (page[from + 1] - '0').to_u64() } else { 0 }
+    if level > 0 || (name == "br" && !closing) || app.highlight.one_of(name, BLOCKS) { block_break(mut p) }
     if closing {
-        if eq_ci_range(page, ns2, name_end, "li") {
-            block_break(mut p)
-        } else if eq_ci_range(page, ns2, name_end, "a") {
-            link_close(mut p)
-        } else if eq_ci_range(page, ns2, name_end, "tr") {
-            block_break(mut p)
-        } else if is_block_name(page, ns2, name_end) {
-            block_break(mut p)
-        }
+        if name == "a" { link_close(mut p) }
         return after
     }
-    if eq_ci_range(page, ns2, name_end, "br") {
-        block_break(mut p)
-        return after
+    if level > 0 {
+        for _ in 0..level { p.out.push_byte('#') }
+        p.out.push_byte(' ')
     }
-    if eq_ci_range(page, ns2, name_end, "li") {
-        block_break(mut p)
-        p.out.push_str("- ")
-        p.space_pending = false
-        return after
+    if name == "li" { p.out.push_str("- ") }
+    if name == "tr" { p.first_cell = true }
+    if name == "a" && !p.in_link && extract_attr(page, name_end, to, "href", mut p.href) {
+        p.in_link = true
+        flush_space(mut p)
+        p.out.push_byte('[')
     }
-    if eq_ci_range(page, ns2, name_end, "a") {
-        if !p.in_link {
-            let found = extract_attr(page, name_end, ne2, "href", mut p.href)
-            if found {
-                p.in_link = true
-                flush_space(mut p)
-                p.out.push_byte('[')
-            }
-        }
-        return after
-    }
-    if eq_ci_range(page, ns2, name_end, "tr") {
-        block_break(mut p)
-        p.first_cell = true
-        return after
-    }
-    if tag_in(page, ns2, name_end, "td th") {
-        if !p.first_cell {
-            emit_text(mut p, b" | ", 0, 3)
-        }
+    if name == "td" || name == "th" {
+        if !p.first_cell { emit_text(mut p, b" | ", 0, 3, false) }
         p.first_cell = false
-        return after
-    }
-    if is_block_name(page, ns2, name_end) {
-        block_break(mut p)
     }
     after
 }
@@ -406,7 +261,7 @@ priv fn flush_title(mut p: Parser) {
     block_break(mut p)
     p.out.push_str("# ")
     let len = p.title.len()
-    emit_text(mut p, p.title.view_of(), 0, len)
+    emit_text(mut p, p.title.view_of(), 0, len, false)
     block_break(mut p)
     p.title.clear()
 }
@@ -465,46 +320,14 @@ priv fn eq_ci_range(page: [u8], from: u64, to: u64, lit: [u8]) -> bool {
     true
 }
 
-priv fn heading_level(page: [u8], from: u64, to: u64) -> u64 {
-    if to - from != 2 || page[from] != 'h' {
-        return 0
-    }
-    let d = page[from + 1]
-    if d >= '1' && d <= '6' {
-        return (d - '0').to_u64()
-    }
-    0
-}
-
-priv fn tag_in(page: [u8], from: u64, to: u64, names: str) -> bool {
-    let nb: [u8] = names
-    let n = nb.len()
-    let i: u64 = 0
-    while i < n {
-        let start = i
-        while i < n && nb[i] != ' ' {
-            i += 1
-        }
-        if eq_ci_range(page, from, to, nb[start..i]) {
-            return true
-        }
-        i += 1
-    }
-    false
-}
-
-priv fn is_block_name(page: [u8], from: u64, to: u64) -> bool {
-    tag_in(page, from, to, "p div section article main header aside blockquote ul ol table figure form fieldset dl dt dd hr address details summary")
-}
-
-priv fn skip_raw_close(page: [u8], from: u64, name: [u8]) -> u64 {
+priv fn skip_raw_close(page: [u8], from: u64, name: str) -> u64 {
     let n = page.len()
     let at = from
     while at + 1 + name.len() < n {
         if page[at] == '<' && page[at + 1] == '/' && eq_ci_range(page, at + 2, at + 2 + name.len(), name) {
             let k = at + 2 + name.len()
             if k < n && (page[k] == '>' || is_ws(page[k])) {
-                return find_byte(page, k, n, '>') + 1
+                return std.bytes.find_byte(page, k, n, '>') + 1
             }
         }
         at += 1
@@ -548,7 +371,7 @@ priv fn extract_attr(page: [u8], from: u64, to: u64, key: str, mut out: std.byte
         }
         if q == '"' || q == '\'' {
             let s = at + 1
-            let e = find_byte(page, s, to, q)
+            let e = std.bytes.find_byte(page, s, to, q)
             at = if e < to {
                 e + 1
             } else {
@@ -574,123 +397,42 @@ priv fn extract_attr(page: [u8], from: u64, to: u64, key: str, mut out: std.byte
 priv fn decode_attr(page: [u8], from: u64, to: u64, mut out: std.bytes.Bytes) {
     let at = from
     while at < to {
-        if page[at] == '&' {
-            let pair = parse_entity(page, at, to)
-            if pair.1 > 0 {
-                push_utf8(mut out, pair.0)
-                at += pair.1
-                continue
-            }
-        }
-        out.push_byte(page[at])
-        at += 1
+        let e = if page[at] == '&' { entity_at(page, at, to) } else { (0u32, 1u64) }
+        if e.0 == 0 { out.push_byte(page[at]) } else { out.push_str(std.text.from_scalar(e.0)) }
+        at += e.1
     }
 }
 
-priv fn parse_entity(page: [u8], at: u64, to: u64) -> (u32, u64) {
-    let j = at + 1
-    if j >= to {
-        return (0, 0)
-    }
-    if page[j] == '#' {
-        let k = j + 1
-        if k >= to {
-            return (0, 0)
-        }
-        let p = k
-        let hex = page[p] == 'x' || page[p] == 'X'
-        if hex {
-            p += 1
-        }
-        let base: u32 = if hex {
-            16
-        } else {
-            10
-        }
-        let lim: u64 = if hex {
-            7
-        } else {
-            8
-        }
-        let cp: u32 = 0
-        let digits: u64 = 0
-        while p < to && page[p] != ';' && digits < lim {
-            let d = page[p]
-            let v: u32 = 0
-            if d >= '0' && d <= '9' {
-                v = (d - '0').to_u32()
-            } else if hex && d >= 'a' && d <= 'f' {
-                v = (d - 'a' + 10).to_u32()
-            } else if hex && d >= 'A' && d <= 'F' {
-                v = (d - 'A' + 10).to_u32()
-            } else {
-                return (0, 0)
-            }
-            cp = cp * base + v
-            digits += 1
-            p += 1
-        }
-        if digits == 0 || p >= to || page[p] != ';' {
-            return (0, 0)
-        }
-        if cp == 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF) {
-            return (0, 0)
-        }
-        return (cp, p - at + 1)
-    }
-    let ns = j
-    let p = j
-    while p < to && p - ns < 16 {
-        let d = page[p]
-        if (d >= 'a' && d <= 'z') || (d >= 'A' && d <= 'Z') || (d >= '0' && d <= '9') {
-            p += 1
-        } else {
-            break
-        }
-    }
-    if p >= to || page[p] != ';' || p == ns {
-        return (0, 0)
-    }
-    let cp = named_entity(page, ns, p)
-    if cp == 0 {
-        return (0, 0)
-    }
-    (cp, p - at + 1)
-}
+priv fn is_alnum(c: u8) -> bool { (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
 
-priv fn named_entity(page: [u8], from: u64, to: u64) -> u32 {
-    let names: [u8] = ENT_NAMES
-    let i: u64 = 0
-    let n = names.len()
-    let k: u64 = 0
-    while i < n {
-        let start = i
-        while i < n && names[i] != ' ' {
-            i += 1
+// The character of the entity whose `&` is at `at`, and its length; 0 and 1 when there is none.
+priv fn entity_at(page: [u8], at: u64, to: u64) -> (u32, u64) {
+    let from = at + 1
+    let numeric = from < to && page[from] == '#'
+    if numeric { from += 1 }
+    let hex = numeric && from < to && (page[from] == 'x' || page[from] == 'X')
+    if hex { from += 1 }
+    let end = from
+    while end < to && end - from < 16 && is_alnum(page[end]) { end += 1 }
+    if end == from || end >= to || page[end] != ';' { return (0, 1) }
+    let cp: u32 = 0
+    if numeric {
+        if end - from > (if hex { 7 } else { 8 }) { return (0, 1) }
+        for i in from..end {
+            let v = app.theme.hex_digit(page[i]).to_u32()
+            if v > (if hex { 15 } else { 9 }) { return (0, 1) }
+            cp = cp * (if hex { 16 } else { 10 }) + v
         }
-        if eq_ci_range(page, from, to, names[start..i]) {
-            return ENT_CP[k]
-        }
-        k += 1
-        i += 1
-    }
-    0
-}
-
-priv fn push_utf8(mut out: std.bytes.Bytes, cp: u32) {
-    if cp < 0x80 {
-        out.push_byte(cp.to_u8())
-    } else if cp < 0x800 {
-        out.push_byte((0xC0 |(cp >> 6)).to_u8())
-        out.push_byte((0x80 |(cp & 0x3F)).to_u8())
-    } else if cp < 0x10000 {
-        out.push_byte((0xE0 |(cp >> 12)).to_u8())
-        out.push_byte((0x80 |((cp >> 6) & 0x3F)).to_u8())
-        out.push_byte((0x80 |(cp & 0x3F)).to_u8())
+        if cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF) { cp = 0 }
     } else {
-        out.push_byte((0xF0 |(cp >> 18)).to_u8())
-        out.push_byte((0x80 |((cp >> 12) & 0x3F)).to_u8())
-        out.push_byte((0x80 |((cp >> 6) & 0x3F)).to_u8())
-        out.push_byte((0x80 |(cp & 0x3F)).to_u8())
+        let list: [u8] = ENTITIES
+        let i: u64 = 0
+        while i < list.len {
+            let next = std.bytes.find_byte(list, i, list.len, '|')
+            let sign = i + end - from
+            if sign < next && !is_alnum(list[sign]) && eq_ci_range(page, from, end, list[i..sign]) { cp = std.text.scalar_at(ENTITIES, sign); break }
+            i = next + 1
+        }
     }
+    if cp == 0 { (0, 1) } else { (cp, end + 1 - at) }
 }
