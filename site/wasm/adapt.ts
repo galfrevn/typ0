@@ -68,7 +68,7 @@ const no = (what: string) => `${what}. Install typ0 to have it on your machine.`
 const failed = (what: string, label: string) => `app.types.ToolResult { ok: false, output: "${what}", act: .Other, label: "${label}" }`
 await patch("providers.blood", "save one, set AI_GATEWAY_API_KEY, or choose a model of your own server with /model.", "save one: https://vercel.com/ai-gateway makes them.")
 await patch("prompt.blood", '.Wasm => "Wasm"', '.Wasm => "none, this is a web page. Commands run in a small sh with ls, cat, head, tail, wc, sort, grep, find, echo, mkdir, touch, rm, cp and mv; no other program is there, and fetch reaches no site"')
-await stub("tui.blood", "priv fn app_race", `    app_notice_block(mut ui, "${no("A race needs copies of the project and real tests, which this page does not have")}", true)`)
+await stub("tui.blood", "priv fn app_aside", `    app_notice_block(mut ui, "${no("/$line needs a real machine with its programs, and this is a web page")}", true)`)
 await stub("tui.blood", "priv fn app_edit_outside", `    app_notice_block(mut ui, "${no("This page has no editor to open")}", true)`)
 await stub("tui.blood", "priv fn app_start_clip", `    app_flash_note(mut ui, "This page cannot send pictures", now)
     ui.paint_dirty = true`)
