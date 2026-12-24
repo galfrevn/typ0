@@ -42,7 +42,7 @@ priv fn decide(call: app.types.ToolCall, ws: str, ask: bool) -> Verdict {
         return .Ask
     }
     if b_eq(nb, b"fetch") {
-        return if ask {
+        return if ask || local_url(targ(call.args, "url")) {
             .Ask
         } else {
             .Run
@@ -258,6 +258,118 @@ priv fn in_list(w: [u8], list: [u8], mode: u64) -> bool {
 
 priv fn http_read(v: [u8]) -> bool {
     b_eq(v, b"GET") || b_eq(v, b"HEAD")
+}
+
+priv fn host_local(h: [u8]) -> bool {
+    let n = h.len()
+    if n == 0 {
+        return false
+    }
+    let end = if h[n - 1] == '.' {
+        n - 1
+    } else {
+        n
+    }
+    if end == 0 {
+        return false
+    }
+    let hb = h[0..end]
+    if hb.len() == 9 && b_ci_prefix(hb, b"localhost") {
+        return true
+    }
+    if b_ci_ends(hb, b".localhost") || b_ci_ends(hb, b".local") || b_ci_ends(hb, b".internal") {
+        return true
+    }
+    let parts: u64 = 0
+    let groups: [u8; 4] = [0, 0, 0, 0]
+    let cur: u64 = 0
+    let digits: u64 = 0
+    let i: u64 = 0
+    while i <= hb.len() {
+        if i == hb.len() || hb[i] == '.' {
+            if digits == 0 || parts >= 4 {
+                return false
+            }
+            if parts == 0 && i == hb.len() {
+                return true
+            }
+            if cur > 255 {
+                return false
+            }
+            groups[parts] = cur.to_u8()
+            parts += 1
+            cur = 0
+            digits = 0
+            i += 1
+            continue
+        }
+        let c = hb[i]
+        if digits == 0 && parts == 0 && c == '0' && i + 1 < hb.len() && (hb[i + 1] == 'x' || hb[i + 1] == 'X') {
+            return true
+        }
+        if c < '0' || c > '9' {
+            return false
+        }
+        cur = cur * 10 + (c - '0').to_u64()
+        digits += 1
+        if digits > 10 {
+            return false
+        }
+        i += 1
+    }
+    if parts == 1 {
+        return true
+    }
+    let a = groups[0]
+    let b = groups[1]
+    a == 127 || a == 0 || a == 10 || (a == 192 && b == 168) || (a == 172 && b >= 16 && b <= 31) || (a == 169 && b == 254) || (a == 100 && b >= 64 && b <= 127)
+}
+
+priv fn local_url(url: str) -> bool {
+    let ub: [u8] = url
+    let start = if b_ci_prefix(ub, b"http://") {
+        7
+    } else if b_ci_prefix(ub, b"https://") {
+        8
+    } else {
+        return false
+    }
+    let n = ub.len()
+    let end = n
+    let scanning = true
+    let i = start
+    while i < n && scanning {
+        let c = ub[i]
+        if c == '/' || c == '?' || c == '#' {
+            end = i
+            scanning = false
+        }
+        i += 1
+    }
+    let hs = start
+    let j = start
+    while j < end {
+        if ub[j] == '@' {
+            hs = j + 1
+        }
+        j += 1
+    }
+    if hs >= end {
+        return false
+    }
+    if ub[hs] == '[' {
+        return true
+    }
+    let he = end
+    let k = hs
+    while k < end {
+        if ub[k] == ':' {
+            he = k
+            break
+        }
+        k += 1
+    }
+    host_local(ub[hs..he])
 }
 
 priv fn b_path_ok(b: [u8], ws: str) -> bool {
@@ -619,7 +731,7 @@ priv fn eq_off(w: [u8]) -> u64 {
             break
         }
         if wb.len() > 0 && wb[0] == '-' {
-            let takes = in_list(wb, b"-I -n -P -L -s -d -E -a", 0)
+            let takes = in_list(wb, b"-I -n -P -L -s -d -E -a --arg-file --delimiter --eof --max-args --max-chars --max-lines --max-procs --process-slot-var --replace", 0)
             j += 1
             if takes && j < n {
                 j += 1
@@ -645,7 +757,15 @@ priv fn jump_cmd(argv: [str], from: u64, ws: str) -> Jump {
     let had_xargs = false
     while j < n {
         let wb: [u8] = argv[j]
-        if is_assignment(wb) || in_list(wb, RESERVED, 0) {
+        if is_assignment(wb) {
+            if b_starts(wb, b"CDPATH=") {
+                bad = true
+                break
+            }
+            j += 1
+            continue
+        }
+        if in_list(wb, RESERVED, 0) {
             j += 1
             continue
         }
@@ -1056,6 +1176,9 @@ priv fn scan_redir(cmd: str, mut pos: u64, ws: str, mut s: Scan, mut word: std.b
     }
     let tb: [u8] = t
     if tb.len() > 0 && !(tb.len() == 1 && tb[0] == '-') {
+        if !path_arg_ok(tb, ws) {
+            return true
+        }
         s.input_redir = true
     }
     false
@@ -1400,7 +1523,7 @@ priv fn sed_script_risky(wb: [u8]) -> bool {
             i += 1
             continue
         }
-        if (c >= '0' && c <= '9') || c == '$' || c == ' ' || c == '\t' {
+        if (c >= '0' && c <= '9') || c == '$' || c == ',' || c == ' ' || c == '\t' {
             i += 1
             continue
         }
@@ -1417,7 +1540,7 @@ priv fn sed_script_risky(wb: [u8]) -> bool {
             }
             continue
         }
-        if c == 'e' {
+        if c == 'e' || c == 'w' || c == 'W' || c == 'r' || c == 'R' {
             return true
         }
         if c == 's' && i + 1 < n {
@@ -1436,7 +1559,7 @@ priv fn sed_script_risky(wb: [u8]) -> bool {
             }
             while i < n {
                 let f = wb[i]
-                if f == 'e' {
+                if f == 'e' || f == 'w' || f == 'W' {
                     return true
                 }
                 if f == ';' || f == '\n' || f == ' ' {
@@ -1718,6 +1841,30 @@ priv fn git_risky(argv: [str], from: u64, ws: str) -> bool {
     let sb: [u8] = argv[j]
     if in_list(sb, b"push clean alias filter-branch filter-repo clone", 0) {
         return true
+    }
+    let k = j + 1
+    let has_o = b_eq(sb, b"archive") || b_eq(sb, b"format-patch") || b_eq(sb, b"bundle")
+    while k < n {
+        let kb: [u8] = argv[k]
+        if b_starts(kb, b"--output=") {
+            if !write_target_safe(kb[eq_off(kb)..kb.len()], ws) {
+                return true
+            }
+        } else if b_eq(kb, b"--output") || (has_o && b_eq(kb, b"-o")) {
+            if k + 1 >= n {
+                return true
+            }
+            k += 1
+            let tb: [u8] = argv[k]
+            if !write_target_safe(tb, ws) {
+                return true
+            }
+        } else if has_o && b_starts(kb, b"-o") && kb.len() > 2 {
+            if !write_target_safe(kb[2..kb.len()], ws) {
+                return true
+            }
+        }
+        k += 1
     }
     if b_eq(sb, b"checkout") || b_eq(sb, b"restore") {
         let k = j + 1
@@ -2196,6 +2343,32 @@ priv fn inline_risky(prog: [u8], argv: [str], from: u64) -> bool {
     false
 }
 
+priv fn cd_risky(argv: [str], from: u64, ws: str) -> bool {
+    let n = argv.len()
+    let j = from
+    let any = false
+    while j < n {
+        let wb: [u8] = argv[j]
+        if b_eq(wb, b"--") {
+            j += 1
+            continue
+        }
+        if b_eq(wb, b"-L") || b_eq(wb, b"-P") || b_eq(wb, b"-e") {
+            j += 1
+            continue
+        }
+        if wb.len() > 0 && (wb[0] == '-' || wb[0] == '+') {
+            return true
+        }
+        any = true
+        if !under_workspace(argv[j], ws) {
+            return true
+        }
+        j += 1
+    }
+    !any
+}
+
 @inline(never) priv fn analyze_at(argv: [str], start: u64, ws: str, depth: u64) -> bool {
     if depth > MAX_NEST_DEPTH {
         return true
@@ -2226,6 +2399,12 @@ priv fn inline_risky(prog: [u8], argv: [str], from: u64) -> bool {
         }
         let ab: [u8] = argv[i + 1]
         return !b_starts(ab, b"-")
+    }
+    if b_eq(prog, b"popd") {
+        return true
+    }
+    if (b_eq(prog, b"cd") || b_eq(prog, b"pushd")) && cd_risky(argv, i + 1, ws) {
+        return true
     }
     if b_eq(prog, b"find") && find_risky(argv, i + 1) {
         return true
