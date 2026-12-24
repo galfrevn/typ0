@@ -228,7 +228,7 @@ pub fn fork(id: str, keep_msgs: u64, now_ms: u64) -> Option<str> needs { std.sys
     let header_end: u64 = find_nl(data, 0)
     let pos: u64 = if header_end < n { header_end + 1u64 } else { n }
     // What a summary replaced is not part of the conversation.
-    if std.bytes.rfind(data, RESTART) is .Some(last) { pos = last + RESTART.len() }
+    if (try std.text.from_utf8_lossy(data).rfind(RESTART)) is .Ok(last) { pos = last + RESTART.len() }
     let nid: str = new_id(now_ms)
     let path: str = std.path.join(dir, file_name(nid))
     if std.sys.Fs.exists(path) ?? true { return .None }
@@ -272,22 +272,16 @@ pub fn prompts(msgs: Vec<app.types.Msg>) -> Vec<app.menu.Item> {
 pub fn files() -> Vec<File> needs { std.sys.Fs, std.sys.Env } {
     let out: Vec<File> = []
     let found: Vec<File> = []
-    // Time and place in one number sort without a sort of their own.
-    let order: Vec<u64> = []
+    let times: Vec<u64> = []
     let dir = app.home.path("sessions")
     for e in std.sys.Fs.list(dir) ?? [] {
-        if !e.name.ends_with(".jsonl") || found.len() == 1_048_576 { continue }
+        if !e.name.ends_with(".jsonl") { continue }
         let st = std.sys.Fs.stat("$dir/${e.name}") ?? continue
         let changed_ms = std.num.max(st.modified.ns, 0).to_u64() / 1_000_000
-        order.push((changed_ms << 20) | found.len())
+        times.push(changed_ms)
         found.push(File { id: e.name[0..e.name.len() - 6].clone(), changed_ms: changed_ms, size: st.len })
     }
-    order.sort()
-    let i = order.len()
-    while i > 0 {
-        i -= 1
-        out.push(found[order[i] & 1_048_575].clone())
-    }
+    for i in app.search.newest_first(times) { out.push(found[i].clone()) }
     out
 }
 
