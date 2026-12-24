@@ -545,7 +545,7 @@ static void step(Wire *w) {
 
 // ---- between two requests
 // The switch: 1 to use this without being asked, which TYP0_WIRE=0 undoes; with 0 it takes TYP0_WIRE=1.
-enum { BY_ITSELF = 0 };
+enum { BY_ITSELF = 1 };
 int32_t sys_wire_on(void) {
     static int state = -1;
     if (state < 0) {
