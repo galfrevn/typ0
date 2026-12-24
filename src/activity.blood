@@ -249,13 +249,14 @@ pub fn live_group(calls: Vec<app.types.ToolCall>, begun: Vec<app.types.ToolCall>
             let what = app.tools.doing(c)
             let b = std.bytes.Bytes.with_capacity(what.len() + 32)
             b.push_str(app.style.DIM); b.push_str(glyph)
-            b.push_str(if live { "Running " } else { "Preparing " })
-            b.push_str(what); b.push_str(app.style.RESET)
+            b.push_str(what); b.push_str(if live { "" } else { " · waiting" }); b.push_str(app.style.RESET)
             rows.push(app.width.fit(b.into_str_lossy(), cols))
         }
         idx += 1
     }
-    let n = std.u64.saturating_sub(calls.len(), if skip_id.is_empty() { 0 } else { 1 })
+    let n: u64 = 0
+    for c in calls { if skip_id.is_empty() || c.id != skip_id { n += 1 } }
+    if n == 0 { return rows }
     if n > shown {
         let b = std.bytes.Bytes.with_capacity(40)
         b.push_str(app.style.DIM); b.push_str("└ ")
@@ -385,7 +386,7 @@ priv fn activity_extra(r: app.types.ToolResult, cols: u64, limit: u64) -> Vec<st
     let out: Vec<str> = []
     if cols < 5 { return out }
     if r.act == .Run {
-        if r.ok { return out }
+        if r.ok || r.label.starts_with("Declined ") { return out }
         let lines = r.output.split("\n")
         let first = if limit > 0 && lines.len() > 6 { lines.len() - 6 } else { 0 }
         for i in first..lines.len() {
