@@ -1,10 +1,10 @@
 /// Small JSON helpers: reading tool arguments and writing request text.
 namespace app.json
 
-priv const HEX: [u8; 16] = [
-    '0', '1', '2', '3', '4', '5', '6', '7',
-    '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
-];
+priv const HEX: [u8; 16] = b"0123456789abcdef"
+/// The characters that stand behind a backslash, and what each one means.
+priv const LETTERS: [u8; 8] = b"\"\\/bfnrt"
+priv const MEANT: [u8; 8] = b"\"\\/\x08\x0c\n\r\t"
 
 priv const MAX_DEPTH: u64 = 128;
 
@@ -32,19 +32,10 @@ pub fn quote(mut out: std.bytes.Bytes, s: str) {
         if esc > from { out.push_bytes(bytes[from..esc]) }
         if esc >= n { break }
         let c: u8 = bytes[esc]
-        if c == '"' || c == '\\' {
+        let i = std.bytes.find_byte(MEANT, 0, 8, c)
+        if i < 8 {
             out.push_byte('\\')
-            out.push_byte(c)
-        } else if c == 0x08 {
-            out.push_bytes(b"\\b")
-        } else if c == 0x09 {
-            out.push_bytes(b"\\t")
-        } else if c == 0x0a {
-            out.push_bytes(b"\\n")
-        } else if c == 0x0c {
-            out.push_bytes(b"\\f")
-        } else if c == 0x0d {
-            out.push_bytes(b"\\r")
+            out.push_byte(LETTERS[i])
         } else {
             out.push_bytes(b"\\u00")
             out.push_byte(HEX[(c >> 4).to_u64()])
@@ -105,57 +96,61 @@ priv fn check_str(b: [u8], i: u64) -> u64 fails { JErr } {
     while j < n {
         let c: u8 = b[j]
         if c == '"' { return j + 1 }
-        if c == '\\' {
-            if n - j < 2 { fail report(j, 107) }
-            let e: u8 = b[j + 1]
-            if e == '"' || e == '\\' || e == '/' || e == 'b' || e == 'f' || e == 'n' || e == 'r' || e == 't' {
-                j += 2
-            } else if e == 'u' {
-                if n - j < 6 { fail report(j, 108) }
-                for k in 0..4 {
-                    let h: u8 = b[j + 2 + k]
-                    if !((h >= '0' && h <= '9') || (h >= 'a' && h <= 'f') || (h >= 'A' && h <= 'F')) {
-                        fail report(j, 108)
-                    }
-                }
-                j += 6
-            } else {
-                fail report(j, 108)
-            }
-            continue
-        }
         if c < 0x20 { fail report(j, 109) }
         j += 1
+        if c != '\\' { continue }
+        if j >= n { fail report(j - 1, 107) }
+        if b[j] == 'u' && hex4(b, j + 1) <= 0xffff {
+            j += 5
+        } else if std.bytes.find_byte(LETTERS, 0, 8, b[j]) < 8 {
+            j += 1
+        } else {
+            fail report(j - 1, 108)
+        }
     }
     fail report(i, 107)
+}
+
+/// The number at the four hex digits from `at`, or 0x10000 when they are none.
+@overflow(wrap)
+priv fn hex4(b: [u8], at: u64) -> u32 {
+    if at + 4 > b.len { return 0x10000 }
+    let v: u32 = 0
+    for k in at..at + 4 {
+        let c: u8 = b[k]
+        if c > '9' { c = (c | 32) - 39 }
+        let d = c - '0'
+        if d > 15 || (b[k] > '9' && d < 10) { return 0x10000 }
+        v = (v << 4) | d.to_u32()
+    }
+    v
+}
+
+/// Past the digits from `from`, or `from` when there are none.
+@overflow(wrap)
+priv fn digits(b: [u8], from: u64) -> u64 {
+    let j = from
+    while j < b.len && b[j] >= '0' && b[j] <= '9' { j += 1 }
+    j
 }
 
 @overflow(wrap)
 priv fn check_num(b: [u8], i: u64) -> u64 fails { JErr } {
     let n: u64 = b.len
-    let j: u64 = i
-    if b[j] == '-' {
-        j += 1
-        if j >= n { fail report(i, 110) }
-    }
-    if b[j] == '0' {
-        j += 1
-    } else if b[j] >= '1' && b[j] <= '9' {
-        j += 1
-        while j < n && b[j] >= '0' && b[j] <= '9' { j += 1 }
-    } else {
-        fail report(i, 110)
-    }
+    let from: u64 = if b[i] == '-' { i + 1 } else { i }
+    let j: u64 = if from < n && b[from] == '0' { from + 1 } else { digits(b, from) }
+    if j == from { fail report(i, 110) }
     if j < n && b[j] == '.' {
-        j += 1
-        if j >= n || b[j] < '0' || b[j] > '9' { fail report(j, 110) }
-        while j < n && b[j] >= '0' && b[j] <= '9' { j += 1 }
+        let end = digits(b, j + 1)
+        if end == j + 1 { fail report(end, 110) }
+        j = end
     }
-    if j < n && (b[j] == 'e' || b[j] == 'E') {
+    if j < n && (b[j] | 32) == 'e' {
         j += 1
         if j < n && (b[j] == '+' || b[j] == '-') { j += 1 }
-        if j >= n || b[j] < '0' || b[j] > '9' { fail report(j, 110) }
-        while j < n && b[j] >= '0' && b[j] <= '9' { j += 1 }
+        let end = digits(b, j)
+        if end == j { fail report(j, 110) }
+        j = end
     }
     j
 }
@@ -167,50 +162,30 @@ priv fn check_val(b: [u8], from: u64, d: u64, md: u64) -> u64 fails { JErr } {
     if i >= n { fail report(i, 100) }
     let c: u8 = b[i]
     if c == '"' { return check_str(b, i)? }
-    if c == '{' {
-        if d >= md { fail report(i, 101) }
-        let k: u64 = skip_ws(b, i + 1)
-        if k >= n { fail report(k, 102) }
-        if b[k] == '}' { return k + 1 }
-        let going: bool = true
-        while going {
-            if k >= n || b[k] != '"' { fail report(k, 103) }
-            k = skip_ws(b, check_str(b, k)?)
-            if k >= n || b[k] != ':' { fail report(k, 104) }
-            k = skip_ws(b, check_val(b, k + 1, d + 1, md)?)
-            if k >= n { fail report(k, 102) }
-            if b[k] == '}' { return k + 1 }
-            if b[k] != ',' { fail report(k, 105) }
-            k = skip_ws(b, k + 1)
-        }
-    }
-    if c == '[' {
-        if d >= md { fail report(i, 101) }
-        let k: u64 = skip_ws(b, i + 1)
-        if k >= n { fail report(k, 106) }
-        if b[k] == ']' { return k + 1 }
-        let going: bool = true
-        while going {
-            k = skip_ws(b, check_val(b, k, d + 1, md)?)
-            if k >= n { fail report(k, 106) }
-            if b[k] == ']' { return k + 1 }
-            if b[k] != ',' { fail report(k, 105) }
-            k = skip_ws(b, k + 1)
-        }
-    }
-    if c == 't' {
-        if n - i >= 4 && b[i + 1] == 'r' && b[i + 2] == 'u' && b[i + 3] == 'e' { return i + 4 }
-        fail report(i, 100)
-    }
-    if c == 'f' {
-        if n - i >= 5 && b[i + 1] == 'a' && b[i + 2] == 'l' && b[i + 3] == 's' && b[i + 4] == 'e' { return i + 5 }
-        fail report(i, 100)
-    }
-    if c == 'n' {
-        if n - i >= 4 && b[i + 1] == 'u' && b[i + 2] == 'l' && b[i + 3] == 'l' { return i + 4 }
-        fail report(i, 100)
-    }
     if c == '-' || (c >= '0' && c <= '9') { return check_num(b, i)? }
+    if c == '{' || c == '[' {
+        if d >= md { fail report(i, 101) }
+        let cut: u16 = if c == '{' { 102 } else { 106 }
+        let k: u64 = skip_ws(b, i + 1)
+        if k < n && b[k] == c + 2 { return k + 1 }
+        if k >= n { fail report(k, cut) }
+        loop {
+            if c == '{' {
+                if k >= n || b[k] != '"' { fail report(k, 103) }
+                k = skip_ws(b, check_str(b, k)?)
+                if k >= n || b[k] != ':' { fail report(k, 104) }
+                k += 1
+            }
+            k = skip_ws(b, check_val(b, k, d + 1, md)?)
+            if k >= n { fail report(k, cut) }
+            if b[k] == c + 2 { return k + 1 }
+            if b[k] != ',' { fail report(k, 105) }
+            k = skip_ws(b, k + 1)
+        }
+    }
+    let rest = b[i..]
+    if std.bytes.starts_with(rest, b"true") || std.bytes.starts_with(rest, b"null") { return i + 4 }
+    if std.bytes.starts_with(rest, b"false") { return i + 5 }
     fail report(i, 100)
 }
 
@@ -228,92 +203,6 @@ pub fn validate(text: str) -> Option<(u64, u16)> {
     let t: u64 = skip_ws(b, end)
     if t != n { return .Some((line_at(b, t), 111)) }
     .None
-}
-
-@overflow(wrap)
-priv fn hex4(bytes: [u8], at: u64) -> Option<u32> {
-    let n: u64 = bytes.len
-    if at > n || n - at < 4 { return .None }
-    let v: u32 = 0
-    let k: u64 = 0
-    while k < 4 {
-        let c: u8 = bytes[at + k]
-        let d: u32 = if c >= '0' && c <= '9' {
-            (c - '0').to_u32()
-        } else if c >= 'a' && c <= 'f' {
-            (c - 'a' + 10).to_u32()
-        } else if c >= 'A' && c <= 'F' {
-            (c - 'A' + 10).to_u32()
-        } else {
-            return .None
-        }
-        v = (v << 4) | d
-        k += 1
-    }
-    .Some(v)
-}
-
-@overflow(wrap)
-priv fn decode_escape(bytes: [u8], i: u64) -> Option<(u32, u64)> {
-    let n: u64 = bytes.len
-    if i >= n || n - i < 2 || bytes[i] != '\\' { return .None }
-    let c: u8 = bytes[i + 1]
-    if c == '"' || c == '\\' || c == '/' { return .Some((c.to_u32(), i + 2)) }
-    if c == 'b' { return .Some((8, i + 2)) }
-    if c == 'f' { return .Some((12, i + 2)) }
-    if c == 'n' { return .Some((10, i + 2)) }
-    if c == 'r' { return .Some((13, i + 2)) }
-    if c == 't' { return .Some((9, i + 2)) }
-    if c != 'u' || n - i < 6 { return .None }
-    let hi_opt: Option<u32> = hex4(bytes, i + 2)
-    let .Some(hi) = hi_opt else { return .None }
-    let next: u64 = i + 6
-    // Unpaired surrogates become U+FFFD.
-    if hi >= 0xd800 && hi < 0xdc00 {
-        if next <= n && n - next >= 6 && bytes[next] == '\\' && bytes[next + 1] == 'u' {
-            let lo_opt: Option<u32> = hex4(bytes, next + 2)
-            if lo_opt is .Some(lo) {
-                if lo >= 0xdc00 && lo < 0xe000 {
-                    let cp: u32 = 0x10000 + ((hi - 0xd800) << 10) + (lo - 0xdc00)
-                    return .Some((cp, next + 6))
-                }
-            }
-        }
-        return .Some((0xfffd, next))
-    }
-    if hi >= 0xdc00 && hi < 0xe000 { return .Some((0xfffd, next)) }
-    .Some((hi, next))
-}
-
-@overflow(wrap)
-priv fn utf8_encode(cp: u32, mut out: [u8; 4]) -> u64 {
-    if cp < 0x80 {
-        out[0] = cp.to_u8()
-        return 1
-    }
-    if cp < 0x800 {
-        out[0] = (0xc0 | (cp >> 6)).to_u8()
-        out[1] = (0x80 | (cp & 63)).to_u8()
-        return 2
-    }
-    if cp < 0x10000 {
-        out[0] = (0xe0 | (cp >> 12)).to_u8()
-        out[1] = (0x80 | ((cp >> 6) & 63)).to_u8()
-        out[2] = (0x80 | (cp & 63)).to_u8()
-        return 3
-    }
-    out[0] = (0xf0 | (cp >> 18)).to_u8()
-    out[1] = (0x80 | ((cp >> 12) & 63)).to_u8()
-    out[2] = (0x80 | ((cp >> 6) & 63)).to_u8()
-    out[3] = (0x80 | (cp & 63)).to_u8()
-    4
-}
-
-@overflow(wrap)
-priv fn append_utf8(mut out: std.bytes.Bytes, cp: u32) {
-    let buf: [u8; 4] = [0; 4]
-    let m: u64 = utf8_encode(cp, mut buf)
-    out.push_bytes(buf[0..m])
 }
 
 @overflow(wrap)
@@ -336,159 +225,47 @@ pub fn skip_value(bytes: [u8], from: u64, depth: u64) -> Option<u64> {
     }
 }
 
+/// Where the value at the first `key` of the object `bytes` lies; (0, 0) when there is none or the object is broken anywhere.
 @overflow(wrap)
-priv fn key_eq(bytes: [u8], start: u64, end: u64, want: str) -> bool {
-    let wb: [u8] = want
-    let wn: u64 = wb.len
-    if end <= start + 1 || end > bytes.len { return false }
-    let limit: u64 = end - 1
-    let i: u64 = start + 1
-    let j: u64 = 0
-    let buf: [u8; 4] = [0; 4]
-    while i < limit {
-        let c: u8 = bytes[i]
-        if c == '\\' {
-            let esc: Option<(u32, u64)> = decode_escape(bytes, i)
-            let .Some(pair) = esc else { return false }
-            let m: u64 = utf8_encode(pair.0, mut buf)
-            if wn - j < m { return false }
-            let k: u64 = 0
-            while k < m {
-                if buf[k] != wb[j + k] { return false }
-                k += 1
-            }
-            j += m
-            i = pair.1
-        } else {
-            if j >= wn || wb[j] != c { return false }
-            j += 1
-            i += 1
-        }
+priv fn place_of(bytes: [u8], key: str) -> (u64, u64) {
+    let found: (u64, u64) = (0, 0)
+    let pos: u64 = 0
+    loop {
+        let .Some(step) = next_field(bytes, pos) else { return (0, 0) }
+        let .Some(f) = step.0 else { return found }
+        pos = step.1
+        if found.1 == 0 && key_is(bytes, f.key_start, f.key_end, key) { found = (f.val_start, f.val_end) }
     }
-    j == wn
 }
 
 /// Where the value of a top-level key stands.
-@overflow(wrap)
 pub fn find_field(text: str, key: str) -> Option<(u64, u64)> {
-    let bytes: [u8] = text
-    let n: u64 = bytes.len
-    let i: u64 = skip_ws(bytes, 0)
-    if i >= n || bytes[i] != '{' { return .None }
-    i = skip_ws(bytes, i + 1)
-    if i >= n { return .None }
-    if bytes[i] == '}' {
-        let tail: u64 = skip_ws(bytes, i + 1)
-        if tail != n { return .None }
-        return .None
-    }
-    let found: bool = false
-    let vs: u64 = 0
-    let ve: u64 = 0
-    while i < n {
-        if bytes[i] != '"' { return .None }
-        let k_opt: Option<u64> = skip_string(bytes, i)
-        let .Some(kend) = k_opt else { return .None }
-        let key_start: u64 = i
-        i = skip_ws(bytes, kend)
-        if i >= n || bytes[i] != ':' { return .None }
-        i = skip_ws(bytes, i + 1)
-        let value_start: u64 = i
-        let v_opt: Option<u64> = skip_value(bytes, i, 1)
-        let .Some(value_end) = v_opt else { return .None }
-        if !found && key_eq(bytes, key_start, kend, key) {
-            found = true
-            vs = value_start
-            ve = value_end
-        }
-        i = skip_ws(bytes, value_end)
-        if i >= n { return .None }
-        let c: u8 = bytes[i]
-        if c == ',' {
-            i = skip_ws(bytes, i + 1)
-            if i >= n { return .None }
-            continue
-        }
-        if c == '}' {
-            let tail: u64 = skip_ws(bytes, i + 1)
-            if tail != n { return .None }
-            if found { return .Some((vs, ve)) }
-            return .None
-        }
-        return .None
-    }
-    .None
+    let span = place_of(text, key)
+    if span.1 == 0 { .None } else { .Some(span) }
 }
 
 @overflow(wrap)
 priv fn parse_digits(bytes: [u8], from: u64, to: u64) -> Option<u64> {
-    if from >= to || to > bytes.len { return .None }
+    if from >= to { return .None }
     let v: u64 = 0
-    let i: u64 = from
-    while i < to {
-        let c: u8 = bytes[i]
-        if c < '0' || c > '9' { return .None }
-        let d: u64 = (c - '0').to_u64()
-        if v > (std.u64.MAX - d) / 10 { return .None }
+    for i in from..to {
+        let d: u64 = (bytes[i] - '0').to_u64()
+        if d > 9 || v > (std.u64.MAX - d) / 10 { return .None }
         v = v * 10 + d
-        i += 1
     }
     .Some(v)
-}
-
-@overflow(wrap)
-priv fn decode_string(bytes: [u8], start: u64, end: u64) -> Option<str> {
-    let n: u64 = bytes.len
-    if end < start + 2u64 || end > n { return .None }
-    let from: u64 = start + 1u64
-    let limit: u64 = end - 1u64
-    let first_esc: u64 = scan_escape(bytes, from)
-    if first_esc >= limit {
-        let plain: Option<str> = try {
-            .Some(std.text.from_utf8_slice(bytes[from..limit])?)
-        } catch {
-            std.Malformed { .. } => .None
-        }
-        return plain
-    }
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(limit - from)
-    let i: u64 = from
-    while i < limit {
-        let esc: u64 = scan_escape(bytes, i)
-        if esc >= limit {
-            out.push_bytes(bytes[i..limit])
-            break
-        }
-        if esc > i { out.push_bytes(bytes[i..esc]) }
-        if bytes[esc] != '\\' { return .None }
-        let pair_opt: Option<(u32, u64)> = decode_escape(bytes, esc)
-        let .Some(pair) = pair_opt else { return .None }
-        append_utf8(mut out, pair.0)
-        i = pair.1
-    }
-    let s_opt: Option<str> = try {
-        .Some(out.to_str()?)
-    } catch {
-        std.Malformed { .. } => .None
-    }
-    s_opt
 }
 
 /// The string at top-level key `key` of the object `text`, or None when absent, null or not a string.
 @overflow(wrap)
 pub fn text_at(text: str, key: str) -> Option<str> {
-    let span_opt: Option<(u64, u64)> = find_field(text, key)
-    let .Some(span) = span_opt else { return .None }
-    let bytes: [u8] = text
-    let s: u64 = span.0
-    let e: u64 = span.1
-    if s >= bytes.len || e < s || e > bytes.len || bytes[s] != '"' { return .None }
-    decode_string(bytes, s, e)
+    let span = place_of(text, key)
+    string_span(text, span.0, span.1)
 }
 
 /// The JSON text of the value at `key`, "" when absent.
 pub fn raw_at(text: str, key: str) -> str {
-    let .Some(span) = find_field(text, key) else { return "" }
+    let span = place_of(text, key)
     text[span.0..span.1].clone()
 }
 
@@ -507,7 +284,7 @@ pub fn with_field(text: str, key: str, value: str) -> Option<str> {
         let raw: view str = ""
         if step.0 is .Some(f) {
             raw = text[f.val_start..f.val_end]
-            if key_eq(bytes, f.key_start, f.key_end, key) {
+            if key_is(bytes, f.key_start, f.key_end, key) {
                 raw = if done { "" } else { value }
                 done = true
             }
@@ -533,50 +310,36 @@ pub fn with_field(text: str, key: str, value: str) -> Option<str> {
 /// The non-negative integer at `start..end`, also accepting a numeric string.
 @overflow(wrap)
 pub fn number_span(bytes: [u8], start: u64, end: u64) -> Option<u64> {
-    if start >= bytes.len || end < start || end > bytes.len { return .None }
-    if bytes[start] == '"' {
-        let decoded_opt: Option<str> = decode_string(bytes, start, end)
-        let .Some(decoded) = decoded_opt else { return .None }
-        let db: [u8] = decoded
-        return parse_digits(db, 0, db.len)
-    }
-    if bytes[start] == '-' { return .None }
-    parse_digits(bytes, start, end)
+    if start >= end || end > bytes.len { return .None }
+    if bytes[start] != '"' { return parse_digits(bytes, start, end) }
+    let .Some(decoded) = string_span(bytes, start, end) else { return .None }
+    parse_digits(decoded, 0, decoded.len())
 }
 
 /// The non-negative integer at `key`; also accepts a numeric string.
 @overflow(wrap)
 pub fn num_at(text: str, key: str) -> Option<u64> {
-    let span_opt: Option<(u64, u64)> = find_field(text, key)
-    let .Some(span) = span_opt else { return .None }
-    let bytes: [u8] = text
-    number_span(bytes, span.0, span.1)
+    let span = place_of(text, key)
+    number_span(text, span.0, span.1)
 }
 
 @overflow(wrap)
 pub fn bool_at(text: str, key: str) -> Option<bool> {
-    let span_opt: Option<(u64, u64)> = find_field(text, key)
-    let .Some(span) = span_opt else { return .None }
     let bytes: [u8] = text
-    let s: u64 = span.0
-    let e: u64 = span.1
-    if s >= bytes.len || e < s || e > bytes.len { return .None }
-    let len: u64 = e - s
-    if len == 4 && bytes[s] == 't' { return .Some(true) }
-    if len == 5 && bytes[s] == 'f' { return .Some(false) }
-    .None
+    let span = place_of(bytes, key)
+    if span.1 == 0 { return .None }
+    let c: u8 = bytes[span.0]
+    if c == 't' { .Some(true) } else if c == 'f' { .Some(false) } else { .None }
 }
 
 /// True when `text` is one complete, valid JSON object.
 @overflow(wrap)
 pub fn is_object(text: str) -> bool {
     let bytes: [u8] = text
-    let n: u64 = bytes.len
     let i: u64 = skip_ws(bytes, 0)
-    if i >= n || bytes[i] != '{' { return false }
-    let end_opt: Option<u64> = skip_value(bytes, i, 0)
-    let .Some(end) = end_opt else { return false }
-    skip_ws(bytes, end) == n
+    if i >= bytes.len || bytes[i] != '{' { return false }
+    let .Some(end) = skip_value(bytes, i, 0) else { return false }
+    skip_ws(bytes, end) == bytes.len
 }
 
 pub struct Field {
@@ -591,45 +354,32 @@ pub struct Field {
 @overflow(wrap)
 pub fn next_field(bytes: [u8], from: u64) -> Option<(Option<Field>, u64)> {
     let n: u64 = bytes.len
-    let i: u64 = 0u64
-    if from == 0u64 {
-        let start: u64 = skip_ws(bytes, 0)
-        if start >= n || bytes[start] != '{' { return .None }
-        i = skip_ws(bytes, start + 1u64)
-        if i >= n { return .None }
-        if bytes[i] == '}' {
-            if skip_ws(bytes, i + 1u64) != n { return .None }
-            return .Some((.None, n))
-        }
-    } else {
-        i = skip_ws(bytes, from)
-        if i >= n { return .None }
-        let c: u8 = bytes[i]
-        if c == '}' {
-            if skip_ws(bytes, i + 1u64) != n { return .None }
-            return .Some((.None, n))
-        }
-        if c != ',' { return .None }
-        i = skip_ws(bytes, i + 1u64)
-        if i >= n || bytes[i] == '}' { return .None }
+    let i: u64 = skip_ws(bytes, from)
+    if from == 0 {
+        if i >= n || bytes[i] != '{' { return .None }
+        i = skip_ws(bytes, i + 1)
     }
-    if bytes[i] != '"' { return .None }
-    let ks: u64 = i
-    let k_opt: Option<u64> = skip_string(bytes, i)
-    let .Some(ke) = k_opt else { return .None }
-    i = skip_ws(bytes, ke)
-    if i >= n || bytes[i] != ':' { return .None }
-    i = skip_ws(bytes, i + 1u64)
-    let vs: u64 = i
-    let v_opt: Option<u64> = skip_value(bytes, i, 1)
-    let .Some(ve) = v_opt else { return .None }
-    .Some((.Some(Field { key_start: ks, key_end: ke, val_start: vs, val_end: ve }), ve))
+    if i >= n { return .None }
+    if bytes[i] == '}' { return if skip_ws(bytes, i + 1) == n { .Some((.None, n)) } else { .None } }
+    if from > 0 {
+        if bytes[i] != ',' { return .None }
+        i = skip_ws(bytes, i + 1)
+    }
+    let .Some(ke) = skip_string(bytes, i) else { return .None }
+    let vs: u64 = skip_ws(bytes, ke)
+    if vs >= n || bytes[vs] != ':' { return .None }
+    vs = skip_ws(bytes, vs + 1)
+    let .Some(ve) = skip_value(bytes, vs, 1) else { return .None }
+    .Some((.Some(Field { key_start: i, key_end: ke, val_start: vs, val_end: ve }), ve))
 }
 
 /// True when the quoted JSON string at `start..end` decodes to `want`.
 @overflow(wrap)
 pub fn key_is(bytes: [u8], start: u64, end: u64, want: str) -> bool {
-    key_eq(bytes, start, end, want)
+    if end < start + 2 || end > bytes.len { return false }
+    let key: [u8] = bytes[start + 1..end - 1]
+    if std.bytes.eq(key, want) { return true }
+    std.bytes.find_byte(key, 0, key.len, '\\') < key.len && (string_span(bytes, start, end) ?? return false) == want
 }
 
 /// `s` as a quoted JSON string.
@@ -639,36 +389,91 @@ pub fn quoted(s: str) -> str {
     out.into_str() ?? ""
 }
 
+@overflow(wrap)
+priv fn push_utf8(mut out: std.bytes.Bytes, c: u32) {
+    if c < 0x80 {
+        out.push_byte(c.to_u8())
+        return
+    }
+    if c < 0x800 {
+        out.push_byte((0xc0 | c >> 6).to_u8())
+    } else {
+        if c < 0x10000 {
+            out.push_byte((0xe0 | c >> 12).to_u8())
+        } else {
+            out.push_byte((0xf0 | c >> 18).to_u8())
+            out.push_byte((0x80 | c >> 12 & 63).to_u8())
+        }
+        out.push_byte((0x80 | c >> 6 & 63).to_u8())
+    }
+    out.push_byte((0x80 | c & 63).to_u8())
+}
+
 /// The decoded string value at `start..end`, or None when it is not a JSON string.
 @overflow(wrap)
 pub fn string_span(bytes: [u8], start: u64, end: u64) -> Option<str> {
-    let n: u64 = bytes.len
-    if start >= n || end > n || end <= start || bytes[start] != '"' { return .None }
-    decode_string(bytes, start, end)
+    if end < start + 2 || end > bytes.len || bytes[start] != '"' { return .None }
+    let b: [u8] = bytes[start + 1..end - 1]
+    // Most have no escape. And an empty one must come from here: C sees no text in it, and an empty command is refused for that.
+    if scan_escape(b, 0) == b.len {
+        return try {
+            .Some(std.text.from_utf8_slice(b)?)
+        } catch {
+            std.Malformed { .. } => .None
+        }
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(b.len)
+    let i: u64 = 0
+    loop {
+        let esc: u64 = scan_escape(b, i)
+        out.push_bytes(b[i..esc])
+        if esc >= b.len { break }
+        if b[esc] != '\\' || esc + 1 >= b.len { return .None }
+        i = esc + 2
+        let at = std.bytes.find_byte(LETTERS, 0, 8, b[esc + 1])
+        if at < 8 {
+            out.push_byte(MEANT[at])
+            continue
+        }
+        let c: u32 = if b[esc + 1] == 'u' { hex4(b, i) } else { 0x10000 }
+        if c > 0xffff { return .None }
+        i += 4
+        // Unpaired surrogates become U+FFFD.
+        if c >= 0xd800 && c < 0xe000 {
+            let low: u32 = if c < 0xdc00 && i + 1 < b.len && b[i] == '\\' && b[i + 1] == 'u' { hex4(b, i + 2) } else { 0 }
+            if low >= 0xdc00 && low < 0xe000 {
+                c = 0x10000 + ((c - 0xd800) << 10) + (low - 0xdc00)
+                i += 6
+            } else {
+                c = 0xfffd
+            }
+        }
+        push_utf8(mut out, c)
+    }
+    try {
+        .Some(out.into_str()?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
 }
 
 /// Raw spans of the elements of the JSON array value at `start..end`.
 @overflow(wrap)
 pub fn array_items(bytes: [u8], start: u64, end: u64) -> Option<Vec<(u64, u64)>> {
-    let n: u64 = bytes.len
-    if end > n || start >= end || bytes[start] != '[' || bytes[end - 1u64] != ']' { return .None }
+    if end > bytes.len || start >= end || bytes[start] != '[' || bytes[end - 1] != ']' { return .None }
     let out: Vec<(u64, u64)> = []
-    let close: u64 = end - 1u64
-    let i: u64 = skip_ws(bytes, start + 1u64)
-    if i >= close {
-        if i == close { return .Some(out) }
-        return .None
-    }
+    let close: u64 = end - 1
+    let i: u64 = skip_ws(bytes, start + 1)
     while i < close {
-        let v_opt: Option<u64> = skip_value(bytes, i, 2)
-        let .Some(ve) = v_opt else { return .None }
+        let .Some(ve) = skip_value(bytes, i, 2) else { return .None }
         if ve > close { return .None }
         out.push((i, ve))
         i = skip_ws(bytes, ve)
-        if i >= close { break }
-        if bytes[i] != ',' { return .None }
-        i = skip_ws(bytes, i + 1u64)
-        if i >= close { return .None }
+        if i < close {
+            if bytes[i] != ',' { return .None }
+            i = skip_ws(bytes, i + 1)
+            if i >= close { return .None }
+        }
     }
     .Some(out)
 }
