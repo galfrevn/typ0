@@ -182,7 +182,7 @@ static void pack_macos(const char *in, const char *out, const char *cuts) {
         cuts += *cuts == ',';
         if (!cut || cut > shared) cut = shared;
         while (at < cut) {
-            uint32_t pages = group < GROUPS_AHEAD ? 1 : BLOCK_PAGES, to = cut - at > pages * PAGE ? at + pages * PAGE : cut;
+            uint32_t pages = group < PROMPT ? 1 : BLOCK_PAGES, to = cut - at > pages * PAGE ? at + pages * PAGE : cut;
             add_block(b, &nb, image, at, to, 4);
             at = to;
         }
