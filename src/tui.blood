@@ -106,6 +106,17 @@ priv struct App {
     /// The user's own process: /diff, or a line that starts with "!".
     diff_h: i32 = -1
     diff_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// The process that looks for a picture on the clipboard.
+    clip_h: i32 = -1
+    clip_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    asked_draw: bool = false
+    /// The terminal said that it draws pictures.
+    draws: bool = false
+    /// Draws the picture for the empty rows from `drawing_at` in `commit`.
+    drawing: str = ""
+    drawing_at: u64 = 0
+    /// How far above the cursor those rows begin.
+    drawing_up: u64 = 0
     /// The "!" command, or "" for /diff.
     bang: str = ""
     /// What "!" commands printed; joins the next prompt so that the model knows it.
@@ -501,8 +512,10 @@ priv fn app_paint(mut ui: App, now: u64) needs { app.sys.C } {
         }
         ui.force_live = false
     }
+    ui.drawing_up = ui.commit.len().saturating_sub(ui.drawing_at)
     let frame = app_build_frame(mut ui, now)
     ui.scr.paint(frame, mut ui.out)
+    ui.drawing_up += ui.scr.at
     let title: u8 = if ui.has_approval || ui.ask is .Some(_) { 2 } else if app_busy(ui) { 1 } else { 0 }
     if title != ui.title_shown {
         ui.title_shown = title
@@ -519,6 +532,10 @@ priv fn app_draw(mut ui: App, now: u64) needs { app.sys.C } {
     app_paint(mut ui, now)
     if ui.out.len() > 0 {
         app_flush_out(mut ui, false)
+    }
+    if !ui.drawing.is_empty() {
+        let drawing = std.mem.take(mut ui.drawing)
+        if ui.drawing_up < ui.scr.rows { let _ = app.sys.C.stdout_write("\x1b7\r\x1b[${ui.drawing_up}A\x1b[2C$drawing\x1b8") }
     }
 }
 
@@ -1049,20 +1066,96 @@ priv fn app_open_slash_command(mut ui: App, name: str, now: u64) needs { app.sys
     app_run_line(mut ui, name, now)
 }
 
-priv fn app_accept_files(mut ui: App) {
+/// Attaches a file and puts its label into the prompt. When that fails, a note says why.
+@inline(never)
+priv fn app_attach(mut ui: App, path: str, now: u64) -> bool needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    ui.paint_dirty = true
+    match app.images.attach(mut ui.a.pics, app.files.resolve(path, ui.cwd)) {
+        .Ok(label) => {
+            ui.comp.attach(label)
+            if !ui.asked_draw && app.images.may_draw() { let _ = app.sys.C.stdout_write(app.images.CAN_DRAW) }
+            ui.asked_draw = true
+        }
+        .Err(why) => {
+            app_flash_note(mut ui, why, now)
+            return false
+        }
+    }
+    let model = ui.a.cfg.model.clone()
+    if ui.catalog.len() > 0 && ui.a.eyes.model != model { ui.a.eyes = app.images.of_model(ui.catalog, model) }
+    if ui.a.eyes.model == model && !ui.a.eyes.vision {
+        app_flash_note(mut ui, "${app.models.short_name(model)} cannot see pictures; ${ui.a.eyes.other} can", now)
+    }
+    true
+}
+
+/// A paste that is only picture files, or that is empty, as some terminals send it for a picture on the clipboard.
+priv fn app_paste_files(mut ui: App, text: str, now: u64) -> bool needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    if text.is_empty() {
+        app_start_clip(mut ui, now)
+        return true
+    }
+    let paths = app.images.dropped(text)
+    let any = false
+    for path in paths { any = app_attach(mut ui, path, now) || any }
+    any
+}
+
+priv fn app_start_clip(mut ui: App, now: u64) needs { app.sys.C } {
+    if ui.clip_h >= 0 { return }
+    ui.clip_buf.clear()
+    ui.clip_h = app.sys.C.proc_spawn(app.images.clipboard(), ui.cwd)
+}
+
+@inline(never)
+priv fn app_poll_clip(mut ui: App, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    if ui.clip_h < 0 { return }
+    let buf: [u8; 8192] = [0; 8192]
+    let n = app.sys.C.proc_read(ui.clip_h, mut buf)
+    while n > 0 {
+        ui.clip_buf.push_bytes(buf[0..std.num.min(n.to_u64(), 8192)])
+        n = app.sys.C.proc_read(ui.clip_h, mut buf)
+    }
+    if n >= 0 && app.sys.C.proc_exit(ui.clip_h) == -1 { return }
+    app.sys.C.proc_close(ui.clip_h)
+    ui.clip_h = -1
+    let text = std.text.from_utf8_lossy(ui.clip_buf.view_of()).trim_end()
+    let path = text[(text.rfind("\n") ?? 0)..].trim()
+    if path.starts_with("/") {
+        let _ = app_attach(mut ui, path, now)
+    } else {
+        app_flash_note(mut ui, "No picture on the clipboard", now)
+        ui.paint_dirty = true
+    }
+}
+
+/// Leaves room for the first picture of a prompt under it.
+@inline(never)
+priv fn app_commit_picture(mut ui: App, text: str) needs { std.sys.Fs, std.sys.Env } {
+    if ui.scr.rows < 20 { return }
+    let pics = app.images.named(text, ui.a.pics)
+    let .Some(first) = pics.get_view(0) else { return }
+    let d = app.images.drawing(first, ui.scr.cols)
+    if d.1 == 0 { return }
+    ui.drawing = d.0.clone()
+    ui.drawing_at = ui.commit.len()
+    for _ in 0..d.1 { app_commit_row(mut ui, " ") }
+}
+
+priv fn app_accept_files(mut ui: App, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     let start = ui.mention.at
     let cur0 = ui.comp.cursor
     let text_len = ui.comp.text.len()
     let cur = if cur0 > text_len { text_len } else { cur0 }
     let picked = app_picked(ui)
     if picked is .Some(item) {
-        let path: view str = if item.value.is_empty() { item.name } else { item.value }
+        let path = if item.value.is_empty() { item.name.clone() } else { item.value.clone() }
         if start <= cur {
-            let built = ui.comp.text[0..start].clone()
-            built.push(path)
-            built.push(" ")
-            built.push(ui.comp.text[cur..])
-            ui.comp.set(built)
+            let head = ui.comp.text[0..start].clone()
+            let tail = ui.comp.text[cur..].clone()
+            ui.comp.set("$head$tail")
+            ui.comp.cursor = start
+            if !app.images.looks_right(path) || !app_attach(mut ui, path, now) { ui.comp.set("$head$path $tail") }
         }
     }
     ui.mention = Mention {}
@@ -1109,6 +1202,7 @@ priv fn app_replace_agent(mut ui: App, sid: str, move msgs: Vec<app.types.Msg>) 
         key: old.key.clone(),
     }
     let next = app.agent.Agent.new(cfg, ui.cwd, sid)
+    next.pics = app.images.labelled(msgs)
     next.hold_queue = true
     next.msgs = move msgs
     app.agent.Agent.move_jobs_to(mut ui.a, mut next)
@@ -1247,17 +1341,20 @@ priv fn app_fork_prompt(mut ui: App, value: str, now: u64) needs { app.sys.C, st
     }
     if !ok || ui.a.msgs.get_view(idx) is .None { return }
     let prompt = if ui.a.msgs.get_view(idx) is .Some(m) { m.text.clone() } else { "" }
+    let pics = app.images.labelled(ui.a.msgs)
     let adj = ui.a.msgs.get_view(0) is .Some(m0) && m0.role == .System
     let keep = if adj && idx > 0 { idx - 1 } else { idx }
     if keep == 0 {
         app_reset_session(mut ui)
         ui.comp.set(prompt)
+        ui.a.pics = pics
         return
     }
     match app.session.fork(ui.a.session, keep, app.sys.C.unix_ms()) {
         .Some(nid) => {
             app_load_session(mut ui, nid)
             ui.comp.set(prompt)
+            ui.a.pics = pics
         }
         .None => app_notice_block(mut ui, "Could not fork the session", true),
     }
@@ -1336,8 +1433,9 @@ priv fn app_finish_login(mut ui: App, now: u64) needs { std.sys.Fs, std.sys.Env 
 }
 
 @inline(never)
-priv fn app_send_prompt(mut ui: App, text: str, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
-    if text.trim().is_empty() { return }
+priv fn app_send_prompt(mut ui: App, typed: str, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    if typed.trim().is_empty() { return }
+    let text = app.images.mentions(typed, ui.cwd, mut ui.a.pics)
     let cols = ui.scr.cols
     let busy = ui.a.phase != .Idle
     let notes = std.mem.take(mut ui.bang_notes)
@@ -1348,6 +1446,7 @@ priv fn app_send_prompt(mut ui: App, text: str, now: u64) needs { app.sys.C, std
     } else {
         let rows = app.activity.prompt_card(text, cols)
         app_commit_block(mut ui, rows)
+        if ui.draws { app_commit_picture(mut ui, text) }
         ui.a.submit("$notes$text")
         ui.turn_started_ms = now
         ui.turn_input_tokens = app_est_tokens(text)
@@ -1366,22 +1465,7 @@ priv fn app_cmd_copy(mut ui: App, now: u64) needs { app.sys.C } {
     }
     let seq = std.bytes.Bytes.with_capacity(target.len() + target.len() / 2u64 + 16u64)
     seq.push_str("\x1b]52;c;")
-    let data: [u8] = target
-    let alpha: [u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
-    let n: u64 = data.len
-    let i: u64 = 0
-    while i < n {
-        let has1 = i + 1u64 < n
-        let has2 = i + 2u64 < n
-        let x: u64 = (data[i].to_u64() << 16u64)
-            | (if has1 { data[i + 1u64].to_u64() << 8u64 } else { 0u64 })
-            | (if has2 { data[i + 2u64].to_u64() } else { 0u64 })
-        seq.push_byte(alpha[(x >> 18u64) & 63u64])
-        seq.push_byte(alpha[(x >> 12u64) & 63u64])
-        seq.push_byte(if has1 { alpha[(x >> 6u64) & 63u64] } else { '=' })
-        seq.push_byte(if has2 { alpha[x & 63u64] } else { '=' })
-        i += 3u64
-    }
+    app.images.push_base64(mut seq, target)
     seq.push_byte(0x07)
     let _ = app.sys.C.stdout_write(seq.view_of())
     app_flash_note(mut ui, "Copied the latest reply", now)
@@ -1548,7 +1632,7 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env } {
 
 priv fn app_run_line(mut ui: App, line: str, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     if line.trim().is_empty() { return }
-    if line.byte(0) != '/' && line.byte(0) != '!' { app.prompts.add(ui.cwd, line) }
+    if line.byte(0) != '/' && line.byte(0) != '!' { app.prompts.add(ui.cwd, app.images.unlabel(line, ui.a.pics)) }
     if line.byte(0) == '/' {
         match app.commands.parse(line) {
             .Some((cmd, rest)) => app_run_command(mut ui, cmd, rest, now),
@@ -1723,13 +1807,13 @@ priv fn app_handle_menu_key(mut ui: App, k: app.keys.Key, now: u64) needs { app.
                 app_close_menu(mut ui)
             }
         } else {
-            app_accept_files(mut ui)
+            app_accept_files(mut ui, now)
         }
         return
     }
     if k is .Enter {
         if typed {
-            if ui.menu_kind == MENU_SLASH { app_accept_slash(mut ui, now) } else { app_accept_files(mut ui) }
+            if ui.menu_kind == MENU_SLASH { app_accept_slash(mut ui, now) } else { app_accept_files(mut ui, now) }
         } else {
             app_menu_accept(mut ui, now)
         }
@@ -1920,6 +2004,16 @@ priv fn app_handle_key(mut ui: App, key: app.keys.Key, now: u64) needs { app.sys
                 return
             }
             if c == 'p' { app_load_history(mut ui) }
+            if c == 'v' {
+                app_start_clip(mut ui, now)
+                return
+            }
+        }
+        .Paste(text) => {
+            if app_paste_files(mut ui, text, now) {
+                app_sync_menu(mut ui)
+                return
+            }
         }
         .Up => app_load_history(mut ui),
         _ => {}
@@ -2394,6 +2488,7 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
             app_notice_block(mut ui, "No saved conversations in this folder", false)
         }
     }
+    for path in args.images { let _ = app_attach(mut ui, path, start_ms) }
     if args.action is .Login { app_cmd_login(mut ui, true, "", start_ms) }
     if !args.prompt.is_empty() {
         if !app_has_key(ui) {
@@ -2455,7 +2550,7 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
         }
         if !ui.parser.reply.is_empty() {
             let reply = std.mem.take(mut ui.parser.reply)
-            app_theme_apply(mut ui, reply)
+            if reply.starts_with(app.images.DRAWS) { ui.draws = true } else { app_theme_apply(mut ui, reply) }
         }
         if keys.len() > 0 {
             for k in keys {
@@ -2474,6 +2569,7 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
         app_poll_catalog(mut ui)
         app_poll_credits(mut ui)
         app_poll_diff(mut ui)
+        app_poll_clip(mut ui, now2)
         if ui.a.jobs_count() > 0 {
             let notes = ui.a.poll_jobs()
             if notes.len() > 0 {
@@ -2492,6 +2588,10 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
         app.sys.C.proc_kill(ui.diff_h)
         app.sys.C.proc_close(ui.diff_h)
         ui.diff_h = -1
+    }
+    if ui.clip_h >= 0 {
+        app.sys.C.proc_kill(ui.clip_h)
+        app.sys.C.proc_close(ui.clip_h)
     }
     if ui.cat_h >= 0 {
         app.sys.C.net_close(ui.cat_h)
