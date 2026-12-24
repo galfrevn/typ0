@@ -91,6 +91,14 @@ pub fn read(args: str, cwd: str, u: Undo) -> app.types.ToolResult needs {
     } else {
         limit_raw
     }
+    let spans: Vec<(u64, u64)> = parts_of(app.json.text_at(args, "ranges") ?? "")
+    if spans.len() > 0 {
+        offset = spans[0].0
+        for part in spans {
+            offset = std.num.min(offset, part.0)
+        }
+        limit = READ_MAX_LINES
+    }
     let target: str = match real_target(path, cwd) {
         .Ok(t) => t,
         .Err(why) => {
@@ -121,7 +129,7 @@ pub fn read(args: str, cwd: str, u: Undo) -> app.types.ToolResult needs {
         return failure( .Read, move label, past_end(rel, offset, total))
     }
     let outline_rows: str = ""
-    if want_outline(args, path, body) {
+    if spans.len() == 0 && want_outline(args, path, body) {
         outline_rows = app.outline.of(path, body, OUTLINE_ROWS)
         if outline_rows.len() > 0 {
             offset = 1
@@ -147,7 +155,7 @@ pub fn read(args: str, cwd: str, u: Undo) -> app.types.ToolResult needs {
         if nl_opt is .Some(_) && content_end > pos && body.byte(content_end - 1) == '\r' {
             content_end -= 1
         }
-        if line_no >= offset && !more {
+        if line_no >= offset && !more && in_parts(spans, line_no) {
             if shown >= limit {
                 more = true
             } else {
@@ -156,6 +164,9 @@ pub fn read(args: str, cwd: str, u: Undo) -> app.types.ToolResult needs {
                 if shown > 0 && out.len() + approx > READ_MAX_BYTES {
                     more = true
                 } else {
+                    if shown > 0 && line_no != last_shown + 1 {
+                        put(mut out, "...\n")
+                    }
                     putn(mut out, line_no)
                     putc(mut out, 9u8)
                     let room: u64 = if READ_MAX_BYTES > out.len() + 16 {
@@ -192,7 +203,9 @@ pub fn read(args: str, cwd: str, u: Undo) -> app.types.ToolResult needs {
         }
         line_no += 1
     }
-    if last_shown < total {
+    if spans.len() > 0 && !more {
+        put(mut out, "[${total} lines total]\n")
+    } else if last_shown < total {
         put(mut out, "[")
         putn(mut out, total)
         put(mut out, " lines total; showing ")
@@ -203,7 +216,13 @@ pub fn read(args: str, cwd: str, u: Undo) -> app.types.ToolResult needs {
         putn(mut out, last_shown + 1)
         put(mut out, ".]\n")
     }
-    let final_label: str = if first_shown == 1 && last_shown == total {
+    let final_label: str = if spans.len() > 1 {
+        let shown_parts: Vec<str> = []
+        for part in spans {
+            if part.0 <= total { shown_parts.push("${part.0}-${std.num.min(part.1, total)}") }
+        }
+        "$label:${std.text.join(shown_parts, ",")}"
+    } else if first_shown == 1 && last_shown == total {
         label
     } else {
         read_range_label(rel, first_shown, last_shown)
@@ -676,6 +695,30 @@ priv fn read_range_label(rel: str, first: u64, last: u64) -> str {
     put(mut msg, "-")
     putn(mut msg, last)
     msg
+}
+
+/// "30-110,200-270" as pairs of first and last line.
+priv fn parts_of(text: str) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for part in text.split(",") {
+        let ends: Vec<str> = part.replace(":", "-").split("-")
+        let first: u64 = std.text.parse_u64(ends[0].trim()) ?? continue
+        let last: u64 = if ends.len() > 1 { std.text.parse_u64(ends[1].trim()) ?? std.u64.MAX } else { first }
+        out.push((std.num.max(first, 1), last))
+    }
+    out
+}
+
+priv fn in_parts(parts: Vec<(u64, u64)>, line: u64) -> bool {
+    if parts.len() == 0 {
+        return true
+    }
+    for part in parts {
+        if line >= part.0 && line <= part.1 {
+            return true
+        }
+    }
+    false
 }
 
 priv fn want_outline(args: str, path: str, body: str) -> bool {
