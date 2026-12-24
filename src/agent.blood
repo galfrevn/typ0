@@ -59,7 +59,6 @@ const SMALL_WINDOW: u64 = 128_000
 const MAX_PARALLEL: u64 = 8
 const PRINTED_BYTES: u64 = 600
 const POLL_SOON_MS: u64 = 50
-const SCRIPT_SLOT: u64 = std.u64.MAX
 
 @derive(Copy, Eq) priv enum Job { None, Chat, Compact, Window }
 
@@ -243,16 +242,6 @@ pub struct Agent {
     last_input: u64 = 0
     squeezes: u64 = 0
     last_req_ms: u64 = 0
-    script: Option<app.script.Script> = .None
-    script_outer: u64 = 0
-    script_call: app.types.ToolCall = app.types.ToolCall { id: "", name: "", args: "" }
-    script_has: bool = false
-    script_started: bool = false
-    script_approved: bool = false
-    script_declined: bool = false
-    script_inflight: bool = false
-    script_approval: bool = false
-    script_media: Vec<app.types.Media> = []
     hub: Vec<app.mcp.Hub> = []
     mcp_pos: i64 = -1
     mcp_trusted: bool = false
@@ -361,22 +350,16 @@ pub fn Agent.answer(mut a: Agent, choice: u64) needs { app.sys.C, std.sys.Fs, st
     let yes = choice < 2
     if a.mcp_approval && yes {
         a.mcp_trusted = true
-    } else if a.script_approval || pos < a.calls.len() {
+    } else if pos < a.calls.len() {
         if choice == 1 {
-            let call = if a.script_approval { a.script_call.clone() } else { agent_call_of(a.calls[pos]) }
+            let call = agent_call_of(a.calls[pos])
             // The file that the question showed, not where a link leads by now.
             call.args = a.undo.allowed(call.args)
             a.session_allowed.push(app.permit.grant(call, a.cwd).key.clone())
         }
-        if a.script_approval {
-            a.script_approved = yes
-            a.script_declined = !yes
-        } else {
-            a.calls[pos].approved = yes
-            a.calls[pos].declined = !yes
-        }
+        a.calls[pos].approved = yes
+        a.calls[pos].declined = !yes
     }
-    a.script_approval = false
     a.mcp_approval = false
     a.approval_pos = -1
     a.phase = .Tools
@@ -671,8 +654,6 @@ priv fn agent_reset_attempt(mut a: Agent) {
     a.sd = app.stream.Decoder.new()
     a.decoded.clear()
     a.http_body.clear()
-    a.script = .None
-    agent_script_clear(mut a)
     a.mcp_pos = -1
     a.mcp_approval = false
     a.ask_pos = -1
@@ -1734,123 +1715,6 @@ priv fn agent_has_serial_job(a: Agent) -> bool {
     return false
 }
 
-priv fn agent_script_clear(mut a: Agent) {
-    a.script_call = app.types.ToolCall { id: "", name: "", args: "" }
-    a.script_has = false
-    a.script_started = false
-    a.script_approved = false
-    a.script_declined = false
-    a.script_inflight = false
-    a.script_approval = false
-}
-
-priv fn agent_script_next(mut a: Agent) -> Option<app.types.ToolCall> {
-    let s_opt = std.mem.take(mut a.script)
-    let .Some(s) = s_opt else { return .None }
-    let nxt = app.script.Script.next(mut s)
-    a.script = .Some(s)
-    nxt
-}
-
-priv fn agent_script_deliver(mut a: Agent, mut r: app.types.ToolResult, mut out: Vec<Event>) {
-    r.id = a.script_call.id.clone()
-    let call = a.script_call.clone()
-    r.tool = call.name.clone()
-    r.command = app.json.text_at(call.args, "command") ?? ""
-    agent_measure(mut a, call, r)
-    agent_script_clear(mut a)
-    out.push(.CallDone(r.clone()))
-    for m in r.media { a.script_media.push(m.clone()) }
-    let s_opt = std.mem.take(mut a.script)
-    let .Some(s) = s_opt else { return }
-    app.script.Script.give(mut s, r)
-    a.script = .Some(s)
-}
-
-priv fn agent_script_finish(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
-    let s_opt = std.mem.take(mut a.script)
-    let .Some(s) = s_opt else { return }
-    let r = app.script.Script.result(move s)
-    r.media = std.mem.take(mut a.script_media)
-    let pos = a.script_outer
-    agent_script_clear(mut a)
-    agent_record_result(mut a, pos, mut r, mut out)
-}
-
-priv fn agent_script_start(mut a: Agent, pos: u64, call: app.types.ToolCall, mut out: Vec<Event>)
-needs { std.sys.Fs, std.sys.Env } {
-    let parsed = app.script.Script.parse(call.args)
-    match parsed {
-        .Ok(s) => {
-            a.script = .Some(s)
-            a.script_media.clear()
-            a.script_outer = pos
-            agent_script_clear(mut a)
-            agent_began(mut a, pos, call, mut out)
-        },
-        .Err(e) => {
-            let r = agent_failed(.Other, e, "Bad script")
-            agent_record_result(mut a, pos, mut r, mut out)
-        },
-    }
-}
-
-priv fn agent_script_advance(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
-    let going = true
-    while going {
-        if a.script is .None { return }
-        if a.script_inflight || a.script_approval { return }
-        if std.mem.take(mut a.held) is .Some(saved) {
-            let r = saved
-            agent_script_deliver(mut a, mut r, mut out)
-            continue
-        }
-        if !a.script_has {
-            let nxt = agent_script_next(mut a)
-            let .Some(call) = nxt else {
-                agent_script_finish(mut a, mut out)
-                return
-            }
-            a.script_call = call
-            a.script_has = true
-        }
-        let call = a.script_call.clone()
-        if !agent_call_parallel(call) { a.undo.after() }
-        if a.script_declined {
-            if !a.script_started {
-                a.script_started = true
-                out.push(.CallBegan(call.clone()))
-            }
-            let r = agent_declined_result(mut a, call)
-            agent_script_deliver(mut a, mut r, mut out)
-            continue
-        }
-        if !a.script_approved {
-            if !agent_allowed(mut a, call) {
-                a.script_approval = true
-                a.approval_pos = a.script_outer.to_i64()
-                a.phase = .Approval
-                out.push(.NeedApproval(agent_question(mut a, call)))
-                return
-            }
-            a.script_approved = true
-        }
-        if !a.script_started {
-            a.script_started = true
-            out.push(.CallBegan(call.clone()))
-        }
-        if agent_needs_async(call) {
-            if !agent_launch(mut a, SCRIPT_SLOT, call, false, mut out) { continue }
-            a.script_inflight = true
-            return
-        }
-        if agent_ask_editor(mut a, call) { return }
-        let r = agent_run_now(mut a, call)
-        if agent_hold(mut a, r) { return }
-        agent_script_deliver(mut a, mut r, mut out)
-    }
-}
-
 priv fn agent_poll_tools(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     let ar = std.mem.take(mut a.ask_result)
     if ar is .Some(r0) {
@@ -1863,10 +1727,6 @@ priv fn agent_poll_tools(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, s
     }
     let going = true
     while going {
-        if a.script is .Some(_) {
-            agent_script_advance(mut a, mut out)
-            if a.script is .Some(_) { return }
-        }
         if std.mem.take(mut a.held) is .Some(saved) {
             let r = saved
             agent_record_result(mut a, a.tool_cursor, mut r, mut out)
@@ -1913,8 +1773,6 @@ priv fn agent_poll_tools(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, s
         if agent_needs_async(call) {
             if agent_launch(mut a, pos, call, parallel, mut out) { agent_began(mut a, pos, call, mut out) }
             a.looking = false
-        } else if call.name == "script" {
-            agent_script_start(mut a, pos, call, mut out)
         } else if call.name == "mcp" {
             agent_start_mcp(mut a, pos, call, mut out)
             if a.phase == .Approval { return }
@@ -2058,7 +1916,7 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env } {
         }
     }
     let .Some(r) = failed else { return true }
-    agent_job_result(mut a, slot, mut r, mut out)
+    agent_record_result(mut a, slot, mut r, mut out)
     false
 }
 
@@ -2103,15 +1961,6 @@ priv fn agent_run_now(mut a: Agent, call: app.types.ToolCall) -> app.types.ToolR
     r
 }
 
-priv fn agent_job_result(mut a: Agent, slot: u64, mut r: app.types.ToolResult, mut out: Vec<Event>)
-needs { std.sys.Fs, std.sys.Env } {
-    if slot == SCRIPT_SLOT {
-        agent_script_deliver(mut a, mut r, mut out)
-    } else {
-        agent_record_result(mut a, slot, mut r, mut out)
-    }
-}
-
 priv fn agent_poll_procs(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     agent_need_buf(mut a)
     let jobs = std.mem.take(mut a.proc_jobs)
@@ -2145,10 +1994,10 @@ priv fn agent_poll_procs(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, s
             a.undo.named.append_move(j.named)
             let r = app.shell.finish(move j.output, j.command, code, why)
             let note = app.sandbox.note(kind, offline, r.output, code != 0, a.cwd)
-            if slot != SCRIPT_SLOT { app.shell.shorten(mut r, j.command, a.session, "bash-${a.step}") }
+            app.shell.shorten(mut r, j.command, a.session, "bash-${a.step}")
             r.output.push(note)
             r.output.push(agent_mend(mut a, j.look))
-            agent_job_result(mut a, slot, mut r, mut out)
+            agent_record_result(mut a, slot, mut r, mut out)
         } else {
             j.eof = eof || code != -1
             keep.push(move j)
@@ -2184,8 +2033,8 @@ priv fn agent_poll_fetches(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C,
             agent_failed(.Fetch, msg, if j.search { what } else { std.text.concat("Could not fetch ", j.host) })
         }
         j.net.close()
-        if j.slot != SCRIPT_SLOT { app.shell.shorten(mut r, "", a.session, "fetch-${a.step}") }
-        agent_job_result(mut a, j.slot, mut r, mut out)
+        app.shell.shorten(mut r, "", a.session, "fetch-${a.step}")
+        agent_record_result(mut a, j.slot, mut r, mut out)
     }
     a.fetch_jobs = keep
 }
