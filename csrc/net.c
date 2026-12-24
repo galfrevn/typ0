@@ -196,7 +196,11 @@ static int url_host_local(const char *url) {
 // The model, MCP servers and a proxy may have a name for a local address. A URL for the fetch tool comes from the model: neither it nor a
 // redirect may reach such an address, unless the URL itself is written as one.
 static int fetches(const Job *j) { return strncmp(j->hdr, "User-Agent:", 11) == 0; }
-int sys_net_proxy(void) { return getenv("https_proxy") || getenv("HTTPS_PROXY") || getenv("http_proxy") || getenv("all_proxy") || getenv("ALL_PROXY"); }
+int sys_net_proxy(void) {
+    static const char *const names[] = {"https_proxy", "HTTPS_PROXY", "http_proxy", "all_proxy", "ALL_PROXY"};
+    for (size_t i = 0; i < sizeof(names) / sizeof(*names); i++) { const char *set = getenv(names[i]); if (set && *set) return 1; }
+    return 0;
+}
 static curl_socket_t opensocket_cb(void *ud, curlsocktype purpose, struct curl_sockaddr *address) {
     (void)purpose;
     Job *j = ud;
@@ -411,31 +415,19 @@ int sys_net_events(void) {
 #endif
     return g_events;
 }
+#ifdef __APPLE__
 // The events of wire.c and the ones here differ in the lowest bit of what they name.
 void sys_net_watch(int fd, void *wire, int once_writable) {
-    void *of = (char *)wire + 1;
-#ifdef __APPLE__
     struct kevent ev;
-    EV_SET(&ev, fd, once_writable ? EVFILT_WRITE : EVFILT_READ, EV_ADD | (once_writable ? EV_ONESHOT : EV_CLEAR), 0, 0, of);
+    EV_SET(&ev, fd, once_writable ? EVFILT_WRITE : EVFILT_READ, EV_ADD | (once_writable ? EV_ONESHOT : EV_CLEAR), 0, 0, (char *)wire + 1);
     kevent(g_events, &ev, 1, NULL, 0, NULL);
-#else
-    struct epoll_event ev = {EPOLLIN | EPOLLRDHUP | EPOLLET | (once_writable ? EPOLLOUT : 0), {.ptr = of}};
-    if (epoll_ctl(g_events, EPOLL_CTL_ADD, fd, &ev)) epoll_ctl(g_events, EPOLL_CTL_MOD, fd, &ev);
-#endif
 }
-#ifdef __APPLE__
 int sys_net_watch_child(int pid, void *of) {
     struct kevent ev;
     EV_SET(&ev, pid, EVFILT_PROC, EV_ADD | EV_ONESHOT, NOTE_EXIT | NOTE_EXITSTATUS, 0, of);
     return kevent(g_events, &ev, 1, NULL, 0, NULL);
 }
 #endif
-static void take_event(void *of, int fd, int ended) {
-    if ((uintptr_t)of & 1) { sys_wire_event((char *)of - 1, fd, ended); return; }
-    Conn *c = of;
-    c->dry = 0;
-    c->ended = ended;
-}
 int32_t sys_net_open(const uint8_t *u, size_t un, const uint8_t *h, size_t hn, const uint8_t *b, size_t bn) {
     int32_t slot = 0;
     int p[2];
@@ -529,10 +521,11 @@ static int take_events(const struct timespec *wait, struct pollfd *p) {
     struct kevent ev[16];
     int n = kevent(g_events, NULL, 0, ev, 16, wait);
     for (int i = 0; i < n; i++) {
-        void *of = ev[i].udata;
+        char *of = ev[i].udata;
         int ended = (ev[i].flags & EV_EOF) != 0;
         if (ev[i].filter == EVFILT_PROC) sys_wire_judged(of, (int)ev[i].data);
-        else if (of) take_event(of, (int)ev[i].ident, ended);
+        else if ((uintptr_t)of & 1) sys_wire_event(of - 1, (int)ev[i].ident, ended);
+        else if (of) { ((Conn *)of)->dry = 0; ((Conn *)of)->ended = ended; }
         if (p) p[of ? 1 : (int)ev[i].ident == p[0].fd ? 0 : 2].revents = ended ? POLLIN | POLLHUP : POLLIN;
     }
     return n;
@@ -556,7 +549,8 @@ void sys_net_wake_drain(void) {
     struct epoll_event ev[16];
     int n = epoll_wait(g_events, ev, 16, 0);
     while (n-- > 0) {
-        take_event(ev[n].data.ptr, -1, (ev[n].events & (EPOLLHUP | EPOLLRDHUP)) != 0);
+        Conn *c = ev[n].data.ptr;
+        c->dry = 0; c->ended = (ev[n].events & EPOLLHUP) != 0;
     }
 }
 #endif
