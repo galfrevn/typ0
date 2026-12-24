@@ -1074,7 +1074,7 @@ priv fn totals(f: Fleet, busy: u64, now: u64) -> str {
 priv fn done_line(f: Fleet, w: Worker, ok: bool, now: u64) -> str {
     let what = if ok { "" } else { w.why.split("\n")[0].clone() }
     if ok && w.added + w.removed > 0 { what = "+${w.added} -${w.removed}" }
-    if !ok && !w.patch.is_empty() { what.push(" · its patch: ${w.patch}") }
+    if !ok && !w.patch.is_empty() && !f.o.race { what.push(" · its patch: ${w.patch}") }
     let lead = if !f.live {
         "[${f.good + f.bad}/${f.items.len()}] ${if ok { "ok" } else { "failed" }} "
     } else if ok {
@@ -1118,7 +1118,13 @@ priv fn summary(mut f: Fleet, interrupted: bool) needs { app.sys.C, std.sys.Fs, 
 
 /// Shows the patch of the winner, and applies it after a yes.
 priv fn crown(mut f: Fleet, code: u8) -> u8 needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
-    let .Some(item) = f.winner else { return if code == 0 { 1 } else { code } }
+    let .Some(item) = f.winner else {
+        if f.bad > 0 { std.sys.Stdio.eprintln("The patches of the tries: ${f.run[0].patches}/${f.run[0].id}-*.patch") }
+        return if code == 0 { 1 } else { code }
+    }
+    for n in 0..f.items.len() {
+        if n != item { std.sys.Fs.remove(f.run[0].patch(n)) ?? () }
+    }
     let path = f.run[0].patch(item)
     let patch = std.sys.Fs.read_text(path) ?? ""
     if patch.is_empty() {
@@ -1128,7 +1134,11 @@ priv fn crown(mut f: Fleet, code: u8) -> u8 needs { app.sys.C, std.sys.Fs, std.s
     let shown = std.sys.Stdio.is_tty(1)
     if shown && !f.o.json {
         let out = std.bytes.Bytes.new()
-        for line in app.diff.paint(patch, "", f.scr.cols, 2000) {
+        let heads = patch.split("\n--- ")
+        // Only patches of several files name them.
+        let name: str = if heads.len() == 2 { patch[13..(patch.find(" b/") ?? 13)].clone() } else { "" }
+        if !name.is_empty() { out.push_str("${app.style.paint(app.style.BRIGHT, name)}\n") }
+        for line in app.diff.paint(patch, name, f.scr.cols, 2000) {
             app.screen.put_row(mut out, line)
             out.push_byte('\n')
         }
@@ -1153,6 +1163,7 @@ priv fn crown(mut f: Fleet, code: u8) -> u8 needs { app.sys.C, std.sys.Fs, std.s
 }
 
 priv fn confirm(question: str) -> bool needs { app.sys.C, std.sys.Stdio } {
+    app.sys.C.forget_typed()
     std.sys.Stdio.write_err_bytes(question) ?? ()
     let answer: Vec<u8> = std.Vec.zeroed_u8(64)
     loop {

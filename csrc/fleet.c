@@ -11,6 +11,7 @@
 #include <string.h>
 #include <sys/file.h>
 #include <sys/resource.h>
+#include <termios.h>
 #include <unistd.h>
 #if defined(__APPLE__)
 #include <sys/clonefile.h>
@@ -69,3 +70,5 @@ void sys_remove_run(const uint8_t *runs, size_t runs_len, const uint8_t *name, s
     if (posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSID) == 0) (void)posix_spawn(&pid, "/bin/rm", NULL, &attr, argv, envp);
     posix_spawnattr_destroy(&attr);
 }
+
+void sys_forget_typed(void) { (void)tcflush(STDIN_FILENO, TCIFLUSH); }
