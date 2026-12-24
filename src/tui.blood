@@ -2269,20 +2269,12 @@ priv fn app_status_right(ui: App) -> str {
 }
 
 priv fn app_branch(cwd: str) -> str needs { std.sys.Fs } {
-    let p = std.bytes.Bytes.with_capacity(cwd.len() + 12)
-    p.push_str(cwd); p.push_str("/.git/HEAD")
-    let head = std.sys.Fs.read_text(p.into_str_lossy()) ?? ""
+    let head = std.sys.Fs.read_text("$cwd/.git/HEAD") ?? ""
     if head.is_empty() {
-        let g = std.bytes.Bytes.with_capacity(cwd.len() + 8)
-        g.push_str(cwd); g.push_str("/.git")
-        let ptr = (std.sys.Fs.read_text(g.into_str_lossy()) ?? "").trim()
-        if !ptr.starts_with("gitdir: ") { return "" }
-        let d0 = ptr[8..].trim()
-        let hp = std.bytes.Bytes.with_capacity(cwd.len() + d0.len() + 8)
-        if d0.starts_with("/") { hp.push_str(d0) } else { hp.push_str(cwd); hp.push_str("/"); hp.push_str(d0) }
-        hp.push_str("/HEAD")
-        let raw = std.sys.Fs.read_text(hp.into_str_lossy()) ?? ""
-        return app_branch_head(raw)
+        // In a worktree .git is a file that says where the rest is.
+        let link = (std.sys.Fs.read_text("$cwd/.git") ?? "").trim()
+        if !link.starts_with("gitdir: ") { return "" }
+        head = std.sys.Fs.read_text("${std.path.join(cwd, link[8..].trim())}/HEAD") ?? ""
     }
     app_branch_head(head)
 }
