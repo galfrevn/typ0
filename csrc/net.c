@@ -159,11 +159,37 @@ static int sockaddr_local(const struct sockaddr *sa, socklen_t len) {
     }
     return 1;
 }
-// A GET has a handle of its own that keeps no connection, so every redirect passes here: none may lead to a local address.
+// Whether the host of `url` is written as a local address, so a connection to a local IP is the one the user meant and not a name that
+// resolves there (DNS rebinding, a name pointing at cloud metadata). localhost, an IPv6 literal, and a local dotted IPv4 count.
+static int url_host_local(const char *url) {
+    const char *h = strstr(url, "://");
+    if (!h) return 0;
+    h += 3;
+    const char *at = NULL;
+    for (const char *p = h; *p && *p != '/' && *p != '?' && *p != '#'; p++) if (*p == '@') at = p + 1;
+    if (at) h = at;
+    if (*h == '[') return 1;
+    size_t n = strcspn(h, ":/?#");
+    if (n == 9 && prefix_ci(h, "localhost")) return 1;
+    uint8_t ip[4] = {0};
+    size_t part = 0, digits = 0, val = 0;
+    for (size_t i = 0; i <= n; i++) {
+        if (i == n || h[i] == '.') {
+            if (!digits || part > 3 || val > 255) return 0;
+            ip[part++] = (uint8_t)val;
+            val = digits = 0;
+        } else if (h[i] >= '0' && h[i] <= '9') {
+            val = val * 10 + (size_t)(h[i] - '0');
+            digits++;
+        } else return 0;
+    }
+    return part == 4 && ipv4_local(ip);
+}
+// Every connection the fetch tool opens, the first and each redirect, passes here: none may reach a local address unless the user named one.
 static curl_socket_t opensocket_cb(void *ud, curlsocktype purpose, struct curl_sockaddr *address) {
     (void)purpose;
     Job *j = ud;
-    j->blocked = j->redirected && sockaddr_local(&address->addr, (socklen_t)address->addrlen);
+    j->blocked = sockaddr_local(&address->addr, (socklen_t)address->addrlen) && !url_host_local(j->url);
     if (j->blocked) return CURL_SOCKET_BAD;
     curl_socket_t fd = socket(address->family, address->socktype, address->protocol);
     if (fd == CURL_SOCKET_BAD) return fd;
