@@ -1980,7 +1980,12 @@ priv fn app_login_key(mut ui: App, k: app.keys.Key, now: u64) needs { app.sys.C,
         // A command, or a prompt, which may come back here to wait.
         app_leave_key(mut ui, now)
         app_run_line(mut ui, line, now)
-    } else { app_cmd_login(mut ui, ui.login_name.clone(), line, now) }
+    } else {
+        let asked = ui.login_name.clone()
+        app_cmd_login(mut ui, asked, line, now)
+        // Whatever name the line had: a second key is for the question that showed.
+        if !ui.login { ui.login_name = asked }
+    }
 }
 
 priv fn app_handle_ask_key(mut ui: App, k: app.keys.Key) {
@@ -2200,8 +2205,7 @@ priv fn app_handle_key(mut ui: App, k: app.keys.Key, now: u64) needs { app.sys.C
         app_login_key(mut ui, k, now)
         return
     }
-    // A panel covers the list of sessions.
-    if ui.picker is .Some(_) && !ui.has_approval && ui.ask is .None {
+    if ui.picker is .Some(_) {
         app_handle_menu_key(mut ui, k, now)
         return
     }
@@ -2628,7 +2632,6 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env } {
                 ui.paint_dirty = true
             }
             .NeedApproval(call) => {
-                app_close_menu_for_approval(mut ui)
                 ui.mention = Mention {}
                 ui.has_approval = true
                 ui.approval_at = NO_OPTION
@@ -2638,7 +2641,6 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env } {
                 app_wait_for_user(mut ui, ui.panel.question, now)
             }
             .Question(q) => {
-                app_close_menu_for_approval(mut ui)
                 ui.mention = Mention {}
                 ui.has_approval = false
                 ui.ask = .Some(q)
@@ -2737,10 +2739,6 @@ priv fn app_turn_end(mut ui: App, now: u64) needs { app.sys.C, std.sys.Env } {
     ui.spinner_word = "Working"
     ui.turn_started_ms = now
     ui.paint_dirty = true
-}
-
-priv fn app_close_menu_for_approval(mut ui: App) {
-    app_close_menu(mut ui)
 }
 
 priv fn app_read_keys(mut ui: App, mut keys: Vec<app.keys.Key>) needs { app.sys.C } {
@@ -2880,6 +2878,8 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
             ui.quiet_until = 0
             ui.paint_dirty = true
         }
+        // Under a panel nobody would see which menu takes the keys.
+        if ui.menu_kind != MENU_NONE && (ui.has_approval || ui.ask is .Some(_)) { app_close_menu(mut ui) }
         if !ui.back.is_empty() { app_put_back(mut ui, "") }
         if ui.want_models && ui.quiet_until == 0 && !ui.catalog.models.is_empty() {
             ui.want_models = false
