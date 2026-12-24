@@ -25,12 +25,12 @@ pub fn parse_level(s: str) -> Option<Level> {
 
 // Folders and files below the home folder. Its entries that start with a dot, and Library, are closed: that is where programs keep keys, sessions
 // and history. Open for reading are the ones that builds need:
-priv const TOOLS: str = ".cargo:.rustup:.npm:.nvm:.bun:.cache:.local/bin:.local/lib:.local/include:.local/share/uv:.local/share/pnpm:.local/share/mise:.local/share/virtualenvs:.local/share/pypoetry:.local/share/pipx:.local/share/fnm:.local/share/cargo:.local/share/gem:.local/share/man:.pyenv:.rbenv:.rvm:.asdf:.mise:.sdkman:.jenv:.volta:.fnm:.deno:.gradle:.m2:.ivy2:.sbt:.nuget:.dotnet:.pub-cache:.gem:.bundle:.cocoapods:.swiftpm:.android:.expo:.stack:.cabal:.ghcup:.opam:.elan:.julia:.conda:.conan2:.vcpkg:.moon:.proto:.blood:.yarn:.yarnrc:.node-gyp:.nix-profile:.nix-defexpr:.hex:.mix:.matplotlib:.composer:.gitconfig:.gitignore:.gitignore_global:.gitattributes:.CFUserTextEncoding:.tool-versions:.agents/skills:.claude/skills:.typ0/skills:.config/git:.config/go:.config/pip:.config/pnpm:.config/uv:.config/yarn:.config/mise:.config/nix:Library/Caches:Library/Developer:Library/pnpm:Library/Python:Library/Java:Library/Android:Library/Fonts:Library/org.swift.swiftpm:Library/Application Support/go:Library/Application Support/fnm"
+priv const TOOLS: str = ".cargo:.rustup:.npm:.nvm:.bun:.cache:.local/bin:.local/lib:.local/include:.local/share/uv:.local/share/pnpm:.local/share/mise:.local/share/virtualenvs:.local/share/pypoetry:.local/share/pipx:.local/share/fnm:.local/share/cargo:.local/share/gem:.local/share/man:.pyenv:.rbenv:.rvm:.asdf:.mise:.sdkman:.jenv:.volta:.fnm:.deno:.gradle:.m2:.ivy2:.sbt:.nuget:.dotnet:.pub-cache:.gem:.bundle:.cocoapods:.swiftpm:.android:.stack:.cabal:.ghcup:.opam:.elan:.julia:.conda:.conan2:.vcpkg:.moon:.proto:.blood:.yarn:.yarnrc:.node-gyp:.nix-profile:.nix-defexpr:.hex:.mix:.matplotlib:.composer:.gitconfig:.gitignore:.gitignore_global:.gitattributes:.CFUserTextEncoding:.tool-versions:.agents/skills:.claude/skills:.typ0/skills:.config/git:.config/go:.config/pip:.config/pnpm:.config/uv:.config/yarn:.config/mise:.config/nix:Library/Caches:Library/Developer:Library/pnpm:Library/Python:Library/Java:Library/Android:Library/Fonts:Library/org.swift.swiftpm:Library/Application Support/go:Library/Application Support/fnm"
 // Closed inside them:
 priv const SECRETS: str = ".m2/settings-security.xml:.android/adbkey:.cache/huggingface/token:.cache/huggingface/stored_tokens"
 // Closed too, but as if they were not there: tools give up when they may not read them, and do without them when they are missing.
 priv const ABSENT: str = ".npmrc:.yarnrc.yml:.netrc:.pypirc:.git-credentials"
-// Files with these beginnings, right below a folder with a dot, are closed too: .cargo/credentials.toml, .codex/auth.json.
+// Files with these beginnings, one or two folders below a dot, are closed too: .cargo/credentials.toml, .config/pnpm/auth.ini.
 priv const SECRET_FILES: str = "auth:credential:token:secret"
 // Open for writing, because builds fill them. None of them holds programs that a shell finds, nor settings that a build tool runs.
 priv const CACHES: str = ".npm:.cache:.cargo/registry:.cargo/git:.cargo/.package-cache:.cargo/.package-cache-mutate:.cargo/.global-cache:.bun/install/cache:.gradle/caches:.gradle/wrapper:.gradle/daemon:.gradle/native:.m2/repository:go/pkg:.local/share/pnpm/store:.local/share/virtualenvs:.yarn/berry:.nuget/packages:.pub-cache/hosted:.pub-cache/_temp:.ivy2/cache:.cabal/packages:.composer/cache:.bundle/cache:.cocoapods/repos:.swiftpm/cache:.node-gyp:.electron-gyp:.hex/packages:.conda/pkgs:Library/Caches:Library/pnpm/store:Library/org.swift.swiftpm"
@@ -269,7 +269,6 @@ priv fn path_folders(home: str) -> Vec<str> needs { std.sys.Env } {
     out
 }
 
-
 priv fn is_secret_file(name: str) -> bool {
     let bare: view str = if name.starts_with(".") { name[1..] } else { name[0..] }
     for start in SECRET_FILES.split(":") {
@@ -286,7 +285,8 @@ priv const BASE: str = r#"(version 1)
 (allow user-preference-read (preference-domain "kCFPreferencesAnyApplication" "com.apple.dt.Xcode"))
 (allow mach-lookup (global-name "com.apple.system.opendirectoryd.libinfo" "com.apple.system.opendirectoryd.membership" "com.apple.system.notification_center" "com.apple.system.logger" "com.apple.logd" "com.apple.diagnosticd" "com.apple.trustd" "com.apple.trustd.agent" "com.apple.cfprefsd.daemon" "com.apple.cfprefsd.agent" "com.apple.SystemConfiguration.configd" "com.apple.SystemConfiguration.DNSConfiguration" "com.apple.bsd.dirhelper" "com.apple.FSEvents" "com.apple.sysmond") (xpc-service-name "com.apple.MTLCompilerService"))
 (allow iokit-open-user-client (iokit-user-client-class "AGXDeviceUserClient" "IOSurfaceRootUserClient"))
-(allow file-write-data file-write-times (literal "/dev/null") (literal "/dev/zero") (literal "/dev/tty") (literal "/dev/ptmx") (subpath "/dev/fd") (require-all (regex "^/dev/ttys[0-9]+$") (extension "com.apple.sandbox.pty")))
+(deny file-read-data (regex "^/dev/ttys"))
+(allow file-read-data file-write-data file-write-times (literal "/dev/null") (literal "/dev/zero") (literal "/dev/tty") (literal "/dev/ptmx") (subpath "/dev/fd") (require-all (regex "^/dev/ttys[0-9]+$") (extension "com.apple.sandbox.pty")))
 (allow file-write* (regex "^/private/var/folders/[^/]+/[^/]+/[TC](/|$)") (subpath "/private/tmp") (subpath "/private/var/tmp"))
 "#
 // Sockets with a path are doors to programs outside. Only databases for tests stay reachable, which listen on ports as well.
@@ -394,7 +394,7 @@ priv fn seatbelt(mut out: std.bytes.Bytes, p: Plan) {
     out.push_str(")\n(deny file-read-data")
     any_below(mut out, p.home, SECRETS, ")(/|$$)")
     below(mut out, p.home)
-    out.push_str("[.][^/]+/[.]?")
+    out.push_str("[.][^/]+/([^/]+/)?[.]?")
     any_of(mut out, SECRET_FILES)
     out.push_str("[^/]*$\")")
     below(mut out, p.home)
@@ -468,6 +468,11 @@ priv fn read_around(mut out: std.bytes.Bytes, dir: str, p: Plan) needs { std.sys
         if path == p.home || (p.strict && path == p.ws) { continue }
         if p.home.starts_with("$path/") || (p.strict && p.ws.starts_with("$path/")) {
             read_around(mut out, path, p)
+        } else if path == "/run" {
+            read_around(mut out, path, p)
+        } else if path == "/dev" || path == "/run/user" {
+            // Terminals and the services of the session. The devices that commands need are named below.
+            continue
         } else if !p.strict || !(path == "/root" || path == "/home" || path == "/mnt" || path == "/media" || dir == "/home") {
             entry(mut out, 'r', path)
         }
@@ -478,7 +483,7 @@ priv fn read_tool(mut out: std.bytes.Bytes, home: str, rel: str) needs { std.sys
     let path = std.path.join(home, rel)
     if !exists(path) { return }
     let closed: Vec<str> = []
-    if !rel.contains("/") {
+    if rel.split("/").len() <= 2 {
         for name in names(path) {
             if is_secret_file(name) { closed.push("$rel/$name") }
         }
@@ -556,13 +561,16 @@ priv fn landlock(mut out: std.bytes.Bytes, p: Plan) needs { std.sys.Fs, std.sys.
     read_around(mut out, "/", p)
     if !p.strict {
         for name in names(p.home) {
-            if !name.starts_with(".") { entry(mut out, if p.holds_home { 'w' } else { 'r' }, std.path.join(p.home, name)) }
+            if !name.starts_with(".") && name != "snap" { entry(mut out, if p.holds_home { 'w' } else { 'r' }, std.path.join(p.home, name)) }
         }
         for rel in CACHES.split(":") { cache(mut out, p.home, rel) }
     }
     for rel in TOOLS.split(":") { read_tool(mut out, p.home, rel) }
     for dir in p.reads { read_tool(mut out, p.home, dir[p.home.len() + 1..].clone()) }
     for path in "/dev/null:/dev/zero:/dev/full:/dev/tty:/dev/ptmx:/dev/random:/dev/urandom:/dev/shm".split(":") { entry(mut out, 'w', path) }
+    for name in names("/dev") {
+        if name.starts_with("nvidia") || name == "dri" || name == "kfd" { entry(mut out, 'w', "/dev/$name") }
+    }
     entry(mut out, 'w', "/tmp/typ0-$uid")
     for path in "/tmp:/var/tmp".split(":") { entry(mut out, 'w', path) }
     if p.strict {

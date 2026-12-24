@@ -292,7 +292,7 @@ int fence_strict(const struct fence *f) { return f->text[0] == 's'; }
 static struct fence *fence_find(const uint8_t *text, size_t len) {
     for (int i = 0; i < FENCES; i++)
         if (g_fences[i].text && g_fences[i].len == len && memcmp(g_fences[i].text, text, len) == 0) return &g_fences[i];
-    char *copy = malloc(len + 1);
+    char *copy = len > 1 ? malloc(len + 1) : NULL;
     if (!copy) return NULL;
     memcpy(copy, text, len);
     copy[len] = '\0';
