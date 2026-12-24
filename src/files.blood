@@ -17,13 +17,7 @@ const LOAD_MAX: u64 = 64 * 1024 * 1024
 
 const NEWS_LINES: u64 = 60
 
-priv struct Edit {
-    old: str, fresh: str, all: bool
-}
-
-priv struct Rep {
-    start: u64, end: u64, repl: str, owner: u64
-}
+const SEARCHED_FILES: u64 = 20000
 
 /// What the file tools remember: the call that the permission check judged last, the files as the model knows them, and the checkpoints.
 pub struct Undo {
@@ -32,6 +26,7 @@ pub struct Undo {
     given: str = ""
     real: str = ""
     seen: Vec<Seen> = []
+    watch: app.snapshot.Watch = app.snapshot.Watch {}
     pub editor: Editor = Editor {}
 }
 
@@ -85,6 +80,7 @@ pub fn Undo.allowed(u: Undo, args: str) -> str { if u.asked == args && !args.is_
 
 /// Takes over what an earlier run of this session knew: the files its calls name, as they were at `at` (nanoseconds).
 pub fn Undo.recall(mut u: Undo, msgs: Vec<app.types.Msg>, at: u64, cwd: str) needs { std.sys.Fs, std.sys.Env } {
+    if !u.seen.is_empty() { return }
     let raws: Vec<str> = []
     for m in msgs {
         for c in m.calls {
@@ -100,6 +96,11 @@ pub fn Undo.recall(mut u: Undo, msgs: Vec<app.types.Msg>, at: u64, cwd: str) nee
 
 /// The editor could not save the last change: the model knows the file as it was before.
 pub fn Undo.not_saved(mut u: Undo) { u.seen = std.mem.take(mut u.editor.known) }
+
+/// Around a command: what it changes in a git repository can be taken back too.
+pub fn Undo.before(mut u: Undo, command: str, cwd: str) needs { app.sys.C, std.sys.Fs, std.sys.Env } { u.watch.before(mut u.log, command, cwd) }
+
+pub fn Undo.after(mut u: Undo) needs { app.sys.C, std.sys.Fs, std.sys.Env } { u.watch.after(mut u.log) }
 
 priv fn Undo.saw(mut u: Undo, path: str, text: str) {
     u.seen.retain { s => s.path != path }
@@ -195,7 +196,7 @@ pub fn read(args: str, cwd: str, mut u: Undo) -> app.types.ToolResult needs {
         .Ok(f) => f,
         .Err(why) => return cant( .Read, label, rel, why),
     }
-    if file.stamp == 0 && u.editor.text is .None { return failure( .Read, move label, missing_message(rel, target)) }
+    if file.stamp == 0 && u.editor.text is .None { return failure( .Read, move label, missing_message(raw_path, cwd)) }
     let text: str = u.current(file) ?? ""
     if text.starts_with("%PDF-") || (text.is_empty() && !file.data.is_empty() && u.editor.text is .None) {
         return match app.images.of_bytes(file.data, rel) {
@@ -412,7 +413,7 @@ pub fn edit(args: str, cwd: str, mut u: Undo) -> app.types.ToolResult needs {
     let path: str = resolve(raw_path, cwd)
     let rel: str = display_path(path, cwd)
     let label: str = "Edit $rel"
-    let edits: Vec<Edit> = match edits_from_args(args) {
+    let edits: Vec<app.edits.Edit> = match app.edits.parse(args) {
         .Ok(v) => v,
         .Err(msg) => return failure( .Edit, move label, msg),
     }
@@ -424,14 +425,14 @@ pub fn edit(args: str, cwd: str, mut u: Undo) -> app.types.ToolResult needs {
         .Ok(f) => f,
         .Err(why) => return cant( .Edit, label, rel, why),
     }
-    if file.stamp == 0 && u.editor.text is .None { return failure( .Edit, move label, missing_message(rel, target)) }
+    if file.stamp == 0 && u.editor.text is .None { return failure( .Edit, move label, missing_message(raw_path, cwd)) }
     let old: str = match u.current(file) {
         .Some(t) => t,
         .None => return cant( .Edit, label, rel, BINARY),
     }
     // Text that is there word for word can be replaced without touching what somebody else changed; a likeness is not enough then.
     let news = u.news(target, file, old)
-    let updated = match make_edit(old, edits, rel, news is .Some(_)) {
+    let updated = match app.edits.apply(old, edits, rel, news is .Some(_)) {
         .Ok(t) => t,
         .Err(why) => {
             let .Some(lines) = news else { return failure( .Edit, move label, why) }
@@ -484,7 +485,7 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env } {
         if code != 0 { return .Some(app.checkpoint.reason(code)) }
     }
     let fresh = u.log.put(target, raw.view_of())
-    u.log.add(app.checkpoint.Change { path: target.clone(), old: before, fresh: fresh, old_mode: file.mode, mode: file.mode, keep: near.len() })
+    u.log.add([app.checkpoint.Change { path: target.clone(), old: before, fresh: fresh, old_mode: file.mode, mode: file.mode, keep: near.len() }])
     u.saw(target, text)
     .None
 }
@@ -546,8 +547,8 @@ pub fn preview(name: str, args: str, cwd: str, cols: u64) -> Vec<str> needs { ap
     let next = if name == "write" {
         like_before(old, app.json.text_at(args, "content") ?? return [])
     } else {
-        let .Ok(edits) = edits_from_args(args) else { return [] }
-        let .Ok(text) = make_edit(old, edits, display_path(path, cwd), false) else { return [] }
+        let .Ok(edits) = app.edits.parse(args) else { return [] }
+        let .Ok(text) = app.edits.apply(old, edits, display_path(path, cwd), false) else { return [] }
         text
     }
     app.diff.rows(old, next, cols, PREVIEW_MAX_ROWS)
@@ -614,10 +615,6 @@ priv fn has_bom(s: str) -> bool {
     s.starts_with("\u{feff}")
 }
 
-priv fn fold_crlf(s: str) -> str {
-    s.replace("\r\n", "\n")
-}
-
 priv fn to_crlf(s: str) -> str {
     s.replace("\n", "\r\n")
 }
@@ -661,38 +658,34 @@ priv fn real_target(path: str, cwd: str) -> Result<str, str> needs {
     .Ok(r)
 }
 
-priv fn near_name(a: str, b: str) -> bool {
-    let ab: [u8] = a
-    let bb: [u8] = b
-    if ab.len < 2 || bb.len < 2 { return false }
-    if a.contains(b) || b.contains(a) { return true }
-    ab.len <= bb.len + 2 && bb.len <= ab.len + 2 && ab.len > 2 && bb.len > 2 && std.bytes.eq(ab[0..3], bb[0..3])
-}
-
-priv fn missing_message(rel: str, path: str) -> str needs {
-    std.sys.Fs
-} {
-    let msg: str = std.text.concat("File not found: ", rel)
-    let parent: str = std.path.parent(path) ?? "."
-    let leaf: str = std.path.file_name(path) ?? path
-    let entries: Vec<std.sys.DirEntry> = try {
-        std.sys.Fs.list(parent)?
-    }
-    catch {
-        std.sys.IoError {
-            ..
-        } =>
-        return msg,
-    }
-    for e in entries {
-        if near_name(e.name, leaf) {
-            put(mut msg, " (did you mean: ")
-            put(mut msg, e.name)
-            put(mut msg, "?)")
-            break
+/// Says that the file is not there, and names up to three files of the workspace that may be meant.
+priv fn missing_message(rel: str, cwd: str) -> str needs { std.sys.Fs } {
+    let leaf = std.path.file_name(rel) ?? ""
+    let names: Vec<str> = ["", "", ""]
+    let scores: [u64; 3] = [0; 3]
+    for path in move app.search.index(cwd, SEARCHED_FILES) {
+        let same = app.edits.likeness(std.text.ascii_lower_str(std.path.file_name(path) ?? ""), std.text.ascii_lower_str(leaf))
+        if same < 55 { continue }
+        let score = same * 100 + app.edits.likeness(path, rel)
+        // Into the place that its score earns; the last one drops out.
+        for i in 0..3 {
+            if score > scores[i] {
+                let worse = std.mem.replace(mut names[i], path.clone())
+                path = worse
+                let less = scores[i]
+                scores[i] = score
+                score = less
+            }
         }
     }
-    msg
+    let out = "File not found: $rel"
+    for i in 0..3 {
+        if scores[i] == 0 { break }
+        out.push(if i == 0 { ". Did you mean " } else { " or " })
+        out.push(names[i])
+    }
+    if scores[0] > 0 { out.push("?") }
+    out
 }
 
 priv fn count_lines(s: str) -> u64 {
@@ -779,511 +772,11 @@ priv fn want_outline(args: str, path: str, body: str) -> bool {
     }
 }
 
-priv fn is_ws(b: u8) -> bool {
-    b == ' ' || b == '\t'
-}
-
-priv fn trim_range(s: str, a: u64, b: u64) -> (u64, u64) {
-    let lo: u64 = a
-    let hi: u64 = b
-    while lo < hi && is_ws(s.byte(lo)) {
-        lo += 1
-    }
-    while hi > lo && is_ws(s.byte(hi - 1)) {
-        hi -= 1
-    }
-    (lo, hi)
-}
-
-priv fn norm_eq(a: str, a0: u64, a1: u64, b: str, b0: u64, b1: u64) -> bool {
-    let (x, y): (u64, u64) = trim_range(a, a0, a1)
-    let (u, v): (u64, u64) = trim_range(b, b0, b1)
-    let i: u64 = x
-    let j: u64 = u
-    loop {
-        while i < y && is_ws(a.byte(i)) {
-            i += 1
-        }
-        while j < v && is_ws(b.byte(j)) {
-            j += 1
-        }
-        if i >= y || j >= v {
-            return i >= y && j >= v
-        }
-        if a.byte(i) != b.byte(j) {
-            return false
-        }
-        i += 1
-        j += 1
-    }
-}
-
-priv fn split_line_spans(s: str) -> Vec<(u64, u64)> {
-    let out: Vec<(u64, u64)> = []
-    let pos: u64 = 0
-    while pos < s.len() {
-        let nl: Option<u64> = line_end_from(s, pos)
-        let e: u64 = nl ?? s.len()
-        out.push((pos, e))
-        if nl is .Some(x) {
-            pos = x + 1
-        } else {
-            break
-        }
-    }
-    out
-}
-
-priv fn line_number_at(s: str, off: u64) -> u64 {
-    let lim: u64 = if off < s.len() {
-        off
-    } else {
-        s.len()
-    }
-    std.text.count(s[0..lim], "\n") + 1
-}
-
-priv fn indent_string(s: str, a: u64, b: u64) -> str {
-    let i: u64 = a
-    while i < b && is_ws(s.byte(i)) {
-        i += 1
-    }
-    if i <= a {
-        return ""
-    }
-    s[a..i].clone()
-}
-
-priv fn file_line_indent(s: str, start: u64) -> str {
-    let nl: Option<u64> = line_end_from(s, start)
-    let e: u64 = nl ?? s.len()
-    indent_string(s, start, e)
-}
-
-priv fn reindent(text: str, old_base: str, file_base: str) -> str {
-    if old_base == file_base {
-        return text.clone()
-    }
-    let swap_style: bool = old_base.len() > 0 && file_base.len() > 0
-    && ((old_base.byte(0) == ' ' && file_base.byte(0) == '\t') || (old_base.byte(0) == '\t' && file_base.byte(0) == ' '))
-    let out: str = buf(text.len() + file_base.len() + 8)
-    let pos: u64 = 0
-    loop {
-        let nl: Option<u64> = line_end_from(text, pos)
-        let e: u64 = nl ?? text.len()
-        let (x, y): (u64, u64) = trim_range(text, pos, e)
-        if x < y {
-            let rest: u64 = if old_base.len() > 0 && text[pos..e].starts_with(old_base) {
-                pos + old_base.len()
-            } else {
-                pos
-            }
-            if swap_style && rest > pos {
-                put(mut out, file_base)
-                let r: u64 = rest
-                while r + old_base.len() <= e && text[r..r + old_base.len()] == old_base {
-                    put(mut out, file_base)
-                    r += old_base.len()
-                }
-                put(mut out, text[r..e])
-            } else {
-                put(mut out, file_base)
-                put(mut out, text[rest..e])
-            }
-        }
-        if nl is .Some(x2) {
-            putc(mut out, 10u8)
-            pos = x2 + 1
-            if pos >= text.len() {
-                break
-            }
-        } else {
-            break
-        }
-    }
-    out
-}
-
-priv fn apply_reps(content: str, reps: Vec<(u64, u64, str)>) -> str {
-    let out: str = buf(content.len() + 32)
-    let last: u64 = 0
-    for i in 0..reps.len() {
-        let start: u64 = reps[i].0
-        let end: u64 = reps[i].1
-        if start < last || start > content.len() || end > content.len() || end < start {
-            continue
-        }
-        put(mut out, content[last..start])
-        put(mut out, reps[i].2)
-        last = end
-    }
-    put(mut out, content[last..])
-    out
-}
-
-priv fn overlap_msg(a: u64, b: u64) -> str {
-    let lo: u64 = if a < b {
-        a
-    } else {
-        b
-    }
-    let hi: u64 = if a < b {
-        b
-    } else {
-        a
-    }
-    let out: str = buf(100)
-    put(mut out, "edit ")
-    putn(mut out, lo)
-    put(mut out, " overlaps edit ")
-    putn(mut out, hi)
-    put(mut out, "; make old_text ranges non-overlapping")
-    out
-}
-
-priv fn exact_spans(content: str, old: str, all: bool) -> Vec<(u64, u64)> {
-    let out: Vec<(u64, u64)> = []
-    if old.len() == 0 || content.len() < old.len() {
-        return out
-    }
-    let pos: u64 = 0
-    while pos + old.len() <= content.len() {
-        let found: Option<u64> = try {
-            Option.Some(content.find_from(old, pos)?)
-        }
-        catch {
-            std.NotFound {
-                ..
-            } =>
-            Option.None,
-        }
-        let .Some(at) = found else {
-            break
-        }
-        out.push((at, at + old.len()))
-        if !all && out.len() > 1 {
-            break
-        }
-        pos = at + old.len()
-    }
-    out
-}
-
-priv fn duplicate_msg(rel: str, content: str, spans: Vec<(u64, u64)>) -> str {
-    let msg: str = std.text.concat("old_text appears multiple times in ", rel)
-    put(mut msg, " first at line ")
-    putn(mut msg, line_number_at(content, spans[0].0))
-    put(mut msg, ". Add surrounding lines or pass all=true.")
-    msg
-}
-
-priv fn line_dist(a: str, b: str) -> u64 {
-    let na: u64 = a.len()
-    let nb: u64 = b.len()
-    let d: u64 = if na > nb {
-        na - nb
-    } else {
-        nb - na
-    }
-    let lim: u64 = if na < nb {
-        na
-    } else {
-        nb
-    }
-    let k: u64 = 0
-    while k < lim && a.byte(k) == b.byte(k) {
-        k += 1
-    }
-    d +(lim - k)
-}
-
-priv fn closest_msg(content: str, rel: str, old: str, old_lines: Vec<(u64, u64)>, file_lines: Vec<(u64, u64)>) -> str {
-    let msg: str = std.text.concat("old_text not found in ", rel)
-    put(mut msg, " (tried exact and whitespace-insensitive matching).\n")
-    if file_lines.len() == 0 || old_lines.len() == 0 {
-        put(mut msg, "The file has no lines to compare.")
-        return msg
-    }
-    let (o0, o1): (u64, u64) = trim_range(old, old_lines[0].0, old_lines[0].1)
-    let needle: view str = old[o0..o1]
-    let best_idx: u64 = 0
-    let best_d: u64 = 1_000_000_000
-    let lim: u64 = if file_lines.len() < 2000 {
-        file_lines.len()
-    } else {
-        2000
-    }
-    for i in 0..lim {
-        let (f0, f1): (u64, u64) = trim_range(content, file_lines[i].0, file_lines[i].1)
-        let cand: view str = content[f0..f1]
-        let d: u64 = line_dist(needle, cand)
-        if d < best_d {
-            best_d = d
-            best_idx = i
-        }
-    }
-    let from: u64 = if best_idx > 1 {
-        best_idx - 1
-    } else {
-        0
-    }
-    let to: u64 = from + old_lines.len() + 3
-    if to > file_lines.len() {
-        to = file_lines.len()
-    }
-    if to > from + 8 {
-        to = from + 8
-    }
-    put(mut msg, "Closest lines:\n")
-    for i in from..to {
-        let a: u64 = file_lines[i].0
-        let b: u64 = file_lines[i].1
-        putn(mut msg, i + 1)
-        putc(mut msg, 9u8)
-        let end: u64 = b
-        if end > a && content.byte(end - 1) == '\r' {
-            end -= 1
-        }
-        put(mut msg, content[a..end])
-        putc(mut msg, 10u8)
-    }
-    msg
-}
-
-priv fn plan_fuzzy(content: str, old: str, repl: str, all: bool, rel: str, owner: u64) -> Result<Vec<Rep>, str> {
-    let old_lines: Vec<(u64, u64)> = split_line_spans(old)
-    let file_lines: Vec<(u64, u64)> = split_line_spans(content)
-    if old_lines.len() == 0 || old_lines.len() > file_lines.len() {
-        return .Err(closest_msg(content, rel, old, old_lines, file_lines))
-    }
-    let ends_nl: bool = old.len() > 0 && old.byte(old.len() - 1) == '\n'
-    let n: u64 = old_lines.len()
-    let matches: Vec<(u64, u64)> = []
-    let limit_start: u64 = file_lines.len() - n + 1
-    for start in 0..limit_start {
-        let matched: bool = for j in 0..n {
-            let fl: (u64, u64) = file_lines[start + j]
-            let ol: (u64, u64) = old_lines[j]
-            if !norm_eq(content, fl.0, fl.1, old, ol.0, ol.1) {
-                break false
-            }
-        } else {
-            true
-        }
-        if matched {
-            let s: u64 = file_lines[start].0
-            let last_line: (u64, u64) = file_lines[start + n - 1]
-            let e: u64 = if ends_nl && last_line.1 < content.len() && content.byte(last_line.1) == '\n' {
-                last_line.1 + 1
-            } else {
-                last_line.1
-            }
-            matches.push((s, e))
-            if !all && matches.len() > 1 {
-                break
-            }
-        }
-    }
-    if matches.len() == 0 {
-        return .Err(closest_msg(content, rel, old, old_lines, file_lines))
-    }
-    if matches.len() > 1 && !all {
-        return .Err(duplicate_msg(rel, content, matches))
-    }
-    let old_base: str = indent_string(old, old_lines[0].0, old_lines[0].1)
-    let reps: Vec<Rep> = []
-    let prev_end: u64 = 0
-    for i in 0..matches.len() {
-        let start: u64 = matches[i].0
-        let end: u64 = matches[i].1
-        if reps.len() > 0 && start < prev_end {
-            continue
-        }
-        let file_base: str = file_line_indent(content, start)
-        let rep: str = reindent(repl, old_base, file_base)
-        if ends_nl && !rep.ends_with("\n") {
-            put(mut rep, "\n")
-        }
-        reps.push(Rep {
-            start: start, end: end, repl: rep, owner: owner
-        })
-        prev_end = end
-    }
-    .Ok(reps)
-}
-
-priv fn plan_one(content: str, e: Edit, rel: str, owner: u64, strict: bool) -> Result<Vec<Rep>, str> {
-    if e.old.len() == 0 {
-        return .Err("old_text must not be empty")
-    }
-    let old: str = fold_crlf(e.old)
-    let repl: str = fold_crlf(e.fresh)
-    if old == repl {
-        return .Err("No change: old_text and new_text are identical")
-    }
-    let spans: Vec<(u64, u64)> = exact_spans(content, old, e.all)
-    if spans.len() > 0 {
-        if spans.len() > 1 && !e.all {
-            return .Err(duplicate_msg(rel, content, spans))
-        }
-        let reps: Vec<Rep> = []
-        for i in 0..spans.len() {
-            reps.push(Rep {
-                start: spans[i].0, end: spans[i].1, repl: repl.clone(), owner: owner
-            })
-        }
-        return .Ok(reps)
-    }
-    if strict { return .Err("old_text is not in it word for word.") }
-    plan_fuzzy(content, old, repl, e.all, rel, owner)
-}
-
-priv fn apply_edits(folded: str, edits: Vec<Edit>, rel: str, strict: bool) -> Result<str, str> {
-    let total: u64 = edits.len()
-    let all_reps: Vec<Rep> = []
-    for i in 0..total {
-        match plan_one(folded, edits[i], rel, i + 1, strict) {
-            .Ok(rs) => {
-                for r in move rs {
-                    all_reps.push(r)
-                }
-            },
-            .Err(msg) => {
-                if total > 1 {
-                    return .Err(indexed_msg(i + 1, msg.clone()))
-                }
-                return .Err(msg)
-            },
-        }
-    }
-    if total > 1 {
-        let i: u64 = 1
-        while i < all_reps.len() {
-            let j: u64 = i
-            while j > 0 && all_reps[j].start < all_reps[j - 1].start {
-                all_reps.swap(j, j - 1)
-                j -= 1
-            }
-            i += 1
-        }
-    }
-    let reps: Vec<(u64, u64, str)> = []
-    let last_end: u64 = 0
-    let last_owner: u64 = 0
-    for i in 0..all_reps.len() {
-        let start: u64 = all_reps[i].start
-        let end: u64 = all_reps[i].end
-        if start < last_end {
-            if all_reps[i].owner != last_owner {
-                return .Err(overlap_msg(all_reps[i].owner, last_owner))
-            }
-            continue
-        }
-        reps.push((start, end, all_reps[i].repl.clone()))
-        last_end = end
-        last_owner = all_reps[i].owner
-    }
-    .Ok(apply_reps(folded, reps))
-}
-
-priv fn indexed_msg(n: u64, msg: str) -> str {
-    let out: str = buf(32 + msg.len())
-    put(mut out, "edit ")
-    putn(mut out, n)
-    put(mut out, ": ")
-    put(mut out, msg)
-    out
-}
-
-priv fn edit_field_msg(idx: u64, field: str) -> str {
-    let out: str = buf(48 + field.len())
-    put(mut out, "edits[")
-    putn(mut out, idx)
-    put(mut out, "].")
-    put(mut out, field)
-    put(mut out, " must be a string")
-    out
-}
-
-priv fn edits_from_args(args: str) -> Result<Vec<Edit>, str> {
-    let old_opt: Option<str> = app.json.text_at(args, "old_text")
-    let new_opt: Option<str> = app.json.text_at(args, "new_text")
-    if old_opt is .Some(_) || new_opt is .Some(_) {
-        let half: str = "edit requires old_text and new_text"
-        let .Some(old) = old_opt else { return .Err(half) }
-        let .Some(fresh) = new_opt else { return .Err(half) }
-        return .Ok([Edit { old: old, fresh: fresh, all: app.json.bool_at(args, "all") ?? false }])
-    }
-    let .Some(span) = app.json.find_field(args, "edits") else {
-        return .Err("edit requires old_text and new_text, or an edits array of {old_text, new_text}")
-    }
-    let .Some(items) = app.json.array_items(args, span.0, span.1) else {
-        return .Err("edits must be an array of {old_text, new_text}")
-    }
-    let out: Vec<Edit> = []
-    for item in items {
-        let one = args[item.0..item.1]
-        if !one.starts_with("{") {
-            return .Err("edits must contain {old_text, new_text} objects")
-        }
-        let .Some(old) = app.json.text_at(one, "old_text") else {
-            return .Err(edit_field_msg(out.len(), "old_text"))
-        }
-        let .Some(fresh) = app.json.text_at(one, "new_text") else {
-            return .Err(edit_field_msg(out.len(), "new_text"))
-        }
-        out.push(Edit { old: old, fresh: fresh, all: app.json.bool_at(one, "all") ?? false })
-    }
-    if out.len() == 0 { .Err("edits must not be empty") } else { .Ok(out) }
-}
-
 priv fn with_bom(s: str) -> str {
     let out: str = buf(s.len() + 3)
     put(mut out, "\u{feff}")
     put(mut out, s)
     out
-}
-
-/// The text after the edits. `strict` takes no old_text that is merely alike.
-priv fn make_edit(original: str, edits: Vec<Edit>, rel: str, strict: bool) -> Result<str, str> {
-    let bom: bool = has_bom(original)
-    let body: str = if bom {
-        original[3..].clone()
-    } else {
-        original.clone()
-    }
-    // Lines that end in both ways keep their ends when the old text is there as it is.
-    let ends = std.text.count(body, "\r\n")
-    if ends > 0 && ends < std.text.count(body, "\n") && apply_edits(body, edits, rel, true) is .Ok(kept) && kept != body {
-        return .Ok(if bom { with_bom(kept) } else { kept })
-    }
-    let folded: str = fold_crlf(body)
-    let next: str = match apply_edits(folded, edits, rel, strict) {
-        .Ok(s) => s,
-        .Err(msg) => return .Err(msg.clone()),
-    }
-    let fixed: str = if ends > 0 {
-        to_crlf(next)
-    } else {
-        next
-    }
-    let updated: str = if bom {
-        with_bom(fixed)
-    } else {
-        fixed
-    }
-    if updated == original {
-        return .Err(no_change_message(rel))
-    }
-    .Ok(updated)
-}
-
-priv fn no_change_message(rel: str) -> str {
-    let msg: str = ""
-    put(mut msg, "No change: the edit leaves ")
-    put(mut msg, rel)
-    put(mut msg, " the same")
-    msg
 }
 
 priv fn write_label_text(rel: str, added: u64, removed: u64, existed: bool) -> str {
