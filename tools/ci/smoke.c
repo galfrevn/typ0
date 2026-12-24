@@ -704,6 +704,7 @@ static void key(void) {
     check(shows(fd, "goes out once the key works", 10), "without a key the first thing is the question for one", seen);
     type(fd, "\33[200~vck_nobody-can-check\33[201~\r");
     check(shows(fd, "No answer from the gateway", 10), "without a network the program says so", seen);
+    usleep(500000); /* an enter right after it would be one for the question */
     type(fd, "\r");
     check(shows(fd, "say hello", 5), "and enter sends the prompt, which was not lost", seen);
     type(fd, "\33");

@@ -98,7 +98,7 @@ priv struct App {
     armed_until: u64 = 0
     /// The program asks for a key: `secret` takes the keys, and `comp` keeps what the user wanted to say.
     login: bool = false
-    /// The question has closed, and no key was pressed since.
+    /// The question has closed, and nothing was typed since.
     just_closed: bool = false
     secret: app.composer.Composer = app.composer.Composer.new()
     /// Prompts on their way back to the box, or, when `held`, those that go out once the key works.
@@ -2184,12 +2184,17 @@ priv fn app_handle_key(mut ui: App, k: app.keys.Key, now: u64) needs { app.sys.C
     }
     // A panel that came while the details covered it shows only when this key closes them.
     if ui.under is .Some(_) && ui.quiet_until > 0 { ui.quiet_until = std.u64.saturating_add(now, QUIET_MS) }
-    let secret = match k {
-        .Paste(text) | .Text(text) => text.len() >= 20 && app.login.is_secret(text),
-        _ => false,
+    let typed = match k {
+        .Paste(text) | .Text(text) => text.clone(),
+        _ => "",
     }
-    // The question that this key was for has closed a moment ago, maybe by itself.
-    if std.mem.replace(mut ui.just_closed, false) && secret && now < ui.quiet_until { app_ask_key(mut ui, ui.login_name.clone()) }
+    let secret = typed.len() >= 20 && app.login.is_secret(typed)
+    if ui.just_closed && now < ui.quiet_until {
+        // This was for the question, which has closed a moment ago, maybe by itself.
+        if k is .Enter { return }
+        if secret { app_ask_key(mut ui, ui.login_name.clone()) }
+    }
+    if !typed.is_empty() { ui.just_closed = false }
     // Whoever types while a turn ends for its key does not mean the question. Who pastes a key or wants to leave does.
     if ui.login && ui.under is .None && (now >= ui.quiet_until || secret || k is .Esc || (k is .Ctrl(c) && c == 'c')) {
         if secret { ui.quiet_until = 0 }
