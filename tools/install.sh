@@ -49,4 +49,12 @@ cp "$tmpdir/$asset" "$staged" || die "could not copy typ0"
 chmod 0755 "$staged" || die "could not make typ0 executable"
 mv -f "$staged" "$bindir/typ0" || die "could not install typ0"
 staged=""
-case ":${PATH:-}:" in *":$bindir:"*) say "Installed typ0 to $bindir/typ0" ;; *) say "Installed typ0 to $bindir/typ0 (add $bindir to PATH)" ;; esac
+say "Installed typ0 to $bindir/typ0"
+case ":${PATH:-}:" in *":$bindir:"*) exit ;; esac
+case "${SHELL:-}" in
+  */zsh) add="echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> ~/.zshrc" ;;
+  */fish) add="fish_add_path ~/.local/bin" ;;
+  *) add="echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> ~/.bashrc" ;;
+esac
+say "That folder is not in your PATH yet. Run this once, and open a new terminal:"
+say "  $add"

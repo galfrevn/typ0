@@ -478,6 +478,27 @@ static void resume(void) {
     close_session(pid, fd);
 }
 
+/* What a "!" command printed is for the model: the user gets back only what the user wrote. */
+static void bang(void) {
+    int fd;
+    first_reply = last_reply = ANSWER;
+    pid_t pid = open_session("bang", "", &fd);
+    type(fd, "!echo from-$((40 + 2))\r");
+    check(shows(fd, "from-42", 10), "a line that starts with ! runs", seen);
+    usleep(300000);
+    type(fd, "say hello\r");
+    check(shows(fd, "finished.", 10), "a prompt follows it", seen);
+    usleep(300000);
+    type(fd, "/fork\r");
+    check(shows(fd, "say hello", 10) && !strstr(seen, "user-command"), "/fork lists the prompt", seen);
+    type(fd, "\r");
+    check(shows(fd, "say hello", 10) && !strstr(seen, "user-command"), "the prompt alone is back in the input box", seen);
+    usleep(300000);
+    type(fd, "\r");
+    check(shows(fd, "finished.", 10) && strstr(last_request, "from-42\\n</user-command>\\nsay hello"), "the model still gets what the command printed", last_request);
+    close_session(pid, fd);
+}
+
 /* Dropped names of 0.0.5 lead to another theme; the menu shows a theme while its name is typed, and keeps the chosen one. */
 static void theme(void) {
     int fd;
@@ -810,7 +831,7 @@ static const struct {
 } CASES[] = {
     {"refused", start_refused}, /* it takes the longest, so the others run meanwhile */
     {"headless", headless}, {"interactive", interactive}, {"keys", keys}, {"page", page}, {"comment", comment}, {"long", long_reply}, {"undo", undo}, {"many", undo_many},
-    {"diff", diff}, {"resume", resume}, {"theme", theme}, {"earlier", earlier}, {"upgrade", upgrade}, {"each", each}, {"secrets", secrets}, {"pr", pull_request},
+    {"diff", diff}, {"resume", resume}, {"bang", bang}, {"theme", theme}, {"earlier", earlier}, {"upgrade", upgrade}, {"each", each}, {"secrets", secrets}, {"pr", pull_request},
     {"tricks", tricks}, {"git-settings", git_settings}, {"other-git", other_git}, {"strict", strict},
     {"codes", codes}, {"doctor", doctor}, {"broken", broken}, {"endless", endless}, {"login", sign_in}, {"address", address}, {"key", key}, {"late-key", late_key}, {"starts", starts}, {"refused", refused},
 };

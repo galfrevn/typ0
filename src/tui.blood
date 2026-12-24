@@ -20,6 +20,7 @@ priv const HINT_TEXT: str = "interactive mode needs a terminal; use `ask` for a 
 priv const DIFF: str = "d='git --no-pager diff --color=always'; $$d HEAD 2>/dev/null || $$d; git ls-files -oz --exclude-standard | xargs -0 -n1 $$d --no-index -- /dev/null"
 
 priv const SKILL: str = "Skill"
+priv const LEFT: str = "as you left them:\n"
 priv const BANG_ROWS: u64 = 40
 priv const UNDO_ROWS: u64 = 16
 priv const BANG_BYTES: u64 = 1_000_000
@@ -285,7 +286,7 @@ priv fn app_clear_note(mut ui: App) {
 
 priv fn app_base_note(a: App) -> str {
     if a.a.cfg.mode == .Full {
-        return "Full access enabled: permission checks disabled"
+        return "permission checks are off"
     }
     ""
 }
@@ -356,7 +357,7 @@ priv fn app_job_note_rows(notes: Vec<str>, cols: u64) -> Vec<str> {
 }
 
 priv fn app_spinner_word(a: App, now: u64) -> str {
-    if a.a.has_retry { return "Trying again in ${app.activity.time_text(app_now_sub(a.a.retry_deadline, now) + 999)}, esc stops" }
+    if a.a.has_retry { return "Trying again in ${app.activity.time_text(app_now_sub(a.a.retry_deadline, now) + 999)}, esc stops, /model asks another" }
     match a.a.phase {
         .Waiting => "Working",
         .Tools => if a.a.looking { "Keeping a way back for /undo" } else { "Running" },
@@ -417,6 +418,8 @@ priv fn app_build_frame(mut ui: App, now: u64) -> app.screen.Frame needs { app.s
     }
     let has_body = false
     if stream_tail.len() > 0 {
+        // Without its empty row a new paragraph would stick to the last one, and jump once it is complete.
+        if live.is_empty() && !ui.gap_above && stream_tail[0].is_empty() { app_push_row(mut live, "") }
         app_live_add(mut live, move stream_tail)
         has_body = true
     }
@@ -453,7 +456,7 @@ priv fn app_build_frame(mut ui: App, now: u64) -> app.screen.Frame needs { app.s
         app_push_row(mut live, ui.spin_row.clone())
         if ui.a.tries > 0 && (ui.a.phase == .Waiting || ui.a.phase == .Compacting) {
             let tries = if ui.a.tries == 1 { "" } else { " (${ui.a.tries} times)" }
-            app_push_row(mut live, app.width.fit(app.style.paint(app.style.DIM, "  ${ui.a.retry_why.replace("\n", " ")}$tries · /model asks another"), cols))
+            app_push_row(mut live, app.width.fit(app.style.paint(app.style.DIM, "  ${ui.a.retry_why.replace("\n", " ")}$tries"), cols))
         }
         app_push_row(mut live, "")
     }
@@ -511,7 +514,7 @@ priv fn app_frame_status(ui: App, cols: u64, now: u64) -> Vec<str> {
         if cols >= 40 {
             let extras = app_status_right(ui)
             if !extras.is_empty() {
-                if right.is_empty() { right = extras } else { right = "$extras · $right" }
+                if right.is_empty() { right = extras } else if cols >= 80 { right = "$extras · $right" }
             }
         }
         app_push_row(mut out, app.activity.status(ui.a.cfg.mode, model, ui.a.cfg.effort, right, cols))
@@ -663,7 +666,7 @@ priv fn app_picked(ui: App) -> Option<view app.menu.Item> from { ui } {
 }
 
 priv fn app_show_menu(mut ui: App, title: str, move items: Vec<app.menu.Item>, hint: str, rows: u64, kind: u8) {
-    let cap = std.num.max(1u64, ui.scr.rows.saturating_sub(5))
+    let cap = std.num.max(1u64, ui.scr.rows.saturating_sub(6))
     ui.menu = app.menu.Menu {
         title: title.clone(),
         items: move items,
@@ -1372,18 +1375,30 @@ priv fn app_replay_prompt(mut ui: App, message: str) {
         app_rules_row(mut ui, app.rules.path_of(text))
         return
     }
-    if text.starts_with(app.compact.SUMMARY_NOTE) || text.starts_with("Background job update:") {
+    if text.starts_with(app.compact.SUMMARY_NOTE) || app.session.is_note(text) {
         app_notice_block(mut ui, if text.starts_with("B") { text } else { "Context compacted" }, false)
         return
     }
-    while text.starts_with("<user-command>\n$$ ") {
-        let end = text.find("\n</user-command>\n") ?? break
-        let line = text.find_from("\n", 17) ?? break
-        app_commit_block(mut ui, app.activity.prompt_card("!${text[17..std.num.min(line, end)]}", cols))
-        if line < end { app_commit_block(mut ui, app_bang_rows(text[line + 1..end].clone(), cols)) }
-        text = text[end + 17..].clone()
+    let own = app.session.own_from(text)
+    app_replay_notes(mut ui, text[0..own].clone())
+    app_commit_block(mut ui, app.activity.prompt_card(text[own..].clone(), cols))
+}
+
+/// What "!" commands and /undo showed.
+priv fn app_replay_notes(mut ui: App, notes: str) {
+    for part in notes.split("\n</user-command>\n") {
+        if part.is_empty() { continue }
+        let note = part.replace("<user-command>\n", "")
+        let line = note.find("\n") ?? note.len()
+        if note.starts_with("$$ ") {
+            app_commit_block(mut ui, app.activity.prompt_card("!${note[2..line]}", ui.scr.cols))
+            if line < note.len() { app_commit_block(mut ui, app_bang_rows(note[line + 1..].clone(), ui.scr.cols)) }
+        } else {
+            // The model is told more than was on the screen.
+            let from = if (try note.find(LEFT)) is .Ok(i) { i + LEFT.len() } else { 0 }
+            app_notice_block(mut ui, note[from..].clone(), false)
+        }
     }
-    app_commit_block(mut ui, app.activity.prompt_card(text, cols))
 }
 
 /// Goes on with the cost and the model of a saved conversation.
@@ -1500,24 +1515,22 @@ priv fn app_fork_prompt(mut ui: App, value: str, now: u64) needs { app.sys.C, st
         idx = std.u64.saturating_add(std.u64.saturating_mul(idx, 10), (c - '0').to_u64())
     }
     if !ok || ui.a.msgs.get_view(idx) is .None { return }
-    let prompt = if ui.a.msgs.get_view(idx) is .Some(m) { m.text.clone() } else { "" }
+    let text = if ui.a.msgs.get_view(idx) is .Some(m) { m.text.clone() } else { "" }
     let pics = app.images.labelled(ui.a.msgs)
     let adj = ui.a.msgs.get_view(0) is .Some(m0) && m0.role == .System
     let keep = if adj && idx > 0 { idx - 1 } else { idx }
-    if keep == 0 {
-        app_reset_session(mut ui)
-        ui.comp.put_before(prompt)
-        ui.a.pics = pics
+    if keep == 0 { app_reset_session(mut ui) }
+    else if app.session.fork(ui.a.session, keep, app.sys.C.unix_ms()) is .Some(nid) { app_load_session(mut ui, nid) }
+    else {
+        app_notice_block(mut ui, "Could not fork the session", true)
         return
     }
-    match app.session.fork(ui.a.session, keep, app.sys.C.unix_ms()) {
-        .Some(nid) => {
-            app_load_session(mut ui, nid)
-            ui.comp.put_before(prompt)
-            ui.a.pics = pics
-        }
-        .None => app_notice_block(mut ui, "Could not fork the session", true),
-    }
+    // What "!" printed before the prompt goes with it again.
+    let own = app.session.own_from(text)
+    ui.bang_notes = text[0..own].clone()
+    app_replay_notes(mut ui, ui.bang_notes.clone())
+    ui.comp.put_before(text[own..].clone())
+    ui.a.pics = pics
 }
 
 @inline(never)
@@ -1690,8 +1703,8 @@ priv fn app_cmd_undo(mut ui: App, rest: str, redo: bool) needs { app.sys.C, std.
             if more > 0 { lines.push("… ${app.search.counted(more, "more file", "more files")}") }
             let text = std.text.join(lines, "\n")
             app_notice_block(mut ui, if redo { text } else { "$text\n/redo brings it back" }, false)
-            let now_as = if redo { "/redo\nThese files are again as you left them:" } else { "/undo\nThese files are no longer as you left them:" }
-            app_note_command(mut ui, "$now_as\n$text")
+            let now_as = if redo { "/redo\nThese files are again $LEFT" } else { "/undo\nThese files are no longer $LEFT" }
+            app_note_command(mut ui, "$now_as$text")
         },
         .Err(why) => app_notice_block(mut ui, why, true),
     }
@@ -1827,7 +1840,8 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
             let id = if other { rest[0..space].clone() } else { ui.a.session.clone() }
             let title = if other { rest[space + 1..].clone() } else { rest.clone() }
             if rest.is_empty() {
-                app_notice_block(mut ui, "Say the title too: /rename Login page", true)
+                app_notice_block(mut ui, "Say the title too: /rename Login page", false)
+                ui.comp.set("/rename ")
             } else if app.session.rename(id, app.picker.clean(title)) {
                 app_flash_note(mut ui, "Renamed", now)
             } else {
@@ -1837,6 +1851,11 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
         .Race => { app_aside(mut ui, "race $rest", now) }
         .Doctor => { app_aside(mut ui, "doctor", now) }
         .Remember => {
+            if rest.is_empty() {
+                app_notice_block(mut ui, "Say it on the same line: /remember Use tabs in Go files", false)
+                ui.comp.set("/remember ")
+                return
+            }
             let r = app.rules.remember(rest)
             app_notice_block(mut ui, if r.ok { app.style.plain(r.label) } else { r.output }, !r.ok)
         }
@@ -2262,7 +2281,8 @@ priv fn app_aside(mut ui: App, line: str, now: u64) needs { app.sys.C, std.sys.F
         else if args.action is .Bad(why) { why.clone() }
         else { "" }
     if !problem.is_empty() {
-        app_notice_block(mut ui, problem, true)
+        app_notice_block(mut ui, problem, line != "race ")
+        if line == "race " { ui.comp.set("/race ") }
         return
     }
     app_commit_block(mut ui, app.activity.prompt_card("/$line", ui.scr.cols))
@@ -2344,15 +2364,6 @@ priv fn app_detail_key(mut ui: App, k: app.keys.Key) {
     ui.paint_dirty = true
 }
 
-priv fn app_running_jobs(ui: App) -> u64 {
-    let jobs = ui.a.jobs_count()
-    if ui.a.phase != .Tools && ui.a.phase != .Approval && ui.a.phase != .Question { return jobs }
-    let begun = ui.step_calls.len()
-    let done = ui.step_results.len()
-    let calls = if begun > done { begun - done } else { 0 }
-    std.u64.saturating_add(jobs, calls)
-}
-
 priv fn app_context_pct(ui: App) -> u64 {
     let ctx = if ui.a.context > 0 { ui.a.context } else { 128_000 }
     let pct = std.u64.saturating_mul(app.compact.estimate(ui.a.msgs), 100) / ctx
@@ -2367,7 +2378,7 @@ priv fn app_status_right(ui: App) -> str {
         if !out.is_empty() { out.push(" · ") }
         out.push(app.activity.cost_text(ui.a.spent))
     }
-    let jobs = app_running_jobs(ui)
+    let jobs = ui.a.jobs_count()
     if jobs > 0 {
         if !out.is_empty() { out.push(" · ") }
         if jobs == 1 { out.push("1 job") } else { out.push("${jobs} jobs") }
@@ -2719,7 +2730,7 @@ fn app_term_size() -> (u64, u64) needs { app.sys.C } {
 pub fn run(args: app.cli.Args, move cfg: app.config.Config, cwd: str) -> u8
 needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     if app.sys.C.is_tty(1) == 0 || app.sys.C.term_raw() < 0 {
-        std.sys.Stdio.eprintln(HINT_TEXT)
+        std.sys.Stdio.eprintln(if args.action is .Login { "without a terminal the key has to follow: ${app.NAME} login <key>" } else { HINT_TEXT })
         return 2
     }
     let mut_cfg = cfg
@@ -2827,7 +2838,7 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
             ui.scr.resize(size2.0, size2.1, mut ui.out)
             if ui.has_approval { app_show_approval(mut ui) }
             if ui.under is .Some(_) { app_fill_detail(mut ui) }
-            let mcap = std.num.max(1u64, ui.scr.rows.saturating_sub(5))
+            let mcap = std.num.max(1u64, ui.scr.rows.saturating_sub(6))
             if ui.menu.rows > mcap { ui.menu.rows = mcap }
                     ui.paint_dirty = true
         }
@@ -2892,15 +2903,23 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
         app.sys.C.proc_kill(ui.clip_h)
         app.sys.C.proc_close(ui.clip_h)
     }
-    if ui.a.phase != .Idle || ui.cancel_requested {
-        ui.a.cancel()
-    }
+    let working = app_busy(ui)
+    if working { ui.a.cancel() }
     ui.a.stop_all()
     ui.a.undo.log.close()
     let had_messages = ui.a.msgs.len() > 0 && app.session.saved_at(ui.a.session) > 0
     let session_id = ui.a.session.clone()
     ui.out.clear()
-    if ui.under is .Some(_) { app_toggle_detail(mut ui) }
+    if ui.under is .Some(_) {
+        app_toggle_detail(mut ui)
+        ui.scr.paint(app.screen.Frame { commit: [], live: [""], row: 0, col: 0 }, mut ui.out)
+    }
+    // The input box and an open menu do not stay behind. What a turn has written so far does.
+    if !working {
+        if ui.scr.at > 0 { ui.out.push_str("\x1b[${ui.scr.at}A") }
+        ui.out.push_str("\r\x1b[J\r\n")
+        ui.scr.live.clear()
+    }
     ui.out.push_str(app.screen.leave(ui.scr))
     ui.out.push_str("\x1b]0;${app.NAME}\x07")
     if had_messages {
