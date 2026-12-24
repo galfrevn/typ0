@@ -45,6 +45,7 @@ enum { PACKED, BUSY, READY };
 static uint8_t *image;
 static protect_fn protect;
 static sigaction_fn set_action;
+static int (*send)(int);
 static atomic_uchar state[MAX_BLOCKS];
 static atomic_uint taken;
 static uint32_t last;
@@ -113,6 +114,7 @@ static void *help(void *unused) {
 
 /* Runs with all signals blocked, for the same reason. */
 static void on_fault(int sig, siginfo_t *info, void *context) {
+    (void)info;
     int saved = errno;
     const _STRUCT_MCONTEXT64 *cpu = ((const ucontext_t *)context)->uc_mcontext;
     uint64_t at = cpu->__es.__far - (uint64_t)image;
@@ -122,13 +124,13 @@ static void on_fault(int sig, siginfo_t *info, void *context) {
         while (i + 1 < pack.nblocks && at >= pack.blocks[i + 1].at) i++;
         load(i);
     } else {
-        /* A crash is the program's own matter: the instruction faults again, into its handler, which may be in any block. */
+        /* A crash, or a signal that somebody sent, and nothing tells which: the kernel reports the address of an older fault with a sent one. Both
+           are the program's own matter from now on. Its handler may be in any block, and gets the signal as soon as this one returns. */
         for (uint32_t i = CODE; i < pack.nblocks; i++) load(i);
         atomic_store(&given_back, 1);
         set_action(SIGSEGV, &theirs[0], NULL);
         set_action(SIGBUS, &theirs[1], NULL);
-        /* A signal that somebody sent does not come again by itself. */
-        if (!info->si_addr) CALL(int (*)(int), "raise")(sig);
+        send(sig);
     }
     errno = saved;
 }
@@ -171,6 +173,7 @@ static void bind(void) {
 int main(int argc, char **argv, char **envp) {
     protect = CALL(protect_fn, "mprotect");
     set_action = CALL(sigaction_fn, "sigaction");
+    send = CALL(int (*)(int), "raise");
     image = CALL(void *(*)(void *, size_t, int, int, int, off_t), "mmap")(NULL, pack.size, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (image == MAP_FAILED) return 127;
     protect(image + pack.writable, pack.size - pack.writable, PROT_READ | PROT_WRITE);
