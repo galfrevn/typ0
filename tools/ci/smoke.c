@@ -122,10 +122,16 @@ static const char *events_of(const char *text) {
     return events;
 }
 
-enum { WEB = 1, ZIPPED, MOVED }; /* the pages */
+enum { WEB = 1, ZIPPED, MOVED, HOLLOW }; /* the pages */
 /* The model calls two tools, and answers once their results are back. */
 static void reply(FILE *client, const char *body, int page, int known, int head) {
     const char *kind = page ? "text/html" : "application/json", *content = page ? PAGE : models;
+    if (!*body && page == HOLLOW) {
+        /* As gzip has it: blocks of 0 bytes, for as long as somebody reads. */
+        fprintf(client, "HTTP/1.1 200 OK\r\ncontent-encoding: gzip\r\n\r\n");
+        for (size_t n = fwrite("\37\213\10\0\0\0\0\0\0\3", 1, 10, client); n;) n = fwrite("\0\0\0\377\377", 5, 1, client);
+        return;
+    }
     if (!*body && (page == ZIPPED || page == MOVED)) {
         size_t size = page == ZIPPED ? sizeof PACKED : 0;
         if (size) fprintf(client, "HTTP/1.1 200 OK\r\ncontent-encoding: gzip\r\ncontent-length: %zu\r\n\r\n", size);
@@ -172,7 +178,7 @@ static void *serve(void *arg) {
     size_t length = 0;
     int page = 0, open = 0, known = 0, asked = 0, head = 0;
     while (fgets(line, sizeof line, in)) {
-        if (!strncmp(line, "GET ", 4)) page = !strncmp(line + 4, "/page", 5) ? WEB : !strncmp(line + 4, "/packed", 7) ? ZIPPED : !strncmp(line + 4, "/moved", 6) ? MOVED : 0;
+        if (!strncmp(line, "GET ", 4)) page = !strncmp(line + 4, "/page", 5) ? WEB : !strncmp(line + 4, "/packed", 7) ? ZIPPED : !strncmp(line + 4, "/moved", 6) ? MOVED : !strncmp(line + 4, "/hollow", 7) ? HOLLOW : 0;
         if (strstr(line, " HTTP/1.1")) head = !strncmp(line, "HEAD ", 5);
         if (strstr(line, " HTTP/1.1")) snprintf(path, sizeof path, "%s", strchr(line, '/')), path[strcspn(path, " ")] = 0;
         if (!strncasecmp(line, "authorization: Bearer ", 22) && strlen(keys_sent) + sizeof path + strlen(line) < sizeof keys_sent) sprintf(keys_sent + strlen(keys_sent), "%s %s", path, line + 22);
@@ -203,17 +209,18 @@ static void *accept_clients(void *arg) {
     }
 }
 
-static void start_gateway(void) {
+/* A server on a port of its own, which this returns. */
+static int listen_with(void *(*server_thread)(void *)) {
     struct sockaddr_in address = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
     socklen_t size = sizeof address;
     pthread_t thread;
     int server = socket(AF_INET, SOCK_STREAM, 0);
     if (bind(server, (void *)&address, size) || listen(server, 64) || getsockname(server, (void *)&address, &size) ||
-        pthread_create(&thread, NULL, accept_clients, (void *)(long)server)) {
+        pthread_create(&thread, NULL, server_thread, (void *)(long)server)) {
         perror("gateway");
         exit(1);
     }
-    port = ntohs(address.sin_port);
+    return ntohs(address.sin_port);
 }
 
 /* Runs a shell command, which ends in the start of $TYP0, in a new workspace; *fd is its terminal, or its output when it has none. */
@@ -416,6 +423,60 @@ static void fetch(const char *name, const char *on, const char *path, const char
 }
 static void moved(void) { fetch("curl-moved", "", "moved", "leads to a local address", "a redirect to a local address is not followed"); }
 #ifdef __APPLE__
+/* The start of a TLS 1.2 handshake with a certificate of 96 KB that nobody signed: 4000 names in its issuer, and 3000 entries relative to that. */
+static void *serve_greedy(void *arg) {
+    static unsigned char flight[98000], *to = flight;
+#define PUT(bytes) (memcpy(to, bytes, sizeof bytes - 1), to += sizeof bytes - 1)
+    PUT("\2\0\0\x2d\3\3"); memset(to, 7, 32); to += 32; PUT("\0\xc0\x2b\0\0\5\xff\1\0\1\0");
+    PUT("\x0b\1\x77\xd5\1\x77\xd2\1\x77\xcf" "\x30\x83\1\x77\xca" "\x30\x83\1\x77\xae" "\xa0\3\2\1\2" "\2\1\1" "\x30\x0a\6\x08\x2a\x86\x48\xce\x3d\4\3\2");
+    PUT("\x30\x82\xbb\x80");
+    for (int i = 0; i < 4000; i++) PUT("\x31\x0a\x30\x08\6\3\x55\4\3\x0c\1a");
+    PUT("\x30\x1e\x17\x0d" "250101000000Z\x17\x0d" "400101000000Z" "\x30\0");
+    PUT("\x30\x59\x30\x13\6\7\x2a\x86\x48\xce\x3d\2\1\6\x08\x2a\x86\x48\xce\x3d\3\1\7\3\x42\0\4"); memset(to, 9, 64); to += 64;
+    PUT("\xa3\x82\xbb\x95\x30\x82\xbb\x91\x30\x82\xbb\x8d\6\3\x55\x1d\x1f\4\x82\xbb\x84\x30\x82\xbb\x80");
+    for (int i = 0; i < 3000; i++) PUT("\x30\x0e\xa0\x0c\xa1\x0a\x30\x08\6\3\x55\4\3\x0c\1b");
+    PUT("\x30\x0a\6\x08\x2a\x86\x48\xce\x3d\4\3\2" "\3\x09\0\x30\6\2\1\1\2\1\1");
+#undef PUT
+    for (int client; (client = accept((int)(long)arg, NULL, NULL)) >= 0; close(client)) {
+        char hello[4096];
+        if (read(client, hello, sizeof hello) <= 0) continue;
+        for (long n, left = to - flight; left > 0; left -= n) {
+            n = left < 16000 ? left : 16000;
+            unsigned char record[16005] = {0x16, 3, 3, (unsigned char)(n >> 8), (unsigned char)n};
+            memcpy(record + 5, to - left, (size_t)n);
+            if (write(client, record, (size_t)n + 5) < 0) break;
+        }
+        usleep(500000);
+    }
+    return NULL;
+}
+/* The hello of TLS 1.2, and then a handshake in pieces of one byte that says nothing, for 10 seconds or until the client has enough. */
+static _Atomic int flooded = -1; /* the seconds it took */
+static void *serve_flood(void *arg) {
+    static const char HELLO[] = "\x16\3\3\0\x31\2\0\0\x2d\3\3" "a client looks at none of these.\0\xc0\x2b\0\0\5\xff\1\0\1\0";
+    static char pieces[6 * 10000];
+    for (size_t i = 0; i < sizeof pieces; i += 6) memcpy(pieces + i, "\x16\3\3\0\1\0", 6);
+    for (int client; (client = accept((int)(long)arg, NULL, NULL)) >= 0; close(client)) {
+        char hello[4096];
+        if (read(client, hello, sizeof hello) <= 0 || flooded >= 0) continue;
+        time_t start = time(NULL);
+        long sent = write(client, HELLO, sizeof HELLO - 1);
+        while (sent > 0 && time(NULL) - start < 10) sent = write(client, pieces, sizeof pieces);
+        flooded = (int)(time(NULL) - start);
+    }
+    return NULL;
+}
+/* What a server can do that has no certificate, or anybody on the way to one that has. */
+static void hostile(void) {
+    char calls[1024];
+    fetch("wire-hollow", WIRE, "hollow", "cannot be unpacked", "one that unpacks to nothing for ever comes to an end");
+    snprintf(calls, sizeof calls, CALL("0", "fetch", "{\\\"url\\\":\\\"https://127.0.0.1:%d/\\\"}") FINISH("tool_calls"), listen_with(serve_greedy));
+    ask("wire-greedy", WIRE "exec \"$TYP0\" ask --mode full 'read the page'", calls, ANSWER, 0, "a certificate that nobody signed ends no task");
+    check(usage.ru_maxrss < 64 << 20, "nor does it take the memory of the machine", "more than 64 MB");
+    snprintf(calls, sizeof calls, CALL("0", "fetch", "{\\\"url\\\":\\\"https://127.0.0.1:%d/\\\"}") FINISH("tool_calls"), listen_with(serve_flood));
+    ask("wire-flood", WIRE "exec \"$TYP0\" ask --mode full 'read the page'", calls, ANSWER, 0, "nor does a handshake without end");
+    check(flooded >= 0 && flooded < 3, "which is soon given up", "nothing else could happen for 10 s");
+}
 static void wire(void) {
     int fd;
     static const char TASK[] = WIRE "exec \"$TYP0\" ask --mode full 'say hello'", *const WAYS[] = {"with a length", "in chunks that cut everything", "until the server closes"};
@@ -1016,6 +1077,7 @@ static const struct {
     {"refused", start_refused}, /* it takes the longest, so the others run meanwhile */
 #ifdef __APPLE__
     {"wire", wire},
+    {"hostile", hostile},
 #endif
     {"headless", headless}, {"interactive", interactive}, {"keys", keys}, {"page", page}, {"moved", moved}, {"comment", comment}, {"long", long_reply}, {"undo", undo}, {"many", undo_many},
     {"diff", diff}, {"resume", resume}, {"bang", bang}, {"theme", theme}, {"earlier", earlier}, {"upgrade", upgrade}, {"each", each}, {"secrets", secrets}, {"pr", pull_request},
@@ -1031,7 +1093,7 @@ int main(int argc, char **argv) {
     }
     atexit(clean_up);
     signal(SIGPIPE, SIG_IGN); /* a client may leave before its answer */
-    start_gateway();
+    port = listen_with(accept_clients);
     for (volatile size_t i = 0; i < sizeof CASES / sizeof *CASES; i++) {
         if (argc == 3 && strcmp(argv[2], CASES[i].name)) continue;
         ran = 1;

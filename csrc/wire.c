@@ -30,7 +30,8 @@ extern char **environ;
 // for the library without a number is ended. The declarations are those of OpenSSL 1.1. Without the file or any of the functions: -2.
 
 enum { NOBODY, DIALING, SHAKING, JUDGING, OPEN, LOST };
-enum { WIRES = 512, ADDRESSES = 8, DIAL_MS = 15000, SILENT_MS = 300000, IDLE_MS = 60000, NEXT_MS = 250, SIX_MS = 50, UNZIP_MAX = 64 << 20 };
+enum { WIRES = 512, ADDRESSES = 8, DIAL_MS = 15000, SILENT_MS = 300000, IDLE_MS = 60000, NEXT_MS = 250, SIX_MS = 50, UNZIP_MAX = 64 << 20,
+       TURN = 4 << 20 };  // so much may one wire bring between two looks at the keys and the clock
 
 typedef struct Wire {
     uint8_t stage, held, how, reused;
@@ -40,7 +41,7 @@ typedef struct Wire {
     uint8_t started, blocked, deaf, count;  // deaf: the resolver itself failed
     int8_t fault;
     uint16_t port;
-    int fd, error;
+    int fd, error, turn;  // turn: the bytes since the last such look
     int tries[ADDRESSES];  // for each address the socket on its way there, -1 before, -2 when it failed
     struct sockaddr_in6 to[ADDRESSES];
     uint64_t due, pace;  // when the patience ends, when the next address may be tried
@@ -103,6 +104,8 @@ static struct {
     void (*forget)(void);
     unsigned long (*last)(void);
     const char *(*text)(unsigned long);
+    Any *(*source)(const Any *);
+    void (*watch)(Any *, long (*)(Any *, int, const char *, int, long, long));
 } ssl;
 // Their names, in the same order.
 static const char ssl_names[] =
@@ -112,11 +115,27 @@ static const char ssl_names[] =
     "X509_VERIFY_PARAM_set1_host\0X509_VERIFY_PARAM_set1_ip_asc\0X509_verify_cert\0X509_STORE_CTX_get0_untrusted\0X509_STORE_CTX_get0_store\0"
     "X509_STORE_CTX_get1_issuer\0X509_STORE_add_cert\0X509_get_issuer_name\0i2d_X509_NAME\0d2i_X509\0i2d_X509\0X509_free\0"
     "X509_verify_cert_error_string\0sk_num\0sk_value\0ERR_clear_error\0ERR_get_error\0"
-    "ERR_reason_error_string\0";
-enum { WANT_READ = 2, WANT_WRITE = 3, CLOSED = 5, GOODBYE = 6, NEW_VERSION = 0x0303, PEER = 1, MODE = 33, HOST_NAME = 55, NO_PARTIAL_WILDCARDS = 4 };
+    "ERR_reason_error_string\0SSL_get_rbio\0BIO_set_callback\0";
+enum { WANT_READ = 2, WANT_WRITE = 3, GOODBYE = 6, NEW_VERSION = 0x0303, PEER = 1, MODE = 33, HOST_NAME = 55, WITHOUT = 77 };
+enum { STRICT = 4 | 32 };  // no star for a part of a word, and no name from the subject when the list of names has none
+enum { UNSAFE = 4 };  // servers that let somebody else begin a connection and hand it over (RFC 5746), which newer versions refuse as well
 enum { MODES = 1 | 2 | 16 };  // a write may take a part, go on from elsewhere, and an idle connection keeps no buffers
 static const char ROOTS[] = "/etc/ssl/cert.pem";
 static Any *g_tls;
+
+// LibreSSL reads over some things that a server can send without end and without a certificate, and does not come back while more arrives: no key
+// and no clock would be seen. No honest record takes this many reads of the socket in one call.
+enum { READS = 1000, READING = 2 };
+static int g_reads;
+static long count_reads(Any *from, int what, const char *to, int size, long unused, long result) {
+    (void)from; (void)to; (void)size; (void)unused;
+    return what == READING && ++g_reads > READS ? -1 : result;
+}
+// Before every call of the library that reads or writes.
+static void begin(void) {
+    g_reads = 0;
+    ssl.forget();
+}
 static struct { char host[256], why[120]; } g_refused[4];  // whose TLS failed here: libcurl asks the keychain, which knows the roots of a company
 
 // ---- the verdict of macOS
@@ -127,7 +146,7 @@ static struct { char host[256], why[120]; } g_refused[4];  // whose TLS failed h
 // It reads the certificates from pipes, so that there is no file to swap or to forget. Nothing of what the server sends gets into the command
 // line; the host is there, and must not start with a hyphen: after `-n -x` it would check no name at all.
 static const char JUDGE[] = "/usr/bin/security";
-enum { VERDICTS = 8, CHAIN = 8, CHAIN_MAX = 60000, JUDGE_MS = 3000, YES_MS = 3600000 };
+enum { VERDICTS = 8, CHAIN = 8, CHAIN_MAX = 16000, JUDGE_MS = 3000, YES_MS = 3600000 };
 enum { ASKED = 1, YES, LATE };  // LATE: nobody waits for it any more, but its process has not ended
 typedef struct Verdict {
     int state;
@@ -182,11 +201,8 @@ static int judge(Wire *w, Any *chain) {
     size_t size = 0;
     uint64_t now = sys_now_ms();
     Verdict *room = NULL;
-    if (n < 1 || n > CHAIN || *w->host == '-') return 0;
-    for (int i = 0; i < n; i++) {
-        sizes[i] = ssl.bytes(ssl.at(chain, i), NULL);
-        if (sizes[i] < 1 || (size += (size_t)sizes[i]) > CHAIN_MAX) return 0;
-    }
+    if (*w->host == '-') return 0;
+    for (int i = 0; i < n; i++) size += (size_t)(sizes[i] = ssl.bytes(ssl.at(chain, i), NULL));
     uint8_t *all = malloc(size), *to = all;
     if (!all) return 0;
     for (int i = 0; i < n; i++) ssl.bytes(ssl.at(chain, i), &to);
@@ -216,19 +232,24 @@ static Wire *g_shaking;  // whose chain the library asks about; nobody's when a 
 // Of the 128 roots in the file only those join the store that issued something in the chain of this server: as objects of the library all of them
 // would be 1.2 MB. Nothing is trusted that is not in the file, and the check itself is the library's own.
 static int check_chain(Any *check, void *unused) {
-    enum { LINKS = 8 };
-    uint8_t names[LINKS][512], root[8192];
+    uint8_t names[CHAIN][512], root[8192];
     char line[256];
-    int sizes[LINKS] = {0}, inside = 0;
+    int sizes[CHAIN] = {0}, inside = 0;
     unsigned bits = 0, count = 0;
     size_t have = 0;
     (void)unused;
     Any *chain = ssl.chain(check), *known = NULL;
     int links = chain ? ssl.size(chain) : 0;
-    if (links < 1) return 0;
+    if (links < 1 || links > CHAIN) return 0;
+    // Nobody has vouched for them yet, and LibreSSL before 4.4 copies the name of the issuer for each of certain entries of a certificate:
+    // one of 92 KB took 2 GB and 13 s. What is larger than any honest chain is libcurl's.
+    for (int i = 0; i < links; i++) {
+        int size = ssl.bytes(ssl.at(chain, i), NULL);
+        if (size < 1 || (have += (size_t)size) > CHAIN_MAX) return 0;
+    }
     FILE *file = ssl.issuer(&known, check, ssl.at(chain, links - 1)) == 1 ? NULL : fopen(ROOTS, "r");
     if (known) ssl.drop(known);
-    for (int i = 0; file && i < links && i < LINKS; i++) {
+    for (int i = 0; file && i < links; i++) {
         Any *name = ssl.issuer_name(ssl.at(chain, i));
         uint8_t *to = names[i];
         int size = ssl.encode(name, NULL);
@@ -238,7 +259,7 @@ static int check_chain(Any *check, void *unused) {
         if (!strncmp(line, "-----BEGIN CERT", 15)) { inside = 1; count = 0; have = 0; continue; }
         if (inside && *line == '-') {
             inside = 0;
-            for (int i = 0; i < LINKS; i++) {
+            for (int i = 0; i < links; i++) {
                 const uint8_t *from = root;
                 if (!sizes[i] || !memmem(root, have, names[i], (size_t)sizes[i])) continue;
                 Any *one = ssl.decode(NULL, &from, (long)have);
@@ -272,6 +293,7 @@ static int tls_ready(void) {
     // An older server is libcurl's: these are the ciphers of TLS 1.2 without known weakness, those of 1.3 are always there.
     if (!g_tls || !ssl.lowest(g_tls, NEW_VERSION) || !ssl.ciphers(g_tls, "TLSv1.2+AEAD+ECDHE")) return 0;
     ssl.context_ctrl(g_tls, MODE, MODES, NULL);
+    ssl.context_ctrl(g_tls, WITHOUT, UNSAFE, NULL);
     ssl.check(g_tls, PEER, NULL);
     ssl.check_with(g_tls, check_chain, NULL);
     state = 1;
@@ -354,7 +376,7 @@ static void judged(Wire *w) {
     if (w->trusted > 0) ready(w); else if (w->trusted < 0 || !w->verdict) refuse(w, "macOS does not trust the certificate");
 }
 static void shake(Wire *w) {
-    ssl.forget();
+    begin();
     g_shaking = w;
     int r = ssl.connect(w->tls);
     g_shaking = NULL;
@@ -387,13 +409,14 @@ static void connected(Wire *w, int fd) {
         w->stage = SHAKING;
         w->tls = ssl.make(g_tls);
         if (w->tls) param = ssl.param(w->tls);
-        if (param) ssl.flags(param, NO_PARTIAL_WILDCARDS);
+        if (param) ssl.flags(param, STRICT);
         // Without the name in place nothing would be checked against it.
         if (!param || !(named ? ssl.name(param, w->host, 0) : ssl.address(param, w->host)) || (named && !ssl.ctrl(w->tls, HOST_NAME, 0, w->host)) ||
             ssl.offer(w->tls, (const uint8_t *)"\x08http/1.1", 9) || !ssl.set_fd(w->tls, fd)) {
             lose(w, -2, "TLS could not be set up");
             return;
         }
+        ssl.watch(ssl.source(w->tls), count_reads);
         shake(w);
         return;
     }
@@ -546,7 +569,7 @@ static int alive(Wire *w) {
     // After sleep the server or the way there has mostly forgotten it, and nothing tells.
     if (w->ended || naps() > w->naps + 1000) return 0;
     if (w->tls) {
-        ssl.forget();
+        begin();
         int r = ssl.read(w->tls, &b, 1);
         return r <= 0 && ssl.error(w->tls, r) == WANT_READ;
     }
@@ -608,7 +631,7 @@ int64_t sys_wire_send(int32_t h, const uint8_t *p, size_t n) {
         ssize_t r;
         int later;
         if (w->tls) {
-            ssl.forget();
+            begin();
             r = ssl.write(w->tls, p + done, n - done > 16384 ? 16384 : (int)(n - done));
             int e = r > 0 ? 0 : ssl.error(w->tls, (int)r);
             later = e == WANT_READ || e == WANT_WRITE;
@@ -632,15 +655,16 @@ int64_t sys_wire_recv(int32_t h, uint8_t *to, size_t cap) {
     Wire *w = wire_of(h);
     ssize_t r;
     if (!w || w->stage != OPEN) return -2;
-    if (!w->in || !cap) return 0;
+    if (!w->in || !cap || w->turn > TURN) return 0;
     if (w->tls) {
-        ssl.forget();
+        begin();
         r = ssl.read(w->tls, to, cap > 1 << 20 ? 1 << 20 : (int)cap);
         int e = r > 0 ? 0 : ssl.error(w->tls, (int)r);
         if (e == WANT_WRITE) sys_net_watch(w->fd, w, 1);
         if (e == WANT_READ || e == WANT_WRITE) { w->in = w->ended; return 0; }
-        // Many servers, the gateway among them, only close and leave out the goodbye of TLS: that is an end as well. A reset is not.
-        if (r <= 0) return e == GOODBYE || (e == CLOSED && !r) ? -1 : -2;
+        // Many servers, the gateway among them, only close and leave out the goodbye of TLS. Anybody on the way can do that too: it ends no answer
+        // that does not say itself how long it is.
+        if (r <= 0) return e == GOODBYE ? -1 : -2;
     } else
     {
         do r = recv(w->fd, to, cap, 0); while (r < 0 && errno == EINTR);
@@ -649,6 +673,7 @@ int64_t sys_wire_recv(int32_t h, uint8_t *to, size_t cap) {
         if ((size_t)r < cap && !w->ended) w->in = 0;  // empty now; the kernel tells when it is not
     }
     w->due = sys_now_ms() + SILENT_MS;
+    w->turn += (int)r;
     return r;
 }
 int64_t sys_wire_why(int32_t h, uint8_t *to, size_t cap) {
@@ -712,8 +737,8 @@ int64_t sys_wire_unzip(int32_t h, const uint8_t *in, size_t n, uint8_t *out, siz
     Unzip *z = w->zip;
     z->in = in; z->in_left = (unsigned)n; z->out = out; z->out_left = (unsigned)cap;
     int r = zip.go(z, 0);
-    // -5 is no error: there was nothing to do.
-    if ((r && r != 1 && r != -5) || z->out_total > UNZIP_MAX) return -1;
+    // -5 is no error: there was nothing to do. A server can send without end what unpacks to nothing, and nobody would get to see the clock.
+    if ((r && r != 1 && r != -5) || z->out_total > UNZIP_MAX || z->in_total > UNZIP_MAX) return -1;
     return (int64_t)(n - z->in_left) << 32 | (int64_t)(cap - z->out_left) << 1 | (r == 1);
 }
 
@@ -739,6 +764,8 @@ int32_t sys_wire_tick(void) {
     for (int i = 0; i < g_top; i++) {
         Wire *w = g_wires[i];
         if (w->stage == NOBODY || w->stage == LOST) continue;
+        if (w->turn > TURN) next = now;
+        w->turn = 0;
         // Who was stopped for a while finds here what came in the meantime.
         if (now >= w->due && w->stage == OPEN && w->held && poll(&(struct pollfd){w->fd, POLLIN, 0}, 1, 0) > 0) {
             w->in = 1;
