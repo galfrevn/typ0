@@ -28,8 +28,8 @@ pub enum Event {
 const MAX_STEPS: u64 = 200
 const RETRY_WAITS: [u64; 4] = [500, 1000, 2000, 4000]
 const READ_BUF: u64 = 8192
-const FETCH_TEXT_MAX: u64 = 40 * 1024
-const FETCH_RAW_MAX: u64 = 512 * 1024
+const FETCH_TEXT_MAX: u64 = 512 * 1024
+const FETCH_RAW_MAX: u64 = 1024 * 1024
 const FETCH_TIMEOUT_MS: u64 = 20_000
 const DEFAULT_BASH_TIMEOUT_MS: u64 = 120_000
 /// How long servers remember a conversation at least: Anthropic, then the others.
@@ -1808,6 +1808,7 @@ priv fn agent_poll_procs(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, s
             app.sys.C.proc_close(h)
             let why = if j.timed_out { "timed out" } else { "" }
             let r = app.shell.finish(move j.output, j.command, code, why)
+            if slot != SCRIPT_SLOT { app.shell.shorten(mut r, j.command, a.session, "bash-${a.step}") }
             agent_job_result(mut a, slot, mut r, mut out)
         } else {
             j.eof = eof || code != -1
@@ -1846,6 +1847,7 @@ priv fn agent_poll_fetches(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C,
             agent_failed(.Fetch, msg, if j.search { what } else { std.text.concat("Could not fetch ", j.host) })
         }
         app.sys.C.net_close(h)
+        if j.slot != SCRIPT_SLOT { app.shell.shorten(mut r, "", a.session, "fetch-${a.step}") }
         agent_job_result(mut a, j.slot, mut r, mut out)
     }
     a.fetch_jobs = keep
