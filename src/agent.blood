@@ -32,6 +32,8 @@ const FETCH_TEXT_MAX: u64 = 40 * 1024
 const FETCH_RAW_MAX: u64 = 512 * 1024
 const FETCH_TIMEOUT_MS: u64 = 20_000
 const DEFAULT_BASH_TIMEOUT_MS: u64 = 120_000
+/// How long servers remember a conversation at least: Anthropic, then the others.
+const CACHE_MS: [u64; 2] = [300_000, 3_600_000]
 const CATALOG_MAX: u64 = 8 * 1024 * 1024
 /// Taken for the window of a model that the catalog does not know.
 const SMALL_WINDOW: u64 = 128_000
@@ -624,7 +626,8 @@ priv fn agent_open_net(mut a: Agent, job: Job) -> str needs { app.sys.C, std.sys
     if job == .Chat {
         let idle = if a.last_req_ms > 0 && now > a.last_req_ms { now - a.last_req_ms } else { 0 }
         let context = a.context
-        let _ = app.prune.run(mut a.msgs, context, idle)
+        let cold = idle > CACHE_MS[if a.cfg.model.starts_with("anthropic/") { 0 } else { 1 }]
+        let _ = app.prune.run(mut a.msgs, context, cold)
     }
     a.last_req_ms = now
     agent_unseal(mut a)
