@@ -1324,6 +1324,14 @@ priv fn app_replay_prompt(mut ui: App, message: str) {
     app_commit_block(mut ui, app.activity.prompt_card(text, cols))
 }
 
+/// Goes on with the cost and the model of a saved conversation.
+priv fn app_recall(mut ui: App, id: str, with_model: bool) needs { std.sys.Fs, std.sys.Env } {
+    let (model, spent) = app.session.noted(id)
+    ui.a.spent = spent
+    if with_model && !model.is_empty() { ui.a.cfg.model = model }
+    app_sync_context(mut ui)
+}
+
 priv fn app_load_session(mut ui: App, id: str) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     match app.session.load(id) {
         .Some(msgs) => {
@@ -1331,6 +1339,7 @@ priv fn app_load_session(mut ui: App, id: str) needs { app.sys.C, std.sys.Fs, st
             let moved = !cwd.is_empty() && cwd != ui.cwd
             app_enter_folder(mut ui, cwd)
             app_replace_agent(mut ui, id, msgs)
+            app_recall(mut ui, id, true)
             app_clear_transcript(mut ui)
             app_replay_msgs(mut ui)
             if moved { app_notice_block(mut ui, "Working in ${ui.cwd}", false) }
@@ -2195,7 +2204,8 @@ priv fn app_fill_detail(mut ui: App) {
     ui.detail_rows = if ui.has_approval { app.permit.Panel.rows(ui.panel, ui.scr.cols) } else { app.activity.turn_details(results, ui.scr.cols) }
 }
 
-/// Shows `detail_rows` on the other screen of the terminal, so that the conversation stays where it is, or goes back.
+/// Shows `detail_rows` on the other screen of the terminal, or goes back. Some terminals have only one,
+/// so the details start on an empty screen and the conversation is painted again after them.
 priv fn app_toggle_detail(mut ui: App) {
     let cols = ui.scr.cols
     let rows = ui.scr.rows
@@ -2203,12 +2213,12 @@ priv fn app_toggle_detail(mut ui: App) {
         ui.scr = main
         ui.job_log.clear()
         ui.out.push_str("\x1b[?1049l")
-        if ui.scr.cols != cols || ui.scr.rows != rows { ui.scr.resize(cols, rows, mut ui.out) }
+        ui.scr.resize(cols, rows, mut ui.out)
     } else {
         // Of a turn the end is the news.
         ui.detail_top = if ui.has_approval { 0 } else { std.u64.MAX }
         ui.under = .Some(std.mem.replace(mut ui.scr, app.screen.Screen { cols: cols, rows: rows }))
-        ui.out.push_str("\x1b[?1049h\x1b[H")
+        ui.out.push_str("\x1b[?1049h\x1b[2J\x1b[H")
     }
 }
 
@@ -2546,7 +2556,7 @@ priv fn app_flush_out(mut ui: App, last: bool) needs { app.sys.C } {
 }
 
 /// The header is on screen already; a session that is missing gives a fresh one.
-priv fn app_resume_at_start(mut ui: App, id: str) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+priv fn app_resume_at_start(mut ui: App, id: str, with_model: bool) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     let .Some(msgs) = app.session.load(id) else {
         app_replace_agent(mut ui, app.session.new_id(app.sys.C.unix_ms()), [])
         app_notice_block(mut ui, "No such conversation: $id", true)
@@ -2554,6 +2564,7 @@ priv fn app_resume_at_start(mut ui: App, id: str) needs { app.sys.C, std.sys.Fs,
     }
     if app.session.info(id) is .Some(i) { app_enter_folder(mut ui, i.cwd) }
     app_replace_agent(mut ui, id, msgs)
+    app_recall(mut ui, id, with_model)
     app_replay_msgs(mut ui)
     ui.paint_dirty = true
 }
@@ -2613,12 +2624,12 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     // First frame is on screen; start network and load the session after it.
     let warm = ui.a.cfg.base.clone()
     if !args.resume.is_empty() {
-        app_resume_at_start(mut ui, args.resume)
+        app_resume_at_start(mut ui, args.resume, args.model.is_empty())
     } else if args.last {
         let recent = app.session.recent(ui.cwd, 1)
         if recent.get_view(0) is .Some(info) {
             let id = info.id.clone()
-            app_resume_at_start(mut ui, id)
+            app_resume_at_start(mut ui, id, args.model.is_empty())
         } else {
             app_notice_block(mut ui, "No saved conversations in this folder", false)
         }
