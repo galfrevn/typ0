@@ -12,6 +12,9 @@
 #endif
 #include "sys.h"
 
+#if defined(__APPLE__)
+#include <copyfile.h>
+#endif
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -142,6 +145,11 @@ int32_t sys_file_save(const uint8_t *path, size_t len, const uint8_t *data, size
             if (n > 0) at += (size_t)n;
             else if (n == 0 || errno != EINTR) why = n ? errno : EIO;
         }
+#if defined(__APPLE__)
+        // Finder's tags and comments, and the access list.
+        int old = why || !stamp ? -1 : openat(dir, leaf, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+        if (old >= 0) fcopyfile(old, fd, NULL, COPYFILE_XATTR | COPYFILE_ACL), close(old);
+#endif
         // Last of all: is the file still the one that was read? Its owner stays, as far as we may set it.
         if (!why && stamp_at(dir, leaf, &st) != stamp) why = CHANGED;
         if (!why && stamp && st.st_uid != geteuid() && fchown(fd, st.st_uid, st.st_gid) != 0) errno = 0;
