@@ -114,6 +114,11 @@ priv fn grant(kind: str, client: str) -> str {
     form
 }
 
+/// Whether its token is good for a request, for longer than `least`: also another one than `old`, which may be `refused`.
+priv fn Login.serves(l: Login, old: str, refused: bool, least: u64) -> bool needs { app.sys.C } {
+    !old.is_empty() && l.left() > least && !(refused && l.get("access") == old)
+}
+
 /// A request that waits for a new token.
 pub struct Renewal {
     login: Login
@@ -132,12 +137,11 @@ pub struct Renewal {
 /// good once, so only one window asks, and the others read what it got.
 pub fn open(old: str, refused: bool, url: str, headers: str, move body: std.bytes.Bytes) -> app.net.Call needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     let login = load()
-    let left = login.left()
-    if left > EARLY_MS && !refused { return app.net.open(url, headers, body) }
+    if login.serves(old, refused, EARLY_MS) { return app.net.open(url, headers.replace(old, login.get("access")), body) }
     let lock = login.lock()
-    if lock < 0 && left > 0 && !refused { return app.net.open(url, headers, body) }
-    if lock >= 0 && login.left() > EARLY_MS && login.get("access") != old {
-        app.sys.C.let_go(lock)
+    // Another window may have renewed it in the meantime, or is at it while the token still holds.
+    if login.serves(old, refused, if lock < 0 { 0 } else { EARLY_MS }) {
+        if lock >= 0 { app.sys.C.let_go(lock) }
         return app.net.open(url, headers.replace(old, login.get("access")), body)
     }
     let r = Renewal { login, lock, url: url.clone(), headers: headers.clone(), old: old.clone(), body: body }
