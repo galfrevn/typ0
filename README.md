@@ -24,17 +24,16 @@ It runs on macOS (Apple silicon) and Linux (x86_64 and arm64, with glibc and lib
 typ0 talks to models through the [Vercel AI Gateway](https://vercel.com/ai-gateway), so you need a key from there.
 
 ```sh
-typ0 login          # save your key once
 cd your-project
-typ0                # say what you want done
+typ0       # start
+typ0 -c    # or pick up where you left off
 ```
 
-Inside, `@` adds a file, `!` runs a command, `/` lists the rest, and `ctrl+d` leaves. In scripts, use `ask`:
+Type `/login` once to save your key, then say what you want done. `@` adds a file, `!` runs a command, `/` lists the rest, and `ctrl+d` leaves. In scripts, use `ask`:
 
 ```sh
 typ0 ask "why does the build fail?"
 typ0 ask --json "summarize the open TODOs"
-typ0 -c             # continue the last session
 ```
 
 ## What it does
