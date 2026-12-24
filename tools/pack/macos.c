@@ -82,9 +82,13 @@ static void close_block(uint32_t at, uint32_t size, uint8_t *from, int is_code) 
     protect(image + at, size, is_code ? PROT_READ | PROT_EXEC : PROT_READ);
 }
 
+/* All signals but those of a crash: with them blocked, macOS would try the instruction that crashed again for ever, and the program would hang. */
+#define BIT(signal) (1u << (signal - 1))
+enum { NO_CRASH = ~(BIT(SIGSEGV) | BIT(SIGBUS) | BIT(SIGILL) | BIT(SIGTRAP)) };
+
 static void *start_helper(void *group) {
-    sigset_t all = ~0u;
-    FIND(pthread_sigmask)(SIG_SETMASK, &all, NULL);
+    sigset_t most = (sigset_t)NO_CRASH;
+    FIND(pthread_sigmask)(SIG_SETMASK, &most, NULL);
     FIND(pthread_detach)(FIND(pthread_self)());
     help((uint32_t)(uintptr_t)group);
     return NULL;
@@ -100,14 +104,14 @@ static void on_fault(int sig, siginfo_t *info, void *context) {
     int saved = errno;
     const _STRUCT_MCONTEXT64 *cpu = ((const ucontext_t *)context)->uc_mcontext;
     uint64_t at = cpu->__es.__far - (uint64_t)image, pc = cpu->__ss.__pc;
-    /* A fault in the unpacking itself is a mistake in here. With this signal blocked, macOS would try that instruction again for ever. */
-    if ((uint64_t)&pack - pc < 0x4000 || (uint64_t)image + pack.mixer - pc < 0x2000) fail();
+    uint32_t i = block_of(at), kind = cpu->__es.__esr >> 26;
+    /* When the unpacking itself gets at something that is not there, that is a mistake in here. */
+    if (kind == 0x24 && ((uint64_t)&pack - pc < 0x4000 || (uint64_t)image + pack.mixer - pc < 0x2000)) fail();
 #ifdef RECORD
     if (record_hit(at, context)) return;
 #endif
     /* An instruction that could not be fetched, 0x20, or read, 0x24, which happens only where code gets at constants in a way that the packer cannot
        see. The report can be about an older fault, and then the pc is another one. */
-    uint32_t i = block_of(at), kind = cpu->__es.__esr >> 26;
     if (i < pack.nblocks && is_code(i) ? kind == 0x20 && cpu->__es.__far == pc : i < pack.nblocks && kind == 0x24 && atomic_load(&state[i]) != READY) {
         load_on_fault(i);
     } else {
@@ -121,11 +125,16 @@ static void on_fault(int sig, siginfo_t *info, void *context) {
     errno = saved;
 }
 
-/* What the program calls as sigaction, so that it does not replace on_fault. */
+/* What the program calls as sigaction, so that it does not replace on_fault, and none of its handlers keeps this signal out. */
 static int our_sigaction(int sig, const struct sigaction *new, struct sigaction *old) {
+    struct sigaction action, before = theirs;
+    if (new) {
+        action = *new;
+        action.sa_mask &= ~BIT(SIGBUS);
+        new = &action;
+    }
     if (sig != SIGBUS || atomic_load(&given_back)) return set_action(sig, new, old);
-    struct sigaction before = theirs;
-    if (new) theirs = *new;
+    if (new) theirs = action;
     if (old) *old = before;
     return 0;
 }
@@ -153,7 +162,7 @@ int main(int argc, char **argv, char **envp) {
     ours[OUR_SIGACTION] = (void *)our_sigaction;
     unpack_start(group, ours);
 
-    struct sigaction action = {.sa_mask = ~(1u << (SIGBUS - 1)), .sa_flags = SA_SIGINFO | SA_NODEFER};
+    struct sigaction action = {.sa_mask = (sigset_t)NO_CRASH, .sa_flags = SA_SIGINFO | SA_NODEFER};
     action.sa_sigaction = on_fault;
     set_action(SIGBUS, &action, NULL);
 #ifdef RECORD

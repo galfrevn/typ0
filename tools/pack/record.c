@@ -21,7 +21,7 @@ struct scenario {
 static const char TYPING[] = "f|i|x| |t|h|e| |b|u|g|\x7f|\x7f|\x1b[D|\x1b[C|\x1b[A|\x1b[A|\x1b[B|\x1b[3~|\1|\5|\27|\25|\33|/|h|\x7f|\x7f|\4";
 static const char EDITING[] = "a long line of words that goes on and on until it wraps at the end of the screen and then on|\n|more|\33\x7f|\33b|\33f|\13|"
                               "\33[200~pasted text\nof two lines\33[201~|\25|\25|resize|\33[I|\33[O|\3|\3|\3";
-static const char ASKING[] = "say hello|\r|||||||||||||\4";
+static const char ASKING[] = "say hello|\r||||||||||||||||\4";
 
 static const struct scenario SCENARIOS[] = {
     {OPTION, NEW, "--version", 0, 0, 0, 0}, {OPTION, NEW, "-v", 0, 0, 0, 0}, {OPTION, NEW, "--help", 0, 0, 0, 0}, {OPTION, NEW, "-h", 0, 0, 0, 0},
@@ -52,8 +52,23 @@ static const char SOME_MODELS[] =
     "\"tags\":[\"reasoning\",\"tool-use\",\"vision\"],\"pricing\":{\"input\":\"0.000001\",\"output\":\"0.00001\",\"input_cache_read\":\"0.0000001\"}},"
     "{\"id\":\"a/b\",\"object\":\"model\",\"context_length\":1000}]}";
 static const char LONG_ANSWER[] =
-    EVENT("{\"reasoning_content\":\"Let me think.\"}", "}]}") EVENT("{\"content\":\"# Title\\n\\nSome *text* that goes on for so long that it has to be wrapped at the end of the line, even where the terminal is a wide one with many columns, with `code` and a [link](https://a.b).\\n\\n- one\\n- two\\n  1. three\\n\\n\"}", "}]}")
-    EVENT("{\"content\":\"```c\\nint x = 1; /* a */\\n```\\n\\n| a | b |\\n|---|---|\\n| 1 | 2 |\\n\\n> quoted\\n\\nTitle\\n===\\n\\n## Done\\n\\nEnd *it*.\\n\"}", "}]}") FINISH("stop");
+    "Some *text* that goes on for so long that it has to be wrapped at the end of the line, even where the terminal is a wide one with many columns, "
+    "and **bold words** with `code` and a [link](https://a.b).\\n\\n# Title\\n\\n- one\\n- two\\n  1. three\\n\\n```c\\nint x = 1; /* a */\\n```\\n\\n"
+    "| a | b |\\n|---|---|\\n| 1 | 2 |\\n\\n> quoted\\n\\nTitle line\\n===\\n\\n## Done\\n\\nEnd *it*.\\n";
+
+/* The events of a text that comes word by word, after some reasoning. */
+static const char *streamed(const char *text) {
+    static char events[1 << 16];
+    char *out = events + sprintf(events, "%s", EVENT("{\"reasoning_content\":\"Let me think.\"}", "}]}"));
+    while (*text) {
+        size_t n = strcspn(text, " ") + 1;
+        if (n > strlen(text)) n = strlen(text);
+        out += sprintf(out, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"%.*s\"}}]}\n\n", (int)n, text);
+        text += n;
+    }
+    strcpy(out, FINISH("stop"));
+    return events;
+}
 
 struct function { uint32_t at, ran, first; }; /* as in record.h */
 
@@ -169,7 +184,9 @@ int main(int argc, char **argv) {
     for (int i = 0; i < 40; i++) snprintf(code + strlen(code), 80, "\nstatic int f%d(int x) {\n    return x + %d;\n}\n", i, i);
     write_text(work, "a.txt", "a\n");
     write_text(work, "code.c", code);
-    last_reply = LONG_ANSWER;
+    const char *answer_events = streamed(LONG_ANSWER);
+    last_reply = answer_events;
+    pause_ms = 3;
     models = SOME_MODELS;
     for (size_t i = 0; i < sizeof SCENARIOS / sizeof *SCENARIOS; i++) {
         const struct scenario *s = &SCENARIOS[i];
@@ -180,7 +197,7 @@ int main(int argc, char **argv) {
         write_text(new_home, ".profile", "");
         write_text(new_work, "a.txt", "a\n");
         write_text(new_work, "code.c", code);
-        first_reply = s->group == TOOLS ? MORE_CALLS : LONG_ANSWER;
+        first_reply = s->group == TOOLS ? MORE_CALLS : answer_events;
         run(s, s->home == NEW ? new_home : used, s->home == NEW ? new_work : s->home == USED ? work : below, record);
         for (int k = 0; k < count; k++) if (functions[k].ran && !groups[k]) groups[k] = s->group;
     }

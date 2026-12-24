@@ -37,6 +37,7 @@ static const char CALLS[] = CALL("0", "write", "{\\\"path\\\":\\\"hello.txt\\\",
 static const char ANSWER[] = EVENT("{\"content\":\"**Smoke** test \"}", "}]}") EVENT("{\"content\":\"finished.\"}", "}]}") FINISH("stop");
 
 static const char *models = MODELS, *first_reply = CALLS, *last_reply = ANSWER;
+static int pause_ms; /* between the events of an answer */
 static const char *binary;
 static char root[] = "/tmp/typ0-smoke.XXXXXX";
 static int port;
@@ -68,7 +69,13 @@ static void reply(FILE *client, const char *body) {
         kind = "text/event-stream";
         content = strstr(body, TOOL_RESULT) ? last_reply : first_reply;
     }
-    fprintf(client, "HTTP/1.1 200 OK\r\ncontent-type: %s\r\ncontent-length: %zu\r\n\r\n%s", kind, strlen(content), content);
+    fprintf(client, "HTTP/1.1 200 OK\r\ncontent-type: %s\r\ncontent-length: %zu\r\n\r\n", kind, strlen(content));
+    for (const char *next; *content; content = next) {
+        const char *end = strstr(content, "\n\n");
+        next = end ? end + 2 : content + strlen(content);
+        fwrite(content, 1, (size_t)(next - content), client);
+        if (pause_ms) fflush(client), usleep((useconds_t)pause_ms * 1000);
+    }
     fflush(client);
 }
 

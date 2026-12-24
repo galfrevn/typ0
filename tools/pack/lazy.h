@@ -48,12 +48,18 @@ static void load(uint32_t i);
 INLINE const uint8_t *source(uint32_t i) { return (const uint8_t *)&pack + pack.blocks[i].src; }
 INLINE int is_code(uint32_t i) { return pack.blocks[i].words != 0; }
 
+/* What pack.c wrote as a block of bytes: from `at` up to `end` in the payload. */
+static void unpack_text(uint32_t at, uint32_t end, uint8_t *to, uint32_t size) {
+    const uint8_t *src = (const uint8_t *)&pack + at;
+    if (!unpack_bytes(src + 1, end - at - 1, to, size)) fail();
+}
+
 /* Unpacks a part of the model, which code needs. */
 static void load_model(uint32_t i) {
     const uint8_t *payload = (const uint8_t *)&pack;
 #if defined(__x86_64__)
     if (i == SECTIONS) {
-        if (!unpack_block(payload + pack.operations, pack.classes - pack.operations, (uint8_t *)operations, LIST_ROOM(pack.operations_size))) fail();
+        unpack_text(pack.operations, pack.classes, (uint8_t *)operations, LIST_ROOM(pack.operations_size));
     } else
 #endif
     {
@@ -64,7 +70,9 @@ static void load_model(uint32_t i) {
 }
 
 static void unpack_plain(uint32_t i, uint8_t *to, uint32_t size) {
-    if (!unpack_block(source(i), pack.blocks[i + 1].src - pack.blocks[i].src, to, size)) fail();
+    uint32_t at = pack.blocks[i].src, end = pack.blocks[i + 1].src;
+    if (!is_code(i)) unpack_text(at, end, to, size);
+    else if (!unpack_instructions(&model, source(i) + 1, end - at - 1, to, size)) fail();
 }
 
 /* The mixer is a part of the program that unpacks fast. It needs a few MB, only while it runs. The instructions stay behind it, in memory that
@@ -89,7 +97,7 @@ static void unpack_mixed(uint32_t i, uint8_t *text, struct mix_work *work, uint8
         work->known = known;
         work->n = b->words;
         for (uint32_t k = pack.learned; k < pack.learned_end; w += pack.blocks[k++].words) if (is_code(k)) unpack_plain(k, (uint8_t *)w, pack.blocks[k].words * 4);
-        if (!unpack_block((const uint8_t *)&pack + pack.classes, pack.blocks[0].src - pack.classes, list->bytes, LIST_ROOM(pack.classes_size))) fail();
+        unpack_text(pack.classes, pack.blocks[0].src, list->bytes, LIST_ROOM(pack.classes_size));
     } else {
         work->text = text;
         work->known_text = image + pack.constants;
@@ -239,7 +247,6 @@ static uint32_t group_for(int argc, char **argv) { return argc < 2 ? SCREEN : ar
 static uint32_t group_ahead(uint32_t group) { return group == SCREEN ? KEYS : group; }
 
 static void unpack_start(uint32_t group, void *const *ours) {
-    unpack_with = &model;
     load(DATA);
     bind(ours);
     work_ahead(group);
