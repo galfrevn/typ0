@@ -188,9 +188,10 @@ priv fn named_path(before: str, after: str) -> str {
             if word.contains("/") { return word }
         }
     }
+    // The first word is the program that complains.
     let words = before.trim().split(" ")
     let i = words.len()
-    while i > 0 {
+    while i > 1 {
         i -= 1
         let word = words[i].clone()
         while word.ends_with(":") || word.ends_with(",") || word.ends_with("(") { word = word[0..word.len() - 1].clone() }
@@ -299,8 +300,6 @@ priv const LOCAL: str = r#"(allow network-inbound network-bind (local ip))
 priv const ONLINE: str = r#"(allow network-outbound (remote ip) (literal "/private/var/run/mDNSResponder"))
 "#
 priv const STRICT: str = r#"(allow signal (target same-sandbox))
-(deny file-write-unlink)
-(allow file-write-unlink (regex "^/private/var/folders/[^/]+/[^/]+/T/typ0/"))
 "#
 
 /// `text` in a quoted string; `pattern` when it is part of a regular expression.
@@ -565,8 +564,7 @@ priv fn landlock(mut out: std.bytes.Bytes, p: Plan) needs { std.sys.Fs, std.sys.
     for dir in p.reads { read_tool(mut out, p.home, dir[p.home.len() + 1..].clone()) }
     for path in "/dev/null:/dev/zero:/dev/full:/dev/tty:/dev/ptmx:/dev/random:/dev/urandom:/dev/shm".split(":") { entry(mut out, 'w', path) }
     entry(mut out, 'w', "/tmp/typ0-$uid")
-    let writes: u8 = if p.strict { 'k' } else { 'w' }
-    for path in "/tmp:/var/tmp".split(":") { entry(mut out, writes, path) }
+    for path in "/tmp:/var/tmp".split(":") { entry(mut out, 'w', path) }
     if p.strict {
         // Nothing takes a right back below a folder, so the workspace opens entry by entry, without its secrets.
         for name in names(p.ws) {

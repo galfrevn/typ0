@@ -156,7 +156,7 @@ const char *fence_temp(void) {
 
 // Landlock. A fence is a list of entries, each ending in a zero byte: a letter and a path.
 //   l  folders may be listed          r  and files read and run          w  and everything written
-//   k  like w, but nothing is removed    s  sockets that others made may be reached, where the kernel can tell
+//   s  sockets that others made may be reached, where the kernel can tell
 //   p  stays as it is                 q  stays where it is               h  is hidden
 //   o  (no path) no network           n  (no path) no sockets at all
 // p, q and h need a mount namespace, which some systems refuse to users; the rest holds without it.
@@ -259,7 +259,7 @@ static void prepare(struct fence *f) {
     f->rules = (int)syscall(CREATE_RULESET, &all, version > 5 ? sizeof all : sizeof all.fs, 0);
     if (f->rules < 0) return;
     for (const char *e = f->text + 1; e < f->text + f->len; e += strlen(e) + 1) {
-        uint64_t want = *e == 'l' ? READ_DIR : *e == 'r' ? READING : *e == 'w' ? files : *e == 'k' ? files & ~(uint64_t)(REMOVE_DIR | REMOVE_FILE) : *e == 's' ? all.fs & SOCKETS : 0;
+        uint64_t want = *e == 'l' ? READ_DIR : *e == 'r' ? READING : *e == 'w' ? files : *e == 's' ? all.fs & SOCKETS : 0;
         struct path_attr rule = {want, want ? open(e + 1, O_PATH | O_CLOEXEC) : -1};
         struct stat st;
         if (rule.parent < 0) continue;

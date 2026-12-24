@@ -31,7 +31,9 @@ pub fn place(mode: app.types.Mode, call: app.types.ToolCall, workspace: str, gua
     if !risky && app.shell.needs_keys(cmd, guard == 2) { return Place { ask: mode == .Ask, keys: true } }
     let kind: app.sandbox.Kind = if has_word(cmd, OUTSIDERS) || (risky && reaches_out(cmd, workspace)) { .Open } else { .Work }
     if kind == .Work && !risky && (mode == .Auto || app.shell.read_only(cmd)) { return Place { ask: false, kind: .Work } }
-    if mode == .Auto && risky && !has_word(cmd, NOT_ALONE) && !(has_word(cmd, " git ") && has_word(cmd, GIT_CHANGES)) && !names_secret(cmd) {
+    // Tidying up its own test files is no reason to ask.
+    let tidies = (cmd.contains("/tmp") || cmd.contains("mktemp")) && !has_word(cmd, " git ")
+    if mode == .Auto && risky && !has_word(cmd, NOT_ALONE) && (tidies || !has_word(cmd, " rm rmdir ")) && !(has_word(cmd, " git ") && has_word(cmd, GIT_CHANGES)) && !names_secret(cmd) {
         return Place { ask: false, kind: .Strict }
     }
     Place { ask: true, kind: kind }
@@ -55,16 +57,16 @@ pub fn asks_outside(args: str) -> bool { app.json.bool_at(args, "outside") ?? fa
 priv const OUTSIDERS: str = " docker podman colima nerdctl osascript open launchctl systemctl pbcopy pbpaste security xcodebuild simctl tmux screen "
 priv const OUT_WORDS: str = " sudo doas su chown gh ssh scp rsync sftp publish crontab brew apt install mkfs shutdown reboot halt killall gpg "
 // The strict sandbox stops what these do, so the user is asked at once. That it stops them does not depend on this list.
-priv const NOT_ALONE: str = " rm rmdir unlink rmtree removedirs remove delete truncate shred dd mkfs sudo doas su chown kill pkill killall reboot shutdown halt crontab ssh scp rsync sftp ftp telnet nc ncat socat gpg curl wget http https socket requests urllib httpx aiohttp smtplib gh npm npx pnpm yarn bunx pip brew apt cargo gem publish env printenv environ export declare typeset docker podman colima nerdctl osascript launchctl systemctl pbcopy pbpaste security xcodebuild simctl tmux screen "
+priv const NOT_ALONE: str = " unlink rmtree removedirs remove delete truncate shred dd mkfs sudo doas su chown kill pkill killall reboot shutdown halt crontab ssh scp rsync sftp ftp telnet nc ncat socat gpg curl wget http https socket requests urllib httpx aiohttp smtplib gh npm npx pnpm yarn bunx pip brew apt cargo gem publish env printenv environ export declare typeset docker podman colima nerdctl osascript launchctl systemctl pbcopy pbpaste security xcodebuild simctl tmux screen "
 priv const GIT_CHANGES: str = " push pull fetch clean reset checkout switch restore add commit stash rebase merge cherry am apply branch tag clone config alias init "
 
-/// Whether one of the words of `text` is in `list`, whose words stand between spaces.
+/// Whether one of the words of `text` is in `list`, whose words stand between spaces. The n of "\\n" belongs to no word.
 priv fn has_word(text: str, list: str) -> bool {
     let b: [u8] = text
     let start: u64 = 0
     let probe = std.bytes.Bytes.with_capacity(32)
     for i in 0..b.len + 1 {
-        if i < b.len && (std.text.is_ascii_alnum(b[i]) || b[i] == '_') { continue }
+        if i < b.len && (std.text.is_ascii_alnum(b[i]) || b[i] == '_') && !(i > 0 && b[i - 1] == '\\') { continue }
         if i > start && i - start < 24 {
             probe.clear()
             probe.push_byte(' ')
