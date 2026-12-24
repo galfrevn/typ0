@@ -22,190 +22,120 @@ priv const MAX_EDIT: u64 = 2000
 }
 
 @overflow(wrap)
-priv fn split_lines(text: str, mut out: Vec<Line>) {
+priv fn lines_of(text: str) -> Vec<Line> {
+    let out: Vec<Line> = []
+    let n = text.len()
     let at: u64 = 0
-    for part in std.text.split(text, "\n") {
-        let n = part.len()
-        let nl = at + n < text.len()
-        if nl || n > 0 {
-            out.push(Line { start: at, end: at + n, hash: std.hash.wyhash(part, 0), nl: nl })
-        }
-        at += n + 1
+    while at < n {
+        let end = std.text.find_byte_in(text, at, n, '\n')
+        out.push(Line { start: at, end: end, hash: std.hash.wyhash(text[at..end], 0), nl: end < n })
+        at = end + 1
     }
+    out
 }
 
 @overflow(wrap)
-priv fn line_eq_text(a_lo: Line, a_text: str, b_lo: Line, b_text: str) -> bool {
-    if a_lo.hash != b_lo.hash { return false }
-    if a_lo.nl != b_lo.nl { return false }
-    a_text[a_lo.start..a_lo.end] == b_text[b_lo.start..b_lo.end]
+priv fn same_line(a: Line, a_text: [u8], b: Line, b_text: [u8]) -> bool {
+    a.hash == b.hash && a.nl == b.nl && std.bytes.eq(a_text[a.start..a.end], b_text[b.start..b.end])
 }
 
+// How far step `d` came on the diagonal `at`. `trace` holds what every step reached: one diagonal for step 0, two for step 1 and so on, each
+// step from `off - d` on in twos.
 @overflow(wrap)
-priv fn line_eq_at(old: [Line], old_text: str, oi: u64, new: [Line], new_text: str, ni: u64) -> bool {
-    if oi >= old.len() || ni >= new.len() { return false }
-    line_eq_text(old[oi], old_text, new[ni], new_text)
+priv fn reached(trace: [u32], off: u64, d: u64, at: u64) -> u64 {
+    if at + d < off || at > off + d { return 0 }
+    trace[d * (d + 1) / 2 + (at + d - off) / 2].to_u64()
 }
 
+// Myers' algorithm on lines `from..old_end` and `from..new_end`. Pushes the last operation first and returns how many equal lines are left at the
+// start, or None when the texts differ too much.
 @overflow(wrap)
-priv fn trace_prev(trace: [u32], d: u64, k: i64) -> u64 {
-    if d == 0u64 { return 0 }
-    let j = d - 1u64
-    let sum = k + j.to_i64()
-    if sum < 0 { return 0 }
-    let q = (sum / 2).to_u64()
-    if q > j { return 0 }
-    let idx = j * (j + 1u64) / 2u64 + q
-    if idx >= trace.len() { return 0 }
-    trace[idx].to_u64()
-}
-
-@overflow(wrap)
-priv fn myers_mid(old_text: str, old: [Line], old_start: u64, old_end: u64, new_text: str, new: [Line], new_start: u64, new_end: u64, mut out: Vec<Op>) -> bool {
-    let n = old_end - old_start
-    let m = new_end - new_start
-    if n == 0 {
-        for j in 0..m {
-            out.push(Op { kind: .Add, old_idx: 0, new_idx: new_start + j })
-        }
-        return true
-    }
-    if m == 0 {
-        for i in 0..n {
-            out.push(Op { kind: .Remove, old_idx: old_start + i, new_idx: 0 })
-        }
-        return true
-    }
-    let max_d = std.num.min(MAX_EDIT, n + m)
-    let off = max_d.to_i64()
-    let v = Vec.filled<u32>(max_d * 2 + 1, 0)
+priv fn myers(old_text: [u8], old: [Line], old_end: u64, new_text: [u8], new: [Line], new_end: u64, from: u64, mut out: Vec<Op>) -> Option<u64> {
+    let n = old_end - from
+    let m = new_end - from
+    let off = std.num.min(MAX_EDIT, n + m)
+    // By diagonal, off + x - y: how far we are in the old lines.
+    let best = Vec.filled<u32>(off * 2 + 1, 0)
     let trace: Vec<u32> = []
-    let d_lim = max_d.to_i64()
-    let found: i64 = -1
-    let d: i64 = 0
-    while d <= d_lim {
-        let k: i64 = -d
-        while k <= d {
-            let x = if k == -d || (k != d && v[(off + k - 1i64).to_u64()] < v[(off + k + 1i64).to_u64()]) {
-                v[(off + k + 1i64).to_u64()].to_u64()
-            } else {
-                v[(off + k - 1i64).to_u64()].to_u64() + 1u64
-            }
-            let y_i = x.to_i64() - k
-            let y: u64 = if y_i < 0 { 0 } else { y_i.to_u64() }
-            let xx = x
-            while xx < n && y < m && line_eq_at(old, old_text, old_start + xx, new, new_text, new_start + y) {
-                xx += 1
+    let d: u64 = 0
+    let found = false
+    while true {
+        let at = off - d
+        while at <= off + d && !found {
+            let x = if at == off - d || (at != off + d && best[at - 1] < best[at + 1]) { best[at + 1].to_u64() } else { best[at - 1].to_u64() + 1 }
+            let y = x + off - at
+            while x < n && y < m && same_line(old[from + x], old_text, new[from + y], new_text) {
+                x += 1
                 y += 1
             }
-            v[(off + k).to_u64()] = xx.to_u32()
-            if xx >= n && y >= m {
-                found = d
-                break
-            }
-            k += 2
+            best[at] = x.to_u32()
+            found = x >= n && y >= m
+            at += 2
         }
-        if found >= 0 { break }
-        let s: i64 = -d
-        while s <= d {
-            trace.push(v[(off + s).to_u64()])
-            s += 2
+        if found { break }
+        if d == off { return .None }
+        at = off - d
+        while at <= off + d {
+            trace.push(best[at])
+            at += 2
         }
         d += 1
     }
-    if found < 0 { return false }
-    let rev: Vec<Op> = Vec.with_capacity(n + m)
-    let cx = n
-    let cy = m
-    let dd: i64 = found
-    while dd > 0 {
-        let du = dd.to_u64()
-        let k = cx.to_i64() - cy.to_i64()
-        let prev_k: i64 = if k == -dd || (k != dd && trace_prev(trace, du, k - 1) < trace_prev(trace, du, k + 1)) {
-            k + 1
-        } else {
-            k - 1
+    let x = n
+    let at = off + n - m
+    while d > 0 {
+        let step = d - 1
+        let add = at == off - d || (at != off + d && reached(trace, off, step, at - 1) < reached(trace, off, step, at + 1))
+        let before = if add { at + 1 } else { at - 1 }
+        let to = reached(trace, off, step, before)
+        let stop = if add { to } else { to + 1 }
+        while x > stop {
+            x -= 1
+            out.push(Op { kind: .Equal, old_idx: from + x, new_idx: from + x + off - at })
         }
-        let prev_x = trace_prev(trace, du, prev_k)
-        let prev_y_i = prev_x.to_i64() - prev_k
-        let prev_y: u64 = if prev_y_i < 0 { 0 } else { prev_y_i.to_u64() }
-        let remove = prev_k == k - 1
-        let stop = if remove { prev_x + 1u64 } else { prev_x }
-        let oi = cx
-        while oi > stop {
-            oi -= 1
-            let ni_i = oi.to_i64() - k
-            let ni: u64 = if ni_i < 0 { 0 } else { ni_i.to_u64() }
-            rev.push(Op { kind: .Equal, old_idx: old_start + oi, new_idx: new_start + ni })
-        }
-        if remove {
-            rev.push(Op { kind: .Remove, old_idx: old_start + prev_x, new_idx: 0 })
-        } else {
-            rev.push(Op { kind: .Add, old_idx: 0, new_idx: new_start + prev_y })
-        }
-        cx = prev_x
-        cy = prev_y
-        dd -= 1
+        out.push(if add { Op { kind: .Add, old_idx: 0, new_idx: from + to + off - before } } else { Op { kind: .Remove, old_idx: from + to, new_idx: 0 } })
+        x = to
+        at = before
+        d = step
     }
-    let oi = cx
-    while oi > 0 {
-        oi -= 1
-        rev.push(Op { kind: .Equal, old_idx: old_start + oi, new_idx: new_start + oi })
-    }
-    let ri = rev.len()
-    while ri > 0 {
-        ri -= 1
-        out.push(rev[ri])
-    }
-    true
+    .Some(from + x)
 }
 
 @overflow(wrap)
 priv fn build_ops(old: [Line], old_text: str, new: [Line], new_text: str) -> Vec<Op> {
+    // The last operation first, turned around in the end.
     let ops: Vec<Op> = []
-    let old_len = old.len()
-    let new_len = new.len()
-    let prefix: u64 = 0
-    while prefix < old_len && prefix < new_len && line_eq_text(old[prefix], old_text, new[prefix], new_text) {
-        prefix += 1
+    let old_end = old.len()
+    let new_end = new.len()
+    let start: u64 = 0
+    while start < old_end && start < new_end && same_line(old[start], old_text, new[start], new_text) { start += 1 }
+    while old_end > start && new_end > start && same_line(old[old_end - 1], old_text, new[new_end - 1], new_text) {
+        old_end -= 1
+        new_end -= 1
+        ops.push(Op { kind: .Equal, old_idx: old_end, new_idx: new_end })
     }
-    let max_suf = std.num.min(old_len - prefix, new_len - prefix)
-    let suffix: u64 = 0
-    while suffix < max_suf {
-        let oi = old_len - 1 - suffix
-        let ni = new_len - 1 - suffix
-        if !line_eq_text(old[oi], old_text, new[ni], new_text) { break }
-        suffix += 1
-    }
-    for i in 0..prefix {
-        ops.push(Op { kind: .Equal, old_idx: i, new_idx: i })
-    }
-    let old_mid_end = old_len - suffix
-    let new_mid_end = new_len - suffix
-    let ok = myers_mid(old_text, old, prefix, old_mid_end, new_text, new, prefix, new_mid_end, mut ops)
-    if !ok {
-        for i in prefix..old_mid_end {
-            ops.push(Op { kind: .Remove, old_idx: i, new_idx: 0 })
+    let path: Option<u64> = if old_end > start && new_end > start { myers(old_text, old, old_end, new_text, new, new_end, start, mut ops) } else { .None }
+    if path is .Some(left) { start = left } else {
+        while new_end > start {
+            new_end -= 1
+            ops.push(Op { kind: .Add, old_idx: 0, new_idx: new_end })
         }
-        for j in prefix..new_mid_end {
-            ops.push(Op { kind: .Add, old_idx: 0, new_idx: j })
+        while old_end > start {
+            old_end -= 1
+            ops.push(Op { kind: .Remove, old_idx: old_end, new_idx: 0 })
         }
     }
-    let s: u64 = 0
-    while s < suffix {
-        ops.push(Op { kind: .Equal, old_idx: old_mid_end + s, new_idx: new_mid_end + s })
-        s += 1
+    while start > 0 {
+        start -= 1
+        ops.push(Op { kind: .Equal, old_idx: start, new_idx: start })
     }
+    ops.reverse()
     ops
 }
 
 @overflow(wrap)
 pub fn stat(old: str, new: str) -> Stat {
-    let old_lines: Vec<Line> = []
-    let new_lines: Vec<Line> = []
-    split_lines(old, mut old_lines)
-    split_lines(new, mut new_lines)
-    let ops = build_ops(old_lines, old, new_lines, new)
+    let ops = build_ops(lines_of(old), old, lines_of(new), new)
     let added: u64 = 0
     let removed: u64 = 0
     for op in ops {
@@ -215,60 +145,50 @@ pub fn stat(old: str, new: str) -> Stat {
     Stat { added: added, removed: removed }
 }
 
+// Line numbers and how many lines there are from there, as in "@@ -12,3 +14 @@".
+@derive(Copy) priv struct Place { old: u64 = 0, old_count: u64 = 0, new: u64 = 0, new_count: u64 = 0 }
+
 @overflow(wrap)
-priv fn change_flags(ops: [Op]) -> Option<Vec<u8>> {
-    let flags = Vec.filled<u8>(ops.len(), 0)
-    let any = false
-    for i in 0..ops.len() {
-        if ops[i].kind is .Equal { continue }
-        any = true
-        let lo = if i > CONTEXT { i - CONTEXT } else { 0 }
-        let hi = std.num.min(ops.len(), i + CONTEXT + 1)
-        for j in lo..hi {
-            flags[j] = 1
-        }
-    }
-    if !any { return .None }
-    .Some(flags)
+priv fn Place.step_old(mut p: Place) {
+    p.old += 1
+    if p.old_count > 0 { p.old_count -= 1 }
 }
 
 @overflow(wrap)
-priv fn digits_at(line: str, from: u64) -> (u64, u64) {
-    let n = line.len()
+priv fn Place.step_new(mut p: Place) {
+    p.new += 1
+    if p.new_count > 0 { p.new_count -= 1 }
+}
+
+// The number at `at`, or 0; moves `at` past it.
+@overflow(wrap)
+priv fn number_at(line: str, mut at: u64) -> u64 {
     let v: u64 = 0
-    let i = from
-    while i < n {
-        let c = line.byte(i)
-        if c < '0' || c > '9' { break }
-        v = v * 10 + (c - '0').to_u64()
-        i += 1
+    while at < line.len() && line.byte(at) >= '0' && line.byte(at) <= '9' {
+        v = v * 10 + (line.byte(at) - '0').to_u64()
+        at += 1
     }
-    (v, i)
+    v
 }
 
 @overflow(wrap)
-priv fn hunk_vals(line: str) -> (u64, u64, u64, u64) {
-    let n = line.len()
-    let r = digits_at(line, 4)
-    let a = r.0
-    let i = r.1
-    let ac: u64 = 1
-    if i < n && line.byte(i) == ',' {
-        let q = digits_at(line, i + 1)
-        ac = q.0
-        i = q.1
+priv fn count_at(line: str, mut at: u64) -> u64 {
+    if at >= line.len() || line.byte(at) != ',' { return 1 }
+    at += 1
+    number_at(line, mut at)
+}
+
+@overflow(wrap)
+priv fn place_of(line: str) -> Place {
+    let at: u64 = 4
+    let p = Place { old: number_at(line, mut at) }
+    p.old_count = count_at(line, mut at)
+    at = std.text.find_byte_in(line, at, line.len(), '+') + 1
+    if at < line.len() {
+        p.new = number_at(line, mut at)
+        p.new_count = count_at(line, mut at)
     }
-    while i < n && line.byte(i) != '+' { i += 1 }
-    if i + 1 >= n { return (a, ac, 0, 0) }
-    let r2 = digits_at(line, i + 1)
-    let b = r2.0
-    i = r2.1
-    let bc: u64 = 1
-    if i < n && line.byte(i) == ',' {
-        let q2 = digits_at(line, i + 1)
-        bc = q2.0
-    }
-    (a, ac, b, bc)
+    p
 }
 
 @overflow(wrap)
@@ -337,8 +257,9 @@ priv fn is_wbyte(b: u8) -> bool {
     (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b >= 0x80
 }
 
+// Where two lines begin to differ, and where that ends in each; never inside a word.
 @overflow(wrap)
-priv fn pair_spans(a: str, b: str) -> (u64, u64, u64, u64) {
+priv fn pair_spans(a: str, b: str) -> (u64, u64, u64) {
     let na = a.len()
     let nb = b.len()
     let p: u64 = 0
@@ -355,13 +276,8 @@ priv fn pair_spans(a: str, b: str) -> (u64, u64, u64, u64) {
         qa += 1
         qb += 1
     }
-    (p, qa, p, qb)
+    (p, qa, qb)
 }
-
-priv const BG_ADD: str = "\x1b[48;5;22m"
-priv const BG_DEL: str = "\x1b[48;5;52m"
-priv const BG_ADD_WORD: str = "\x1b[48;5;28m"
-priv const BG_DEL_WORD: str = "\x1b[48;5;88m"
 
 priv fn push_hl(mut out: std.bytes.Bytes, hl: str, bg: str, wbg: str, cs: u64, ce: u64) {
     let n = hl.len()
@@ -392,221 +308,137 @@ priv fn push_hl(mut out: std.bytes.Bytes, hl: str, bg: str, wbg: str, cs: u64, c
     }
 }
 
-priv struct Ctx {
-    num_width: u64
+priv struct Painter {
+    rows: Vec<str> = []
+    // Rows the whole diff has, of which at most `cap` are painted.
+    total: u64 = 0
+    cap: u64
     cols: u64
-    prefix_w: u64
-    limit: u64
+    num_width: u64
     lang: str
-    state: u64
+    state: u64 = 0
 }
 
+// One line of a file: `sign` is `+`, `-` or a space; from..to is what changed in it.
 @overflow(wrap)
-priv fn push_content_row(mut out_rows: Vec<str>, mut cx: Ctx, kind: u8, num: u64, content: str, cs: u64, ce: u64) {
-    let cols = cx.cols
-    let prefix_w = cx.prefix_w
-    let clipped = app.width.fit(content, cx.limit)
-    let hl = app.highlight.line(clipped, cx.lang, mut cx.state)
-    let bg = if kind == 1 { BG_ADD } else if kind == 2 { BG_DEL } else { "" }
-    let wbg = if kind == 1 { BG_ADD_WORD } else { BG_DEL_WORD }
-    let mark = if kind == 1 { "\x1b[38;5;114m+ " } else if kind == 2 { "\x1b[38;5;203m- " } else { "  " }
+priv fn Painter.line(mut p: Painter, sign: u8, num: u64, content: str, from: u64, to: u64) {
+    p.total += 1
+    if p.rows.len() >= p.cap { return }
+    let prefix = p.num_width + 5
+    let clipped = app.width.fit(content, std.u64.saturating_sub(p.cols, prefix))
+    let hl = app.highlight.line(clipped, p.lang, mut p.state)
+    let bg = if sign == '+' { "\x1b[48;5;22m" } else if sign == '-' { "\x1b[48;5;52m" } else { "" }
+    let word_bg = if sign == '+' { "\x1b[48;5;28m" } else { "\x1b[48;5;88m" }
     let b = std.bytes.Bytes.new()
     b.push_str(bg)
     b.push_str("  ")
     b.push_str(app.style.DIM)
-    push_spaces(mut b, std.u64.saturating_sub(cx.num_width, decimal_width(num)))
+    push_spaces(mut b, std.u64.saturating_sub(p.num_width, decimal_width(num)))
     b.push_u64(num)
-    b.push_str(mark)
+    b.push_str(if sign == '+' { "\x1b[38;5;114m+ " } else if sign == '-' { "\x1b[38;5;203m- " } else { "  " })
     b.push_str(app.style.RESET)
     b.push_str(bg)
-    push_hl(mut b, hl, bg, wbg, cs, ce)
-    if cols <= prefix_w {
-        out_rows.push(app.width.fit(std.bytes.Bytes.into_str_lossy(move b), cols))
+    push_hl(mut b, hl, bg, word_bg, from, to)
+    if p.cols <= prefix {
+        p.rows.push(app.width.fit(b.into_str_lossy(), p.cols))
         return
     }
-    if kind != 0 {
-        push_spaces(mut b, cols - prefix_w - app.width.cells(clipped))
+    if sign != ' ' { push_spaces(mut b, p.cols - prefix - app.width.cells(clipped)) }
+    b.push_str(app.style.RESET)
+    p.rows.push(b.into_str_lossy())
+}
+
+@overflow(wrap)
+priv fn Painter.note(mut p: Painter, style: str, body: str) {
+    p.total += 1
+    if p.rows.len() < p.cap { p.rows.push(app.width.fit("  $style$body${app.style.RESET}", p.cols)) }
+}
+
+// A run of removed and added lines, each marked where it differs from its partner, numbered up to the lines before these.
+@overflow(wrap)
+priv fn Painter.change(mut p: Painter, mut gone: Vec<str>, mut added: Vec<str>, old_num: u64, new_num: u64) {
+    let pairs = std.num.min(gone.len(), added.len())
+    for i in 0..gone.len() {
+        let sp = if i < pairs { pair_spans(gone[i], added[i]) } else { (0u64, 0u64, 0u64) }
+        p.line('-', old_num - gone.len() + i, gone[i], sp.0, sp.1)
     }
-    b.push_str(app.style.RESET)
-    out_rows.push(std.bytes.Bytes.into_str_lossy(move b))
+    for i in 0..added.len() {
+        let sp = if i < pairs { pair_spans(gone[i], added[i]) } else { (0u64, 0u64, 0u64) }
+        p.line('+', new_num - added.len() + i, added[i], sp.0, sp.2)
+    }
+    gone.clear()
+    added.clear()
 }
 
-@overflow(wrap)
-priv fn push_plain_row(mut out: Vec<str>, mut cx: Ctx, style: str, body: str) {
-    let b = std.bytes.Bytes.new()
-    b.push_str("  ")
-    b.push_str(style)
-    b.push_str(body)
-    b.push_str(app.style.RESET)
-    out.push(app.width.fit(std.bytes.Bytes.into_str_lossy(move b), cx.cols))
-}
-
-@overflow(wrap)
-priv fn push_notice_row(mut out: Vec<str>, mut cx: Ctx, remaining: u64) {
-    let b = std.bytes.Bytes.new()
-    b.push_str("… ")
-    b.push_u64(remaining)
-    b.push_str(" more lines (ctrl+o)")
-    push_plain_row(mut out, mut cx, app.style.DIM, std.bytes.Bytes.into_str_lossy(move b))
-}
-
-@overflow(wrap)
 /// Renders a unified diff as styled terminal rows.
+@overflow(wrap)
 pub fn paint(text: str, path: str, cols: u64, max_rows: u64) -> Vec<str> {
-    let out_rows: Vec<str> = []
-    if max_rows == 0 || cols == 0 { return out_rows }
+    if max_rows == 0 || cols == 0 { return [] }
     let lines = std.text.split(text, "\n")
     let files: u64 = 0
-    let max_num: u64 = 0
+    let last: u64 = 1
     for line in lines {
         if line.starts_with("@@ -") {
-            let h = hunk_vals(line)
-            if h.1 > 0 {
-                let m = h.0 + h.1 - 1
-                if m > max_num { max_num = m }
-            }
-            if h.3 > 0 {
-                let m = h.2 + h.3 - 1
-                if m > max_num { max_num = m }
-            }
+            let h = place_of(line)
+            if h.old_count > 0 { last = std.num.max(last, h.old + h.old_count - 1) }
+            if h.new_count > 0 { last = std.num.max(last, h.new + h.new_count - 1) }
         } else if line.starts_with("+++ ") {
             files += 1
         }
     }
-    let cap = max_rows
-    let nw = decimal_width(max_num)
-    let pw = nw + 5
-    let cx = Ctx { num_width: nw, cols: cols, prefix_w: pw, limit: std.u64.saturating_sub(cols, pw), lang: ext_lang(path), state: 0 }
-    let old_hdr = ""
-    let cur_had = false
-    let total: u64 = 0
-    let old_num: u64 = 1
-    let new_num: u64 = 1
-    let old_rem: u64 = 0
-    let new_rem: u64 = 0
-    let rem: Vec<str> = []
-    let add: Vec<str> = []
-    let li: u64 = 0
-    while li < lines.len() {
-        let line = lines[li]
-        if old_rem > 0 || new_rem > 0 {
-            if line.len() > 0 {
-                let c = line.byte(0)
-                if c == ' ' {
-                    total += 1
-                    if out_rows.len() < cap {
-                        push_content_row(mut out_rows, mut cx, 0, old_num, clean_line(line[1..]), 0, 0)
-                    }
-                    old_rem = std.u64.saturating_sub(old_rem, 1)
-                    new_rem = std.u64.saturating_sub(new_rem, 1)
-                    old_num += 1
-                    new_num += 1
-                    li += 1
-                } else if c == '-' || c == '+' {
-                    let old_base = old_num
-                    let new_base = new_num
-                    let want = total < cap
-                    rem.clear()
-                    add.clear()
-                    let k = li
-                    while k < lines.len() && (old_rem > 0 || new_rem > 0) {
-                        let bl = lines[k]
-                        if bl.len() == 0 { break }
-                        let bc = bl.byte(0)
-                        if bc != '-' && bc != '+' { break }
-                        if want {
-                            let cl = clean_line(bl[1..])
-                            if bc == '-' { rem.push(cl) } else { add.push(cl) }
-                        }
-                        if bc == '-' {
-                            old_num += 1
-                            old_rem = std.u64.saturating_sub(old_rem, 1)
-                        } else {
-                            new_num += 1
-                            new_rem = std.u64.saturating_sub(new_rem, 1)
-                        }
-                        k += 1
-                    }
-                    total += (old_num - old_base) + (new_num - new_base)
-                    if want {
-                        let rn = std.num.min(rem.len(), std.u64.saturating_sub(cap, out_rows.len()))
-                        for i in 0..rn {
-                            let rl = rem[i]
-                            let cs: u64 = 0
-                            let ce: u64 = 0
-                            if i < add.len() {
-                                let sp = pair_spans(rl, add[i])
-                                cs = sp.0
-                                ce = sp.1
-                            }
-                            push_content_row(mut out_rows, mut cx, 2, old_base + i, rl, cs, ce)
-                        }
-                        let an = std.num.min(add.len(), std.u64.saturating_sub(cap, out_rows.len()))
-                        for i in 0..an {
-                            let al = add[i]
-                            let cs: u64 = 0
-                            let ce: u64 = 0
-                            if i < rem.len() {
-                                let sp = pair_spans(rem[i], al)
-                                cs = sp.2
-                                ce = sp.3
-                            }
-                            push_content_row(mut out_rows, mut cx, 1, new_base + i, al, cs, ce)
-                        }
-                    }
-                    li = k
-                } else {
-                    li += 1
-                }
-            } else {
-                li += 1
+    let p = Painter { cap: max_rows, cols: cols, num_width: decimal_width(last), lang: ext_lang(path) }
+    let old_path = ""
+    let later = false
+    // The hunk we are in: the next line numbers and how many lines are left.
+    let at = Place { old: 1, old_count: 0, new: 1, new_count: 0 }
+    let gone: Vec<str> = []
+    let added: Vec<str> = []
+    for line in lines {
+        let open = at.old_count > 0 || at.new_count > 0
+        let sign = if open && line.len() > 0 { line.byte(0) } else { 0 }
+        if sign == '-' || sign == '+' {
+            // Past the last row only the count matters.
+            if p.total >= p.cap { p.total += 1 }
+            else if sign == '-' { gone.push(clean_line(line[1..])) }
+            else { added.push(clean_line(line[1..])) }
+            if sign == '-' { at.step_old() } else { at.step_new() }
+            continue
+        }
+        p.change(mut gone, mut added, at.old, at.new)
+        if open {
+            if sign == ' ' {
+                p.line(' ', at.old, if p.total < p.cap { clean_line(line[1..]) } else { "" }, 0, 0)
+                at.step_old()
+                at.step_new()
             }
         } else if line.starts_with("@@ -") {
-            let h = hunk_vals(line)
-            if h.1 > 0 || h.3 > 0 {
-                if cur_had {
-                    total += 1
-                    if out_rows.len() < cap { push_plain_row(mut out_rows, mut cx, app.style.DIM, "⋯") }
-                }
-                cur_had = true
-                old_rem = h.1
-                new_rem = h.3
-                old_num = h.0
-                new_num = h.2
-                cx.state = 0
+            let h = place_of(line)
+            if h.old_count > 0 || h.new_count > 0 {
+                if later { p.note(app.style.DIM, "⋯") }
+                later = true
+                at = h
+                p.state = 0
             }
-            li += 1
         } else if line.starts_with("+++ ") {
-            let np = hdr_path(line)
-            let hp = if np == "/dev/null" { old_hdr.clone() } else { np }
-            cx.lang = ext_lang(hp)
-            cur_had = false
-            cx.state = 0
-            if files > 1 {
-                total += 1
-                if out_rows.len() < cap { push_plain_row(mut out_rows, mut cx, app.style.SOFT, hp) }
-            }
-            li += 1
-        } else if line.starts_with("--- ") {
-            old_hdr = hdr_path(line)
-            li += 1
-        } else {
-            li += 1
-        }
+            let name = hdr_path(line)
+            if name == "/dev/null" { name = old_path.clone() }
+            p.lang = ext_lang(name)
+            p.state = 0
+            later = false
+            if files > 1 { p.note(app.style.SOFT, name) }
+        } else if line.starts_with("--- ") { old_path = hdr_path(line) }
     }
-    if total > max_rows {
-        let _ = out_rows.try_pop()
-        push_notice_row(mut out_rows, mut cx, total - max_rows + 1)
+    p.change(mut gone, mut added, at.old, at.new)
+    if p.total > max_rows {
+        let more = p.total - max_rows + 1
+        let _ = p.rows.try_pop()
+        p.note(app.style.DIM, "… $more more lines (ctrl+o)")
     }
-    out_rows
+    p.rows
 }
 
 @overflow(wrap)
-pub fn rows(old: str, new: str, cols: u64, max_rows: u64) -> Vec<str> {
-    if max_rows == 0 { return [] }
-    let u = unified(old, new, "")
-    paint(u, "", cols, max_rows)
-}
+pub fn rows(old: str, new: str, cols: u64, max_rows: u64) -> Vec<str> { paint(unified(old, new, ""), "", cols, max_rows) }
 
 @overflow(wrap)
 priv fn push_range(mut out: std.bytes.Bytes, start: u64, count: u64) {
@@ -619,77 +451,60 @@ priv fn push_range(mut out: std.bytes.Bytes, start: u64, count: u64) {
 
 @overflow(wrap)
 pub fn unified(old: str, new: str, path: str) -> str {
-    let old_lines: Vec<Line> = []
-    let new_lines: Vec<Line> = []
-    split_lines(old, mut old_lines)
-    split_lines(new, mut new_lines)
+    let old_lines = lines_of(old)
+    let new_lines = lines_of(new)
     let ops = build_ops(old_lines, old, new_lines, new)
-    let flags_opt = change_flags(ops)
-    let .Some(flags) = flags_opt else { return "" }
     let out = std.bytes.Bytes.new()
-    out.push_str("--- a/")
-    out.push_str(path)
-    out.push_str("\n+++ b/")
-    out.push_str(path)
-    out.push_str("\n")
     let i: u64 = 0
     while i < ops.len() {
-        if flags[i] == 0 {
-            i += 1
-        } else {
-            let hstart = i
-            let hend = i
-            while hend < ops.len() && flags[hend] != 0 {
-                hend += 1
-            }
-            let old_count: u64 = 0
-            let new_count: u64 = 0
-            let old_start: u64 = 0
-            let new_start: u64 = 0
-            for t in hstart..hend {
-                let op = ops[t]
-                if op.kind is .Add {
-                    if new_count == 0 { new_start = op.new_idx + 1 }
-                    new_count += 1
-                } else if op.kind is .Remove {
-                    if old_count == 0 { old_start = op.old_idx + 1 }
-                    old_count += 1
-                } else {
-                    if old_count == 0 { old_start = op.old_idx + 1 }
-                    if new_count == 0 { new_start = op.new_idx + 1 }
-                    old_count += 1
-                    new_count += 1
-                }
-            }
-            out.push_str("@@ -")
-            push_range(mut out, old_start, old_count)
-            out.push_str(" +")
-            push_range(mut out, new_start, new_count)
-            out.push_str(" @@\n")
-            for t in hstart..hend {
-                let op = ops[t]
-                let add = op.kind is .Add
-                let ln = if add { new_lines[op.new_idx] } else { old_lines[op.old_idx] }
-                let src = if add { new } else { old }
-                out.push_byte(if op.kind is .Equal { ' ' } else if add { '+' } else { '-' })
-                out.push_str(src[ln.start..ln.end])
-                out.push_byte('\n')
-                if !ln.nl { out.push_str("\\ No newline at end of file\n") }
-            }
-            i = hend
+        if ops[i].kind is .Equal { i += 1; continue }
+        // Changes with at most twice CONTEXT equal lines between them go in one hunk.
+        let last = i
+        let end = i
+        while end < ops.len() && end <= last + 2 * CONTEXT + 1 {
+            if !(ops[end].kind is .Equal) { last = end }
+            end += 1
         }
+        end = std.num.min(ops.len(), last + CONTEXT + 1)
+        let first = std.u64.saturating_sub(i, CONTEXT)
+        let at = Place {}
+        for t in first..end {
+            let op = ops[t]
+            if !(op.kind is .Add) {
+                if at.old_count == 0 { at.old = op.old_idx + 1 }
+                at.old_count += 1
+            }
+            if !(op.kind is .Remove) {
+                if at.new_count == 0 { at.new = op.new_idx + 1 }
+                at.new_count += 1
+            }
+        }
+        if out.len() == 0 { out.push_str("--- a/$path\n+++ b/$path\n") }
+        out.push_str("@@ -")
+        push_range(mut out, at.old, at.old_count)
+        out.push_str(" +")
+        push_range(mut out, at.new, at.new_count)
+        out.push_str(" @@\n")
+        for t in first..end {
+            let op = ops[t]
+            let add = op.kind is .Add
+            let l = if add { new_lines[op.new_idx] } else { old_lines[op.old_idx] }
+            out.push_byte(if op.kind is .Equal { ' ' } else if add { '+' } else { '-' })
+            out.push_str_range(if add { new } else { old }, l.start, l.end - l.start)
+            out.push_byte('\n')
+            if !l.nl { out.push_str("\\ No newline at end of file\n") }
+        }
+        i = end
     }
-    std.bytes.Bytes.into_str_lossy(move out)
+    out.into_str_lossy()
 }
 
 /// Changed lines: bytes `from..to` of the base became bytes `at..end` of the other text.
 @derive(Copy) priv struct Hunk { from: u64, to: u64, at: u64, end: u64 }
 
 priv fn hunks(base: str, other: str) -> Vec<Hunk> {
-    let a: Vec<Line> = []
-    let b: Vec<Line> = []
-    split_lines(base, mut a)
-    split_lines(other, mut b)
+    let a = lines_of(base)
+    let b = lines_of(other)
     let out: Vec<Hunk> = []
     let x: u64 = 0
     let y: u64 = 0
@@ -751,9 +566,7 @@ priv const SIGNS: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz012
 /// Four signs for every line of `text`: enough for `since` to find the changed ones, without keeping the text.
 pub fn digest(text: str) -> str {
     let out = std.text.with_capacity(text.len() / 6 + 8)
-    let lines: Vec<Line> = []
-    split_lines(text, mut lines)
-    for l in lines {
+    for l in lines_of(text) {
         for i in 0..4 { out.push_byte(SIGNS.byte((l.hash >> (i * 6)) & 63)) }
         if l.nl { out.push_byte('\n') }
     }
@@ -763,13 +576,8 @@ pub fn digest(text: str) -> str {
 /// The changed lines of `text` against the digest of its older version, with their numbers, at most `cap` of them.
 pub fn since(old: str, text: str, cap: u64) -> str {
     let now = digest(text)
-    let a: Vec<Line> = []
-    let b: Vec<Line> = []
-    let lines: Vec<Line> = []
-    split_lines(old, mut a)
-    split_lines(now, mut b)
-    split_lines(text, mut lines)
-    let ops = build_ops(a, old, b, now)
+    let lines = lines_of(text)
+    let ops = build_ops(lines_of(old), old, lines_of(now), now)
     let out = ""
     let shown: u64 = 0
     let line: u64 = 0
