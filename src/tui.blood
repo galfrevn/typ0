@@ -32,6 +32,7 @@ priv const MENU_HELP: u8 = 7
 priv const MENU_PROMPTS: u8 = 8
 priv const MENU_THEME: u8 = 9
 priv const MENU_JOBS: u8 = 10
+priv const MENU_SANDBOX: u8 = 11
 
 priv struct Mention {
     at: u64 = 0
@@ -47,6 +48,7 @@ priv struct App {
     menu: app.menu.Menu = app.menu.Menu { title: "", items: [] },
     menu_kind: u8 = MENU_NONE
     has_approval: bool = false
+    fence_told: bool = false
     approval_call: app.types.ToolCall = app.types.ToolCall { id: "", name: "", args: "" }
     panel: app.permit.Panel = app.permit.Panel {}
     /// The option under the cursor; past the last one, none is.
@@ -817,6 +819,31 @@ priv fn app_open_mode_menu(mut ui: App) {
     }
 }
 
+priv fn app_open_sandbox_menu(mut ui: App) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    let items: Vec<app.menu.Item> = [
+        app.menu.Item { name: "on", about: "write in the workspace, temporary folders and build caches; no secrets", tail: "", value: "on" },
+        app.menu.Item { name: "offline", about: "the same, and no network", tail: "", value: "offline" },
+        app.menu.Item { name: "off", about: "commands run as you", tail: "", value: "off" },
+    ]
+    app_notice_block(mut ui, "Sandbox ${app.sandbox.describe(ui.a.cfg, ui.cwd)}", false)
+    app_show_menu(mut ui, "sandbox", move items, "", 3, MENU_SANDBOX)
+    ui.menu.at = match ui.a.cfg.sandbox {
+        .On => 0u64,
+        .Offline => 1u64,
+        .Off => 2u64,
+    }
+}
+
+priv fn app_set_sandbox(mut ui: App, value: str) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    let .Some(level) = app.sandbox.parse_level(value) else {
+        app_notice_block(mut ui, "Unknown setting: $value. Use on, offline or off.", true)
+        return
+    }
+    ui.a.cfg.sandbox = level
+    let saved = app.config.save_sandbox(level)
+    app_notice_block(mut ui, if saved { "Sandbox ${app.sandbox.describe(ui.a.cfg, ui.cwd)}" } else { "Could not save the sandbox setting" }, !saved)
+}
+
 priv fn app_open_theme_menu(mut ui: App) {
     let items: Vec<app.menu.Item> = []
     for i in 0..app.theme.count() {
@@ -1478,6 +1505,7 @@ priv fn app_menu_accept(mut ui: App, now: u64) needs { app.sys.C, std.sys.Fs, st
         MENU_MODE => {
             if app_parse_mode_name(value) is .Some(m) { app_set_mode(mut ui, m) }
         }
+        MENU_SANDBOX => { app_set_sandbox(mut ui, value) }
         MENU_THEME => {
             if app.theme.find(value) is .Some(i) {
                 ui.theme = i
@@ -1576,8 +1604,8 @@ priv fn app_cmd_copy(mut ui: App, now: u64) needs { app.sys.C } {
 }
 
 @inline(never)
-priv fn app_cmd_status(mut ui: App) {
-    let text = "session ${ui.a.session}\nmodel ${ui.a.cfg.model}\neffort ${ui.a.cfg.effort}\nmode ${app.config.mode_name(ui.a.cfg.mode)}\nfolder ${ui.cwd}\nmessages ${ui.a.msgs.len()}"
+priv fn app_cmd_status(mut ui: App) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    let text = "session ${ui.a.session}\nmodel ${ui.a.cfg.model}\neffort ${ui.a.cfg.effort}\nmode ${app.config.mode_name(ui.a.cfg.mode)}\nsandbox ${app.sandbox.describe(ui.a.cfg, ui.cwd)}\nfolder ${ui.cwd}\nmessages ${ui.a.msgs.len()}"
     let rows = app.activity.notice(text, false, ui.scr.cols)
     app_commit_block(mut ui, rows)
     ui.paint_dirty = true
@@ -1735,6 +1763,9 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env } {
         }
         .Monitor => {
             app_open_monitor_menu(mut ui)
+        }
+        .Sandbox => {
+            if rest.is_empty() { app_open_sandbox_menu(mut ui) } else { app_set_sandbox(mut ui, rest) }
         }
         .Rename => {
             if rest.is_empty() {
@@ -2454,6 +2485,11 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env } {
                 ui.paint_dirty = true
             }
             .CallBegan(call) => {
+                if call.name == "bash" && !ui.fence_told {
+                    ui.fence_told = true
+                    let warning = app.sandbox.warning(ui.a.cfg, ui.cwd)
+                    if !warning.is_empty() { app_notice_block(mut ui, warning, false) }
+                }
                 ui.step_calls.push(call)
                 ui.spinner_word = "Running"
                 ui.paint_dirty = true

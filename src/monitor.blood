@@ -17,6 +17,8 @@ priv struct Job {
     read_at: u64 = 0u64
     until: str = ""
     deadline: u64 = 0u64
+    kind: app.sandbox.Kind = .Open
+    cwd: str = ""
 }
 
 pub struct Jobs {
@@ -37,7 +39,7 @@ pub fn Jobs.count(j: Jobs) -> u64 {
 }
 
 pub fn schema() -> str {
-    r#"{"type":"function","function":{"name":"job","description":"Background jobs.","parameters":{"type":"object","properties":{"action":{"type":"string","enum":["start","list","read","stop"]},"command":{"type":"string"},"name":{"type":"string"},"until":{"type":"string"},"id":{"type":"integer"}},"required":["action"]}}}"#
+    r#"{"type":"function","function":{"name":"job","description":"Background jobs.","parameters":{"type":"object","properties":{"action":{"type":"string","enum":["start","list","read","stop"]},"command":{"type":"string"},"name":{"type":"string"},"until":{"type":"string"},"outside":{"type":"boolean"},"id":{"type":"integer"}},"required":["action"]}}}"#
 }
 
 priv fn job_error(move message: str) -> app.types.ToolResult {
@@ -85,7 +87,7 @@ priv fn output_text(job: Job, from: u64, to: u64) -> str {
     std.text.from_utf8_lossy(view[start - base..end - base])
 }
 
-pub fn Jobs.start(mut j: Jobs, args: str, cwd: str) -> app.types.ToolResult needs { app.sys.C } {
+pub fn Jobs.start(mut j: Jobs, args: str, cwd: str, kind: app.sandbox.Kind, fence: str) -> app.types.ToolResult needs { app.sys.C } {
     if !app.json.is_object(args) { return job_error("bad job args") }
     let slot: u64 = MAX_JOBS
     for k in 0..MAX_JOBS {
@@ -104,7 +106,7 @@ pub fn Jobs.start(mut j: Jobs, args: str, cwd: str) -> app.types.ToolResult need
     }
     let raw_name = (app.json.text_at(args, "name") ?? "").trim_view()
     let name: str = if raw_name.is_empty() { trimmed.to_owned() } else { raw_name.to_owned() }
-    let handle: i32 = app.sys.C.proc_spawn(cmd, cwd)
+    let handle: i32 = app.sys.C.proc_spawn_in(cmd, cwd, fence)
     if handle < 0 { return job_error("spawn failed") }
     let id: u64 = j.next_id
     j.next_id = std.u64.saturating_add(id, 1u64)
@@ -114,6 +116,8 @@ pub fn Jobs.start(mut j: Jobs, args: str, cwd: str) -> app.types.ToolResult need
         name: name,
         until: if until.len() > 0 { until.to_owned() } else { "" },
         deadline: deadline,
+        kind: kind,
+        cwd: cwd.clone(),
     }
     tool_result(true, tagged(id, j.jobs[slot].name, " started"), .Run, "Started job")
 }
@@ -208,7 +212,9 @@ pub fn Jobs.poll(mut j: Jobs) -> Vec<str> needs { app.sys.C } {
             out.push_u64(code.to_u64())
             if code != 0 {
                 out.push("\n")
-                out.push(output_text(j.jobs[k], 0, j.jobs[k].total))
+                let output = output_text(j.jobs[k], 0, j.jobs[k].total)
+                out.push(output)
+                out.push(app.sandbox.note(j.jobs[k].kind, false, output, true, j.jobs[k].cwd))
             }
             notes.push(out)
             app.sys.C.proc_close(handle)
