@@ -538,13 +538,13 @@ pub fn Agent.timeout_ms(a: Agent) -> i32 needs { app.sys.C } {
     let idle = a.proc_jobs.len() == 0 && a.fetch_jobs.len() == 0 && a.mcp_pos < 0 && a.task_pos < 0
     let asking = a.phase == .Waiting || a.phase == .Streaming || a.phase == .Compacting
     if a.cancel_pending || a.pending_fail.len() > 0 || (a.phase == .Tools && idle) ||
-        (asking && !a.net.is_open() && !a.has_retry && !a.prep.busy()) { return 0 }
+        (asking && (!a.net.is_open() || a.net.has_failed()) && !a.has_retry && !a.prep.busy()) { return 0 }
     if a.phase == .Question { return -1 }
     let now = app.sys.C.now_ms()
     let next = std.u64.MAX
     if a.has_retry { next = a.retry_deadline }
     for j in a.proc_jobs { next = std.num.min(next, if j.eof || j.timed_out { std.num.min(j.deadline_ms, now + POLL_SOON_MS) } else { j.deadline_ms }) }
-    for f in a.fetch_jobs { next = std.num.min(next, f.deadline_ms) }
+    for f in a.fetch_jobs { next = std.num.min(next, if f.net.has_failed() { now } else { f.deadline_ms }) }
     if a.jobs.count() > 0 || a.prep.busy() { next = std.num.min(next, now + POLL_SOON_MS) }
     let left: i64 = if next == std.u64.MAX { -1 } else { std.num.min(std.u64.saturating_sub(next, now), 2_000_000_000).to_i64() }
     if a.mcp_pos >= 0 && a.hub.len() > 0 { left = agent_sooner(left, app.mcp.Hub.timeout_ms(a.hub[0], now)) }
