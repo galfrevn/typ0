@@ -127,6 +127,7 @@ priv fn early(ir: str) -> str fails { Missing, Unknown } {
         }
         at = end
     }
+    out.push("\ndeclare void @typ0_inline_text()\n")
     push_shared_append(mut out, "push", runtime_name(ir, "str_push_slow_place")?)
     push_shared_append(mut out, "add", runtime_name(ir, "str_push_bytes")?)
     push_shared_slot(mut out, 0, runtime_name(ir, "buf_grow_val")?, "i64 %a0")
@@ -156,6 +157,12 @@ priv fn push_function(mut out: str, header: str, body: str, copy_text: str) fail
 
             """)
     } else {
+        if body.contains(" = or i64 128, ") {
+            // Blood code that makes a text inside its header. It can stay as long as nothing calls it, which `late` checks.
+            let entry = line_end(body, 0) + 1
+            share_pushes(without_messages("${body[0..entry]}  call void @typ0_inline_text()\n${body[entry..]}"), mut out)?
+            return
+        }
         share_pushes(without_messages(body), mut out)?
         if move next_match(header, 0, header.len(), "define weak_odr hidden nonnull ptr @__blood_buf_cow_t_*(ptr nonnull captures(none) %p, ") is .Some(copy) {
             if std.text.count(body, "ptr %p, ") != 2 { fail Unknown { what: "a copy of a Vec reads more than the address of the items" } }
@@ -603,6 +610,7 @@ priv fn no_inline_text(ir: str) fails { Unknown } {
     while at < ir.len() {
         let end = line_end(ir, at)
         let line: view str = ir[at..end]
+        if line.contains("call void @typ0_inline_text()") { fail Unknown { what: "a function of Blood makes a text inside its header; csrc/std.c has to replace it" } }
         if line.contains(" = shl ") && line.ends_with(", 56") { fail Unknown { what: "this may put a text into its header:$line" } }
         let number = std.text.find_sub_in(ir, at, end, "i64 -")
         while number is .Some(from) {
