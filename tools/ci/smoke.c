@@ -265,11 +265,15 @@ static int leaves_with(int code, pid_t pid, int fd, int seconds) {
     return WIFEXITED(status) && WEXITSTATUS(status) == code;
 }
 
+static const char *in_root(const char *path) {
+    static char full[256];
+    snprintf(full, sizeof full, "%s/%s", root, path);
+    return full;
+}
+
 static const char *file(const char *path) {
     static char text[256];
-    char full[256];
-    snprintf(full, sizeof full, "%s/%s", root, path);
-    int fd = open(full, O_RDONLY);
+    int fd = open(in_root(path), O_RDONLY);
     ssize_t n = read(fd, text, sizeof text - 1);
     close(fd);
     text[n > 0 ? n : 0] = 0;
@@ -480,6 +484,26 @@ static void secrets(void) {
     check(strstr(last_request, "from-code") && !strstr(last_request, "from-env"), "grep finds the other file and leaves .env out", results());
 }
 
+/* Commands that are more than they seem: a quote in a comment or after $ hides the rest of the line. */
+static void tricks(void) {
+    ask("tricks-ask", "exec \"$TYP0\" ask --mode ask look",
+        CALL("0", "bash", "{\\\"command\\\":\\\"ls # '\\\\ntouch one #'\\\"}") CALL("1", "bash", "{\\\"command\\\":\\\"echo $'\\\\\\\\'' ; touch two #'\\\"}")
+        CALL("2", "bash", "{\\\"command\\\":\\\"PATH=. ls >&1/../three\\\"}") CALL("3", "bash", "{\\\"command\\\":\\\"echo x | sort -ro four\\\"}") FINISH("tool_calls"),
+        ANSWER, 0, "ask mode meets commands that hide another one");
+    check(access(in_root("tricks-ask/one"), F_OK) && access(in_root("tricks-ask/two"), F_OK) && access(in_root("tricks-ask/three"), F_OK) &&
+          access(in_root("tricks-ask/four"), F_OK) && !strstr(seen, "Ran "), "none of them runs without a question", seen);
+    ask("tricks-auto", "mkdir ../bin; echo 'echo gh' > ../bin/gh; echo 'echo \"agent:$SSH_AUTH_SOCK\"' > x.sh; chmod +x x.sh ../bin/gh; "
+                       "export SSH_AUTH_SOCK=open PATH=\"$(cd ../bin; pwd):$PATH\"; exec \"$TYP0\" ask --mode auto look",
+        CALL("0", "bash", "{\\\"command\\\":\\\"./x.sh\\\"}") CALL("1", "bash", "{\\\"command\\\":\\\"gh pr list # '\\\\n./x.sh #'\\\"}")
+        CALL("2", "bash", "{\\\"command\\\":\\\"gh api -iX DELETE repos/a/b\\\"}") CALL("3", "write", "{\\\"path\\\":\\\".git\\\",\\\"content\\\":\\\"gitdir: x\\\"}")
+        FINISH("tool_calls"), ANSWER, 0, "auto mode meets commands that hide another one");
+    /* Without a sandbox on this system the first one says so. */
+    const char *alone = strstr(last_request, "agent:");
+    check(alone && (!strncmp(alone, "agent:open", 10) || !strstr(alone, "agent:open")), "what comes with gh stays in the sandbox", results());
+    check(strstr(seen, "Declined gh api") != NULL, "gh deletes nothing without a question", seen);
+    check(access(in_root("tricks-auto/.git"), F_OK) != 0, "the write tool makes no .git", seen);
+}
+
 static void codes(void) {
     ask("steps", "exec \"$TYP0\" ask --mode full --max-steps 2 'go on'", CALLS, CALLS, 3, "too many steps end with code 3");
     ask("schema", "echo '{\"type\":\"object\"}' > s.json; exec \"$TYP0\" ask --schema s.json 'an object'", ANSWER, ANSWER, 6,
@@ -539,7 +563,7 @@ static const struct {
 } CASES[] = {
     {"refused", start_refused}, /* it takes the longest, so the others run meanwhile */
     {"headless", headless}, {"interactive", interactive}, {"keys", keys}, {"page", page}, {"comment", comment}, {"long", long_reply}, {"undo", undo},
-    {"diff", diff}, {"resume", resume}, {"earlier", earlier}, {"upgrade", upgrade}, {"each", each}, {"secrets", secrets}, {"codes", codes}, {"address", address}, {"starts", starts}, {"refused", refused},
+    {"diff", diff}, {"resume", resume}, {"earlier", earlier}, {"upgrade", upgrade}, {"each", each}, {"secrets", secrets}, {"tricks", tricks}, {"codes", codes}, {"address", address}, {"starts", starts}, {"refused", refused},
 };
 
 int main(int argc, char **argv) {
