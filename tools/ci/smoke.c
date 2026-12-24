@@ -38,12 +38,16 @@ static const char CALLS[] = CALL("0", "write", "{\\\"path\\\":\\\"hello.txt\\\",
                             CALL("1", "bash", "{\\\"command\\\":\\\"echo from-the-shell\\\"}") FINISH("tool_calls");
 static const char ANSWER[] = EVENT("{\"content\":\"**Smoke** test \"}", "}]}") EVENT("{\"content\":\"finished.\"}", "}]}") FINISH("stop");
 
+/* <p>packed caf&#233;</p> and more around it, as gzip has it */
+static const char PACKED[] = "\37\213\10\0\0\0\0\0\2\23\263\311(\311\315\261\263I\312O\251\264\263)\260+HL\316NMQHNLSS\66\62\66\266\266\321/\260\263\321\207\310\352\203\225\2\0\206\241\253\335\61\0\0";
 static const char PAGE[] = "<html><body><p>caf&#233; &euro;</p></body></html>";
 
 static const char *models = MODELS, *first_reply = CALLS, *last_reply = ANSWER;
 static const char *refusal;    /* the status and the message for each request to the model */
 static const char *wanted_key; /* every other one is refused */
 static int pause_ms; /* between the events of an answer */
+static enum { USUAL, PIECES, OLD, FORGETFUL } way; /* how the gateway sends: with the length, in chunks that cut everything, until it closes, or it
+                                                      closes instead of a second answer on the same connection */
 static const char *binary;
 static char root[] = "/tmp/typ0-smoke.XXXXXX";
 static int port;
@@ -117,9 +121,18 @@ static const char *events_of(const char *text) {
     return events;
 }
 
+enum { WEB = 1, ZIPPED, MOVED }; /* the pages */
 /* The model calls two tools, and answers once their results are back. */
 static void reply(FILE *client, const char *body, int page, int known) {
     const char *kind = page ? "text/html" : "application/json", *content = page ? PAGE : models;
+    if (!*body && (page == ZIPPED || page == MOVED)) {
+        size_t size = page == ZIPPED ? sizeof PACKED : 0;
+        if (size) fprintf(client, "HTTP/1.1 200 OK\r\ncontent-encoding: gzip\r\ncontent-length: %zu\r\n\r\n", size);
+        else fprintf(client, "HTTP/1.1 302 Found\r\nlocation: page\r\ncontent-length: 0\r\n\r\n");
+        fwrite(PACKED, 1, size, client);
+        fflush(client);
+        return;
+    }
     if (!known || (*body && refusal)) {
         const char *why = known ? refusal : "401 Unauthorized\r\n\r\n{\"error\":{\"message\":\"Authentication failed.\"}}";
         fprintf(client, "HTTP/1.1 %.*s\r\ncontent-length: %zu%s", (int)strcspn(why, "\r"), why, strlen(strstr(why, "\r\n\r\n") + 4), strchr(why, '\r'));
@@ -130,7 +143,16 @@ static void reply(FILE *client, const char *body, int page, int known) {
         kind = "text/event-stream";
         content = strstr(body, TOOL_RESULT) || strstr(body, "was cut off") ? last_reply : first_reply;
     }
-    fprintf(client, "HTTP/1.1 200 OK\r\ncontent-type: %s\r\ncontent-length: %zu\r\n\r\n", kind, strlen(content));
+    if (*body && way == PIECES) {
+        fprintf(client, "HTTP/1.1 103 Early Hints\r\nlink: </a>\r\n\r\nHTTP/1.1 200 OK\r\nTransfer-Encoding: Chunked\r\n\r\n");
+        for (int n; *content; content += n) {
+            n = (int)strnlen(content, 7);
+            fprintf(client, "%x;of=7\r\n%.*s\r\n", (unsigned)n, n, content);
+            fflush(client);
+        }
+        fprintf(client, "0\r\nx-end: 1\r\n\r\n");
+    } else if (*body && way == OLD) fprintf(client, "HTTP/1.0 200 OK\n\n");
+    else fprintf(client, "HTTP/1.1 200 OK\r\ncontent-type: %s\r\ncontent-length: %zu\r\n\r\n", kind, strlen(content));
     for (const char *next; *content; content = next) {
         const char *end = strstr(content, "\n\n");
         next = end ? end + 2 : content + strlen(content);
@@ -144,9 +166,9 @@ static void *serve(void *arg) {
     FILE *in = fdopen((int)(long)arg, "r"), *out = fdopen(dup((int)(long)arg), "w");
     char line[4096], *body = calloc(1, sizeof last_request);
     size_t length = 0;
-    int page = 0, open = 0, known = 0;
+    int page = 0, open = 0, known = 0, asked = 0;
     while (fgets(line, sizeof line, in)) {
-        if (!strncmp(line, "GET ", 4)) page = !strncmp(line + 4, "/page", 5);
+        if (!strncmp(line, "GET ", 4)) page = !strncmp(line + 4, "/page", 5) ? WEB : !strncmp(line + 4, "/packed", 7) ? ZIPPED : !strncmp(line + 4, "/moved", 6) ? MOVED : 0;
         if (strstr(line, " HTTP/1.1")) open = page || strstr(line, "/models"), known = 0;
         if (wanted_key && !strncasecmp(line, "authorization: Bearer ", 22)) known = !strncmp(line + 22, wanted_key, strcspn(line + 22, "\r")) && strlen(wanted_key) == strcspn(line + 22, "\r");
         if (!strncasecmp(line, "content-length:", 15)) length = strtoul(line + 15, NULL, 10);
@@ -154,7 +176,9 @@ static void *serve(void *arg) {
         if (length >= sizeof last_request || fread(body, 1, length, in) != length) break;
         body[length] = 0;
         if (length) strcpy(last_request, body);
+        if (length && ++asked == 2 && way == FORGETFUL) break;
         reply(out, body, page, open || known || !wanted_key);
+        if (length && way == OLD) break;
         length = 0;
     }
     fclose(in);
@@ -372,6 +396,58 @@ static void page(void) {
     snprintf(calls, sizeof calls, CALL("0", "fetch", "{\\\"url\\\":\\\"http://127.0.0.1:%d/page\\\"}") FINISH("tool_calls"), port);
     ask("page", "exec \"$TYP0\" ask --mode full 'read the page'", calls, ANSWER, 0, "a task fetches a page");
     check(strstr(last_request, "café €") != NULL, "characters that the page writes as numbers and names arrive", results());
+}
+
+/* HTTP and TLS without libcurl, which is only tried when TYP0_WIRE is 1. */
+#define WIRE "export TYP0_WIRE=1; "
+static void fetch(const char *name, const char *on, const char *path, const char *want, const char *what) {
+    char calls[1024], command[128];
+    snprintf(calls, sizeof calls, CALL("0", "fetch", "{\\\"url\\\":\\\"http://127.0.0.1:%d/%s\\\"}") FINISH("tool_calls"), port, path);
+    snprintf(command, sizeof command, "%sexec \"$TYP0\" ask --mode full 'read the page'", on);
+    ask(name, command, calls, ANSWER, 0, *on ? "a task fetches a page over the wire" : "and through libcurl");
+    check(strstr(last_request, want) != NULL, what, results());
+}
+static void wire(void) {
+    int fd;
+    static const char TASK[] = WIRE "exec \"$TYP0\" ask --mode full 'say hello'", *const WAYS[] = {"with a length", "in chunks that cut everything", "until the server closes"};
+    for (way = USUAL; way <= OLD; way++) {
+        char name[16], what[80];
+        snprintf(name, sizeof name, "wire-%d", way);
+        snprintf(what, sizeof what, "the wire reads an answer %s", WAYS[way]);
+        ask(name, TASK, CALLS, ANSWER, 0, what);
+        check(strstr(seen, "Smoke** test finished.") != NULL, "all of it", seen);
+#ifdef __APPLE__
+        check(usage.ru_maxrss < 6 << 20, "libcurl stays out of memory", "more than 6 MB");
+#endif
+    }
+    way = FORGETFUL;
+    connections = 0;
+    ask("wire-dead", TASK, CALLS, ANSWER, 0, "a connection that died between two requests ends no task");
+    check(strstr(seen, "trying again\n") != NULL, "it says so and tries again at once", seen);
+    check(connections == 2, "on a new connection", seen);
+    way = USUAL;
+    fetch("wire-page", WIRE, "page", "café €", "its text arrives");
+    fetch("wire-packed", WIRE, "packed", "packed café", "its text arrives unpacked");
+    fetch("wire-moved", WIRE, "moved", "leads to a local address", "a redirect to a local address is not followed");
+    fetch("curl-moved", "", "moved", "leads to a local address", "a redirect to a local address is not followed there either");
+    refusal = "429 Too Many Requests\r\nDate: Sun, 06 Nov 1994 08:49:37 GMT\r\nRetry-After: Sun, 06 Nov 1994 08:50:17 GMT\r\n\r\n{\"error\":{\"message\":\"slow down\"}}";
+    first_reply = last_reply = ANSWER;
+    pid_t pid = start("wire-later", TASK, 0, &fd);
+    check(shows(fd, "trying again in 40s", 10), "a date tells when to come back", seen);
+    kill(pid, SIGINT);
+    leaves_with(130, pid, fd, 10);
+    refusal = NULL;
+    ask("wire-each", WIRE "seq 40 > lines; exec \"$TYP0\" each -j 40 --mode full 'do {}' < lines", ANSWER, ANSWER, 0, "40 agents share the wire");
+    pid = open_session("wire-session", WIRE, &fd);
+    pause_ms = 400;
+    type(fd, "first\r");
+    check(shows(fd, "Smoke", 10), "an answer comes word by word", seen);
+    type(fd, "\33");
+    check(shows(fd, "Cancelled", 5), "esc ends it", seen);
+    pause_ms = 0;
+    type(fd, "second\r");
+    check(shows(fd, "finished.", 10), "the next one comes whole", seen);
+    close_session(pid, fd);
 }
 
 static void comment(void) {
@@ -833,7 +909,7 @@ static const struct {
     void (*run)(void);
 } CASES[] = {
     {"refused", start_refused}, /* it takes the longest, so the others run meanwhile */
-    {"headless", headless}, {"interactive", interactive}, {"keys", keys}, {"page", page}, {"comment", comment}, {"long", long_reply}, {"undo", undo}, {"many", undo_many},
+    {"headless", headless}, {"interactive", interactive}, {"keys", keys}, {"page", page}, {"wire", wire}, {"comment", comment}, {"long", long_reply}, {"undo", undo}, {"many", undo_many},
     {"diff", diff}, {"resume", resume}, {"bang", bang}, {"theme", theme}, {"earlier", earlier}, {"upgrade", upgrade}, {"each", each}, {"secrets", secrets}, {"pr", pull_request},
     {"tricks", tricks}, {"git-settings", git_settings}, {"other-git", other_git}, {"strict", strict},
     {"codes", codes}, {"doctor", doctor}, {"broken", broken}, {"endless", endless}, {"login", sign_in}, {"address", address}, {"key", key}, {"late-key", late_key}, {"starts", starts}, {"refused", refused},
@@ -852,6 +928,7 @@ int main(int argc, char **argv) {
         if (argc == 3 && strcmp(argv[2], CASES[i].name)) continue;
         ran = 1;
         pause_ms = with_escapes = 0;
+        way = USUAL;
         refusal = wanted_key = NULL;
         models = MODELS;
         if (!setjmp(next_case)) CASES[i].run();
