@@ -60,8 +60,9 @@ int32_t sys_clone(const uint8_t *from, size_t from_len, const uint8_t *to, size_
 
 // ---- search.c: parallel literal prefilter for the grep tool
 // rels is NUL-separated paths relative to root; hits is filled with 1 per rel. 0 ok, -1 fallback.
+// flags: 1 ignores the case of ASCII letters in the files, the needle has small ones; 2 reads files over 10 MB too.
 int32_t sys_grep_scan(const uint8_t *root, size_t root_len, const uint8_t *rels, size_t rels_len,
-                      const uint8_t *needle, size_t needle_len, int32_t icase,
+                      const uint8_t *needle, size_t needle_len, int32_t flags,
                       uint8_t *hits, size_t hits_len);
 
 // ---- files.c: files by their real path, without following any link

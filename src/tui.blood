@@ -9,6 +9,7 @@ priv const QUIET_MS: u64 = 400
 priv const TYPING_MS: u64 = 800
 priv const NO_OPTION: u64 = 9
 priv const ESC_MS: u64 = 30
+priv const DRAFT_MS: u64 = 1000
 priv const FILE_CAP: u64 = 2000
 priv const FUZZY_CAP: u64 = 20
 priv const MAX_BODY_BYTES: u64 = 4_194_304
@@ -20,7 +21,6 @@ priv const BANG_BYTES: u64 = 1_000_000
 priv const MENU_NONE: u8 = 0
 priv const MENU_SLASH: u8 = 1
 priv const MENU_MODELS: u8 = 2
-priv const MENU_SESSIONS: u8 = 3
 priv const MENU_FILES: u8 = 4
 priv const MENU_EFFORT: u8 = 5
 priv const MENU_MODE: u8 = 6
@@ -138,6 +138,10 @@ priv struct App {
     pending_eof: bool = false
     prompts_loaded: bool = false
     prompt_search: Option<app.prompts.Search> = .None
+    picker: Option<app.picker.Picker> = .None
+    /// The input as it is on disk, and when to save it next, 0 for not at all.
+    draft: str = ""
+    draft_due: u64 = 0
 }
 
 priv fn app_now_sub(a: u64, b: u64) -> u64 {
@@ -381,6 +385,13 @@ priv fn app_build_frame(mut ui: App, now: u64) -> app.screen.Frame needs { app.s
         app_live_add(mut live, app.prompts.Search.view(search, cols))
         return app.screen.Frame { commit: commit, live: live, row: top, col: std.num.min(cols, 2 + app.width.cells(search.query)) }
     }
+    if std.mem.take(mut ui.picker) is .Some(p) {
+        let top = live.len()
+        let view = app.picker.Picker.view(mut p, cols, ui.scr.rows, app.sys.C.unix_ms())
+        ui.picker = .Some(p)
+        std.Vec.append_move(mut live, move view.0)
+        return app.screen.Frame { commit: commit, live: live, row: top + view.1, col: view.2 }
+    }
     let has_body = false
     if stream_tail.len() > 0 {
         app_live_add(mut live, move stream_tail)
@@ -556,7 +567,7 @@ priv fn app_min_due(best: i64, due: u64, now: u64) -> i64 {
 
 priv fn app_timeout(a: App, now: u64) -> i32 needs { app.sys.C } {
     if a.cancel_requested { return 0 }
-    if a.walking { return 0 }
+    if a.walking || (a.picker is .Some(p) && p.busy()) { return 0 }
     let best: i64 = -1
     let agent_ms = app.agent.Agent.timeout_ms(a.a)
     if agent_ms >= 0 {
@@ -568,6 +579,7 @@ priv fn app_timeout(a: App, now: u64) -> i32 needs { app.sys.C } {
     }
     if a.esc_deadline > 0 { best = app_min_due(best, a.esc_deadline, now) }
     if a.note_until > 0 { best = app_min_due(best, a.note_until, now) }
+    if a.draft_due > 0 { best = app_min_due(best, a.draft_due, now) }
     if a.armed_until > 0 { best = app_min_due(best, a.armed_until, now) }
     if a.quiet_until > now { best = app_min_due(best, a.quiet_until, now) }
     if best < 0 { return -1 }
@@ -836,23 +848,50 @@ priv fn app_open_monitor_menu(mut ui: App) {
     ui.paint_dirty = true
 }
 @inline(never)
-priv fn app_open_session_menu(mut ui: App) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
-    let recent = app.session.recent(ui.cwd, 20)
-    if recent.len() == 0 {
-        app_notice_block(mut ui, "No saved conversations in this folder", false)
+priv fn app_open_picker(mut ui: App, query: str) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    let p = app.picker.Picker.open(ui.cwd, ui.a.session, query)
+    if p.is_empty() {
+        app_notice_block(mut ui, "No saved conversations", false)
         return
     }
-    let now = app.sys.C.unix_ms()
-    let items: Vec<app.menu.Item> = []
-    for info in recent {
-        items.push(app.menu.Item {
-            name: info.id.clone(),
-            about: info.title.clone(),
-            tail: app.session.ago(info.at_ms, now),
-            value: info.id.clone(),
-        })
+    app_close_menu(mut ui)
+    ui.picker = .Some(p)
+}
+
+priv fn app_picker_key(mut ui: App, k: app.keys.Key) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    ui.paint_dirty = true
+    let .Some(p) = std.mem.take(mut ui.picker) else { return }
+    match p.key(k) {
+        .Close => {}
+        .Open { id, cwd } => {
+            if id != ui.a.session { app_load_session(mut ui, id) }
+        }
+        .None => { ui.picker = .Some(p) }
     }
-    app_show_menu(mut ui, "sessions", move items, "↑↓ navigate     enter resume     esc close", 5, MENU_SESSIONS)
+}
+
+priv fn app_step_picker(mut ui: App) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    let .Some(p) = std.mem.take(mut ui.picker) else { return }
+    if p.step() { ui.paint_dirty = true }
+    ui.picker = .Some(p)
+}
+
+/// Goes on in the folder of a session, as if the program had been started there.
+priv fn app_enter_folder(mut ui: App, cwd: str) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    if cwd.is_empty() || cwd == ui.cwd { return }
+    let there = if (try std.sys.Fs.stat(cwd)) is .Ok(st) { st.kind is .Dir } else { false }
+    if !there {
+        app_notice_block(mut ui, "The folder of this conversation is gone: $cwd. Going on in ${ui.cwd}.", true)
+        return
+    }
+    app.draft.save(ui.cwd, "")
+    ui.draft = ""
+    ui.cwd = cwd.clone()
+    ui.branch = app_branch(cwd)
+    ui.files_built = false
+    ui.walking = false
+    ui.file_paths.clear()
+    ui.prompts_loaded = false
 }
 
 priv fn app_open_prompt_menu(mut ui: App) {
@@ -1002,6 +1041,18 @@ priv fn app_start_bang(mut ui: App, command: str) needs { app.sys.C } {
     ui.bang = command.clone()
 }
 
+priv fn app_bang_rows(output: str, cols: u64) -> Vec<str> {
+    let rows: Vec<str> = []
+    let left: u64 = 0
+    for line in output.split("\n") {
+        if rows.len() < BANG_ROWS {
+            app_push_row(mut rows, app.width.fit("  ${app.style.paint(app.style.DIM, line.replace("\t", "    "))}", cols))
+        } else { left += 1 }
+    }
+    if left > 0 { app_push_row(mut rows, app.style.paint(app.style.DIM, "  … $left more lines")) }
+    rows
+}
+
 @inline(never)
 priv fn app_finish_bang(mut ui: App, code: i32) needs { std.sys.Fs, std.sys.Env } {
     let o = app.shell.Output.new()
@@ -1010,15 +1061,7 @@ priv fn app_finish_bang(mut ui: App, code: i32) needs { std.sys.Fs, std.sys.Env 
     let command = std.mem.take(mut ui.bang)
     let r = app.shell.finish(move o, command, code, "")
     app.shell.shorten(mut r, command, ui.a.session, "user")
-    let rows: Vec<str> = []
-    let left: u64 = 0
-    for line in r.output.split("\n") {
-        if rows.len() < BANG_ROWS {
-            app_push_row(mut rows, app.width.fit("  ${app.style.paint(app.style.DIM, line.replace("\t", "    "))}", ui.scr.cols))
-        } else { left += 1 }
-    }
-    if left > 0 { app_push_row(mut rows, app.style.paint(app.style.DIM, "  … $left more lines")) }
-    app_commit_block(mut ui, rows)
+    app_commit_block(mut ui, app_bang_rows(r.output, ui.scr.cols))
     ui.bang_notes.push("<user-command>\n$$ $command\n${r.output}\n</user-command>\n")
     ui.paint_dirty = true
 }
@@ -1238,29 +1281,64 @@ priv fn app_replace_agent(mut ui: App, sid: str, move msgs: Vec<app.types.Msg>) 
     app_close_menu(mut ui)
 }
 
+/// Shows a loaded conversation the way it looked when it happened.
 priv fn app_replay_msgs(mut ui: App) {
     let cols = ui.scr.cols
-    let n = ui.a.msgs.len()
-    for i in 0..n {
-        if ui.a.msgs.get_view(i) is .Some(m) {
-            if m.role == .User {
-                let rows = app.activity.prompt_card(m.text, cols)
-                app_commit_block(mut ui, rows)
-            } else if m.role == .Assistant && !m.text.is_empty() {
-                let rows = app.markdown.render(m.text, cols)
-                app_commit_block(mut ui, rows)
+    let msgs = std.mem.take(mut ui.a.msgs)
+    for i in 0..msgs.len() {
+        let m = msgs[i]
+        if m.role == .User {
+            ui.turn_results.clear()
+            app_replay_prompt(mut ui, m.text)
+        } else if m.role == .Assistant {
+            if !m.text.is_empty() {
+                app_commit_block(mut ui, app.markdown.render(m.text, cols))
                 ui.last_reply = m.text.clone()
             }
+            let group: Vec<app.types.ToolResult> = []
+            for call in m.calls {
+                let k = i + 1
+                while k < msgs.len() && msgs[k].role == .Tool && msgs[k].call_id != call.id { k += 1 }
+                if k >= msgs.len() || msgs[k].role != .Tool { continue }
+                let r = app_fix_result(ui, app.session.result_of(msgs[k], call, app_act_for_name(call.name)))
+                ui.turn_results.push(r.clone())
+                group.push(r)
+            }
+            app_commit_block(mut ui, app.activity.tool_group(group, false, cols))
         }
     }
+    ui.a.msgs = msgs
+    ui.last_results = std.mem.take(mut ui.turn_results)
+}
+
+/// A user message holds more than the prompt: what "!" commands printed, notes about jobs, the summary of a compaction.
+priv fn app_replay_prompt(mut ui: App, message: str) {
+    let cols = ui.scr.cols
+    let text = message.clone()
+    if text.starts_with(app.compact.SUMMARY_NOTE) || text.starts_with("Background job update:") {
+        app_notice_block(mut ui, if text.starts_with("B") { text } else { "Context compacted" }, false)
+        return
+    }
+    while text.starts_with("<user-command>\n$$ ") {
+        let end = text.find("\n</user-command>\n") ?? break
+        let line = text.find_from("\n", 17) ?? break
+        app_commit_block(mut ui, app.activity.prompt_card("!${text[17..std.num.min(line, end)]}", cols))
+        if line < end { app_commit_block(mut ui, app_bang_rows(text[line + 1..end].clone(), cols)) }
+        text = text[end + 17..].clone()
+    }
+    app_commit_block(mut ui, app.activity.prompt_card(text, cols))
 }
 
 priv fn app_load_session(mut ui: App, id: str) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     match app.session.load(id) {
         .Some(msgs) => {
+            let cwd = if app.session.info(id) is .Some(i) { i.cwd.clone() } else { "" }
+            let moved = !cwd.is_empty() && cwd != ui.cwd
+            app_enter_folder(mut ui, cwd)
             app_replace_agent(mut ui, id, msgs)
             app_clear_transcript(mut ui)
             app_replay_msgs(mut ui)
+            if moved { app_notice_block(mut ui, "Working in ${ui.cwd}", false) }
             ui.paint_dirty = true
         }
         .None => {
@@ -1375,7 +1453,6 @@ priv fn app_menu_accept(mut ui: App, now: u64) needs { app.sys.C, std.sys.Fs, st
     if !has { return }
     match kind {
         MENU_MODELS => { app_set_model(mut ui, value, now) }
-        MENU_SESSIONS => { if !value.is_empty() { app_load_session(mut ui, value) } }
         MENU_EFFORT => { app_set_effort(mut ui, value, now) }
         MENU_MODE => {
             if app_parse_mode_name(value) is .Some(m) { app_set_mode(mut ui, m) }
@@ -1558,11 +1635,7 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env } {
             app_reset_session(mut ui)
         }
         .Resume => {
-            if !rest.is_empty() {
-                app_load_session(mut ui, rest)
-            } else {
-                app_open_session_menu(mut ui)
-            }
+            if app.session.info(rest) is .Some(_) { app_load_session(mut ui, rest) } else { app_open_picker(mut ui, rest) }
         }
         .Model => {
             if !rest.is_empty() {
@@ -1639,6 +1712,19 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env } {
         }
         .Monitor => {
             app_open_monitor_menu(mut ui)
+        }
+        .Rename => {
+            if rest.is_empty() {
+                app_notice_block(mut ui, "Say the title too: /rename Login page", true)
+            } else if app.session.rename(ui.a.session, app.picker.clean(rest)) {
+                app_flash_note(mut ui, "Renamed", now)
+            } else {
+                app_notice_block(mut ui, "Nothing to rename yet", false)
+            }
+        }
+        .Export => {
+            let path = app.export.write(rest, ui.cwd, ui.a.session, ui.a.msgs)
+            app_notice_block(mut ui, if path.is_empty() { "Could not write the file" } else { "Wrote $path" }, path.is_empty())
         }
         .Quit => {
             ui.quit = true
@@ -1930,6 +2016,10 @@ priv fn app_handle_key(mut ui: App, key: app.keys.Key, now: u64) needs { app.sys
         app_handle_login_key(mut ui, k, now)
         return
     }
+    if ui.picker is .Some(_) {
+        app_picker_key(mut ui, k)
+        return
+    }
     match k {
         .Ctrl(c) => {
             if c == 'l' {
@@ -2050,6 +2140,18 @@ priv fn app_load_history(mut ui: App) needs { std.sys.Fs, std.sys.Env } {
     ui.prompts_loaded = true
     let all = app.prompts.load(ui.cwd, 500)
     if all.len() >= ui.comp.history.len() { ui.comp.history = move all }
+}
+
+/// Saves what is typed and not sent, also prompts that wait for the turn to end. Never a key that is being entered.
+priv fn app_save_draft(mut ui: App) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    ui.draft_due = 0
+    if ui.login { return }
+    let text = ui.comp.full()
+    for i in 0..ui.queued.len() { text = "${ui.queued[ui.queued.len() - 1 - i]}\n$text" }
+    if text.starts_with("/login") { text = "" }
+    if text == ui.draft { return }
+    app.draft.save(ui.cwd, text)
+    ui.draft = text
 }
 
 priv fn app_search_key(mut ui: App, k: app.keys.Key) {
@@ -2340,6 +2442,7 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env } {
             }
             .TurnEnd => app_turn_end(mut ui, now),
             .Joined(n) => {
+                ui.draft_due = std.u64.saturating_add(now, DRAFT_MS)
                 let count = std.num.min(n, ui.queued.len())
                 for i in 0..count {
                     app_commit_block(mut ui, app.activity.prompt_card(ui.queued[i], cols))
@@ -2390,6 +2493,7 @@ priv fn app_turn_end(mut ui: App, now: u64) {
             app.notify.done(title, body, mut ui.out)
         }
     }
+    ui.draft_due = std.u64.saturating_add(now, DRAFT_MS)
     ui.turn_results.clear()
     ui.cancel_requested = false
     ui.spinner_word = "Working"
@@ -2414,23 +2518,6 @@ priv fn app_read_keys(mut ui: App, mut keys: Vec<app.keys.Key>) needs { app.sys.
     }
 }
 
-priv fn app_resume_or_fresh(mut ui: App, id: str, missing: str)
-needs { app.sys.C, std.sys.Fs, std.sys.Env } {
-    match app.session.load(id) {
-        .Some(msgs) => {
-            app_replace_agent(mut ui, id, msgs)
-            app_replay_msgs(mut ui)
-            ui.paint_dirty = true
-        }
-        .None => {
-            let fresh = app.session.new_id(app.sys.C.unix_ms())
-            let empty: Vec<app.types.Msg> = []
-            app_replace_agent(mut ui, fresh, empty)
-            app_notice_block(mut ui, missing, true)
-        }
-    }
-}
-
 priv fn app_flush_out(mut ui: App, last: bool) needs { app.sys.C } {
     let themed = !ui.colors || (ui.theme != 0 && ui.truecolor)
     if themed {
@@ -2439,6 +2526,19 @@ priv fn app_flush_out(mut ui: App, last: bool) needs { app.sys.C } {
     }
     let text: [u8] = if themed { ui.tint.view_of() } else { ui.out.view_of() }
     if last { app.sys.C.term_exit(text, ui.exit_code.to_i32()) } else { let _ = app.sys.C.stdout_write(text) }
+}
+
+/// The header is on screen already; a session that is missing gives a fresh one.
+priv fn app_resume_at_start(mut ui: App, id: str) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    let .Some(msgs) = app.session.load(id) else {
+        app_replace_agent(mut ui, app.session.new_id(app.sys.C.unix_ms()), [])
+        app_notice_block(mut ui, "No such conversation: $id", true)
+        return
+    }
+    if app.session.info(id) is .Some(i) { app_enter_folder(mut ui, i.cwd) }
+    app_replace_agent(mut ui, id, msgs)
+    app_replay_msgs(mut ui)
+    ui.paint_dirty = true
 }
 
 fn app_term_size() -> (u64, u64) needs { app.sys.C } {
@@ -2497,29 +2597,40 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     // First frame is on screen; start network and load the session after it.
     let warm = ui.a.cfg.base.clone()
     if !args.resume.is_empty() {
-        app_resume_or_fresh(mut ui, args.resume.clone(), "No such conversation: ${args.resume}")
+        app_resume_at_start(mut ui, args.resume)
     } else if args.last {
         let recent = app.session.recent(ui.cwd, 1)
         if recent.get_view(0) is .Some(info) {
             let id = info.id.clone()
-            app_resume_or_fresh(mut ui, id, "No saved conversations in this folder")
+            app_resume_at_start(mut ui, id)
         } else {
             app_notice_block(mut ui, "No saved conversations in this folder", false)
         }
     }
     for path in args.images { let _ = app_attach(mut ui, path, start_ms) }
+    if args.pick { app_open_picker(mut ui, args.prompt) }
     if args.action is .Login { app_cmd_login(mut ui, true, "", start_ms) }
-    if !args.prompt.is_empty() {
+    if !args.prompt.is_empty() && !args.pick {
         if !app_has_key(ui) {
             app_key_notice(mut ui)
         } else {
             app_send_prompt(mut ui, args.prompt, app.sys.C.now_ms())
         }
     }
+    if args.prompt.is_empty() && !(args.action is .Login) {
+        let left = app.draft.take(ui.cwd)
+        if !left.is_empty() {
+            let _ = ui.comp.key(.Paste(left.clone()))
+            ui.draft = left
+            app_flash_note(mut ui, "Your unsent text is back", app.sys.C.now_ms())
+            ui.paint_dirty = true
+        }
+    }
     while !ui.quit {
         ui.out.clear()
         let now0 = app.sys.C.now_ms()
         app_step_walk(mut ui)
+        app_step_picker(mut ui)
         if ui.note_until > 0 && now0 >= ui.note_until {
             app_clear_note(mut ui)
             ui.paint_dirty = true
@@ -2532,6 +2643,7 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
             ui.quiet_until = 0
             ui.paint_dirty = true
         }
+        if ui.draft_due > 0 && now0 >= ui.draft_due { app_save_draft(mut ui) }
         if app_should_paint(ui, now0) {
             app_draw(mut ui, now0)
         }
@@ -2576,6 +2688,7 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
                 app_handle_key(mut ui, k, now2)
                 if ui.quit { break }
             }
+            if ui.draft_due == 0 { ui.draft_due = std.u64.saturating_add(now2, DRAFT_MS) }
         }
         if !ui.quit && ui.pending_eof {
             ui.quit = true
@@ -2603,6 +2716,7 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
             app_draw(mut ui, now2)
         }
     }
+    app_save_draft(mut ui)
     if ui.diff_h >= 0 {
         app.sys.C.proc_kill(ui.diff_h)
         app.sys.C.proc_close(ui.diff_h)
