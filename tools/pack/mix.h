@@ -1,5 +1,5 @@
 /* The stronger compression, for code and texts that can wait: context mixing. Every bit is predicted from what came after the same contexts before,
-   by eight models whose votes are weighed by how well they did. It takes a fifth of a microsecond or more for an instruction, and 3 MB while it runs.
+   by eight models whose votes are weighed by how well they did. It takes a fifth of a microsecond or more for an instruction, and 2 MB while it runs.
    An instruction is a class and up to four numbers. Classes are operations, or those with some of their numbers fixed. A decoder first learns from
    the code or text that is there already (PRIME), which costs little and says a lot about what follows. mix_encode.h writes the format.
    mix.c is a part of the program itself, so that it is packed too; the launcher calls it there. */
@@ -32,7 +32,7 @@ INLINE votes change_of(votes x, int32_t error) { return add_votes((votes)_mm_mul
 
 enum {
     HISTORIES = 4, GUESSES = 4, CONTEXTS = HISTORIES + GUESSES,
-    HISTORY_BITS = 21, GUESS_BITS = 19, /* the sizes of their tables */
+    HISTORY_BITS = 20, GUESS_BITS = 18, /* the sizes of their tables */
     KINDS = 6,      /* of symbols: the class, the four numbers, and rare operations. In a text, its bytes are of kind 0 */
     SYMBOLS = 256,
     CERTAIN = 1 << 13, /* half of the range of a sum of votes */

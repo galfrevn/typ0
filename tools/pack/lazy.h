@@ -23,7 +23,7 @@ static atomic_uint taken;
 /* A helper sleeps on `wanted` until the first fault after the first keys, and then unpacks what a prompt needs. */
 static atomic_uint wanted;
 static atomic_uint mixing; /* the tools come after that, from one helper alone */
-static atomic_uint mixer;  /* one thread at a time, as it needs a few MB */
+static atomic_uint mixer;  /* one thread at a time, as it needs 2 MB */
 #if defined(__x86_64__)
 #include "x86.h"
 static struct x86_op operations[2048];
@@ -75,7 +75,7 @@ static void unpack_plain(uint32_t i, uint8_t *to, uint32_t size) {
     else if (!unpack_instructions(&model, source(i) + 1, end - at - 1, to, size)) fail();
 }
 
-/* The mixer is a part of the program that unpacks fast. It needs a few MB, only while it runs. The instructions stay behind it, in memory that
+/* The mixer is a part of the program that unpacks fast. It needs 2 MB, only while it runs. The instructions stay behind it, in memory that
    the caller gives back. */
 static void unpack_mixed(uint32_t i, uint8_t *text, struct mix_work *work, uint8_t **memory, size_t *size) {
     const struct packed_block *b = &pack.blocks[i], *first = &pack.blocks[CONSTANTS + 1];
