@@ -1319,6 +1319,7 @@ priv fn app_replace_agent(mut ui: App, sid: str, move msgs: Vec<app.types.Msg>) 
     next.context = ui.a.context
     ui.stuck = false
     app.agent.Agent.move_jobs_to(mut ui.a, mut next)
+    ui.a.stop_all()
     ui.a.undo.log.close()
     // What is typed and what waits belongs to the user, not to the conversation; the notes are about files that this one never saw.
     app_take_back(mut ui)
@@ -1623,8 +1624,9 @@ priv fn app_poll_key(mut ui: App, now: u64) needs { app.sys.C, std.sys.Fs, std.s
 }
 
 priv fn app_finish_login(mut ui: App, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
-    let raw = ui.comp.take()
-    let key = raw.trim()
+    // Not `take`, which would show the key again among the earlier prompts.
+    let key = ui.comp.full().trim()
+    ui.comp.set("")
     ui.login = false
     app_clear_note(mut ui)
     if key.is_empty() {
@@ -2296,6 +2298,8 @@ priv fn app_load_history(mut ui: App) needs { std.sys.Fs, std.sys.Env } {
     if ui.prompts_loaded { return }
     ui.prompts_loaded = true
     let all = app.prompts.load(ui.cwd, 500)
+    // The file keeps only the start of a long one.
+    for text in ui.comp.history { for old in mut all { if old.len() >= 1000 && text.starts_with(old) { old = text.clone() } } }
     if all.len() >= ui.comp.history.len() { ui.comp.history = move all }
 }
 
@@ -2477,6 +2481,7 @@ priv fn app_flush_stream(mut ui: App) {
     let cols = ui.scr.cols
     let rows = app.markdown.Live.take(mut ui.live, cols)
     app_commit_stream_rows(mut ui, move rows)
+    ui.live.ended = true
     let tail = app.markdown.Live.tail(ui.live, cols)
     app_commit_stream_rows(mut ui, move tail)
     ui.live = app.markdown.Live.new()
@@ -2946,7 +2951,7 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     if ui.a.phase != .Idle || ui.cancel_requested {
         ui.a.cancel()
     }
-    ui.a.jobs_stop_all()
+    ui.a.stop_all()
     ui.a.undo.log.close()
     let had_messages = ui.a.msgs.len() > 0 && app.session.saved_at(ui.a.session) > 0
     let session_id = ui.a.session.clone()
