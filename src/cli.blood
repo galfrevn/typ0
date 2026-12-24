@@ -1,7 +1,7 @@
 /// Command line arguments.
 namespace app.cli
 
-pub enum Action { Tui, Ask, Commit, Help, Version, Login, Models, Sessions, Acp, Bad(str) }
+pub enum Action { Tui, Ask, Fleet, Commit, Help, Version, Login, Models, Sessions, Acp, Bad(str) }
 
 pub struct Args {
     pub action: Action = .Tui
@@ -14,6 +14,7 @@ pub struct Args {
     /// -r without a session: the user chooses one, and `prompt` is what to look for.
     pub pick: bool = false
     pub json: bool = false
+    pub images: Vec<str> = []
     /// One JSON object per event, and the result as the last one.
     pub stream: bool = false
     pub save: bool = true
@@ -33,6 +34,7 @@ pub struct Args {
 priv const HELP: str = r#"usage:
   [options] [prompt]      start interactive; send the prompt if given
   ask [prompt...]         run one request; piped text joins the prompt as data
+  each <prompt>           run one agent for every line of piped text; each --help says more
   commit                  commit what is staged with a message in the style of the history
   login [key]             save the gateway API key
   models                  list available models
@@ -46,6 +48,7 @@ options:
       --full-access       same as --mode full
   -c, --continue          continue the last session
   -r, --resume [id]       continue the session with this id, or "last", or choose one
+  -i, --image <file>      attach a picture or PDF; repeat it for more
   -h, --help              show this help and exit
   -v, -V, --version       print the version and exit
       --                  end options; later words are prompt text
@@ -74,17 +77,18 @@ NO_COLOR turns colors off.
 
 pub fn help_text() -> str { HELP.clone() }
 
-priv const NAMES: [str; 26] = [
+priv const NAMES: [str; 28] = [
     "-h", "--help", "-v", "-V", "--version", "--full-access", "-c", "--continue", "--json", "--json-stream", "--no-save", "-y", "--yes",
-    "-r", "--resume", "-m", "--model", "-e", "--effort", "--mode", "--schema", "--max-steps", "--max-cost", "--max-time", "--hook", "--",
+    "-r", "--resume", "-m", "--model", "-e", "--effort", "--mode", "--schema", "--max-steps", "--max-cost", "--max-time", "-i", "--image", "--hook", "--",
 ]
 /// From here on an option takes a value; for --resume it may be missing.
 priv const RESUME: u64 = 13
 priv const VALUES: u64 = 15
 
-priv const COMMANDS: [str; 7] = ["ask", "commit", "login", "models", "sessions", "acp", "help"]
+priv const COMMANDS: [str; 8] = ["ask", "each", "commit", "login", "models", "sessions", "acp", "help"]
 
 pub fn parse(argv: Vec<str>) -> Args {
+    if argv.len() > 0 && argv[0] == "each" { return Args { action: .Fleet } }
     let a = Args {}
     let words: Vec<str> = []
     let command = ""
@@ -125,6 +129,7 @@ pub fn parse(argv: Vec<str>) -> Args {
         if !why.is_empty() { return bad("$name $why") }
     }
     if command == "help" { return Args { action: .Help } }
+    if command == "each" { return bad("$command comes first, its options after it") }
     a.action = if command == "ask" { .Ask } else if command == "commit" { .Commit } else if command == "login" { .Login }
         else if command == "models" { .Models } else if command == "sessions" { .Sessions } else if command == "acp" { .Acp } else { .Tui }
     if !(a.action is .Ask) && !ask_only.is_empty() { return bad("$ask_only only works with ask") }
@@ -158,6 +163,7 @@ priv fn set(mut a: Args, name: str, value: str, given: bool) -> str {
     else if name == "-y" || name == "--yes" { a.yes = true }
     else if name == "-m" || name == "--model" { a.model = value.clone() }
     else if name == "--schema" { a.schema = value.clone() }
+    else if name == "-i" || name == "--image" { a.images.push(value.clone()) }
     else if name == "--hook" { a.hook = value.clone() }
     else if name == "-r" || name == "--resume" {
         if value == "last" { a.last = true } else if given { a.resume = value.clone() } else { a.pick = true }
@@ -197,7 +203,7 @@ priv fn is_session(s: str) -> bool {
 }
 
 /// "0.10" or "$0.10" in millionths of a dollar, 0 when it is not an amount.
-priv fn dollars(s: str) -> u64 {
+pub fn dollars(s: str) -> u64 {
     let digits: str = if s.starts_with("$") { s[1..].clone() } else { s.clone() }
     let dot = digits.find(".") ?? digits.len()
     let whole = if dot == 0 { 0 } else { std.text.parse_u64(digits[0..dot]) ?? return 0 }
@@ -208,7 +214,7 @@ priv fn dollars(s: str) -> u64 {
 }
 
 /// Milliseconds, 0 when it is not a time.
-priv fn duration(s: str) -> u64 {
+pub fn duration(s: str) -> u64 {
     let n = s.len()
     if n == 0 { return 0 }
     let unit = s.byte(n - 1)
