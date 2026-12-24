@@ -30,11 +30,11 @@ pub fn estimate(msgs: Vec<app.types.Msg>) -> u64 {
     total
 }
 
-pub fn needed(msgs: Vec<app.types.Msg>, context: u64) -> bool {
+pub fn needed(size: u64, context: u64) -> bool {
     let window = if context == 0 { UNKNOWN_CONTEXT } else { context }
     // 80 percent of the window; the remaining fifth leaves room for the reply.
     let threshold = window / 5 * 4 + window % 5 * 4 / 5
-    estimate(msgs) >= threshold
+    size >= threshold
 }
 
 /// The instruction that asks the model for a summary of the conversation.
@@ -58,6 +58,19 @@ priv fn cut_tool(s: str) -> str {
     out.push_str(CUT_MARK)
     out.push_str_range(s, tail_start, s.len() - tail_start)
     out.into_str() ?? ""
+}
+
+/// Cuts tool results, the oldest first, until the conversation has at most `room` tokens: a request for a summary must fit as well.
+pub fn squeeze(mut msgs: Vec<app.types.Msg>, room: u64) {
+    let size = estimate(msgs)
+    for i in 0..msgs.len() {
+        if size <= room { return }
+        if msgs[i].role != .Tool { continue }
+        let before = msg_cost(msgs[i])
+        let text = cut_tool(msgs[i].text)
+        msgs[i].text = text
+        size -= std.num.min(size, before - std.num.min(before, msg_cost(msgs[i])))
+    }
 }
 
 priv fn has_tool(msgs: Vec<app.types.Msg>, base: u64, from: u64, to: u64, id: str) -> bool {
