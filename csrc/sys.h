@@ -1,4 +1,4 @@
-// The whole C surface. Blood owns all logic; C only talks to the kernel and libcurl.
+// The whole C surface. Blood owns all logic; C only talks to the kernel, libcurl and, on macOS, LibreSSL.
 #ifndef SYS_H
 #define SYS_H
 #include <stddef.h>
@@ -23,8 +23,8 @@ uint64_t sys_unix_ms(void);      // wall clock
 #define SYS_EV_RESIZE 8u
 #define SYS_EV_QUIT 16u
 
-// ---- net.c: HTTPS over the system libcurl, loaded with dlopen on a background thread
-void sys_net_warm(const uint8_t *url, size_t len);  // returns at once: starts the thread, loads curl, connects to the host
+// ---- net.c: HTTPS over the system libcurl, loaded with dlopen on a background thread; on macOS first over sockets of our own
+void sys_net_warm(const uint8_t *url, size_t len);  // returns at once and connects to the host
 // Headers are "Name: value\n" lines. An empty body means GET. Returns a handle >= 0, or -1.
 int32_t sys_net_open(const uint8_t *url, size_t url_len, const uint8_t *headers, size_t headers_len,
                       const uint8_t *body, size_t body_len);
