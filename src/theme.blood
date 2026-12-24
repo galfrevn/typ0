@@ -5,11 +5,7 @@ namespace app.theme
 /// which THIRD_PARTY.md names. Where a color was too pale to read on its own background it moved towards white or black.
 priv const COUNT: u64 = 21
 priv const LIGHT: u64 = 1
-priv const NAMES: [str; 21] = [
-    "blood", "blood light", "catppuccin latte", "catppuccin mocha", "dracula", "everforest", "github dark",
-    "github light", "gruvbox dark", "gruvbox light", "high contrast", "kanagawa", "mono", "monokai", "nord",
-    "one dark", "rose pine", "solarized dark", "solarized light", "tokyo night", "vein",
-]
+priv const NAMES: str = "blood,blood light,catppuccin latte,catppuccin mocha,dracula,everforest,github dark,github light,gruvbox dark,gruvbox light,high contrast,kanagawa,mono,monokai,nord,one dark,rose pine,solarized dark,solarized light,tokyo night,vein"
 
 /// What a palette holds: 14 colors, which are the background, bright text, muted text, the accent, a second one, keywords, strings, numbers,
 /// functions, types, links, added, removed and warnings.
@@ -74,7 +70,7 @@ pub fn count() -> u64 { COUNT }
 
 @overflow(wrap)
 pub fn name(i: u64) -> str {
-    if i < COUNT { NAMES[i] } else { "" }
+    NAMES.split(",").get_cloned(i) ?? ""
 }
 
 @overflow(wrap)
@@ -95,47 +91,16 @@ pub fn truecolor() -> bool needs { std.sys.Env } {
 }
 
 @overflow(wrap)
-pub fn find(name: str) -> Option<u64> {
-    let b: [u8] = name
+pub fn find(chosen: str) -> Option<u64> {
+    let b: [u8] = chosen
     let t = trim_bytes(b)
-    let wanted = std.text.ascii_lower_str(name[t.0..t.1].clone()).replace("-", " ").replace("_", " ")
+    let wanted = std.text.ascii_lower_str(chosen[t.0..t.1].clone()).replace("-", " ").replace("_", " ")
     // Four names of version 0.0.5 lead to what is nearest.
     if wanted == "oxygen" || wanted == "clot" { return .Some(0) }
     if wanted == "bone" || wanted == "plasma" { wanted = "gruvbox dark" }
-    for i in 0..COUNT { if wanted == NAMES[i] { return .Some(i) } }
+    let names = NAMES.split(",")
+    for i in 0..COUNT { if wanted == names[i] { return .Some(i) } }
     .None
-}
-
-/// Copies `src` to `out` without its colors; bold and underlined text stay.
-@overflow(wrap)
-pub fn uncolor(src: [u8], mut out: std.bytes.Bytes) {
-    let n: u64 = src.len()
-    let at: u64 = 0
-    while at < n {
-        let esc = std.bytes.find_byte(src, at, n, 0x1b)
-        out.push_bytes(src[at..esc])
-        if esc >= n { return }
-        let end = esc + 2
-        while end < n && src[end] >= 0x20 && src[end] <= 0x3f { end += 1 }
-        if end >= n || src[esc + 1] != '[' || src[end] != 'm' {
-            out.push_byte(0x1b)
-            at = esc + 1
-            continue
-        }
-        at = end + 1
-        let kept = ""
-        let skip: u64 = 0
-        for part in std.text.from_utf8_lossy(src[esc + 2..end]).split(";") {
-            let code = std.text.parse_u64(part) ?? 0
-            if skip == 9 { skip = if code == 5 { 1 } else { 3 }; continue }
-            if skip > 0 { skip -= 1; continue }
-            if code == 38 || code == 48 { skip = 9; continue }
-            if code >= 30 && code <= 107 { continue }
-            if !kept.is_empty() { kept.push(";") }
-            kept.push(part)
-        }
-        if !kept.is_empty() || end == esc + 2 { out.push_str("\x1b[${kept}m") }
-    }
 }
 
 /// Writes the color of a role in theme `i`, without truecolor the nearest one of the 256.
@@ -169,6 +134,9 @@ priv fn push_color(mut out: std.bytes.Bytes, i: u64, role: u64, truecolor: bool)
     if !truecolor { out.push_u64(code + 16) }
 }
 
+/// In the place of a theme: bold and underlined text stay, and no color.
+pub const NO_COLORS: u64 = 255
+
 /// Copies `src` to `out` with the colors of theme `i` for the codes of style inside SGR sequences.
 @overflow(wrap)
 pub fn recolor(i: u64, truecolor: bool, src: [u8], mut out: std.bytes.Bytes) {
@@ -189,6 +157,12 @@ pub fn recolor(i: u64, truecolor: bool, src: [u8], mut out: std.bytes.Bytes) {
         let k = start
         while k + 5 < at {
             if !std.bytes.starts_with(src[k + 1..at], b"8;5;") { k += 1; continue }
+            if i == NO_COLORS {
+                // A sequence without a code would end every style, so nothing of it stays.
+                out.push_bytes(src[copied..if k == start { esc } else { k - 1 }])
+                copied = if k == start { at + 1 } else { at }
+                break
+            }
             let code: u64 = 0
             for d in k + 5..at { code = code * 10 + (src[d] - '0').to_u64() }
             for role in 0..ROLES {
