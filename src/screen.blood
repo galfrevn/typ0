@@ -1,6 +1,8 @@
 /// Inline painter: finished rows go to the scrollback once, and only the live area below them is redrawn.
 namespace app.screen
 
+priv const KEEP_ROWS: u64 = 200
+
 pub struct Screen {
     pub cols: u64
     pub rows: u64
@@ -8,7 +10,10 @@ pub struct Screen {
     pub live: Vec<str> = []
     /// Cursor row inside the live area.
     pub at: u64 = 0
-    hidden: bool = false
+    /// The last rows above the live area, to show them again after a resize.
+    pub tail: Vec<str> = []
+    /// The terminal shows nothing of ours any more.
+    blank: bool = false
 }
 
 /// End of the color or hyperlink escape that starts at `at`, or `at` when it is anything else.
@@ -120,7 +125,6 @@ pub fn Screen.paint(mut s: Screen, move f: Frame, mut out: std.bytes.Bytes) {
     let commit: Vec<str> = f.commit
     let frame_row: u64 = f.row
     let frame_col: u64 = f.col
-    s.hidden = f.hidden
     let h: u64 = s.rows
     let old_total: u64 = s.live.len()
     let old_n: u64 = std.num.min(old_total, h)
@@ -139,6 +143,14 @@ pub fn Screen.paint(mut s: Screen, move f: Frame, mut out: std.bytes.Bytes) {
     let target_col: u64 = std.num.min(frame_col, max_col)
     if new_start > 0 {
         live.drop_front(new_start)
+    }
+    let known = s.tail.len()
+    for row in commit { s.tail.push(row.clone()) }
+    if s.blank {
+        s.blank = false
+        commit = s.last_rows(h - new_n, known)
+    } else if known > KEEP_ROWS * 2 {
+        s.tail.drop_front(known - KEEP_ROWS)
     }
 
     if commit.len() == 0 && new_n == old_n {
@@ -244,44 +256,31 @@ pub fn Screen.paint(mut s: Screen, move f: Frame, mut out: std.bytes.Bytes) {
     s.at = target_row
 }
 
-/// After a resize: the terminal has reflowed, so repaint the live area from scratch.
+/// The rows of `tail` that fill `room`, but at least those from `known` on, which nobody has seen.
+priv fn Screen.last_rows(s: Screen, room: u64, known: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let keep = room
+    let i = s.tail.len()
+    while i > 0 && (out.len() < room || i > known) {
+        i -= 1
+        let row = s.tail[i]
+        // Lines and tables are cut, text goes on in the next row.
+        let rows: Vec<str> = if row.contains("─") || app.width.cells(row) <= s.cols { [app.width.fit(row, s.cols)] } else { app.width.wrap(row, s.cols, "", "") }
+        rows.reverse()
+        out.append_move(move rows)
+        if i >= known { keep = std.num.max(room, out.len()) }
+    }
+    out.truncate(keep)
+    out.reverse()
+    out
+}
+
+/// After a resize the terminal has moved its rows, so the next paint starts from an empty screen.
 pub fn Screen.resize(mut s: Screen, cols: u64, rows: u64, mut out: std.bytes.Bytes) {
     s.cols = cols
     s.rows = rows
-    let old_total: u64 = s.live.len()
-    let new_n: u64 = std.num.min(old_total, rows)
-    let drop_n: u64 = old_total - new_n
-    if drop_n > 0 {
-        s.live.drop_front(drop_n)
-    }
-    let target_row: u64 = if new_n > 0 {
-        let shifted: u64 = if s.at >= drop_n { s.at - drop_n } else { 0 }
-        std.num.min(shifted, new_n - 1)
-    } else {
-        0
-    }
-    let start_row: u64 = if rows >= new_n { rows - new_n } else { 0 }
+    s.live.clear()
+    s.at = 0
+    s.blank = true
     out.push_str("\x1b[?2026h\x1b[?25l\x1b[2J\x1b[H")
-    if new_n > 0 {
-        out.push_str("\x1b[")
-        out.push_u64(start_row + 1)
-        out.push_str(";1H")
-        let i: u64 = 0
-        while i < new_n {
-            put_row(mut out, s.live[i])
-            if i + 1 < new_n {
-                out.push_str("\r\n")
-            }
-            i += 1
-        }
-    }
-    let abs_row: u64 = if new_n > 0 {
-        start_row + target_row
-    } else {
-        rows.saturating_sub(1)
-    }
-    out.push_str("\x1b[")
-    out.push_u64(abs_row + 1)
-    out.push_str(if s.hidden { ";1H\x1b[?25l\x1b[?2026l" } else { ";1H\x1b[?25h\x1b[?2026l" })
-    s.at = target_row
 }
