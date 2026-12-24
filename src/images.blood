@@ -231,7 +231,7 @@ pub fn forget(mut msgs: Vec<app.types.Msg>, cold: bool) {
             // What the running turn has brought goes only to make room, and never unseen.
             let may = prompts > 0 || crowded && p.seen
             if prompts >= KEEP_PROMPTS || may && (count > KEEP || bytes > MOST_BYTES) {
-                msgs[i].media[k].gone = "was shown here and is left out now; read media:${p.file} to see it again"
+                msgs[i].media[k].gone = "You saw this here, and what you said about it stands. It is left out now to save tokens; read media:${p.file} to see it again."
             }
         }
         if msgs[i].role == .User { prompts += 1 }
@@ -249,7 +249,7 @@ pub fn refused(mut msgs: Vec<app.types.Msg>, why: str, sure: bool) -> bool {
     for m in mut msgs {
         for p in mut m.media {
             if p.seen || !p.gone.is_empty() { continue }
-            p.gone = "the provider refused it: $line"
+            p.gone = "The provider refused it: $line"
             any = true
         }
     }
@@ -263,9 +263,12 @@ pub fn accepted(mut msgs: Vec<app.types.Msg>) {
     }
 }
 
+/// Whether the next request has pictures in it.
 pub fn any(msgs: Vec<app.types.Msg>) -> bool {
     for m in msgs {
-        if m.media.len() > 0 { return true }
+        for p in m.media {
+            if p.gone.is_empty() { return true }
+        }
     }
     false
 }
@@ -296,7 +299,7 @@ pub fn push_parts(mut out: std.bytes.Bytes, m: app.types.Msg, eyes: Eyes) needs 
         let data: Vec<u8> = std.sys.Fs.read("$dir${p.file}${if p.fit == 2 { ".fit" } else { "" }}") ?? []
         let kind = kind_of(data)
         if kind.is_empty() {
-            push_text(mut out, "$name is no longer on this computer")
+            push_text(mut out, "$name It is no longer on this computer.")
             continue
         }
         if m.media.len() > 1 { push_text(mut out, name) }
@@ -415,7 +418,7 @@ priv fn wanted(mut msgs: Vec<app.types.Msg>, eyes: Eyes, tried: bool) -> str nee
             } else if edge <= SEND_EDGE && p.size <= SEND_BYTES {
                 p.fit = 1
             } else {
-                p.gone = "is too big to send (${about(p)}), and this computer has no sips or ImageMagick to shrink it"
+                p.gone = "It is too big to send (${about(p)}), and this computer has no sips or ImageMagick to shrink it"
             }
         }
     }
@@ -520,15 +523,19 @@ pub fn from_json(line: [u8], items: Vec<(u64, u64)>) -> Vec<app.types.Media> {
     out
 }
 
-/// Attaches a file to the conversation. Answers the label that stands for it in the user's text.
-pub fn attach(mut pics: Vec<app.types.Media>, msgs: Vec<app.types.Msg>, path: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Env } {
-    if pics.is_empty() {
-        for m in msgs {
-            for p in m.media {
-                if !p.label.is_empty() { pics.push(app.types.Media { gone: "", fit: 0, seen: false, ..p.clone() }) }
-            }
+/// What the user attached to a conversation, ready to go out again.
+pub fn labelled(msgs: Vec<app.types.Msg>) -> Vec<app.types.Media> {
+    let out: Vec<app.types.Media> = []
+    for m in msgs {
+        for p in m.media {
+            if !p.label.is_empty() && named(p.label, out).is_empty() { out.push(app.types.Media { gone: "", fit: 0, seen: false, ..p.clone() }) }
         }
     }
+    out
+}
+
+/// Attaches a file to the conversation. Answers the label that stands for it in the user's text.
+pub fn attach(mut pics: Vec<app.types.Media>, path: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Env } {
     let name = short_name(path)
     let m = match open(path, name) {
         .Ok(m) => m,
@@ -615,8 +622,8 @@ pub fn dropped(text: str) -> Vec<str> {
     out
 }
 
-/// The user's text with a label in place of every "@picture.png" that is there.
-pub fn mentions(text: str, cwd: str, mut pics: Vec<app.types.Media>, msgs: Vec<app.types.Msg>) -> str needs { std.sys.Fs, std.sys.Env } {
+/// The user's text with a label in place of every "@picture.png" that is there. Only inside the workspace: a prompt can hold text of others.
+pub fn mentions(text: str, cwd: str, mut pics: Vec<app.types.Media>) -> str needs { std.sys.Fs, std.sys.Env } {
     if !text.contains("@") { return text.clone() }
     let b: [u8] = text
     let out = std.bytes.Bytes.with_capacity(b.len + 64)
@@ -632,7 +639,8 @@ pub fn mentions(text: str, cwd: str, mut pics: Vec<app.types.Media>, msgs: Vec<a
             }
             if looks_right(path) {
                 let kept = behind(path)
-                if attach(mut pics, msgs, if kept.is_empty() { app.files.resolve(path, cwd) } else { kept }) is .Ok(label) {
+                let full = if kept.is_empty() { app.files.resolve(path, cwd) } else { kept.clone() }
+                if (!kept.is_empty() || app.files.inside(full, cwd)) && attach(mut pics, full) is .Ok(label) {
                     out.push_str(label)
                     i = end
                     continue
@@ -655,8 +663,114 @@ pub fn unlabel(text: str, pics: Vec<app.types.Media>) -> str {
 /// Prints the path of a copied file, or of a new file with the picture on the clipboard. AppKit stays out of this process: it costs 10 MB.
 pub fn clipboard() -> str {
     r#"umask 077; mkdir -p "$HOME/.typ0/media" && cd "$HOME/.typ0/media" || exit; f="$PWD/clipboard.png"; rm -f "$f"
-if command -v osascript >&2; then
-osascript -e 'try' -e 'return POSIX path of (the clipboard as «class furl»)' -e 'end try' -e 'set d to the clipboard as «class PNGf»' -e "set f to open for access POSIX file \"$f\" with write permission" -e 'write d to f' -e 'close access f' -e 'return ""'
+{ if command -v osascript; then
+p=$(osascript -e 'POSIX path of (the clipboard as «class furl»)') && [ -e "$p" ] && f="$p" || osascript -e 'set d to the clipboard as «class PNGf»' -e "set f to open for access POSIX file \"$f\" with write permission" -e 'write d to f' -e 'close access f'
 elif [ -n "$WAYLAND_DISPLAY" ]; then wl-paste -t image/png > "$f"
-else xclip -selection clipboard -t image/png -o > "$f"; fi 2>/dev/null; [ -s "$f" ] && echo "$f""#
+else xclip -selection clipboard -t image/png -o > "$f"; fi; } >/dev/null 2>&1; [ -s "$f" ] && echo "$f""#
+}
+
+/// Asks the terminal whether it draws pictures the way kitty does.
+pub const CAN_DRAW: str = "\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\"
+pub const DRAWS: str = "\x1b_Gi=31;OK"
+
+/// Some terminals print the question, so only those that may know it get it; and nothing big goes over ssh.
+pub fn may_draw() -> bool needs { std.sys.Env } {
+    if std.sys.Env.var("TMUX") is .Some(_) || std.sys.Env.var("SSH_CONNECTION") is .Some(_) { return false }
+    let term = "${std.sys.Env.var("TERM") ?? ""} ${std.sys.Env.var("TERM_PROGRAM") ?? ""}"
+    term.contains("kitty") || term.contains("ghostty") || term.contains("WezTerm") || term.contains("iTerm")
+}
+
+/// The escapes that draw a small PNG at the cursor, which stays, and the rows it takes; ("", 0) for anything else.
+@overflow(wrap)
+pub fn drawing(m: app.types.Media, cols: u64) -> (str, u64) needs { std.sys.Fs, std.sys.Env } {
+    if !m.file.ends_with(".png") || m.size > 2 * FIT_BYTES || cols < 24 { return ("", 0) }
+    let data: Vec<u8> = std.sys.Fs.read("${folder()}${m.file}") ?? return ("", 0)
+    let coded = std.bytes.Bytes.with_capacity(data.len() / 3 * 4 + 4)
+    push_base64(mut coded, data)
+    // A cell is about twice as high as it is wide; the terminal keeps the shape from one side.
+    let rows = std.num.min(m.h / 20 + 1, 8)
+    let side = "r=$rows"
+    if m.w * rows * 2 / m.h > cols - 4 {
+        rows = m.h * (cols - 4) / (m.w * 2) + 1
+        side = "c=${cols - 4}"
+    }
+    let out = std.bytes.Bytes.with_capacity(coded.len() + coded.len() / 256 + 64)
+    out.push_str("\x1b_Ga=T,f=100,q=2,C=1,$side,")
+    let i: u64 = 0
+    loop {
+        let end = std.num.min(i + 4096, coded.len())
+        out.push_str(if end < coded.len() { "m=1;" } else { "m=0;" })
+        out.push_bytes(coded.view_range(i, end))
+        out.push_str("\x1b\\")
+        i = end
+        if i >= coded.len() { break }
+        out.push_str("\x1b_G")
+    }
+    (out.into_str_lossy(), rows)
+}
+
+priv const OUTPUT_MAX: u64 = 2000
+
+/// A Jupyter notebook as its cells, without the picture data; other text comes back as it is.
+pub fn notebook(text: str) -> str {
+    let b: [u8] = text
+    let .Some(cells) = items(b, 0, b.len, "cells") else { return text.clone() }
+    let out = "# Notebook with ${cells.len()} cells. To edit it, first read it with outline:false, which shows the raw JSON.\n"
+    let n: u64 = 0
+    for cell in cells {
+        n += 1
+        let kind = field(b, cell.0, cell.1, "cell_type")
+        out.push("\n# %% cell $n${if kind == "code" { "" } else { " [$kind]" }}\n")
+        put_line(mut out, field(b, cell.0, cell.1, "source"))
+        for o in items(b, cell.0, cell.1, "outputs") ?? [] {
+            let shown = field(b, o.0, o.1, "text")
+            if span(b, o.0, o.1, "data") is .Some(data) {
+                shown = field(b, data.0, data.1, "text/plain")
+                if text[data.0..data.1].contains("\"image/") { shown.push("\n[picture]") }
+            }
+            let bad = field(b, o.0, o.1, "ename")
+            if !bad.is_empty() { shown = "$bad: ${field(b, o.0, o.1, "evalue")}" }
+            if shown.is_empty() { continue }
+            out.push("# output:\n")
+            if shown.len() > OUTPUT_MAX {
+                put_line(mut out, shown[0..shown.floor_char_boundary(OUTPUT_MAX)].clone())
+                out.push("[output cut, ${shown.len()} bytes]\n")
+            } else {
+                put_line(mut out, shown)
+            }
+        }
+    }
+    out
+}
+
+priv fn put_line(mut out: str, text: str) {
+    out.push(text)
+    if !text.ends_with("\n") { out.push("\n") }
+}
+
+/// Where the value of `key` lies in the object at from..to.
+priv fn span(b: [u8], from: u64, to: u64, key: str) -> Option<(u64, u64)> {
+    let part: [u8] = b[from..to]
+    let pos: u64 = 0
+    loop {
+        let .Some(step) = app.json.next_field(part, pos) else { return .None }
+        let .Some(f) = step.0 else { return .None }
+        if app.json.key_is(part, f.key_start, f.key_end, key) { return .Some((from + f.val_start, from + f.val_end)) }
+        pos = step.1
+    }
+    .None
+}
+
+priv fn items(b: [u8], from: u64, to: u64, key: str) -> Option<Vec<(u64, u64)>> {
+    let .Some(at) = span(b, from, to, key) else { return .None }
+    app.json.array_items(b, at.0, at.1)
+}
+
+/// The text at `key`: a string, or the list of its lines.
+priv fn field(b: [u8], from: u64, to: u64, key: str) -> str {
+    let .Some(at) = span(b, from, to, key) else { return "" }
+    if app.json.string_span(b, at.0, at.1) is .Some(s) { return s }
+    let out = ""
+    for line in app.json.array_items(b, at.0, at.1) ?? [] { out.push(app.json.string_span(b, line.0, line.1) ?? "") }
+    out
 }

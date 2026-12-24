@@ -99,6 +99,14 @@ priv struct App {
     /// The process that looks for a picture on the clipboard.
     clip_h: i32 = -1
     clip_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    asked_draw: bool = false
+    /// The terminal said that it draws pictures.
+    draws: bool = false
+    /// Draws the picture for the empty rows from `drawing_at` in `commit`.
+    drawing: str = ""
+    drawing_at: u64 = 0
+    /// How far above the cursor those rows begin.
+    drawing_up: u64 = 0
     /// The "!" command, or "" for /diff.
     bang: str = ""
     /// What "!" commands printed; joins the next prompt so that the model knows it.
@@ -469,8 +477,10 @@ priv fn app_paint(mut ui: App, now: u64) needs { app.sys.C } {
         }
         ui.force_live = false
     }
+    ui.drawing_up = ui.commit.len().saturating_sub(ui.drawing_at)
     let frame = app_build_frame(mut ui, now)
     ui.scr.paint(frame, mut ui.out)
+    ui.drawing_up += ui.scr.at
     let busy = app_busy(ui)
     if busy != ui.busy_shown {
         ui.busy_shown = busy
@@ -490,6 +500,10 @@ priv fn app_draw(mut ui: App, now: u64) needs { app.sys.C } {
     app_paint(mut ui, now)
     if ui.out.len() > 0 {
         app_flush_out(mut ui, false)
+    }
+    if !ui.drawing.is_empty() {
+        let drawing = std.mem.take(mut ui.drawing)
+        if ui.drawing_up < ui.scr.rows { let _ = app.sys.C.stdout_write("\x1b7\r\x1b[${ui.drawing_up}A\x1b[2C$drawing\x1b8") }
     }
 }
 
@@ -1021,10 +1035,14 @@ priv fn app_open_slash_command(mut ui: App, name: str, now: u64) needs { app.sys
 
 /// Attaches a file and puts its label into the prompt. When that fails, a note says why.
 @inline(never)
-priv fn app_attach(mut ui: App, path: str, now: u64) -> bool needs { std.sys.Fs, std.sys.Env } {
+priv fn app_attach(mut ui: App, path: str, now: u64) -> bool needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     ui.paint_dirty = true
-    match app.images.attach(mut ui.a.pics, ui.a.msgs, app.files.resolve(path, ui.cwd)) {
-        .Ok(label) => { ui.comp.attach(label) }
+    match app.images.attach(mut ui.a.pics, app.files.resolve(path, ui.cwd)) {
+        .Ok(label) => {
+            ui.comp.attach(label)
+            if !ui.asked_draw && app.images.may_draw() { let _ = app.sys.C.stdout_write(app.images.CAN_DRAW) }
+            ui.asked_draw = true
+        }
         .Err(why) => {
             app_flash_note(mut ui, why, now)
             return false
@@ -1078,7 +1096,20 @@ priv fn app_poll_clip(mut ui: App, now: u64) needs { app.sys.C, std.sys.Fs, std.
     }
 }
 
-priv fn app_accept_files(mut ui: App, now: u64) needs { std.sys.Fs, std.sys.Env } {
+/// Leaves room for the first picture of a prompt under it.
+@inline(never)
+priv fn app_commit_picture(mut ui: App, text: str) needs { std.sys.Fs, std.sys.Env } {
+    if ui.scr.rows < 20 { return }
+    let pics = app.images.named(text, ui.a.pics)
+    let .Some(first) = pics.get_view(0) else { return }
+    let d = app.images.drawing(first, ui.scr.cols)
+    if d.1 == 0 { return }
+    ui.drawing = d.0.clone()
+    ui.drawing_at = ui.commit.len()
+    for _ in 0..d.1 { app_commit_row(mut ui, " ") }
+}
+
+priv fn app_accept_files(mut ui: App, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     let start = ui.mention.at
     let cur0 = ui.comp.cursor
     let text_len = ui.comp.text.len()
@@ -1138,6 +1169,7 @@ priv fn app_replace_agent(mut ui: App, sid: str, move msgs: Vec<app.types.Msg>) 
         key: old.key.clone(),
     }
     let next = app.agent.Agent.new(cfg, ui.cwd, sid)
+    next.pics = app.images.labelled(msgs)
     next.msgs = move msgs
     app.agent.Agent.move_jobs_to(mut ui.a, mut next)
     ui.a = next
@@ -1256,17 +1288,20 @@ priv fn app_fork_prompt(mut ui: App, value: str, now: u64) needs { app.sys.C, st
     }
     if !ok || ui.a.msgs.get_view(idx) is .None { return }
     let prompt = if ui.a.msgs.get_view(idx) is .Some(m) { m.text.clone() } else { "" }
+    let pics = app.images.labelled(ui.a.msgs)
     let adj = ui.a.msgs.get_view(0) is .Some(m0) && m0.role == .System
     let keep = if adj && idx > 0 { idx - 1 } else { idx }
     if keep == 0 {
         app_reset_session(mut ui)
         ui.comp.set(prompt)
+        ui.a.pics = pics
         return
     }
     match app.session.fork(ui.a.session, keep, app.sys.C.unix_ms()) {
         .Some(nid) => {
             app_load_session(mut ui, nid)
             ui.comp.set(prompt)
+            ui.a.pics = pics
         }
         .None => app_notice_block(mut ui, "Could not fork the session", true),
     }
@@ -1347,7 +1382,7 @@ priv fn app_finish_login(mut ui: App, now: u64) needs { std.sys.Fs, std.sys.Env 
 @inline(never)
 priv fn app_send_prompt(mut ui: App, typed: str, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     if typed.trim().is_empty() { return }
-    let text = app.images.mentions(typed, ui.cwd, mut ui.a.pics, ui.a.msgs)
+    let text = app.images.mentions(typed, ui.cwd, mut ui.a.pics)
     let cols = ui.scr.cols
     let busy = ui.a.phase != .Idle
     let notes = std.mem.take(mut ui.bang_notes)
@@ -1357,6 +1392,7 @@ priv fn app_send_prompt(mut ui: App, typed: str, now: u64) needs { app.sys.C, st
     } else {
         let rows = app.activity.prompt_card(text, cols)
         app_commit_block(mut ui, rows)
+        if ui.draws { app_commit_picture(mut ui, text) }
         ui.a.submit("$notes$text")
         ui.turn_started_ms = now
         ui.turn_input_tokens = app_est_tokens(text)
@@ -2444,7 +2480,7 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
         }
         if !ui.parser.reply.is_empty() {
             let reply = std.mem.take(mut ui.parser.reply)
-            app_theme_apply(mut ui, reply)
+            if reply.starts_with(app.images.DRAWS) { ui.draws = true } else { app_theme_apply(mut ui, reply) }
         }
         if keys.len() > 0 {
             for k in keys {
