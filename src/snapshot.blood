@@ -53,22 +53,24 @@ pub fn Watch.before(mut w: Watch, mut l: app.checkpoint.Log, command: str, cwd: 
     w.own = "$dir/git${l.part}"
     if w.off.is_empty() && !own_git(w) { w.off = "the copy of git's index could not be written" }
     let at = app.sys.C.now_ms()
-    if w.off.is_empty() {
+    let why = w.off.clone()
+    if why.is_empty() {
         w.start_ns = app.sys.C.unix_ms() * 1_000_000
         w.head = facts_of("${w.git}/logs/HEAD")[1]
         match w.list() {
             .Ok(entries) => w.keep(mut l, entries),
-            .Err(why) => { w.off = why },
+            .Err(e) => { why = e },
+        }
+        // The first look at a large repository may be slow, and only that one.
+        if !why.is_empty() || app.sys.C.now_ms() - at > SLOW_MS { w.slow += 1 } else { w.slow = 0 }
+        if w.slow > 2 {
+            w.off = if why.is_empty() { "this repository is too large" } else { why.clone() }
+            w.notice = "/undo now covers only files that a command names: ${w.off}"
         }
     }
-    if !w.off.is_empty() {
-        l.miss(w.off, false)
+    if !why.is_empty() {
+        l.miss(why, false)
         return
-    }
-    if app.sys.C.now_ms() - at > SLOW_MS { w.slow += 1 } else { w.slow = 0 }
-    if w.slow > 2 {
-        w.off = "this repository is too large"
-        w.notice = "/undo now covers only files that a command names: ${w.off}"
     }
     w.command = command.clone()
     w.open = true
