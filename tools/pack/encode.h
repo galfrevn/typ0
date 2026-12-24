@@ -6,7 +6,7 @@
 #include "codec.h"
 
 enum {
-    ROUNDS = 6,
+    ROUNDS = 9,
     WHOLE = 40, /* classes for whole instructions */
     SEEDS = 400, /* the contexts that tables start from */
     /* How many tables to share. More of them pack better, up to what one symbol can name. */
@@ -15,8 +15,6 @@ enum {
 
 /* What a table costs in the model, in bits: each symbol, each gap between symbols, each change of table from one context to the next. */
 static const double SYMBOL_BITS = 3.2, GAP_BITS = 4, CHANGE_BITS = 7;
-/* A copy of instructions has to save as many bits to be worth the time that it takes to unpack. */
-static const double COPY_BITS = 1;
 
 static const int part_bit[PARTS] = {16, 10, 5, 0}, part_symbols[PARTS] = {32, 64, 32, 32};
 
@@ -679,7 +677,7 @@ static void parse(const coder *q, block *b) {
                 for (int l = 1; l <= len; l++) {
                     if (kind == REPEATS) { while (found[m][0] < l) m++; off = found[m][1]; }
                     if (l > 20 && l < len - 20) continue;
-                    to.cost = from.cost + COPY_BITS + price(&q->next, context, copy_symbol(q, (uint32_t)l, kind));
+                    to.cost = from.cost + price(&q->next, context, copy_symbol(q, (uint32_t)l, kind));
                     if (kind == REPEATS) to.cost += number_price(l > 1 ? &q->far : &q->near, (uint32_t)off - 1);
                     if (l >= LENGTHS) to.cost += number_price(&q->length, (uint32_t)l - LENGTHS);
                     to.rank = to.cost;
