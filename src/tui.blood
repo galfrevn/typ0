@@ -10,10 +10,16 @@ priv const TYPING_MS: u64 = 800
 priv const NO_OPTION: u64 = 9
 priv const ESC_MS: u64 = 30
 priv const DRAFT_MS: u64 = 1000
-priv const FILE_CAP: u64 = 2000
+priv const FILE_CAP: u64 = 200_000
+/// How long one look at the disk for "@" may take, and how often the list follows it.
+priv const WALK_MS: u64 = 8
+priv const REFRESH_MS: u64 = 100
 priv const FUZZY_CAP: u64 = 20
 priv const MAX_BODY_BYTES: u64 = 4_194_304
 priv const HINT_TEXT: str = "interactive mode needs a terminal; use `ask` for a single request"
+
+/// Changes since the last commit, also staged ones, and files that git does not know yet.
+priv const DIFF: str = "d='git --no-pager diff --color=always'; $$d HEAD 2>/dev/null || $$d; git ls-files -oz --exclude-standard | xargs -0 -n1 $$d --no-index /dev/null"
 
 priv const SKILL: str = "Skill"
 priv const BANG_ROWS: u64 = 40
@@ -63,14 +69,15 @@ priv struct App {
     gap_above: bool = false
     turn_results: Vec<app.types.ToolResult> = []
     turn_started_ms: u64 = 0
-    turn_input_tokens: u64 = 0
     step_results: Vec<app.types.ToolResult> = []
     step_calls: Vec<app.types.ToolCall> = []
     queued: Vec<str> = []
     queued_notes: Vec<str> = []
     last_results: Vec<app.types.ToolResult> = []
-    session_cost: u64 = 0
-    detail_open: bool = false
+    /// The screen under the details, which cover it while they are open.
+    under: Option<app.screen.Screen> = .None
+    /// The job that the details are about, when they are not about a turn.
+    job_log: Vec<app.types.ToolResult> = []
     detail_rows: Vec<str> = []
     detail_top: u64 = 0
     help_hint: bool = true
@@ -121,16 +128,15 @@ priv struct App {
     bang: str = ""
     /// What "!" commands printed; joins the next prompt so that the model knows it.
     bang_notes: str = ""
-    file_paths: Vec<str> = []
-    files_built: bool = false
+    /// The files for "@", and the list that will take its place.
+    files: app.search.Walk = app.search.Walk.new("", 0)
     walk: app.search.Walk = app.search.Walk.new("", 0)
     walking: bool = false
-    walk_seen: u64 = 0
+    refresh_at: u64 = 0
     mention: Mention = Mention {}
     out: std.bytes.Bytes = std.bytes.Bytes.new()
     paint_dirty: bool = false
     stream_dirty: bool = false
-    force_paint: bool = false
     force_live: bool = false
     last_blink: u64 = 0
     quit: bool = false
@@ -262,6 +268,7 @@ priv fn app_effective_note(a: App) -> str {
 priv fn app_clear_transcript(mut ui: App) {
     ui.scr.live.clear()
     ui.scr.at = 0
+    ui.scr.tail.clear()
     ui.commit.clear()
     ui.has_committed = false
     ui.gap_above = false
@@ -269,7 +276,6 @@ priv fn app_clear_transcript(mut ui: App) {
     ui.out.push_str("\x1b[0m\x1b[${ui.scr.rows};1H${std.text.repeat("\n", ui.scr.rows)}\x1b[H")
     let header: Vec<str> = [app.activity.header(app.VERSION)]
     app_commit_block(mut ui, header)
-    ui.force_paint = true
     ui.paint_dirty = true
 }
 
@@ -350,23 +356,17 @@ priv fn app_est_tokens(text: str) -> u64 {
 
 priv fn app_turn_usage(ui: App, used: app.types.Usage) -> app.types.Usage {
     let out = if used.output > 0 { used.output } else { app_est_tokens(ui.cur_reply) }
-    app.types.Usage {
-        input: ui.turn_input_tokens,
-        output: out,
-        cached: used.cached,
-        cost: 0,
-    }
+    app.types.Usage { input: used.input, output: out }
 }
 
 @inline(never)
 priv fn app_build_frame(mut ui: App, now: u64) -> app.screen.Frame needs { app.sys.C } {
     let cols = ui.scr.cols
-    let commit: Vec<str> = std.mem.take(mut ui.commit)
     let live: Vec<str> = []
-    if ui.detail_open {
+    if ui.under is .Some(_) {
         let view_h = std.num.max(1u64, ui.scr.rows.saturating_sub(2))
         let total = ui.detail_rows.len()
-        let top = if total > view_h && ui.detail_top > total - view_h { total - view_h } else { ui.detail_top }
+        let top = std.num.min(ui.detail_top, total.saturating_sub(view_h))
         ui.detail_top = top
         let end = std.num.min(total, std.u64.saturating_add(top, view_h))
         for i in top..end {
@@ -374,8 +374,9 @@ priv fn app_build_frame(mut ui: App, now: u64) -> app.screen.Frame needs { app.s
         }
         if total == 0 { app_push_row(mut live, app.width.fit(app.style.paint(app.style.DIM, "  No turn details yet"), cols)) }
         app_push_row(mut live, app.width.fit(app.style.paint(app.style.DIM, "  ↑↓ PgUp PgDn scroll · esc close"), cols))
-        return app.screen.Frame { commit: commit, live: live, row: 0, col: 0, hidden: true }
+        return app.screen.Frame { commit: [], live: live, row: 0, col: 0, hidden: true }
     }
+    let commit: Vec<str> = std.mem.take(mut ui.commit)
     // A reply that goes on right below its settled rows brings its own blank rows.
     let stream_tail = app.markdown.Live.tail(ui.live, cols)
     if ui.has_committed && !ui.gap_above && !(ui.stream_block && stream_tail.len() > 0) {
@@ -402,7 +403,7 @@ priv fn app_build_frame(mut ui: App, now: u64) -> app.screen.Frame needs { app.s
     if (ui.a.phase == .Tools || ui.a.phase == .Approval) && calls.len() > 0 {
         if has_body { app_live_gap(mut live) }
         let skip = if ui.has_approval { ui.approval_call.id.clone() } else { "" }
-        let group = app.activity.live_group(calls, ui.step_calls.clone(), ui.step_results.clone(), skip, cols)
+        let group = app.activity.live_group(calls, ui.step_calls.clone(), ui.step_results.clone(), ui.a.printed(), skip, cols)
         app_live_add(mut live, move group)
     } else if ui.step_results.len() > 0 {
         if has_body { app_live_gap(mut live) }
@@ -542,7 +543,6 @@ priv fn app_paint(mut ui: App, now: u64) needs { app.sys.C } {
     ui.last_blink = now / SPINNER_MS
     ui.paint_dirty = false
     ui.stream_dirty = false
-    ui.force_paint = false
 }
 
 priv fn app_draw(mut ui: App, now: u64) needs { app.sys.C } {
@@ -558,7 +558,7 @@ priv fn app_draw(mut ui: App, now: u64) needs { app.sys.C } {
 
 priv fn app_should_paint(a: App, now: u64) -> bool {
     // Every word that arrives is painted; words that arrive together share a paint.
-    if a.force_paint || a.paint_dirty || a.stream_dirty { return true }
+    if a.paint_dirty || a.stream_dirty { return true }
     if app_busy(a) {
         if a.last_blink != now / SPINNER_MS { return true }
     }
@@ -645,56 +645,37 @@ priv fn app_open_slash(mut ui: App) needs { std.sys.Fs, std.sys.Env } {
 
 @inline(never)
 priv fn app_file_items(ui: App) -> Vec<app.menu.Item> {
-    let out: Vec<app.menu.Item> = []
-    let refs = app.search.fuzzy_ref(ui.file_paths, ui.mention.query, FUZZY_CAP)
-    for idx in refs {
-        if idx < ui.file_paths.len() {
-            let p = ui.file_paths[idx].clone()
-            out.push(app.menu.Item { name: p.clone(), about: "", tail: "", value: p })
-        }
-    }
-    out
+    let paths = if ui.files.len() > 0 { ui.files.find(ui.mention.query, FUZZY_CAP) } else { ui.walk.find(ui.mention.query, FUZZY_CAP) }
+    [app.menu.Item { name: p.clone(), about: "", value: p.clone() } for p in paths]
 }
 
 priv fn app_open_files(mut ui: App, m: Mention) needs { std.sys.Fs } {
-    if !ui.files_built && !ui.walking {
+    if ui.menu_kind != MENU_FILES && !ui.walking {
         ui.walk = app.search.Walk.new(ui.cwd, FILE_CAP)
-        ui.file_paths.clear()
-        ui.walk_seen = 0
         ui.walking = true
     }
     ui.mention = Mention { at: m.at, query: m.query.clone() }
-    let items = app_file_items(ui)
-    app_show_menu(mut ui, "files", move items, "↑↓ navigate     tab complete     enter insert     esc close", 5, MENU_FILES)
+    app_show_menu(mut ui, "files", app_file_items(ui), "↑↓ navigate     tab complete     enter insert     esc close", 5, MENU_FILES)
     ui.paint_dirty = true
 }
 
 @inline(never)
-priv fn app_step_walk(mut ui: App) needs { std.sys.Fs } {
+priv fn app_step_walk(mut ui: App, now: u64) needs { app.sys.C, std.sys.Fs } {
     if !ui.walking { return }
-    let done = app.search.Walk.step(mut ui.walk, 128u64)
-    let total = app.search.Walk.len(ui.walk)
-    let grew = total > ui.walk_seen
-    while ui.walk_seen < total {
-        app_push_row(mut ui.file_paths, app.search.Walk.path(ui.walk, ui.walk_seen))
-        ui.walk_seen += 1
+    while !ui.walk.step(64) {
+        if app.sys.C.now_ms() < now + WALK_MS { continue }
+        if now < ui.refresh_at { return }
+        break
     }
-    if done {
+    ui.refresh_at = now + REFRESH_MS
+    if ui.walk.done() {
         ui.walking = false
-        ui.files_built = true
+        ui.files = std.mem.replace(mut ui.walk, app.search.Walk.new("", 0))
     }
-    if grew && ui.menu_kind == MENU_FILES {
-        let items = app_file_items(ui)
-        ui.menu.items = items
-        let matches = ui.menu.matches().len()
-        if matches == 0 {
-            ui.menu.at = 0
-            ui.menu.top = 0
-        } else if ui.menu.at >= matches {
-            ui.menu.at = matches - 1
-        }
-        ui.paint_dirty = true
-    }
+    if ui.menu_kind != MENU_FILES { return }
+    ui.menu.refill(app_file_items(ui))
+    if ui.files.len() >= FILE_CAP { ui.menu.title = "files, the first $FILE_CAP" }
+    ui.paint_dirty = true
 }
 
 priv fn app_close_menu(mut ui: App) {
@@ -846,7 +827,7 @@ priv fn app_open_monitor_menu(mut ui: App) {
     ui.menu = app.menu.Menu {
         title: "jobs",
         items: items,
-        hint: "↑↓ navigate     enter stop     esc close",
+        hint: "↑↓ navigate     enter output     ctrl+x stop     esc close",
         rows: 6,
     }
     ui.menu_kind = MENU_JOBS
@@ -893,9 +874,8 @@ priv fn app_enter_folder(mut ui: App, cwd: str) needs { app.sys.C, std.sys.Fs, s
     ui.draft = ""
     ui.cwd = cwd.clone()
     ui.branch = app_branch(cwd)
-    ui.files_built = false
+    ui.files = app.search.Walk.new("", 0)
     ui.walking = false
-    ui.file_paths.clear()
     ui.prompts_loaded = false
 }
 
@@ -1021,7 +1001,7 @@ priv fn app_start_diff(mut ui: App) needs { app.sys.C } {
         ui.paint_dirty = true
         return
     }
-    let h = app.sys.C.proc_spawn("git --no-pager diff --color=always", ui.cwd)
+    let h = app.sys.C.proc_spawn(DIFF, ui.cwd)
     if h < 0 {
         app_notice_block(mut ui, "Could not run git diff", true)
         return
@@ -1271,14 +1251,9 @@ priv fn app_replace_agent(mut ui: App, sid: str, move msgs: Vec<app.types.Msg>) 
     ui.step_calls.clear()
     ui.turn_results.clear()
     ui.last_results.clear()
-    ui.session_cost = 0
-    ui.detail_open = false
-    ui.detail_rows.clear()
-    ui.detail_top = 0
     ui.queued.clear()
     ui.queued_notes.clear()
     ui.turn_started_ms = 0
-    ui.turn_input_tokens = 0
     ui.cancel_requested = false
     app_set_approval_none(mut ui)
     ui.approval_at = 0
@@ -1491,8 +1466,9 @@ priv fn app_menu_accept(mut ui: App, now: u64) needs { app.sys.C, std.sys.Fs, st
         }
         MENU_PROMPTS => { app_fork_prompt(mut ui, value, now) }
         MENU_JOBS => {
-            let id = std.text.parse_u64(value) ?? 0
-            if ui.a.jobs_stop(id) { app_open_monitor_menu(mut ui) } else { app_notice_block(mut ui, "Could not stop job", true) }
+            ui.job_log = [ui.a.job_log(std.text.parse_u64(value) ?? 0)]
+            app_fill_detail(mut ui)
+            app_toggle_detail(mut ui)
         }
         _ => {}
     }
@@ -1548,7 +1524,6 @@ priv fn app_send_prompt(mut ui: App, typed: str, now: u64) needs { app.sys.C, st
         if ui.draws { app_commit_picture(mut ui, text) }
         ui.a.submit("$notes$text")
         ui.turn_started_ms = now
-        ui.turn_input_tokens = app_est_tokens(text)
         ui.turn_results.clear()
         ui.spinner_word = "Working"
     }
@@ -1915,6 +1890,12 @@ priv fn app_handle_menu_key(mut ui: App, k: app.keys.Key, now: u64) needs { app.
         ui.paint_dirty = true
         return
     }
+    if ui.menu_kind == MENU_JOBS && k is .Ctrl(c) && c == 'x' {
+        let id = if app_picked(ui) is .Some(item) { std.text.parse_u64(item.value) ?? 0 } else { 0 }
+        app_close_menu(mut ui)
+        if ui.a.jobs_stop(id) { app_open_monitor_menu(mut ui) } else { app_notice_block(mut ui, "Could not stop job", true) }
+        return
+    }
     let typed = ui.menu_kind == MENU_SLASH || ui.menu_kind == MENU_FILES
     if k is .Esc {
         if ui.menu_kind == MENU_FILES { ui.mention = Mention {} }
@@ -2048,18 +2029,13 @@ priv fn app_handle_key(mut ui: App, key: app.keys.Key, now: u64) needs { app.sys
     match k {
         .Ctrl(c) => {
             if c == 'l' {
-                ui.force_live = true
+                ui.scr.resize(ui.scr.cols, ui.scr.rows, mut ui.out)
                 ui.paint_dirty = true
                 return
             }
             if c == 'o' {
-                if ui.detail_open {
-                    ui.detail_open = false
-                } else {
-                    app_fill_detail(mut ui)
-                    ui.detail_top = 0
-                    ui.detail_open = true
-                }
+                if ui.under is .None { app_fill_detail(mut ui) }
+                app_toggle_detail(mut ui)
                 ui.paint_dirty = true
                 return
             }
@@ -2098,7 +2074,7 @@ priv fn app_handle_key(mut ui: App, key: app.keys.Key, now: u64) needs { app.sys
         app.sys.C.net_warm("${ui.a.cfg.base}/models")
         app_start_catalog(mut ui)
     }
-    if ui.detail_open {
+    if ui.under is .Some(_) {
         app_detail_key(mut ui, k)
         return
     }
@@ -2240,13 +2216,31 @@ priv fn app_edit_outside(mut ui: App) needs { app.sys.C, std.sys.Fs, std.sys.Env
 }
 
 priv fn app_fill_detail(mut ui: App) {
-    ui.detail_rows = if ui.has_approval { app.permit.Panel.rows(ui.panel, ui.scr.cols) } else { app.activity.turn_details(ui.last_results.clone(), ui.scr.cols) }
+    let results = if !ui.job_log.is_empty() { ui.job_log } else if ui.turn_results.is_empty() { ui.last_results } else { ui.turn_results }
+    ui.detail_rows = if ui.has_approval { app.permit.Panel.rows(ui.panel, ui.scr.cols) } else { app.activity.turn_details(results, ui.scr.cols) }
+}
+
+/// Shows `detail_rows` on the other screen of the terminal, so that the conversation stays where it is, or goes back.
+priv fn app_toggle_detail(mut ui: App) {
+    let cols = ui.scr.cols
+    let rows = ui.scr.rows
+    if std.mem.take(mut ui.under) is .Some(main) {
+        ui.scr = main
+        ui.job_log.clear()
+        ui.out.push_str("\x1b[?1049l")
+        if ui.scr.cols != cols || ui.scr.rows != rows { ui.scr.resize(cols, rows, mut ui.out) }
+    } else {
+        // Of a turn the end is the news.
+        ui.detail_top = if ui.has_approval { 0 } else { std.u64.MAX }
+        ui.under = .Some(std.mem.replace(mut ui.scr, app.screen.Screen { cols: cols, rows: rows }))
+        ui.out.push_str("\x1b[?1049h\x1b[H")
+    }
 }
 
 priv fn app_detail_key(mut ui: App, k: app.keys.Key) {
     let page = if ui.scr.rows > 3 { ui.scr.rows - 3 } else { 1 }
     let max_top = if ui.detail_rows.len() > page { ui.detail_rows.len() - page } else { 0 }
-    if k is .Esc { ui.detail_open = false }
+    if k is .Esc { app_toggle_detail(mut ui) }
     else if k is .Up { if ui.detail_top > 0 { ui.detail_top -= 1 } }
     else if k is .Down { if ui.detail_top < max_top { ui.detail_top += 1 } }
     else if k is .PageUp { ui.detail_top = ui.detail_top.saturating_sub(page) }
@@ -2273,9 +2267,9 @@ priv fn app_status_right(ui: App) -> str {
     let out = ""
     let pct = app_context_pct(ui)
     if pct > 0 { out.push("ctx ${pct}%") }
-    if ui.session_cost > 0 {
+    if ui.a.spent > 0 {
         if !out.is_empty() { out.push(" · ") }
-        out.push(app.activity.cost_text(ui.session_cost))
+        out.push(app.activity.cost_text(ui.a.spent))
     }
     let jobs = app_running_jobs(ui)
     if jobs > 0 {
@@ -2463,6 +2457,7 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env } {
                 ui.spinner_word = "Running"
                 ui.turn_results.push(r.clone())
                 ui.step_results.push(r)
+                if ui.under is .Some(_) && !ui.has_approval { app_fill_detail(mut ui) }
                 ui.paint_dirty = true
             }
             .StepEnd => {
@@ -2495,7 +2490,6 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env } {
                 let count = std.num.min(n, ui.queued.len())
                 for i in 0..count {
                     app_commit_block(mut ui, app.activity.prompt_card(ui.queued[i], cols))
-                    ui.turn_input_tokens = std.u64.saturating_add(ui.turn_input_tokens, app_est_tokens(ui.queued[i]))
                 }
                 ui.queued.drop_front(count)
                 ui.queued_notes.drop_front(std.num.min(count, ui.queued_notes.len()))
@@ -2522,7 +2516,6 @@ priv fn app_turn_end(mut ui: App, now: u64) {
     let elapsed = app_now_sub(now, ui.turn_started_ms)
     let used = ui.a.ended
     ui.last_results = ui.turn_results.clone()
-    ui.session_cost = std.u64.saturating_add(ui.session_cost, used.cost)
     if !ui.fail_text.is_empty() {
         app_take_back(mut ui)
         let msg = std.mem.take(mut ui.fail_text)
@@ -2548,7 +2541,6 @@ priv fn app_turn_end(mut ui: App, now: u64) {
     ui.cancel_requested = false
     ui.spinner_word = "Working"
     ui.turn_started_ms = now
-    ui.turn_input_tokens = 0
     ui.paint_dirty = true
 }
 
@@ -2632,7 +2624,6 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
         .None => { app_theme_apply(mut ui, std.sys.Env.var("COLORFGBG") ?? "") }
     }
     ui.paint_dirty = true
-    ui.force_paint = true
     let header: Vec<str> = [app.activity.header(app.VERSION)]
     app_commit_block(mut ui, header)
     let title = "${app.NAME} v"
@@ -2679,7 +2670,7 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     while !ui.quit {
         ui.out.clear()
         let now0 = app.sys.C.now_ms()
-        app_step_walk(mut ui)
+        app_step_walk(mut ui, now0)
         app_step_picker(mut ui)
         if ui.note_until > 0 && now0 >= ui.note_until {
             app_clear_note(mut ui)
@@ -2708,11 +2699,10 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
             let size2 = app_term_size()
             ui.scr.resize(size2.0, size2.1, mut ui.out)
             if ui.has_approval { app_show_approval(mut ui) }
-            if ui.detail_open { app_fill_detail(mut ui) }
+            if ui.under is .Some(_) { app_fill_detail(mut ui) }
             let mcap = std.num.max(1u64, ui.scr.rows.saturating_sub(5))
             if ui.menu.rows > mcap { ui.menu.rows = mcap }
-            ui.force_paint = true
-            ui.paint_dirty = true
+                    ui.paint_dirty = true
         }
         let keys: Vec<app.keys.Key> = []
         if (ev & app.sys.EV_STDIN) != 0 {
@@ -2791,6 +2781,7 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     let had_messages = ui.a.msgs.len() > 0 && !ui.a.session.is_empty()
     let session_id = ui.a.session.clone()
     ui.out.clear()
+    if ui.under is .Some(_) { app_toggle_detail(mut ui) }
     ui.out.push_str(app.screen.leave(ui.scr))
     ui.out.push_str("\x1b]0;${app.NAME}\x07")
     if had_messages {
