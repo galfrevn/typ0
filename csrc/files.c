@@ -131,6 +131,16 @@ int64_t sys_file_read(const uint8_t *path, size_t len, uint8_t *buf, size_t cap)
     return n < 0 ? -why : (int64_t)got;
 }
 
+// Finder's tags and comments, and the access list.
+__attribute__((noinline)) static void take_tags(int dir, const char *leaf, int fd) {
+#if defined(__APPLE__)
+    int old = openat(dir, leaf, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (old >= 0) fcopyfile(old, fd, NULL, COPYFILE_XATTR | COPYFILE_ACL), close(old);
+#else
+    (void)dir; (void)leaf; (void)fd;
+#endif
+}
+
 int32_t sys_file_save(const uint8_t *path, size_t len, const uint8_t *data, size_t size, uint32_t mode, uint64_t stamp) {
     static unsigned count;
     char *leaf, temp[48];
@@ -145,11 +155,7 @@ int32_t sys_file_save(const uint8_t *path, size_t len, const uint8_t *data, size
             if (n > 0) at += (size_t)n;
             else if (n == 0 || errno != EINTR) why = n ? errno : EIO;
         }
-#if defined(__APPLE__)
-        // Finder's tags and comments, and the access list.
-        int old = why || !stamp ? -1 : openat(dir, leaf, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
-        if (old >= 0) fcopyfile(old, fd, NULL, COPYFILE_XATTR | COPYFILE_ACL), close(old);
-#endif
+        if (!why && stamp) take_tags(dir, leaf, fd);
         // Last of all: is the file still the one that was read? Its owner stays, as far as we may set it.
         if (!why && stamp_at(dir, leaf, &st) != stamp) why = CHANGED;
         if (!why && stamp && st.st_uid != geteuid() && fchown(fd, st.st_uid, st.st_gid) != 0) errno = 0;
