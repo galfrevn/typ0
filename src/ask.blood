@@ -43,13 +43,14 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     let steps: u64 = 0
     let ok = true
     let finished = false
+    let tries: u64 = 0
     let stderr_tty = std.sys.Stdio.is_tty(2)
     while !finished {
         let ev = app.sys.C.wait(app.agent.Agent.timeout_ms(agent))
         if (ev & app.sys.EV_QUIT) != 0 {
             agent.cancel()
             agent.jobs_stop_all()
-            if !args.json { write_out(std.text.from_utf8_lossy(out.view_of())) }
+            if !args.json { write_answer(std.text.from_utf8_lossy(out.view_of())) }
             return 130
         }
         if agent.jobs_count() > 0 {
@@ -64,6 +65,10 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
             }
         }
         agent.poll(mut events)
+        if agent.tries != tries {
+            tries = agent.tries
+            if agent.has_retry { std.sys.Stdio.eprintln("${one_line(agent.retry_why)}; trying again in ${app.activity.time_text(std.u64.saturating_sub(agent.retry_deadline, app.sys.C.now_ms()) + 999)}") }
+        }
         let evs = std.mem.take(mut events)
         for e in move evs {
             match e {
@@ -81,7 +86,7 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
                 .TurnEnd => { finished = true }
                 .Failed(why) => {
                     ok = false
-                    if !why.is_empty() { std.sys.Stdio.eprintln("error: $why") }
+                    if !why.is_empty() { std.sys.Stdio.eprintln("error: ${one_line(why)}") }
                 }
                 .Reasoning(_) => {}
                 .CallBegan(_) => {}
@@ -94,12 +99,16 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     let now = app.sys.C.now_ms()
     let duration = if now >= start_ms { now - start_ms } else { 0 }
     let final_text = std.text.from_utf8_lossy(out.view_of())
+    if ok && final_text.trim_view().is_empty() {
+        ok = false
+        std.sys.Stdio.eprintln("error: the model gave no answer")
+    }
     if args.json {
         let obj = json_result(sid, final_text, ok, steps, agent.used, agent.meter, agent.results, duration)
         write_out(obj)
         write_out("\n")
     } else {
-        write_out(final_text)
+        write_answer(final_text)
     }
     if ok { 0 } else { 1 }
 }
@@ -178,6 +187,16 @@ priv fn last_id(cwd: str) -> str needs { std.sys.Fs, std.sys.Env } {
     ""
 }
 
+/// The answer as it is for a file or a pipe; on a terminal without anything that could steer it.
+priv fn write_answer(text: str) needs { app.sys.C } {
+    if app.sys.C.is_tty(1) == 0 {
+        write_out(text)
+        return
+    }
+    let lines: Vec<str> = [app.permit.visible(line) for line in text.split("\n")]
+    write_out(std.text.join(lines, "\n"))
+}
+
 priv fn write_out(text: str) needs { app.sys.C } {
     if !text.is_empty() {
         let _ = app.sys.C.stdout_write(text)
@@ -196,31 +215,12 @@ priv fn flush_step(mut buf: std.bytes.Bytes, styled: bool) needs { std.sys.Stdio
     buf.clear()
 }
 
+/// Words of a server, safe for a terminal.
+priv fn one_line(text: str) -> str { app.permit.visible(text.replace("\n", " ")) }
+
 priv fn call_line(label: str, ok: bool, styled: bool) needs { std.sys.Stdio } {
-    if styled {
-        let style = if ok { app.style.DIM } else { app.style.RED }
-        std.sys.Stdio.eprintln(app.style.paint(style, label))
-        return
-    }
-    let raw: [u8] = label
-    let out = std.bytes.Bytes.with_capacity(raw.len + 1)
-    let i: u64 = 0
-    while i < raw.len {
-        let b: u8 = raw[i]
-        if b == 0x1b && i + 1 < raw.len && raw[i + 1] == '[' {
-            i += 2
-            while i < raw.len {
-                let c: u8 = raw[i]
-                i += 1
-                if c >= 0x40 && c <= 0x7e { break }
-            }
-        } else {
-            out.push_byte(b)
-            i += 1
-        }
-    }
-    out.push_byte('\n')
-    std.sys.Stdio.write_err_bytes(out.view_of()) ?? ()
+    let text = app.permit.visible(label.replace(app.style.SOFT, "").replace(app.style.RESET, ""))
+    std.sys.Stdio.eprintln(if styled { app.style.paint(if ok { app.style.DIM } else { app.style.RED }, text) } else { text })
 }
 
 priv fn decline_line(name: view str) needs { std.sys.Stdio } {

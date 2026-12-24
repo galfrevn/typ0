@@ -29,13 +29,13 @@
 #endif
 
 // Every request runs in a libcurl thread, which writes the response into a pipe that the main thread reads. The pipe carries
-// numbers of four bytes: the HTTP status, then the length of each piece followed by its bytes, then 0 at the end. In place of
+// numbers of four bytes: the HTTP status (above its ten bits the seconds of Retry-After), then the length of each piece followed by its bytes, then 0 at the end. In place of
 // any of them comes -1 when the transfer failed, and after it the reason.
 #define CONN_COUNT 16
 typedef struct Conn {
     struct Job *job;  // while it runs, under g_mu
     int used, fd, dry, ended, done;
-    int32_t status, left;  // left: what remains of the current piece
+    int32_t status, left, after;  // left: what remains of the current piece
     size_t at, have;
     uint8_t in[16384];
 } Conn;
@@ -192,7 +192,10 @@ static int send_piece(Job *j, const char *p, int32_t n) {
     if (!j->shown++) {
         long code = 0;
         p_easy_getinfo(j->easy, CURLINFO_RESPONSE_CODE, &code);
-        int32_t status = code > 0 ? (int32_t)code : 200;
+        curl_off_t after = 0;
+        if (p_easy_getinfo(j->easy, CURLINFO_RETRY_AFTER, &after) || after < 0) after = 0;
+        if (after > 1000000) after = 1000000;
+        int32_t status = (code > 0 && code < 1024 ? (int32_t)code : 200) | (int32_t)after << 10;
         memcpy(out, &status, sizeof(status)); len = sizeof(status);
     }
     memcpy(out + len, &n, sizeof(n)); len += sizeof(n);
@@ -229,7 +232,7 @@ static void run_job(Job *j, CURL **kept) {
         }
         list = p_slist_append(list, "Expect:");
         OPT(URL, j->url); OPT(HTTPHEADER, list); OPT(WRITEFUNCTION, write_cb); OPT(WRITEDATA, j);
-        OPT(NOSIGNAL, 1L); OPT(TCP_NODELAY, 1L); OPT(TCP_KEEPALIVE, 1L); OPT(CONNECTTIMEOUT, 15L);
+        OPT(NOSIGNAL, 1L); OPT(TCP_NODELAY, 1L); OPT(TCP_KEEPALIVE, 1L); OPT(TCP_KEEPIDLE, 20L); OPT(TCP_KEEPINTVL, 5L); OPT(CONNECTTIMEOUT, 15L);
         OPT(BUFFERSIZE, 8192L); OPT(UPLOAD_BUFFERSIZE, 16384L); OPT(LOW_SPEED_LIMIT, 1L); OPT(LOW_SPEED_TIME, 300L);
         OPT(HTTP_VERSION, (long)CURL_HTTP_VERSION_2TLS);
         OPT(PROTOCOLS, (long)(CURLPROTO_HTTP | CURLPROTO_HTTPS)); OPT(REDIR_PROTOCOLS, (long)(CURLPROTO_HTTP | CURLPROTO_HTTPS));
@@ -399,7 +402,10 @@ int32_t sys_net_open(const uint8_t *u, size_t un, const uint8_t *h, size_t hn, c
 int32_t sys_net_status(int32_t h) {
     Conn *c = conn_of(h);
     if (!c) return -1;
-    if (!c->status) number(c, &c->status);
+    if (!c->status && number(c, &c->status) && c->status > 0) {
+        c->after = c->status >> 10;
+        c->status &= 1023;
+    }
     return c->status ? c->status : c->done ? -1 : 0;
 }
 int64_t sys_net_read(int32_t h, uint8_t *buf, size_t cap) {
@@ -426,6 +432,10 @@ int64_t sys_net_read(int32_t h, uint8_t *buf, size_t cap) {
         c->at += n; got += n; c->left -= (int32_t)n;
     }
     return got ? (int64_t)got : c->done ? -1 : 0;
+}
+int32_t sys_net_retry_after(int32_t h) {
+    Conn *c = conn_of(h);
+    return c ? c->after : 0;
 }
 int64_t sys_net_error(int32_t h, uint8_t *buf, size_t cap) {
     Conn *c = conn_of(h);

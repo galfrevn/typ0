@@ -30,6 +30,7 @@ int32_t sys_net_open(const uint8_t *url, size_t url_len, const uint8_t *headers,
                       const uint8_t *body, size_t body_len);
 int64_t sys_net_read(int32_t h, uint8_t *buf, size_t cap);   // >0 bytes, 0 nothing yet, -1 finished
 int32_t sys_net_status(int32_t h);                           // HTTP status, 0 before headers, -1 transport error
+int32_t sys_net_retry_after(int32_t h);                      // seconds the server asked to wait, 0 when it did not
 int64_t sys_net_error(int32_t h, uint8_t *buf, size_t cap);  // transport error text
 void sys_net_close(int32_t h);                               // cancels if still running and frees the slot
 int32_t sys_net_wake_fd(void);   // used by sys_wait; -1 until started
