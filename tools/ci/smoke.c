@@ -764,11 +764,13 @@ static void late_key(void) {
 
 /* Each key has one server, and each press the question that showed. */
 static void whose_key(void) {
-    static const char SETUP[] = "unset AI_GATEWAY_API_KEY; mkdir ~/.typ0; echo '{\"api_key\":\"vck_the-first-key-of-the-smoke-test\",\"model\":\"corp/m\",\"providers\":{"
+    /* The proxy is a port where nobody listens: nothing reaches a real provider. */
+    static const char SETUP[] = "unset AI_GATEWAY_API_KEY; export https_proxy=http://127.0.0.1:1; mkdir ~/.typ0; echo '{\"api_key\":\"vck_the-first-key-of-the-smoke-test\",\"model\":\"corp/m\",\"providers\":{"
                                 "\"corp\":{\"base_url\":\"'${TYP0_BASE_URL%/v1}'/corp\",\"api_key\":\"sk-corp-an-old-key-of-the-smoke-test\"}}}' > ~/.typ0/config.json; ";
     int fd;
     models = "{\"balance\":\"5\",\n\n\"total_used\":\"1\"}";
     pause_ms = 500;
+    keys_sent[0] = 0;
     first_reply = last_reply = ANSWER;
     pid_t pid = open_session("whose", SETUP, &fd);
     type(fd, "/credits\r");
@@ -780,6 +782,10 @@ static void whose_key(void) {
     check(shows(fd, "No provider has that name", 5), "a key for a name that is no provider goes nowhere", seen);
     type(fd, "/login\r\33[200~ANTHROPIC_API_KEY=sk-ant-a-key-that-is-for-somebody-else\33[201~\r");
     check(shows(fd, "No provider has that name", 5), "nor does the line that sets it", seen);
+    type(fd, "\33[200~export DEEPSEEK_API_KEY=sk-a-key-of-deepseek-for-the-smoke-test\33[201~\r");
+    check(shows(fd, "key saved", 5) && strstr(file("whose-home/.typ0/config.json"), "\"deepseek\":{\"api_key\":\"sk-a-key"), "the line of a provider that is known is for that one", file("whose-home/.typ0/config.json"));
+    usleep(500000);
+    type(fd, "/login\r");
     type(fd, "\33[200~corp sk-corp-a-new-key-of-the-smoke-test\33[201~\r");
     check(shows(fd, "key saved", 5) && strstr(file("whose-home/.typ0/config.json"), "\"sk-corp-a-new-key-of-the-smoke-test\""), "a name before the key says whose it is", file("whose-home/.typ0/config.json"));
     /* The question for corp stays open while the next prompt fails for the same key. */

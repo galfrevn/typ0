@@ -754,6 +754,7 @@ priv fn app_sync_menu(mut ui: App) needs { std.sys.Fs, std.sys.Env } {
     if app.login.is_line(text) {
         // This line gets the key, and neither a question that opened just now nor a list of models.
         ui.login = false
+        ui.held = false
         ui.want_models = false
         app_clear_note(mut ui)
     }
@@ -1463,7 +1464,7 @@ priv fn app_set_approval_none(mut ui: App) {
     ui.has_approval = false
     ui.panel = app.permit.Panel {}
     ui.wording = false
-    ui.quiet_until = 0
+    if !ui.login { ui.quiet_until = 0 }
     // Words that went nowhere stay with the prompt.
     let words = ui.words.take()
     if !words.is_empty() { app_put_back(mut ui, words) }
@@ -2181,6 +2182,8 @@ priv fn app_handle_key(mut ui: App, k: app.keys.Key, now: u64) needs { app.sys.C
         app.sys.C.net_warm("$base/models")
         ui.catalog.start(ui.a.cfg)
     }
+    // A panel that came while the details covered it shows only when this key closes them.
+    if ui.under is .Some(_) && ui.quiet_until > 0 { ui.quiet_until = std.u64.saturating_add(now, QUIET_MS) }
     let secret = match k {
         .Paste(text) | .Text(text) => text.len() >= 20 && app.login.is_secret(text),
         _ => false,
@@ -2193,7 +2196,8 @@ priv fn app_handle_key(mut ui: App, k: app.keys.Key, now: u64) needs { app.sys.C
         app_login_key(mut ui, k, now)
         return
     }
-    if ui.picker is .Some(_) {
+    // A panel covers the list of sessions.
+    if ui.picker is .Some(_) && !ui.has_approval && ui.ask is .None {
         app_handle_menu_key(mut ui, k, now)
         return
     }
@@ -2241,8 +2245,6 @@ priv fn app_handle_key(mut ui: App, k: app.keys.Key, now: u64) needs { app.sys.C
     }
     if ui.under is .Some(_) {
         app_detail_key(mut ui, k)
-        // A panel that came meanwhile shows only now.
-        if ui.quiet_until > 0 { ui.quiet_until = std.u64.saturating_add(now, QUIET_MS) }
         return
     }
     if now < ui.quiet_until || app.login.is_line(ui.comp.text) {
