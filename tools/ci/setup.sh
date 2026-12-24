@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Installs what tools/build.sh needs on a GitHub runner: LLVM and the pinned Blood toolchain. Every download is checked against a hash kept here.
+# Installs what tools/build.sh needs on a GitHub runner: LLVM and the pinned Blood toolchain. Blood and the key of the LLVM
+# packages are checked against hashes kept here, the packages by apt and Homebrew.
 set -euo pipefail
 llvm=23
 llvm_key=8b2a587ffd672c4687e7581dad4b2f6c1bb2ad6b480cd9771ba2ff48e0b8c75d
@@ -19,7 +20,8 @@ fetch() { # URL FILE SHA256
 }
 
 if [ "$(uname -s)" = Darwin ]; then
-    brew install --quiet llvm
+    brew install --quiet "llvm@$llvm"
+    echo "LLVM_BIN=$(brew --prefix "llvm@$llvm")/bin" >> "${GITHUB_ENV:-/dev/null}"
 else
     fetch https://apt.llvm.org/llvm-snapshot.gpg.key "$tmp/llvm.asc" "$llvm_key"
     sudo install -m 0644 "$tmp/llvm.asc" /etc/apt/trusted.gpg.d/apt.llvm.org.asc
