@@ -4,6 +4,11 @@
 #include <stddef.h>
 #include <stdint.h>
 
+/* 1 packs better and unpacks a little slower. Linux takes it, where the file is near its limit. On macOS a file grows in steps of 16 KB. */
+#ifndef TIGHT
+#define TIGHT 0
+#endif
+
 enum {
     BIG_BITS = 9,   /* precision of the big tables */
     SMALL_BITS = 8, /* and of the small ones: parts of an instruction, offsets, lengths, and the sizes in tables */
@@ -11,7 +16,7 @@ enum {
     BIG_TABLES = 64,
     SMALL_TABLES = 256,
     REPEATS = 3, /* the last offsets have symbols of their own */
-    LENGTHS = 4, /* so do the short lengths; the last one stands for all the longer ones */
+    LENGTHS = TIGHT ? 4 : 8, /* so do the short lengths; the last one stands for all the longer ones */
     ESCAPE = (REPEATS + 1) * LENGTHS, /* an instruction without a class */
     MAX_CLASSES = 256 - ESCAPE - 2,
     GROUPS = 32,
@@ -196,8 +201,8 @@ static __attribute__((noinline)) int unpack_bytes(const uint8_t *src, size_t n, 
 }
 
 /* The class of an instruction is its opcode bits, or all of it if it is a common one. Classes go by how common they are. The table for the next
-   class depends on the last two, those for the parts of an instruction on its class and on five bits: of the instruction before, or its own
-   part 0. That one depends on the upper half of the instruction before only, which is there first, so that nothing waits for two tables. */
+   class depends on the last two, those for the parts of an instruction on its class and on five bits: of the instruction before or, if TIGHT, its
+   own part 0. That one depends on the upper half of the instruction before only, which is there first, so that nothing waits for two tables. */
 enum { OWN_PART = 48 }; /* the shift that stands for part 0 */
 
 struct unpack_model {
@@ -294,7 +299,7 @@ static int unpack_instructions(const struct unpack_model *m, const uint8_t *src,
             const uint8_t *shift = m->shift[s];
             uint64_t x0 = refill(y[1], &p), x1 = refill(y[2], &p), x2 = refill(y[3], &p), x3 = refill(y[4], &p);
             early = m->value[s] | small(&x0, &m->parts[m->part[0][s][early >> (16 + shift[0]) & 31]]) << 16;
-            uint64_t known = before | (uint64_t)early << 32;
+            uint64_t known = before | (TIGHT ? (uint64_t)early << 32 : 0);
             uint32_t t1 = m->part[1][s][known >> shift[1] & 31], t2 = m->part[2][s][known >> shift[2] & 31], t3 = m->part[3][s][known >> shift[3] & 31];
             before = early | small(&x1, &m->parts[t1]) << 10 | small(&x2, &m->parts[t2]) << 5 | small(&x3, &m->parts[t3]);
             __builtin_memcpy(dst, &before, 4);

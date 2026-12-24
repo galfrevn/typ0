@@ -607,7 +607,7 @@ static uint32_t class_symbol(const coder *q, const step *t) {
 static int best_shift(const coder *q, const int *at, int n, int f) {
     int best = 0;
     double least = 0;
-    for (int shift = 0; shift <= (f ? OWN_PART : 11); shift = shift == 27 ? OWN_PART : shift + 1) {
+    for (int shift = 0; shift <= (!f ? 11 : TIGHT ? OWN_PART : 27); shift = shift == 27 ? OWN_PART : shift + 1) {
         double h[32][64] = {{0}}, cost = 0;
         for (int i = 0; i < n; i++) h[seen(q, f, at[i]) >> shift & 31][part_at(q, f, at[i])]++;
         for (int k = 0; k < 32; k++) {
