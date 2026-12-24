@@ -185,11 +185,14 @@ static int url_host_local(const char *url) {
     }
     return part == 4 && ipv4_local(ip);
 }
-// Every connection the fetch tool opens, the first and each redirect, passes here: none may reach a local address unless the user named one.
+// The model, MCP servers and a proxy may have a name for a local address. A URL for the fetch tool comes from the model: neither it nor a
+// redirect may reach such an address, unless the URL itself is written as one.
+static int fetches(const Job *j) { return strncmp(j->hdr, "User-Agent:", 11) == 0; }
+static int has_proxy(void) { return getenv("https_proxy") || getenv("HTTPS_PROXY") || getenv("http_proxy") || getenv("all_proxy") || getenv("ALL_PROXY"); }
 static curl_socket_t opensocket_cb(void *ud, curlsocktype purpose, struct curl_sockaddr *address) {
     (void)purpose;
     Job *j = ud;
-    j->blocked = sockaddr_local(&address->addr, (socklen_t)address->addrlen) && !url_host_local(j->url);
+    j->blocked = sockaddr_local(&address->addr, (socklen_t)address->addrlen) && (j->redirected || (fetches(j) && !url_host_local(j->url) && !has_proxy()));
     if (j->blocked) return CURL_SOCKET_BAD;
     curl_socket_t fd = socket(address->family, address->socktype, address->protocol);
     if (fd == CURL_SOCKET_BAD) return fd;
@@ -271,7 +274,7 @@ static void run_job(Job *j, CURL **kept) {
         OPT(PROTOCOLS, (long)(CURLPROTO_HTTP | CURLPROTO_HTTPS)); OPT(REDIR_PROTOCOLS, (long)(CURLPROTO_HTTP | CURLPROTO_HTTPS));
         if (get) {
             // Only the fetch tool, whose first header is this one. libcurl would repeat a key in a header like x-api-key to any host.
-            OPT(FOLLOWLOCATION, (long)(strncmp(j->hdr, "User-Agent:", 11) == 0)); OPT(MAXREDIRS, 5L); OPT(ACCEPT_ENCODING, "gzip"); OPT(HEADERFUNCTION, header_cb); OPT(HEADERDATA, j);
+            OPT(FOLLOWLOCATION, (long)fetches(j)); OPT(MAXREDIRS, 5L); OPT(ACCEPT_ENCODING, "gzip"); OPT(HEADERFUNCTION, header_cb); OPT(HEADERDATA, j);
             rc = OPT(FORBID_REUSE, 1L);
         } else if (j->fd >= 0) {
             OPT(POST, 1L); OPT(POSTFIELDS, j->worker->body); OPT(POSTFIELDSIZE_LARGE, (curl_off_t)j->body_len);
@@ -282,7 +285,7 @@ static void run_job(Job *j, CURL **kept) {
         if (!rc) rc = OPT(CLOSESOCKETDATA, j->worker);
         if (!rc) rc = OPT(CLOSESOCKETFUNCTION, closesocket_cb);
         if (!rc) rc = p_easy_perform(e);
-        if (rc) why = j->blocked ? "redirect to local address refused" : p_easy_strerror(rc);
+        if (rc) why = j->blocked ? "it leads to a local address" : p_easy_strerror(rc);
     }
     pthread_mutex_lock(&g_mu);
     if (j->conn && j->conn->job == j) j->conn->job = NULL;
