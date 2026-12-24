@@ -72,6 +72,10 @@ static char *copy_of(const void *p, size_t n) {
     if (s) { if (n) memcpy(s, p, n); s[n] = '\0'; }
     return s;
 }
+static void keep_private(int fd, int nonblocking) {
+    fcntl(fd, F_SETFD, FD_CLOEXEC);
+    if (nonblocking) fcntl(fd, F_SETFL, O_NONBLOCK);
+}
 static int events_on(void) {
 #ifdef __APPLE__
     if (g_events < 0) g_events = kqueue();
@@ -180,7 +184,7 @@ static curl_socket_t opensocket_cb(void *ud, curlsocktype purpose, struct curl_s
     j->blocked = j->redirected && sockaddr_local(&address->addr, (socklen_t)address->addrlen);
     if (j->blocked) return CURL_SOCKET_BAD;
     curl_socket_t fd = socket(address->family, address->socktype, address->protocol);
-    if (fd != CURL_SOCKET_BAD) fcntl(fd, F_SETFD, FD_CLOEXEC);
+    if (fd != CURL_SOCKET_BAD) keep_private(fd, 0);
     return fd;
 }
 static size_t header_cb(char *line, size_t size, size_t n, void *ud) {
@@ -267,6 +271,8 @@ static void *lib_thread(void *arg) {
     CURL *kept = NULL;
     sigset_t all;
     sigfillset(&all);
+    // Faults stay open: blocked ones would hang the thread, and the packed program unpacks its code on them.
+    sigdelset(&all, SIGSEGV); sigdelset(&all, SIGBUS);
     pthread_sigmask(SIG_SETMASK, &all, NULL);
     for (;;) {
         pthread_mutex_lock(&g_mu);
@@ -564,7 +570,7 @@ static void dial(Conn *c) {
         int fd = socket(a->sa_family, SOCK_STREAM, 0), on = 1;
         c->race[c->next++] = fd;
         if (fd < 0) continue;
-        sys_fd_flags(fd);
+        keep_private(fd, 1);
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof(on));
         setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &on, sizeof(on));
         setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &on, sizeof(on));
@@ -602,7 +608,7 @@ static void add_address(Conn *c, const struct sockaddr *a) {
     const char *port = strrchr(c->host, ':');
     struct sockaddr_in *to = (struct sockaddr_in *)&c->addr[c->naddr++];
     memcpy(to, a, a->sa_len);
-    to->sin_port = htons((uint16_t)(port ? atoi(port + 1) : c->tls ? 443 : 80));  // at the same place in IPv6
+    to->sin_port = htons((uint16_t)(port ? strtoll(port + 1, NULL, 10) : c->tls ? 443 : 80));  // at the same place in IPv6
 }
 static void on_address(DNSServiceRef ref, DNSServiceFlags flags, uint32_t itf, DNSServiceErrorType err, const char *host,
                        const struct sockaddr *a, uint32_t ttl, void *ud) {
@@ -620,7 +626,7 @@ static void look_up(Conn *c) {
     if (inet_pton(AF_INET, name, &a.sin_addr) == 1) { add_address(c, (struct sockaddr *)&a); dial(c); return; }
     if (DNSServiceGetAddrInfo(&c->dns, kDNSServiceFlagsReturnIntermediates, 0, 0, name, on_address, c)) { c->dns = NULL; give_up(c); return; }
     int fd = DNSServiceRefSockFD(c->dns);
-    fcntl(fd, F_SETFD, FD_CLOEXEC);
+    keep_private(fd, 0);
     watch((uintptr_t)fd, EVFILT_READ, 0, 0, c);
 }
 static void tick(Conn *c) {
@@ -715,8 +721,8 @@ static int64_t unzip(Conn *c, uint8_t *buf, size_t cap) {
 static int lib_conn(Conn *c, const void *u, size_t un, const void *h, size_t hn, const void *b, size_t bn) {
     int p[2];
     if (pipe(p)) return 0;
-    fcntl(p[1], F_SETFD, FD_CLOEXEC);
-    if (sys_fd_flags(p[0]) || !lib_start(p[1], u, un, h, hn, b, bn)) { close(p[0]); close(p[1]); return 0; }
+    keep_private(p[0], 1); keep_private(p[1], 0);
+    if (!lib_start(p[1], u, un, h, hn, b, bn)) { close(p[0]); close(p[1]); return 0; }
     drop(c); forget_request(c);
     c->owned = 1; c->fd = p[0]; c->dry = c->ended = 0; c->state = C_HEAD;
     watch_read(c);

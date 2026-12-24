@@ -1,0 +1,526 @@
+/// Makes Blood's LLVM IR small, in two passes around the optimizer.
+///
+///     shrink early IN.ll OUT.ll   minsize on every function, traps without messages, one shared body for each expanded push
+///     shrink late IN.ll OUT.ll    duplicate tests before frees go away, decoding a str becomes a shared call
+///
+/// Every bounds, overflow and ownership check stays; a failed one stops the program without a message.
+namespace shrink
+
+/// The runtime lacks a function that the shared bodies call.
+struct Missing { name: str }
+
+/// Replaces the bytes from..to of a function.
+struct Edit { from: u64, to: u64, text: str }
+
+/// A line that has the shape of a pattern, without its newline, and what stood in place of each `*`.
+struct Match { from: u64, to: u64, parts: Vec<str> }
+
+/// An address: a constant distance from a pointer.
+struct Place { base: str, offset: u64 }
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() != 3 { return give_up("usage: shrink early|late IN.ll OUT.ll") }
+    try {
+        let ir = std.sys.Fs.read_text(args[1])?
+        std.sys.write_text(args[2], if args[0] == "early" { early(ir)? } else { late(ir) })?
+        0
+    } catch {
+        Missing { name } => give_up("the Blood runtime has no $name"),
+        std.sys.IoError { path, .. } => give_up("cannot read or write $path"),
+        std.Malformed { .. } => give_up("${args[1]} is not text"),
+    }
+}
+
+priv fn give_up(why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("shrink: $why")
+    1
+}
+
+// ---- reading and editing IR
+
+priv fn find(text: str, needle: str, from: u64) -> u64 {
+    std.text.find_sub_in(text, from, text.len(), needle) ?? text.len()
+}
+
+priv fn line_end(text: str, from: u64) -> u64 { std.text.find_byte_in(text, from, text.len(), '\n') }
+
+/// The end of the function that starts at `from`, after its closing brace.
+priv fn function_end(ir: str, from: u64) -> u64 { find(ir, "\n}\n", from) + 3 }
+
+/// What the line has in place of each `*` of the pattern. A `*` ends where the next part of the pattern starts, the last one before the
+/// metadata of the line. Without a `*` at the end, the line may go on after the pattern.
+priv fn capture(line: str, pattern: str) -> Option<Vec<str>> {
+    let parts: Vec<str> = []
+    let star = find(pattern, "*", 0)
+    if !line.starts_with(pattern[0..star]) { return .None }
+    let at = star
+    while star < pattern.len() {
+        let next = find(pattern, "*", star + 1)
+        let after: view str = pattern[star + 1..next]
+        let end = if after.is_empty() { find(line, ", !", at) } else { std.text.find_sub_in(line, at, line.len(), after)? }
+        parts.push(line[at..end].clone())
+        at = end + after.len()
+        star = next
+    }
+    .Some(move parts)
+}
+
+/// The first line in from..to of the text that has the shape of the pattern.
+priv fn next_match(text: str, from: u64, to: u64, pattern: str) -> Option<Match> {
+    let at = from
+    while at < to {
+        let end = line_end(text, at)
+        if move capture(text[at..end], pattern) is .Some(parts) { return .Some(Match { from: at, to: end, parts: move parts }) }
+        at = end + 1
+    }
+    .None
+}
+
+/// The instruction that defines a value, if it has the shape of the pattern.
+priv fn definition(text: str, value: str, pattern: str) -> Option<Match> {
+    let at = std.text.find_sub_in(text, 0, text.len(), "\n  $value = ")? + 1
+    let end = line_end(text, at)
+    let parts = capture(text[at + value.len() + 5..end], pattern)?
+    .Some(Match { from: at, to: end, parts: move parts })
+}
+
+/// Where the block with this label, which starts at `from` or later, begins and ends.
+priv fn block(body: str, from: u64, label: str) -> (u64, u64) {
+    let start = find(body, "\n$label:", from)
+    (start, find(body, "\n\n", start))
+}
+
+/// Replaces a line, newline included.
+priv fn replace_line(mut edits: Vec<Edit>, line: Match, text: str) {
+    edits.push(Edit { from: line.from, to: line.to + 1, text: text.clone() })
+}
+
+priv fn push_edited(mut out: str, text: str, mut edits: Vec<Edit>) {
+    edits.sort_by { a, b => a.from.cmp(b.from) }
+    let at: u64 = 0
+    for edit in edits {
+        out.push(text[at..edit.from])
+        out.push(edit.text)
+        at = edit.to
+    }
+    out.push(text[at..])
+}
+
+// ---- before the optimizer
+
+priv fn early(ir: str) -> str fails { Missing } {
+    let out = std.text.with_capacity(ir.len())
+    let at: u64 = 0
+    while at < ir.len() {
+        let end = line_end(ir, at) + 1
+        let line: view str = ir[at..end]
+        if line.starts_with("define ") {
+            let header_end = end
+            end = function_end(ir, at)
+            push_function(mut out, line, ir[header_end..end])
+        } else {
+            push_top_level(mut out, line)
+        }
+        at = end
+    }
+    push_shared_append(mut out, "push", runtime_name(ir, "str_push_slow_place")?)
+    push_shared_append(mut out, "add", runtime_name(ir, "str_push_bytes")?)
+    push_shared_slot(mut out, 0, runtime_name(ir, "buf_grow_val")?, "i64 %a0")
+    push_shared_slot(mut out, 1, runtime_name(ir, "buf_grow_val_aligned")?, "i64 %a0, i64 %a1")
+    out
+}
+
+priv fn push_function(mut out: str, header: str, body: str) {
+    out.push(header.replace(" align 64 {", " {"))
+    if move stub(header) is .Some(instructions) {
+        out.push("  $instructions\n}\n")
+    } else {
+        share_pushes(without_messages(body), mut out)
+    }
+}
+
+/// The body that replaces the one of a function a release never needs: messages of traps, the crash unwinder, the profiler and what else
+/// only BLOOD_* variables turn on.
+priv fn stub(header: str) -> Option<str> {
+    let at = find(header, "@", 0) + 1
+    let name: view str = header[at..find(header, "(", at)]
+    if name.starts_with("__blood_trap_") || name == "__blood_rt_trap" || name == "__blood_blame" {
+        return .Some("call void @llvm.trap()\n  unreachable")
+    }
+    if move capture(name, "\"blood$$std.rt.*$$") is .Some(parts) { return runtime_stub(parts[0]) }
+    match name {
+        "__blood_unwind_write" | "__blood_unwind_write_body" | "blood_rt_profile_exit" | "__blood_rt_init" => .Some("ret void"),
+        _ => .None,
+    }
+}
+
+priv fn runtime_stub(name: str) -> Option<str> {
+    let result = match name {
+        "rt_sanitize_flags" | "rt_sanitize_init" => "i64 6442450944",
+        "guard_read_knobs" => "{ i64, i64 } zeroinitializer",
+        "rt_prof_try_late_init" | "rt_prof_retain_ptr" | "rt_guard_alloc" | "guard_ensure" | "guard_knobs_word" | "pool_env_limit"
+            | "pool_env_limit_mt" => "i64 0",
+        "pool_state" => "i32 0",
+        "profile_process_exit" | "rt_prof_register_exit" | "rt_prof_init_retain_with" | "rt_prof_retain_slab_kept" | "rt_prof_record_alloc"
+            | "rt_prof_record_site" | "rt_prof_live_alloc" | "rt_prof_live_free" | "prof_mark_incomplete" | "prof_table_insert_callers"
+            | "lockdep_register_atfork" | "rt_guard_free" => "i8 0",
+        "rt_prof_init_env_with" | "rt_prof_init_env" | "lockdep_capture_env" | "lockdep_ensure_atfork_impl" | "rt_guard_holds"
+            | "host_multi_threaded" | "rt_scrub_enabled" | "rt_nocache_enabled" => "i1 false",
+        _ => return .None,
+    }
+    .Some("ret $result")
+}
+
+/// A line outside the functions: attributes ask for small code, and the flags of the runtime are what a host with one thread and no BLOOD_*
+/// variables ends up with. All Blood code runs on that thread, so its thread variables are plain globals.
+priv fn push_top_level(mut out: str, declaration: str) {
+    let line = declaration.replace(" thread_local(initialexec) ", " ")
+    if line.starts_with("@__blood_rt_tls = ") {
+        out.push(line.replace("{ i64 4294967296,", "{ i64 6442450944,"))
+        return
+    }
+    if !line.starts_with("attributes #") || line.contains("nocallback") {
+        out.push(line)
+        return
+    }
+    let small = line.replace("alwaysinline ", "").replace("inlinehint ", "")
+    small = small.replace("\"frame-pointer\"=\"non-leaf\"", "\"frame-pointer\"=\"none\"")
+    for name in ["probe-stack", "stack-probe-size"] {
+        let at = find(small, " \"$name\"=\"", 0)
+        if at < small.len() {
+            let end = find(small, "\"", at + name.len() + 5) + 1
+            small = "${small[0..at]}${small[end..]}"
+        }
+    }
+    out.push(small.replace("= { ", "= { minsize optsize "))
+}
+
+/// Drops the source places that traps would print, and the aliasing hints that keep values alive and block the rewrites below. The
+/// address of a thread variable is that of a plain global.
+priv fn without_messages(body: str) -> str {
+    let out = std.text.with_capacity(body.len())
+    let at: u64 = 0
+    while at < body.len() {
+        let end = line_end(body, at) + 1
+        if !std.text.matches_at(body, at, "  call void @llvm.assume(i1 true) [ \"separate_storage\"") {
+            let site = std.text.find_sub_in(body, at, end, "@.site_")
+            while site is .Some(from) {
+                out.push(body[at..from])
+                out.push("null")
+                at = std.text.skip_bytes(body, from + 1) { c => std.text.is_ascii_alnum(c) || c == '_' || c == '.' || c == '-' }
+                site = std.text.find_sub_in(body, at, end, "@.site_")
+            }
+            if std.text.find_sub_in(body, at, end, "call ptr @llvm.threadlocal.address.p0(") is .Some(from) {
+                out.push(body[at..from])
+                out.push("bitcast ")
+                out.push(body[from + 38..end - 2])
+                out.push(" to ptr\n")
+            } else {
+                out.push(body[at..end])
+            }
+        }
+        at = end
+    }
+    out
+}
+
+/// Turns each push that the compiler expanded in place into a call of a shared body. The blocks of the expansion stay, unreachable, for the
+/// optimizer to remove.
+priv fn share_pushes(body: str, mut out: str) {
+    let edits: Vec<Edit> = []
+    let at: u64 = 0
+    while move next_match(body, at, body.len(), "  br i1 %*, ") is .Some(branch) {
+        let condition = branch.parts[0]
+        let split = std.text.rfind(condition, "_") ?? 0
+        let n: view str = condition[split + 1..]
+        match condition[0..split] {
+            "sp_pos" => share_append(body, branch, n, "push", "str_push_slow_place", mut edits),
+            "sp_go" => share_append(body, branch, n, "add", "str_push_bytes", mut edits),
+            "bpfull" => share_slot(body, branch, n, mut edits),
+            _ => {},
+        }
+        at = branch.to + 1
+    }
+    push_edited(mut out, body, mut edits)
+}
+
+/// str.push: the slow path names the target, the text and its length.
+priv fn share_append(body: str, branch: Match, n: str, shared: str, callee: str, mut edits: Vec<Edit>) {
+    let (from, to) = block(body, branch.to, "sp_slow_$n")
+    let slow = "  %sp_new_* = call fastcc { ptr, i64, i64 } @\"blood$$std.rt.$callee$$*\"(i64 *, i64 *, i64 *, i64 "
+    let .Some(call) = next_match(body, from, to, slow) else { return }
+    let .Some(text) = definition(body, call.parts[3], "ptrtoint ptr * to i64") else { return }
+    let .Some(target) = definition(body, "%sp_cur_$n", "load { ptr, i64, i64 }, ptr *, align 8") else { return }
+    let arguments = "ptr ${target.parts[0]}, ptr ${text.parts[0]}, i64 ${call.parts[4]}"
+    replace_line(mut edits, branch, "  call fastcc void @typ0_str_$shared($arguments)\n  br label %sp_done_$n\n")
+}
+
+/// Vec.push: the shared body makes room, adds one to the length and returns the address of the new element.
+priv fn share_slot(body: str, branch: Match, n: str, mut edits: Vec<Edit>) {
+    let (grow_from, grow_to) = block(body, branch.to, "bp_alloc_$n")
+    let (write_from, write_to) = block(body, branch.to, "bp_write_$n")
+    let grow_call = "  %bpv_$n = call fastcc { i64, i64 } @\"blood$$std.rt.*$$*\"(i64 %*, i64 %*, i64 %*, *, i64 %*)"
+    let new_element = "  %bpwep_$n = getelementptr inbounds *, ptr %bpwh_$n, i64 %bp${n}_l"
+    let .Some(grow) = next_match(body, grow_from, grow_to, grow_call) else { return }
+    let .Some(vec) = next_match(body, grow_from, grow_to, "  store ptr %bpgrh_$n, ptr *, align 8") else { return }
+    let .Some(leave) = next_match(body, grow_from, grow_to, "  br label %bp_write_$n") else { return }
+    let .Some(data) = next_match(body, write_from, write_to, "  %bpwh_$n = phi ptr ") else { return }
+    let .Some(length) = next_match(body, write_from, write_to, "  %bpwant_$n = add ") else { return }
+    let .Some(element) = next_match(body, write_from, write_to, new_element) else { return }
+    let .Some(store) = next_match(body, write_from, write_to, "  store i64 %bpwant_$n, ptr ") else { return }
+    let slot: u64 = if grow.parts[0] == "buf_grow_val" { 0 } else { 1 }
+    replace_line(mut edits, branch, "  br label %bp_write_$n\n")
+    replace_line(mut edits, leave, "  unreachable\n")
+    replace_line(mut edits, data, "")
+    replace_line(mut edits, length, "")
+    replace_line(mut edits, element, "  %bpwep_$n = call fastcc ptr @typ0_slot$slot(ptr ${vec.parts[0]}, ${grow.parts[5]})\n")
+    replace_line(mut edits, store, "")
+}
+
+/// The full name of a function of the runtime, with the hash that ends it.
+priv fn runtime_name(ir: str, name: str) -> str fails { Missing } {
+    let start = "blood$$std.rt.$name$$"
+    let at = find(ir, start, 0)
+    if at == ir.len() { fail Missing { name: name.clone() } }
+    ir[at..find(ir, "\"", at)]
+}
+
+/// Appends to a str in its own heap buffer when the text fits, or lets the runtime do it. The text may be a part of the target, so memmove.
+priv fn push_shared_append(mut out: str, name: str, runtime: str) {
+    out.push("""
+
+    define internal fastcc void @typ0_str_$name(ptr nonnull %s, ptr %src, i64 %n) minsize optsize noinline nounwind {
+      %tmp = alloca { ptr, i64, i64 }, align 8
+      %lp = getelementptr inbounds { ptr, i64, i64 }, ptr %s, i64 0, i32 1
+      %cp = getelementptr inbounds { ptr, i64, i64 }, ptr %s, i64 0, i32 2
+      %l = load i64, ptr %lp, align 8
+      %c = load i64, ptr %cp, align 8
+      %heap = icmp sgt i64 %c, 0
+      %sum = add i64 %l, %n
+      %fits = icmp ule i64 %sum, %c
+      %ok = and i1 %heap, %fits
+      br i1 %ok, label %fast, label %slow
+    fast:
+      %d = load ptr, ptr %s, align 8
+      %e = getelementptr inbounds i8, ptr %d, i64 %l
+      call void @llvm.memmove.p0.p0.i64(ptr align 1 %e, ptr align 1 %src, i64 %n, i1 false)
+      store i64 %sum, ptr %lp, align 8
+      ret void
+    slow:
+      %cur = load { ptr, i64, i64 }, ptr %s, align 8
+      store { ptr, i64, i64 } %cur, ptr %tmp, align 8
+      %ti = ptrtoint ptr %tmp to i64
+      %si = ptrtoint ptr %src to i64
+      %new = call fastcc { ptr, i64, i64 } @"$runtime"(i64 %ti, i64 %si, i64 %n, i64 0)
+      store { ptr, i64, i64 } %new, ptr %s, align 8
+      ret void
+    }
+
+    """)
+}
+
+/// Makes room for one more element. The runtime takes the size of an element, and one of its two functions the alignment too.
+priv fn push_shared_slot(mut out: str, slot: u64, runtime: str, sizes: str) {
+    out.push("""
+
+    define internal fastcc ptr @typ0_slot$slot(ptr nonnull %s, $sizes) minsize optsize noinline nounwind {
+      %lp = getelementptr inbounds { ptr, i64, i64 }, ptr %s, i64 0, i32 1
+      %cp = getelementptr inbounds { ptr, i64, i64 }, ptr %s, i64 0, i32 2
+      %h = load ptr, ptr %s, align 8
+      %l = load i64, ptr %lp, align 8
+      %c = load i64, ptr %cp, align 8
+      %full = icmp uge i64 %l, %c
+      br i1 %full, label %grow, label %write
+    grow:
+      %bad = icmp eq i64 %l, -1
+      br i1 %bad, label %oom, label %alloc
+    oom:
+      call void @llvm.trap()
+      unreachable
+    alloc:
+      %hi = ptrtoint ptr %h to i64
+      %r = call fastcc { i64, i64 } @"$runtime"(i64 %hi, i64 %l, i64 %c, $sizes, i64 0)
+      %r0 = extractvalue { i64, i64 } %r, 0
+      %r1 = extractvalue { i64, i64 } %r, 1
+      %nh = inttoptr i64 %r0 to ptr
+      store ptr %nh, ptr %s, align 8
+      store i64 %r1, ptr %cp, align 8
+      br label %write
+    write:
+      %b = phi ptr [ %h, %0 ], [ %nh, %alloc ]
+      %l1 = add nuw i64 %l, 1
+      store i64 %l1, ptr %lp, align 8
+      %off = mul i64 %l, %a0
+      %e = getelementptr inbounds i8, ptr %b, i64 %off
+      ret ptr %e
+    }
+
+    """)
+}
+
+// ---- after the optimizer
+
+priv fn late(ir: str) -> str {
+    let drops = drop_blocks(ir)
+    let out = std.text.with_capacity(ir.len() + 65536)
+    let views: u64 = 0
+    let at: u64 = 0
+    while at < ir.len() {
+        let end = line_end(ir, at) + 1
+        if std.text.matches_at(ir, at, "define ") {
+            end = function_end(ir, at)
+            let body: view str = ir[at..end]
+            let edits: Vec<Edit> = []
+            skip_tests(body, drops, mut edits)
+            if !ir[at..line_end(ir, at)].contains(" @typ0_") { share_views(body, mut views, mut edits) }
+            push_edited(mut out, body, mut edits)
+        } else {
+            out.push(ir[at..end])
+        }
+        at = end
+    }
+    out.push(SHARED_VIEW)
+    out
+}
+
+/// The labels of the blocks that start by freeing a str or bytes. Functions repeat labels, so one of them can stand for a block that frees
+/// something else; what runs behind these tests is always a drop function that tests for itself, so that is as good.
+priv fn drop_blocks(ir: str) -> Set<str> {
+    let blocks: Set<str> = Set.new()
+    let previous: u64 = 0
+    let at: u64 = 0
+    while at < ir.len() {
+        let end = line_end(ir, at)
+        if move capture(ir[at..end], "  *call fastcc void @__blood_drop_t_*(") is .Some(drop) {
+            if drop[1].starts_with("Str_") || drop[1].starts_with("Buf_u8_") {
+                let label = capture(ir[previous..at], "*:") ?? []
+                if label.len() == 1 && !label[0].contains(" ") { let _ = blocks.insert(label[0].clone()) }
+            }
+        }
+        previous = at
+        at = end + 1
+    }
+    blocks
+}
+
+/// Blood tests whether there is something to free before it calls the drop function, which tests it again. The first test lets LLVM remove
+/// calls that do nothing, so it goes only after the optimizer has run.
+priv fn skip_tests(body: str, drops: Set<str>, mut edits: Vec<Edit>) {
+    let at: u64 = 0
+    while move next_match(body, at, body.len(), "  br i1 *, label %*, label %*") is .Some(branch) {
+        at = branch.to + 1
+        let condition = branch.parts[0]
+        let answer = if condition.starts_with("%srdeep_") {
+            "true"
+        } else if condition.starts_with("%sdst_") && drops.contains(branch.parts[2]) {
+            "false"
+        } else {
+            continue
+        }
+        let from = branch.from + "  br i1 ".len()
+        edits.push(Edit { from, to: from + condition.len(), text: answer })
+    }
+}
+
+/// Decodes a str: when its text is inline, the address is that of the str itself and the length is in the top byte of the capacity.
+const SHARED_VIEW: str = """
+
+    define internal preserve_mostcc { ptr, i64 } @typ0_view(ptr readonly captures(ret: address, provenance) %s) minsize optsize noinline nounwind willreturn memory(argmem: read) {
+      %p = load ptr, ptr %s, align 8
+      %lp = getelementptr inbounds i8, ptr %s, i64 8
+      %l = load i64, ptr %lp, align 8
+      %cp = getelementptr inbounds i8, ptr %s, i64 16
+      %c = load i64, ptr %cp, align 8
+      %x = icmp slt i64 %c, -6917529027641081856
+      %h = lshr i64 %c, 56
+      %n = and i64 %h, 31
+      %rp = select i1 %x, ptr %s, ptr %p
+      %rn = select i1 %x, i64 %n, i64 %l
+      %a = insertvalue { ptr, i64 } poison, ptr %rp, 0
+      %b = insertvalue { ptr, i64 } %a, i64 %rn, 1
+      ret { ptr, i64 } %b
+    }
+
+    """
+
+/// Replaces the selects that take apart a str, inline or not, by a call that returns its address and length.
+priv fn share_views(body: str, mut count: u64, mut edits: Vec<Edit>) {
+    let block_from: u64 = 0
+    let at: u64 = 0
+    while at < body.len() {
+        let end = line_end(body, at)
+        if at == end { block_from = at }
+        if move capture(body[at..end], "  * = icmp slt i64 *, -6917529027641081856") is .Some(compare) {
+            if share_view(body, block_from, find(body, "\n\n", at), compare[0], compare[1], count + 1, mut edits) { count += 1 }
+        }
+        at = end + 1
+    }
+}
+
+/// Handles the str whose capacity decides `inline`. Its words must be read and chosen in one block, with no write between the first read and
+/// the last choice.
+priv fn share_view(body: str, from: u64, to: u64, inline: str, capacity: str, id: u64, mut edits: Vec<Edit>) -> bool {
+    let .Some(load) = definition(body, capacity, "load i64, ptr *, align 8") else { return false }
+    let text = place(body, load.parts[0])
+    if load.from < from || text.offset < 16 { return false }
+    text.offset -= 16
+    let first = load.from
+    let last = load.from
+    let fields: Vec<Edit> = []
+    let at: u64 = 0
+    while move next_match(body, at, body.len(), "  * = select i1 $inline, * *, * *") is .Some(choice) {
+        at = choice.to + 1
+        let kind = choice.parts[1]
+        let .Some(read) = definition(body, choice.parts[4], "load $kind, ptr *, align 8") else { continue }
+        let word = place(body, read.parts[0])
+        let index: u64 = if kind == "ptr" { 0 } else { 1 }
+        let decoded = choice.parts[2]
+        let is_decoded = if kind == "ptr" { is_place(place(body, decoded), text, 0) } else { is_inline_length(body, decoded, capacity) }
+        if !is_decoded || !is_place(word, text, index * 8) { continue }
+        // Taken apart in other blocks too, the str keeps its reads there, and the call would only add to them.
+        if read.from < from || choice.from >= to { return false }
+        fields.retain { field => !field.text.ends_with(" $index") }
+        fields.push(Edit { from: choice.from, to: choice.to, text: "  ${choice.parts[0]} = extractvalue { ptr, i64 } %tv$id, $index" })
+        first = std.num.min(first, read.from)
+        last = choice.from
+    }
+    if fields.is_empty() || writes(body, first, last) { return false }
+    let start = "  %tp$id = getelementptr inbounds i8, ptr ${text.base}, i64 ${text.offset}"
+    let call = "  %tv$id = call preserve_mostcc { ptr, i64 } @typ0_view(ptr %tp$id)"
+    fields[0].text = "$start\n$call\n${fields[0].text}"
+    edits.append_move(move fields)
+    true
+}
+
+/// The address that a value holds, through the constant offsets that lead to it.
+priv fn place(body: str, value: str) -> Place {
+    let base = value.clone()
+    let offset: u64 = 0
+    while move definition(body, base, "getelementptr *i8, ptr *, i64 *") is .Some(step) {
+        let .Some(more) = (try std.text.parse_u64(step.parts[2])).ok() else { break }
+        base = step.parts[1].clone()
+        offset += more
+    }
+    Place { base, offset }
+}
+
+priv fn is_place(place: Place, start: Place, offset: u64) -> bool { place.base == start.base && place.offset == start.offset + offset }
+
+/// Whether the value is (capacity >> 56) & 31.
+priv fn is_inline_length(body: str, value: str, capacity: str) -> bool {
+    let .Some(mask) = definition(body, value, "and i64 *, 31") else { return false }
+    definition(body, mask.parts[0], "lshr i64 $capacity, 56") is .Some(_)
+}
+
+priv fn writes(body: str, from: u64, to: u64) -> bool {
+    let at = from
+    while at < to {
+        let end = line_end(body, at)
+        let line: view str = body[at..end]
+        let harmless = line.contains("@llvm.lifetime") || line.contains("@llvm.assume") || line.contains("@llvm.experimental")
+        if line.starts_with("  store ") || (line.contains(" call ") && !harmless) { return true }
+        at = end + 1
+    }
+    false
+}
