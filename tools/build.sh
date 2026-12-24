@@ -51,7 +51,7 @@ if [ "$(uname -s)" = Darwin ]; then
     pack=(macos)
     if ! python3 -c 'import brotli' 2>/dev/null; then
         python=build/venv/bin/python
-        [ -x "$python" ] || { python3 -m venv build/venv && "$python" -m pip install --quiet brotli==1.2.1; } >&2
+        [ -x "$python" ] || { python3 -m venv build/venv && "$python" -m pip install --quiet --require-hashes -r tools/pack/requirements.txt; } >&2
     fi
 fi
 [ -x "$llvm/ld.lld" ] && export LD_LLD="$llvm/ld.lld"

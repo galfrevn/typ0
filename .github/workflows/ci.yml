@@ -2,109 +2,17 @@ name: ci
 
 on:
   push:
+    branches: [main]
   pull_request:
 
 permissions: {}
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  check:
-    name: ${{ matrix.os }} ${{ matrix.arch }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: macos
-            runner: macos-15
-            arch: arm64
-            blood_host: macos-arm64
-          - os: linux
-            runner: ubuntu-24.04
-            arch: x86_64
-            blood_host: linux-x86_64
-          - os: linux
-            runner: ubuntu-24.04-arm
-            arch: arm64
-            blood_host: linux-arm64
-    runs-on: ${{ matrix.runner }}
+  build:
     permissions:
       contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Install clang
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang libcurl4-openssl-dev
-      - name: Install LLVM for tools/shrink.py
-        run: |
-          if [ "$(uname -s)" = Darwin ]; then
-            brew install --quiet llvm
-          else
-            curl -fsSL https://apt.llvm.org/llvm.sh -o "$RUNNER_TEMP/llvm.sh"
-            sudo bash "$RUNNER_TEMP/llvm.sh" 22
-          fi
-      - name: Verify clang 16+
-        run: |
-          version=$(clang --version | sed -n '1s/.*[Vv]ersion \([0-9][0-9]*\).*/\1/p')
-          if [ -z "$version" ] || [ "$version" -lt 16 ]; then
-            echo "clang 16+ required" >&2
-            clang --version >&2
-            exit 1
-          fi
-      - name: Install Blood 0.0.20
-        shell: bash
-        env:
-          BLOOD_HOST: ${{ matrix.blood_host }}
-        run: |
-          set -euo pipefail
-          ver=0.0.20
-          platform=$(uname -sm)
-          case "$platform" in
-            "Darwin arm64") host=macos-arm64 ;;
-            "Linux x86_64") host=linux-x86_64 ;;
-            "Linux aarch64") host=linux-arm64 ;;
-            *) echo "unsupported platform: $platform" >&2; exit 1 ;;
-          esac
-          if [ "$host" != "$BLOOD_HOST" ]; then
-            echo "host mismatch: got $host, expected $BLOOD_HOST" >&2
-            exit 1
-          fi
-          archive="blood-$ver-$host.tar.gz"
-          base="https://github.com/anomalyco/blood/releases/download/v$ver"
-          tmp="$RUNNER_TEMP/blood-$ver-$host"
-          rm -rf "$tmp"
-          mkdir -p "$tmp"
-          curl -fsSL "$base/SHA256SUMS.txt" -o "$tmp/SHA256SUMS.txt"
-          curl -fsSL "$base/$archive" -o "$tmp/$archive"
-          awk -v name="$archive" '$2 == name { print tolower($1) "  " $2 }' "$tmp/SHA256SUMS.txt" > "$tmp/$archive.sha256"
-          [ -s "$tmp/$archive.sha256" ] || { echo "missing checksum for $archive" >&2; exit 1; }
-          (cd "$tmp" && if command -v sha256sum >/dev/null 2>&1; then sha256sum -c "$archive.sha256"; else shasum -a 256 -c "$archive.sha256"; fi)
-          mkdir "$tmp/toolchain"
-          tar -xzf "$tmp/$archive" -C "$tmp/toolchain"
-          [ -x "$tmp/toolchain/blood" ] && [ -s "$tmp/toolchain/std-store/sysroot.k2" ] || { echo "incomplete blood archive" >&2; exit 1; }
-          echo "$tmp/toolchain" >> "$GITHUB_PATH"
-      - name: Check
-        run: blood check
-      - name: Build
-        run: |
-          out=$(tools/build.sh)
-          printf '%s\n' "$out"
-          size=$(printf '%s\n' "$out" | awk '/ bytes$/ { print $1 }')
-          [ -n "$size" ] || { echo "build did not report a size" >&2; exit 1; }
-          if [ "$size" -gt 300000 ]; then
-            echo "typ0 is $size bytes, over the 300 KB limit (300000 bytes)" >&2
-            exit 1
-          fi
-      - name: Run
-        run: |
-          build/typ0 --version
-          build/typ0 models > models.txt && head -3 models.txt && test -s models.txt
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: typ0-${{ matrix.os }}-${{ matrix.arch }}
-          path: |
-            build/typ0
-            build/typ0-raw
-          retention-days: 14
+    uses: ./.github/workflows/build.yml

@@ -1,0 +1,60 @@
+name: build
+
+on:
+  workflow_call:
+
+permissions: {}
+
+jobs:
+  build:
+    name: ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: macos-arm64, runner: macos-15 }
+          - { target: linux-x86_64, runner: ubuntu-24.04 }
+          - { target: linux-arm64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install LLVM and Blood
+        run: tools/ci/setup.sh
+      - name: Check
+        run: blood check
+      - name: Build
+        run: |
+          tools/build.sh
+          size=$(wc -c < build/typ0)
+          if [ "$size" -gt 300000 ]; then
+            echo "typ0 is $size bytes, over the limit of 300000" >&2
+            exit 1
+          fi
+      - name: Smoke test
+        run: |
+          python3 tools/ci/smoke.py build/typ0
+          build/typ0 models > models.txt
+          test -s models.txt
+      - name: Smoke test on other distributions
+        if: runner.os == 'Linux'
+        run: |
+          for image in ubuntu:22.04 debian:12 fedora:latest; do
+            echo "$image: $(docker run --rm -v "$PWD/build/typ0:/typ0:ro" "$image" /typ0 --version)"
+          done
+      - name: Name the file
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          mkdir dist
+          install -m 0755 build/typ0 "dist/typ0-$TARGET"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: typ0-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14

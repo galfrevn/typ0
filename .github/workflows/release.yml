@@ -2,186 +2,84 @@ name: release
 
 on:
   push:
-    tags:
-      - 'v*'
+    tags: ['v*']
 
 permissions: {}
 
 jobs:
-  build:
-    name: ${{ matrix.os }} ${{ matrix.arch }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: macos
-            runner: macos-15
-            arch: arm64
-            blood_host: macos-arm64
-          - os: linux
-            runner: ubuntu-24.04
-            arch: x86_64
-            blood_host: linux-x86_64
-          - os: linux
-            runner: ubuntu-24.04-arm
-            arch: arm64
-            blood_host: linux-arm64
-    runs-on: ${{ matrix.runner }}
+  version:
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
-      id-token: write
-      attestations: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install clang
-        if: runner.os == 'Linux'
+      - name: The tag must name the version in src/main.blood
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang libcurl4-openssl-dev
-      - name: Install LLVM for tools/shrink.py
-        run: |
-          if [ "$(uname -s)" = Darwin ]; then
-            brew install --quiet llvm
-          else
-            curl -fsSL https://apt.llvm.org/llvm.sh -o "$RUNNER_TEMP/llvm.sh"
-            sudo bash "$RUNNER_TEMP/llvm.sh" 22
-          fi
-      - name: Verify clang 16+
-        run: |
-          version=$(clang --version | sed -n '1s/.*[Vv]ersion \([0-9][0-9]*\).*/\1/p')
-          if [ -z "$version" ] || [ "$version" -lt 16 ]; then
-            echo "clang 16+ required" >&2
-            clang --version >&2
+          version=$(sed -n 's/^pub const VERSION: str = "\(.*\)"$/\1/p' src/main.blood)
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "tag $GITHUB_REF_NAME, but the program says $version" >&2
             exit 1
           fi
-      - name: Install Blood 0.0.20
-        shell: bash
-        env:
-          BLOOD_HOST: ${{ matrix.blood_host }}
-        run: |
-          set -euo pipefail
-          ver=0.0.20
-          platform=$(uname -sm)
-          case "$platform" in
-            "Darwin arm64") host=macos-arm64 ;;
-            "Linux x86_64") host=linux-x86_64 ;;
-            "Linux aarch64") host=linux-arm64 ;;
-            *) echo "unsupported platform: $platform" >&2; exit 1 ;;
-          esac
-          if [ "$host" != "$BLOOD_HOST" ]; then
-            echo "host mismatch: got $host, expected $BLOOD_HOST" >&2
-            exit 1
-          fi
-          archive="blood-$ver-$host.tar.gz"
-          base="https://github.com/anomalyco/blood/releases/download/v$ver"
-          tmp="$RUNNER_TEMP/blood-$ver-$host"
-          rm -rf "$tmp"
-          mkdir -p "$tmp"
-          curl -fsSL "$base/SHA256SUMS.txt" -o "$tmp/SHA256SUMS.txt"
-          curl -fsSL "$base/$archive" -o "$tmp/$archive"
-          awk -v name="$archive" '$2 == name { print tolower($1) "  " $2 }' "$tmp/SHA256SUMS.txt" > "$tmp/$archive.sha256"
-          [ -s "$tmp/$archive.sha256" ] || { echo "missing checksum for $archive" >&2; exit 1; }
-          (cd "$tmp" && if command -v sha256sum >/dev/null 2>&1; then sha256sum -c "$archive.sha256"; else shasum -a 256 -c "$archive.sha256"; fi)
-          mkdir "$tmp/toolchain"
-          tar -xzf "$tmp/$archive" -C "$tmp/toolchain"
-          [ -x "$tmp/toolchain/blood" ] && [ -s "$tmp/toolchain/std-store/sysroot.k2" ] || { echo "incomplete blood archive" >&2; exit 1; }
-          echo "$tmp/toolchain" >> "$GITHUB_PATH"
-      - name: Build
-        run: tools/build.sh
-      - name: Package
-        env:
-          PACKAGE_OS: ${{ matrix.os }}
-          PACKAGE_ARCH: ${{ matrix.arch }}
-        run: |
-          set -euo pipefail
-          mkdir -p dist
-          out="dist/typ0-$PACKAGE_OS-$PACKAGE_ARCH"
-          cp build/typ0 "$out"
-          chmod 0755 "$out"
-          ls -l "$out"
-      - name: Attest build provenance
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-        with:
-          subject-path: |
-            dist/typ0-${{ matrix.os }}-${{ matrix.arch }}
-      - name: Upload binaries
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: typ0-${{ matrix.os }}-${{ matrix.arch }}
-          path: |
-            dist/typ0-${{ matrix.os }}-${{ matrix.arch }}
-          if-no-files-found: error
+
+  build:
+    needs: version
+    permissions:
+      contents: read
+    uses: ./.github/workflows/build.yml
 
   publish:
     needs: build
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Download binaries
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: dist
           merge-multiple: true
-      - name: Write SHA256SUMS
+      - name: Write the Homebrew formula and SHA256SUMS
         run: |
-          set -euo pipefail
+          cp tools/install.sh dist/install.sh
           cd dist
-          sha256sum \
-            typ0-macos-arm64 \
-            typ0-linux-x86_64 \
-            typ0-linux-arm64 > SHA256SUMS
-          cat SHA256SUMS
-      - name: Render Homebrew formula
-        env:
-          TAG: ${{ github.ref_name }}
-        run: |
-          set -euo pipefail
-          version=${TAG#v}
-          case "$version" in
-            ""|*[!0-9A-Za-z.+-]*) echo "invalid release version: $TAG" >&2; exit 1 ;;
-          esac
-          checksum() { awk -v f="$1" '$2 == f { print $1 }' dist/SHA256SUMS; }
-          macos_arm64=$(checksum typ0-macos-arm64)
-          linux_x86_64=$(checksum typ0-linux-x86_64)
-          linux_arm64=$(checksum typ0-linux-arm64)
-          for sum in "$macos_arm64" "$linux_x86_64" "$linux_arm64"; do
-            case "$sum" in
-              ""|*[!0-9a-f]*) echo "missing checksum for Homebrew formula" >&2; exit 1 ;;
-            esac
-            [ "${#sum}" -eq 64 ] || { echo "invalid checksum for Homebrew formula" >&2; exit 1; }
-          done
+          sum() { sha256sum "$1" | cut -d' ' -f1; }
           sed \
-            -e "s/__VERSION__/$version/g" \
-            -e "s/__SHA256_MACOS_ARM64__/$macos_arm64/g" \
-            -e "s/__SHA256_LINUX_X86_64__/$linux_x86_64/g" \
-            -e "s/__SHA256_LINUX_ARM64__/$linux_arm64/g" \
-            tools/homebrew/typ0.rb > dist/typ0.rb
-          cat dist/typ0.rb
-      - name: Finish SHA256SUMS
-        run: |
-          set -euo pipefail
-          cd dist
-          sha256sum typ0.rb >> SHA256SUMS
-          cat SHA256SUMS
-      - name: Publish GitHub release
+            -e "s/__VERSION__/${GITHUB_REF_NAME#v}/g" \
+            -e "s/__SHA256_MACOS_ARM64__/$(sum typ0-macos-arm64)/g" \
+            -e "s/__SHA256_LINUX_X86_64__/$(sum typ0-linux-x86_64)/g" \
+            -e "s/__SHA256_LINUX_ARM64__/$(sum typ0-linux-arm64)/g" \
+            ../tools/homebrew/typ0.rb > typ0.rb
+          ! grep -n __ typ0.rb
+          sha256sum typ0-* typ0.rb install.sh | tee SHA256SUMS
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/typ0-*
+      - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
         run: |
-          set -euo pipefail
-          gh release create "$TAG" \
-            dist/typ0-macos-arm64 \
-            dist/typ0-linux-x86_64 \
-            dist/typ0-linux-arm64 \
-            dist/SHA256SUMS \
-            dist/typ0.rb \
-            --repo "$GITHUB_REPOSITORY" \
-            --title "$TAG" \
-            --verify-tag \
-            --generate-notes
+          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" \
+            --title "$GITHUB_REF_NAME" --verify-tag --generate-notes
+
+  install:
+    name: install on ${{ matrix.runner }}
+    needs: publish
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    permissions: {}
+    steps:
+      - name: Install as a user would
+        run: |
+          export TYP0_BASE_URL="https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME"
+          curl -fsSL "$TYP0_BASE_URL/install.sh" | sh
+          unset TYP0_BASE_URL
+          test "$("$HOME/.local/bin/typ0" --version)" = "typ0 ${GITHUB_REF_NAME#v}"
