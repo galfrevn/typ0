@@ -156,13 +156,13 @@ const char *fence_temp(void) {
 
 // Landlock. A fence is a list of entries, each ending in a zero byte: a letter and a path.
 //   l  folders may be listed          r  and files read and run          w  and everything written
-//   k  like w, but nothing is removed
+//   k  like w, but nothing is removed    s  sockets that others made may be reached, where the kernel can tell
 //   p  stays as it is                 q  stays where it is               h  is hidden
 //   o  (no path) no network           n  (no path) no sockets at all
 // p, q and h need a mount namespace, which some systems refuse to users; the rest holds without it.
 enum {
     EXECUTE = 1, WRITE_FILE = 1 << 1, READ_FILE = 1 << 2, READ_DIR = 1 << 3, REMOVE_DIR = 1 << 4, REMOVE_FILE = 1 << 5,
-    MAKE = 0x7f << 6, REFER = 1 << 13, TRUNCATE = 1 << 14,
+    MAKE = 0x7f << 6, REFER = 1 << 13, TRUNCATE = 1 << 14, SOCKETS = 1 << 16,
     READING = EXECUTE | READ_FILE | READ_DIR, OF_FILES = EXECUTE | WRITE_FILE | READ_FILE | TRUNCATE,
 };
 struct ruleset_attr { uint64_t fs, net, scoped; };
@@ -254,10 +254,12 @@ static void prepare(struct fence *f) {
     if (version < (f->mode == 'n' ? 3 : 2)) return;
     struct ruleset_attr all = {READING | WRITE_FILE | REMOVE_DIR | REMOVE_FILE | MAKE | REFER | (version > 2 ? TRUNCATE : 0), 0, version > 5 ? 1 : 0};
     if (version > 5 && f->mode == 'n') all.scoped = 3;  // no signals to the outside
+    uint64_t files = all.fs;
+    if (version > 8) all.fs |= SOCKETS;
     f->rules = (int)syscall(CREATE_RULESET, &all, version > 5 ? sizeof all : sizeof all.fs, 0);
     if (f->rules < 0) return;
     for (const char *e = f->text + 1; e < f->text + f->len; e += strlen(e) + 1) {
-        uint64_t want = *e == 'l' ? READ_DIR : *e == 'r' ? READING : *e == 'w' ? all.fs : *e == 'k' ? all.fs & ~(uint64_t)(REMOVE_DIR | REMOVE_FILE) : 0;
+        uint64_t want = *e == 'l' ? READ_DIR : *e == 'r' ? READING : *e == 'w' ? files : *e == 'k' ? files & ~(uint64_t)(REMOVE_DIR | REMOVE_FILE) : *e == 's' ? all.fs & SOCKETS : 0;
         struct path_attr rule = {want, want ? open(e + 1, O_PATH | O_CLOEXEC) : -1};
         struct stat st;
         if (rule.parent < 0) continue;

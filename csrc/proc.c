@@ -242,9 +242,9 @@ static char *proc_dup_bytes(const uint8_t *p, size_t n) {
     return out;
 }
 
-static int proc_env_overridden(const char *e, int temp_too) {
-    static const char *names[] = {"AI_AGENT", "PAGER", "GIT_PAGER", "GIT_TERMINAL_PROMPT", "TERM", "BASH_ENV", "ENV", "TMPDIR"};
-    for (int i = 0; i < 7 + temp_too; i++) {
+static int proc_env_overridden(const char *e, int fenced) {
+    static const char *names[] = {"AI_AGENT", "PAGER", "GIT_PAGER", "GIT_TERMINAL_PROMPT", "TERM", "BASH_ENV", "ENV", "TMPDIR", "SSH_AUTH_SOCK"};
+    for (int i = 0; i < 7 + 2 * fenced; i++) {
         size_t n = strlen(names[i]);
         if (strncmp(e, names[i], n) == 0 && e[n] == '=') return 1;
     }

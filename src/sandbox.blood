@@ -119,7 +119,7 @@ pub fn describe(cfg: app.config.Config, cwd: str) -> str needs { app.sys.C, std.
     if kept == 0 { return "not available on this system: commands run as you" }
     let out = level_name(cfg.sandbox)
     out.push(if cfg.sandbox == .Offline { ", no network" } else { ", with network" })
-    if kept == 1 { out.push(", but .git/config and .git/hooks stay open on this system") }
+    if kept == 1 { out.push(", but this system leaves .git/config, Docker and the services of the session open") }
     out
 }
 
@@ -466,8 +466,8 @@ priv fn names(dir: str) -> Vec<str> needs { std.sys.Fs } {
 priv fn read_around(mut out: std.bytes.Bytes, dir: str, p: Plan) needs { std.sys.Fs } {
     for name in names(dir) {
         let path = std.path.join(dir, name)
-        if path == p.home { continue }
-        if p.home.starts_with("$path/") {
+        if path == p.home || (p.strict && path == p.ws) { continue }
+        if p.home.starts_with("$path/") || (p.strict && p.ws.starts_with("$path/")) {
             read_around(mut out, path, p)
         } else if !p.strict || !(path == "/root" || path == "/home" || path == "/mnt" || path == "/media" || dir == "/home") {
             entry(mut out, 'r', path)
@@ -503,13 +503,23 @@ priv fn read_tool(mut out: std.bytes.Bytes, home: str, rel: str) needs { std.sys
     }
 }
 
-/// A cache that is not there yet cannot be made from inside: its place is in a closed folder.
-priv fn cache(mut out: std.bytes.Bytes, home: str, rel: str) needs { std.sys.Fs } {
+priv fn installed(name: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    for dir in (std.sys.Env.var("PATH") ?? "").split(":") {
+        if dir.starts_with("/") && exists(std.path.join(dir, name)) { return true }
+    }
+    false
+}
+
+/// A cache that is not there yet cannot be made from inside, because its place is in a closed folder; so it is made here for the tools that are used.
+priv fn cache(mut out: std.bytes.Bytes, home: str, rel: str) needs { std.sys.Fs, std.sys.Env } {
     let path = std.path.join(home, rel)
     if !exists(path) {
-        let top = rel.split(":")[0].split("/")[0].clone()
-        if rel.contains("/") && !exists(std.path.join(home, top)) { return }
-        if rel.starts_with("Library") || rel.starts_with(".node-gyp") || rel.starts_with(".electron") { return }
+        let owner = rel.split("/")[0].clone()
+        let used = if rel == ".cache" { true }
+            else if rel == ".npm" { installed("npm") }
+            else if rel == "go/pkg" { installed("go") }
+            else { rel.contains("/") && owner != ".local" && exists(std.path.join(home, owner)) }
+        if !used { return }
         if rel.contains(".cargo/.") {
             std.sys.Fs.write(path, []) ?? ()
         } else {
@@ -552,7 +562,7 @@ priv fn landlock(mut out: std.bytes.Bytes, p: Plan) needs { std.sys.Fs, std.sys.
         for rel in CACHES.split(":") { cache(mut out, p.home, rel) }
     }
     for rel in TOOLS.split(":") { read_tool(mut out, p.home, rel) }
-    for dir in p.reads { entry(mut out, 'r', dir) }
+    for dir in p.reads { read_tool(mut out, p.home, dir[p.home.len() + 1..].clone()) }
     for path in "/dev/null:/dev/zero:/dev/full:/dev/tty:/dev/ptmx:/dev/random:/dev/urandom:/dev/shm".split(":") { entry(mut out, 'w', path) }
     entry(mut out, 'w', "/tmp/typ0-$uid")
     let writes: u8 = if p.strict { 'k' } else { 'w' }
@@ -567,6 +577,8 @@ priv fn landlock(mut out: std.bytes.Bytes, p: Plan) needs { std.sys.Fs, std.sys.
         return
     }
     if !p.holds_home { entry(mut out, 'w', p.ws) }
+    entry(mut out, 's', p.ws)
+    for path in "/tmp/typ0-$uid:/run/systemd/resolve:/run/nscd:/run/postgresql:/run/mysqld".split(":") { entry(mut out, 's', path) }
     for dir in p.git {
         entry(mut out, 'w', dir)
         entry(mut out, 'q', dir)
