@@ -182,105 +182,6 @@ pub fn Pool.cancel(mut p: Pool) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     p.spent = app.types.Usage {}
 }
 
-priv fn ws_from(b: [u8], from: u64) -> u64 {
-    let n: u64 = b.len
-    let at: u64 = from
-    while at < n {
-        let c: u8 = b[at]
-        if c != ' ' && c != '\t' && c != '\n' && c != '\r' { break }
-        at += 1
-    }
-    at
-}
-
-priv fn skip_json(b: [u8], from: u64) -> Option<u64> {
-    let n: u64 = b.len
-    if from >= n { return .None }
-    let c: u8 = b[from]
-    if c == '"' {
-        let at: u64 = from + 1
-        while at < n {
-            let ch: u8 = b[at]
-            if ch == '\\' {
-                at += 2
-                if at > n { return .None }
-                continue
-            }
-            if ch == '"' { return .Some(at + 1) }
-            at += 1
-        }
-        return .None
-    }
-    if c == '{' || c == '[' {
-        let depth: u64 = 0
-        let at: u64 = from
-        while at < n {
-            let ch: u8 = b[at]
-            if ch == '"' {
-                let e_opt = skip_json(b, at)
-                let .Some(e) = e_opt else { return .None }
-                at = e
-                continue
-            }
-            if ch == '{' || ch == '[' {
-                depth += 1
-            } else if ch == '}' || ch == ']' {
-                if depth == 0 { return .None }
-                depth -= 1
-                if depth == 0 { return .Some(at + 1) }
-            }
-            at += 1
-        }
-        return .None
-    }
-    let at: u64 = from
-    while at < n {
-        let ch: u8 = b[at]
-        if ch == ',' || ch == '}' || ch == ']' || ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' { break }
-        at += 1
-    }
-    if at == from { return .None }
-    .Some(at)
-}
-
-priv fn field_span(text: str, key: str) -> Option<(u64, u64)> {
-    let b: [u8] = text
-    let kb: [u8] = key
-    let n: u64 = b.len
-    let i0 = ws_from(b, 0)
-    if i0 >= n || b[i0] != '{' { return .None }
-    let i = ws_from(b, i0 + 1)
-    while i < n {
-        if b[i] != '"' { return .None }
-        let ks: u64 = i
-        let ke_opt = skip_json(b, i)
-        let .Some(ke) = ke_opt else { return .None }
-        i = ws_from(b, ke)
-        if i >= n || b[i] != ':' { return .None }
-        i = ws_from(b, i + 1)
-        let vs: u64 = i
-        let ve_opt = skip_json(b, i)
-        let .Some(ve) = ve_opt else { return .None }
-        if ke >= ks + 2 && ke - ks - 2 == kb.len {
-            let m: u64 = 1
-            let same = true
-            while m <= kb.len {
-                if b[ks + m] != kb[m - 1] { same = false; break }
-                m += 1
-            }
-            if same { return .Some((vs, ve)) }
-        }
-        i = ws_from(b, ve)
-        if i >= n { return .None }
-        if b[i] == ',' {
-            i = ws_from(b, i + 1)
-            continue
-        }
-        return .None
-    }
-    .None
-}
-
 /// One line per task, for the question to the user.
 pub fn titles(args: str) -> Vec<str> {
     let list: Vec<Task> = []
@@ -289,39 +190,19 @@ pub fn titles(args: str) -> Vec<str> {
 }
 
 priv fn read_tasks(args: str, mut out: Vec<Task>) -> Option<str> {
-    let bad = "task arguments must be a JSON object"
-    let need = "task needs \"tasks\": a non-empty list of {title, prompt, write?}"
-    let b: [u8] = args
-    let ts_opt = field_span(args, "tasks")
-    let .Some(ts) = ts_opt else { return .Some(need) }
-    let vs: u64 = ts.0
-    let ve: u64 = ts.1
-    if ve < vs + 2 || b[vs] != '[' || b[ve - 1] != ']' { return .Some(need) }
-    let limit: u64 = ve - 1
-    let i = ws_from(b, vs + 1)
-    let after = false
-    while i < limit {
-        if b[i] != '{' { return .Some("each task must be an object with title and prompt") }
-        let ee_opt = skip_json(b, i)
-        let .Some(ee) = ee_opt else { return .Some(bad) }
-        let one: view str = args[i..ee]
+    let span = app.json.find_field(args, "tasks") ?? (0u64, 0u64)
+    let items = app.json.array_items(args, span.0, span.1) ?? []
+    if items.is_empty() { return .Some("task needs \"tasks\": a non-empty list of {title, prompt, write?}") }
+    for item in items {
+        let one = args[item.0..item.1]
+        if !one.starts_with("{") { return .Some("each task must be an object with title and prompt") }
         let title = app.json.text_at(one, "title") ?? ""
         let prompt = app.json.text_at(one, "prompt") ?? ""
-        let write = app.json.bool_at(one, "write") ?? false
-        if title.is_empty() || prompt.is_empty() {
-            return .Some("each task needs a non-empty title and prompt")
-        }
+        if title.is_empty() || prompt.is_empty() { return .Some("each task needs a non-empty title and prompt") }
         if title.contains("\n") || title.contains("\r") { return .Some("task title must be one line") }
         if out.len() >= MAX_TASKS { return .Some("at most 8 tasks in one call") }
-        out.push(Task { title: title, prompt: prompt, write: write })
-        after = false
-        let j = ws_from(b, ee)
-        if j >= limit { i = j; break }
-        if b[j] != ',' { return .Some(bad) }
-        i = ws_from(b, j + 1)
-        after = true
+        out.push(Task { title: title, prompt: prompt, write: app.json.bool_at(one, "write") ?? false })
     }
-    if after || out.len() == 0 { return .Some(need) }
     .None
 }
 

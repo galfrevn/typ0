@@ -461,24 +461,7 @@ priv fn agent_flush_job_notes(mut a: Agent) {
     }
     if a.job_notes.len() == 0 { return }
     let notes = std.mem.take(mut a.job_notes)
-    let b = std.bytes.Bytes.with_capacity(128)
-    b.push_str("Background job update:\n")
-    for n in notes {
-        b.push_str(n)
-        b.push_byte('\n')
-    }
-    a.msgs.push(app.types.Msg { role: .User, text: b.into_str() ?? "" })
-}
-
-priv fn agent_job_id(s: str) -> u64 {
-    let b: [u8] = s
-    let i: u64 = 4
-    let n: u64 = 0
-    while i < b.len && b[i] >= '0' && b[i] <= '9' {
-        n = std.u64.saturating_add(std.u64.saturating_mul(n, 10), (b[i] - '0').to_u64())
-        i += 1
-    }
-    n
+    a.msgs.push(app.types.Msg { role: .User, text: "Background job update:\n${std.text.join(notes, "\n")}\n" })
 }
 
 pub fn Agent.jobs_count(a: Agent) -> u64 { app.monitor.Jobs.count(a.jobs) }
@@ -490,13 +473,11 @@ pub fn Agent.poll_jobs(mut a: Agent) -> Vec<str> needs { app.sys.C } {
 }
 
 pub fn Agent.jobs_items(a: Agent) -> Vec<app.menu.Item> needs { app.sys.C, std.sys.Fs, std.sys.Env } {
-    let rows = app.monitor.Jobs.rows(a.jobs, 1000u64)
     let items: Vec<app.menu.Item> = []
-    for r in rows {
-        let id = agent_job_id(r)
-        if id > 0 {
-            items.push(app.menu.Item { name: r.clone(), about: "", tail: "", value: "${id}" })
-        }
+    for r in app.monitor.Jobs.rows(a.jobs, 1000u64) {
+        // "job 3 (name) running"
+        let words = r.split(" ")
+        if words.len() > 1 && words[0] == "job" { items.push(app.menu.Item { name: r.clone(), about: "", tail: "", value: words[1].clone() }) }
     }
     for job in app.detached.running(a.cwd, "") {
         items.push(app.menu.Item { name: "job ${job.id()} (${app.picker.clean(job.command)})", about: "goes on after the session", value: "${job.id()}" })
@@ -510,12 +491,7 @@ pub fn Agent.job_log(a: Agent, id: u64) -> app.types.ToolResult needs { app.sys.
 
 pub fn Agent.jobs_stop(mut a: Agent, id: u64) -> bool needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     if app.detached.call("stop", id, a.cwd) is .Some(_) { return true }
-    let b = std.bytes.Bytes.with_capacity(40)
-    b.push_str("{\"action\":\"stop\",\"id\":")
-    b.push_u64(id)
-    b.push_byte('}')
-    let r = app.monitor.Jobs.call(mut a.jobs, b.into_str() ?? "")
-    r.ok
+    app.monitor.Jobs.call(mut a.jobs, "{\"action\":\"stop\",\"id\":$id}").ok
 }
 
 pub fn Agent.jobs_stop_all(mut a: Agent) needs { app.sys.C } {
@@ -543,70 +519,28 @@ pub fn Agent.task_rows(a: Agent, cols: u64) -> Vec<str> needs { app.sys.C } {
 
 /// How long `wait` may sleep: -1 when only an event can change anything.
 pub fn Agent.timeout_ms(a: Agent) -> i32 needs { app.sys.C } {
-    if a.cancel_pending || a.pending_fail.len() > 0 {
-        return 0
-    }
+    let idle = a.proc_jobs.len() == 0 && a.fetch_jobs.len() == 0 && a.mcp_pos < 0 && a.task_pos < 0
+    let asking = a.phase == .Waiting || a.phase == .Streaming || a.phase == .Compacting
+    if a.cancel_pending || a.pending_fail.len() > 0 || (a.phase == .Tools && idle) ||
+        (asking && a.net_h < 0 && !a.has_retry && !a.prep.busy()) { return 0 }
     if a.phase == .Question { return -1 }
-    if a.phase == .Tools && a.proc_jobs.len() == 0 && a.fetch_jobs.len() == 0 &&
-        a.mcp_pos < 0 && a.task_pos < 0 {
-        return 0
-    }
-    if (a.phase == .Waiting || a.phase == .Streaming || a.phase == .Compacting) &&
-        a.net_h < 0 && !a.has_retry && !a.prep.busy() {
-        return 0
-    }
     let now = app.sys.C.now_ms()
-    let best: u64 = 0
-    let has = false
-    if a.has_retry {
-        let rem = if a.retry_deadline <= now { 0 } else { a.retry_deadline - now }
-        best = rem
-        has = true
-    }
-    for j in a.proc_jobs {
-        let left = if j.deadline_ms <= now { 0 } else { j.deadline_ms - now }
-        let rem = if j.eof || j.timed_out { std.num.min(left, POLL_SOON_MS) } else { left }
-        if !has || rem < best {
-            best = rem
-            has = true
-        }
-    }
-    for f in a.fetch_jobs {
-        let rem = if f.deadline_ms <= now { 0 } else { f.deadline_ms - now }
-        if !has || rem < best {
-            best = rem
-            has = true
-        }
-    }
-    if a.mcp_pos >= 0 && a.hub.len() > 0 {
-        let t = app.mcp.Hub.timeout_ms(a.hub[0], now)
-        if t >= 0 {
-            let rem = t.to_u64()
-            if !has || rem < best {
-                best = rem
-                has = true
-            }
-        }
-    }
+    let next = std.u64.MAX
+    if a.has_retry { next = a.retry_deadline }
+    for j in a.proc_jobs { next = std.num.min(next, if j.eof || j.timed_out { std.num.min(j.deadline_ms, now + POLL_SOON_MS) } else { j.deadline_ms }) }
+    for f in a.fetch_jobs { next = std.num.min(next, f.deadline_ms) }
+    if a.jobs.count() > 0 || a.prep.busy() { next = std.num.min(next, now + POLL_SOON_MS) }
+    let left: i64 = if next == std.u64.MAX { -1 } else { std.num.min(std.u64.saturating_sub(next, now), 2_000_000_000).to_i64() }
+    if a.mcp_pos >= 0 && a.hub.len() > 0 { left = agent_sooner(left, app.mcp.Hub.timeout_ms(a.hub[0], now)) }
     if a.task_pos >= 0 && a.pool != 0 {
-        let t = std.hot.with_box_mut<app.subagent.Pool, i32>(a.pool) { p => app.subagent.Pool.timeout_ms(p) }
-        if t >= 0 {
-            let rem = t.to_u64()
-            if !has || rem < best {
-                best = rem
-                has = true
-            }
-        }
+        left = agent_sooner(left, std.hot.with_box_mut<app.subagent.Pool, i32>(a.pool) { p => app.subagent.Pool.timeout_ms(p) })
     }
-    if a.jobs.count() > 0 || a.prep.busy() {
-        if !has || POLL_SOON_MS < best {
-            best = POLL_SOON_MS
-            has = true
-        }
-    }
-    if !has { return -1 }
-    if best > 2_000_000_000 { return 2_000_000_000 }
-    return best.to_i32()
+    left.to_i32()
+}
+
+/// The shorter of two waits; -1 is no limit.
+priv fn agent_sooner(a: i64, b: i32) -> i64 {
+    if a < 0 || (b >= 0 && b.to_i64() < a) { b.to_i64() } else { a }
 }
 
 priv fn agent_clamp_len(n: i64, cap: u64) -> u64 {
@@ -998,36 +932,10 @@ priv fn agent_commit_assistant(mut a: Agent) {
 }
 
 priv fn agent_commit_stream_partial(mut a: Agent) -> bool {
-    let calls: Vec<app.types.ToolCall> = []
-    for i in 0..a.calls.len() {
-        if a.calls[i].done {
-            calls.push(agent_call_of(a.calls[i]))
-        }
-    }
-    let has_msg = a.stream_text.len() > 0 || calls.len() > 0
-    if !has_msg { return false }
-    agent_push_assistant(mut a, calls)
-    for i in 0..a.calls.len() {
-        if a.calls[i].done {
-            let res = std.mem.take(mut a.calls[i].result)
-            let row = ""
-            let media: Vec<app.types.Media> = []
-            let output = if res is .Some(r) {
-                row = app.session.row_of(r)
-                media = r.media.clone()
-                r.output
-            } else {
-                "Interrupted by the user".clone()
-            }
-            a.msgs.push(app.types.Msg {
-                role: .Tool,
-                text: output,
-                call_id: a.calls[i].id.clone(),
-                row: row,
-                media,
-            })
-        }
-    }
+    a.calls.retain { c => c.done }
+    if a.stream_text.len() == 0 && a.calls.len() == 0 { return false }
+    agent_commit_assistant(mut a)
+    agent_append_tool_results(mut a)
     true
 }
 
@@ -1118,21 +1026,12 @@ priv fn agent_model_output(r: app.types.ToolResult) -> str {
 }
 
 priv fn agent_interrupt_open_stream(mut a: Agent) needs { std.sys.Fs, std.sys.Env } {
-    agent_mark_interrupted(mut a)
-    if a.stream_text.len() == 0 && a.calls.len() == 0 {
-        return
-    }
-    let calls: Vec<app.types.ToolCall> = []
-    for i in 0..a.calls.len() {
-        calls.push(agent_call_of(a.calls[i]))
-    }
-    agent_push_assistant(mut a, calls)
-    agent_append_tool_results(mut a)
-    agent_save_new(mut a)
+    if a.stream_text.len() == 0 && a.calls.len() == 0 { return }
+    agent_commit_assistant(mut a)
+    agent_interrupt_calls(mut a)
 }
 
 priv fn agent_interrupt_calls(mut a: Agent) needs { std.sys.Fs, std.sys.Env } {
-    if a.calls.len() == 0 { return }
     agent_mark_interrupted(mut a)
     agent_append_tool_results(mut a)
     agent_save_new(mut a)
@@ -1274,12 +1173,11 @@ priv fn agent_measure(mut a: Agent, call: app.types.ToolCall, r: app.types.ToolR
     if r.act != .Edit { return }
     let path = app.json.text_at(call.args, "path") ?? ""
     let again = a.unedited.contains(path)
-    if !again {
-        a.meter.edits += 1
-        if r.ok { a.meter.first_try += 1 } else { a.unedited.push(path) }
-    } else if r.ok {
-        a.unedited.retain { p => p != path }
-    }
+    a.unedited.retain { p => p != path }
+    if !r.ok { a.unedited.push(path) }
+    if again { return }
+    a.meter.edits += 1
+    if r.ok { a.meter.first_try += 1 }
 }
 
 priv fn agent_record_result(mut a: Agent, pos: u64, mut r: app.types.ToolResult, mut out: Vec<Event>)
@@ -1346,28 +1244,14 @@ priv fn agent_id_used(a: Agent, id: str) -> bool {
 }
 
 priv fn agent_unique_id(a: Agent, move raw: str) -> str {
-    let id: str = if raw.len() > 0 {
-        raw
-    } else {
-        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(24)
-        b.push_str("call_")
-        b.push_u64(a.step)
-        b.push_byte('_')
-        b.push_u64(a.calls.len())
-        b.into_str() ?? ""
+    let base = if raw.is_empty() { "call_${a.step}_${a.calls.len()}" } else { raw }
+    let id = base.clone()
+    let n: u64 = 0
+    while agent_id_used(a, id) {
+        n += 1
+        id = "${base}_$n"
     }
-    if !agent_id_used(a, id) { return id }
-    let base = id
-    let suffix: u64 = 1
-    loop {
-        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(base.len() + 24)
-        b.push_str(base)
-        b.push_byte('_')
-        b.push_u64(suffix)
-        let candidate = b.into_str() ?? ""
-        if !agent_id_used(a, candidate) { return candidate }
-        suffix += 1
-    }
+    id
 }
 
 priv fn agent_cut_open(a: Agent) -> bool {
@@ -1487,22 +1371,11 @@ priv fn agent_add_usage(mut a: Agent, u: app.types.Usage) {
 }
 
 priv fn agent_push_call(mut a: Agent, move item: CallItem) {
-    let idx = item.index
-    let n = a.calls.len()
-    let at: u64 = n
-    let i: u64 = 0
-    while i < n {
-        if a.calls[i].index > idx {
-            at = i
-            break
-        }
-        i += 1
-    }
+    let at = a.calls.len()
     a.calls.push(item)
-    let j = n
-    while j > at {
-        a.calls.swap(j - 1, j)
-        j -= 1
+    while at > 0 && a.calls[at - 1].index > a.calls[at].index {
+        a.calls.swap(at - 1, at)
+        at -= 1
     }
 }
 
