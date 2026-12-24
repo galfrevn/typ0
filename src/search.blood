@@ -933,43 +933,48 @@ priv fn path_matches(pat: str, rel: str) -> bool {
 /// What a glob argument asks for: "a,b", "a b" and "{a,b}" are several patterns, and "!a" leaves out.
 priv struct Globs { take: Vec<str> = [], leave: Vec<str> = [] }
 
+/// The parts between the commas that stand outside of braces.
+priv fn alternatives(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let depth: u64 = 0
+    let from: u64 = 0
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == '{' { depth += 1 }
+        if c == '}' && depth > 0 { depth -= 1 }
+        if c == ',' && depth == 0 {
+            out.push(text[from..i].clone())
+            from = i + 1
+        }
+    }
+    out.push(text[from..].clone())
+    out
+}
+
 priv fn parse_globs(text: str, cwd: str) -> Globs {
     let g = Globs { }
-    let todo: Vec<str> = [text.replace(" *", ",*").replace(" !", ",!")]
+    let todo = alternatives(text.replace(" *", ",*").replace(" !", ",!"))
     let made: u64 = 0
-    while (try todo.pop()).ok() is .Some(t) {
+    while made < MAX_GLOBS && (try todo.pop()).ok() is .Some(t) {
         made += 1
-        if made > MAX_GLOBS { break }
-        let split = false
+        let open = t.find("{") ?? t.len()
+        let close = open
         let depth: u64 = 0
-        let open: u64 = 0
-        let cuts: Vec<u64> = []
-        for i in 0..t.len() {
-            let c = t.byte(i)
-            if c == '{' {
-                if depth == 0 { open = i }
-                depth += 1
-            } else if c == ',' && depth == 0 {
-                todo.push(t[i + 1..].clone())
-                todo.push(t[..i].clone())
-                split = true
-                break
-            } else if c == ',' && depth == 1 {
-                cuts.push(i)
-            } else if c == '}' && depth > 0 {
-                depth -= 1
-                if depth > 0 || cuts.is_empty() { continue }
-                cuts.push(i)
-                let from = open + 1
-                for cut in cuts {
-                    todo.push("${t[..open]}${t[from..cut]}${t[i + 1..]}")
-                    from = cut + 1
-                }
-                split = true
+        for i in open..t.len() {
+            if t.byte(i) == '{' { depth += 1 }
+            if t.byte(i) == '}' { depth -= 1 }
+            if depth == 0 {
+                close = i
                 break
             }
         }
-        if split { continue }
+        if close > open {
+            let inner = alternatives(t[open + 1..close])
+            if inner.len() > 1 {
+                for one in inner { todo.push("${t[..open]}$one${t[close + 1..]}") }
+                continue
+            }
+        }
         let one = t.trim()
         let leave = one.starts_with("!")
         if leave { one = one[1..].clone() }
@@ -1176,18 +1181,21 @@ pub fn glob(args: str, cwd: str) -> app.types.ToolResult needs { std.sys.Fs, std
     let st = std.sys.Fs.stat(root) ?? return no_search(.Search, "glob: path not found: $root")
     if !(st.kind is .Dir) { return no_search(.Search, "glob: not a folder: $root") }
     let globs = parse_globs(pat, cwd)
-    let hits: Vec<(i64, str)> = []
+    let hits: Vec<str> = []
+    let times: Vec<u64> = []
     for rel in index(root, 0) {
         let shown = shown_path(root, rel, cwd)
         if !globs.fit(rel, shown) { continue }
-        if (try std.sys.Fs.stat(std.path.join(root, rel))) is .Ok(fs) { hits.push((fs.modified.ns, shown)) }
+        if (try std.sys.Fs.stat(std.path.join(root, rel))) is .Ok(fs) {
+            hits.push(shown)
+            times.push(std.num.max(fs.modified.ns, 0).to_u64())
+        }
     }
-    // The latest change first.
-    hits.sort_by { a, b => if a.0 != b.0 { b.0.cmp(a.0) } else { a.1.cmp(b.1) } }
+    let order = newest_first(times)
     let total: u64 = hits.len()
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512)
     for i in 0..std.num.min(total, MAX_MATCHES) {
-        out.push_str(hits[i].1)
+        out.push_str(hits[order[i]])
         out.push_byte('\n')
     }
     if total > MAX_MATCHES { out.push_str("... ${total - MAX_MATCHES} more files omitted (limit: 200)\n") }
@@ -1228,6 +1236,25 @@ pub fn index(root: str, cap: u64) -> Vec<str> needs { std.sys.Fs } {
     let w = Walk.new(root, cap)
     while !w.step(STEP_FILES) { }
     [w.path(i) for i in 0..w.len()]
+}
+
+/// The places of `times` in the order from the latest to the first, by a Shell sort.
+pub fn newest_first(times: Vec<u64>) -> Vec<u64> {
+    let order: Vec<u64> = [i for i in 0..times.len()]
+    let gap = times.len() / 2
+    while gap > 0 {
+        for i in gap..order.len() {
+            let one = order[i]
+            let j = i
+            while j >= gap && (times[one] > times[order[j - gap]] || (times[one] == times[order[j - gap]] && one < order[j - gap])) {
+                order[j] = order[j - gap]
+                j -= gap
+            }
+            order[j] = one
+        }
+        gap = if gap == 2 { 1 } else { gap * 5 / 11 }
+    }
+    order
 }
 
 /// A match in a list, and how good it is.
