@@ -133,11 +133,21 @@ static __attribute__((noinline)) void drop(const void *from, const void *to) {
     CALL(int (*)(void *, size_t), "munmap")((void *)start, ((uintptr_t)to & -(uintptr_t)PAGE) - start);
 }
 
-/* A session with a prompt runs most of the code. When the rest is unpacked too, the model and the packed program can go, which take far more memory. */
+/* A fork and the end of the packed program wait for each other: the child has all that blocks are unpacked from, or it has all blocks. */
+static atomic_uint held;
+static void hold(void) {
+    while (atomic_exchange(&held, 1)) __asm__ volatile("yield");
+}
+static void let_go(void) { atomic_store(&held, 0); }
+
+/* A session with a prompt runs most of the code. When the rest is unpacked too, the model and the packed program can go, which take far more memory.
+   A thread reads them only before it makes a block ready, and all blocks are, so nobody does any more. */
 static void finish(void) {
     load_all();
+    hold();
     drop(&model, &model + 1);
     drop(&pack.blocks[pack.nblocks + 1], (const uint8_t *)&pack + pack.blocks[pack.nblocks].src);
+    let_go();
 }
 
 /* No signal may land on a helper: its handler could be in the very block that the helper is unpacking. */
@@ -222,6 +232,7 @@ int main(int argc, char **argv, char **envp) {
     send = CALL(int (*)(int), "raise");
     process = CALL(pid_t (*)(void), "getpid");
     owner = process();
+    CALL(int (*)(void (*)(void), void (*)(void), void (*)(void)), "pthread_atfork")(hold, let_go, let_go);
     image = CALL(void *(*)(void *, size_t, int, int, int, off_t), "mmap")(NULL, pack.size + RECORD_ROOM, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (image == MAP_FAILED) return 127;
     uint32_t shared = pack.blocks[SHARED].at;
