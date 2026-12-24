@@ -177,22 +177,20 @@ priv const NAMED_BYTES: u64 = 4_194_304
 
 /// What `rm`, `git checkout -- file` or `sed -i` may destroy, so that it can be taken back as well.
 pub fn named(command: str, cwd: str) -> Vec<Named> needs { app.sys.C, std.sys.Fs } {
+    keep(app.shell.paths(command, std.sys.Fs.resolve(cwd) ?? cwd), NAMED_BYTES)
+}
+
+/// These files as they are now, `room` bytes at most.
+pub fn keep(paths: Vec<str>, room: u64) -> Vec<Named> needs { app.sys.C, std.sys.Fs } {
     let out: Vec<Named> = []
-    let room = NAMED_BYTES
-    for path in app.shell.paths(command, std.sys.Fs.resolve(cwd) ?? cwd) {
+    let room = room
+    for path in paths {
         let .Ok(file) = load(path, room) else { continue }
         room -= file.data.len()
         let near = std.path.parent(path) ?? "/"
         while near.len() > 1 && !(std.sys.Fs.exists(near) ?? true) { near = std.path.parent(near) ?? "/" }
         out.push(Named { path: path.clone(), file: file, keep: near.len() })
     }
-    out
-}
-
-/// These files as they are now.
-pub fn keep(paths: Vec<str>) -> Vec<Named> needs { app.sys.C } {
-    let out: Vec<Named> = []
-    for path in paths { if load(path, std.u64.MAX / 4) is .Ok(file) { out.push(Named { path: path.clone(), file: file, keep: 0 }) } }
     out
 }
 

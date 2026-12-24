@@ -9,6 +9,8 @@ priv const CHECK_TEXT: u64 = 8000
 /// Between two starts, so that not hundreds of connections open at once.
 priv const START_MS: u64 = 5
 priv const LONGEST_PAUSE_MS: u64 = 60_000
+/// So much of the files that a patch changes is held until it is in.
+priv const PATCH_BYTES: u64 = 1 << 30
 
 /// With copies: Preparing makes one, Collecting writes its patch, and Ready waits until the patch before is in.
 @derive(Copy, Eq) priv enum Stage { Free, Preparing, Working, Checking, Collecting, Ready, Applying }
@@ -567,7 +569,7 @@ priv fn serve(mut f: Fleet, mut w: Worker) needs { app.sys.C, std.sys.Fs, std.sy
     }
     if w.stage == .Ready && !f.applying {
         f.applying = true
-        f.before = app.checkpoint.keep(f.run.targets(w.item))
+        f.before = app.checkpoint.keep(f.run.targets(w.item), PATCH_BYTES)
         start(f, mut w, .Applying, f.run.apply(w.item))
     }
     if w.stage != .Working {
@@ -1114,7 +1116,7 @@ priv fn crown(mut f: Fleet, code: u8) -> u8 needs { app.sys.C, std.sys.Fs, std.s
         std.sys.Stdio.eprintln("Not applied. The patch: $path")
         return 0
     }
-    f.before = app.checkpoint.keep(f.run.targets(item))
+    f.before = app.checkpoint.keep(f.run.targets(item), PATCH_BYTES)
     let h = app.sys.C.proc_spawn(f.run.apply(item), "/")
     let end: i32 = -1
     while h >= 0 {
