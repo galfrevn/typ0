@@ -76,6 +76,7 @@ priv struct Held {
 priv struct Fleet {
     o: Options
     cfg: app.config.Config
+    fence_told: bool = false
     cwd: str
     system: str = ""
     /// Where the copies are, when there are any.
@@ -150,12 +151,13 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
         read_items(mut f, std.text.from_utf8_lossy(input.view_of()))
         open_journal(mut f)
     }
-    if f.o.isolated {
-        match app.clone.open(f.cwd) {
-            .Ok(run) => f.run.push(run),
-            .Err(why) => return refuse(argv[0], why),
-        }
-    } else {
+    match app.clone.open(f.cwd, f.o.isolated) {
+        .Ok(run) => f.run.push(run),
+        .Err(why) => {
+            if f.o.isolated { return refuse(argv[0], why) }
+        },
+    }
+    if !f.o.isolated {
         f.system = app.prompt.system(f.cwd, f.cfg.model)
         f.system.push(TOGETHER)
         if f.o.jobs > 1 && f.items.len() > 1 {
@@ -569,13 +571,13 @@ priv fn begin(mut f: Fleet, i: u64, now: u64) needs { app.sys.C, std.sys.Fs, std
     f.team[i].item = item
     f.team[i].since = now
     f.team[i].until = std.u64.saturating_add(now, f.o.agent_ms)
-    if f.run.is_empty() {
+    if !f.o.isolated {
         start_agent(mut f, i)
         return
     }
     f.team[i].cwd = "${f.run[0].folder(item)}${f.run[0].sub}"
     let command = f.run[0].prepare(item)
-    start_shell(mut f, i, .Preparing, command, "Copying the project")
+    start_shell(mut f, i, .Preparing, command, "Copying the project", "")
 }
 
 priv fn start_agent(mut f: Fleet, i: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
@@ -594,12 +596,14 @@ priv fn start_agent(mut f: Fleet, i: u64) needs { app.sys.C, std.sys.Fs, std.sys
     f.team[i].doing = ""
 }
 
-/// Runs a command for the agent's line; `shell_done` hears of its end.
-priv fn start_shell(mut f: Fleet, i: u64, stage: Stage, command: str, doing: str) needs { app.sys.C } {
+/// Runs a command for the agent's line; `shell_done` hears of its end. With `place`, a folder, it may write only there and in caches.
+priv fn start_shell(mut f: Fleet, i: u64, stage: Stage, command: str, doing: str, place: str) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     f.team[i].stage = stage
     f.team[i].command = command.clone()
     f.team[i].doing = doing.clone()
-    f.team[i].shell = app.sys.C.proc_spawn(command, if stage == .Checking { f.team[i].cwd.clone() } else { "/" })
+    let fence = if place.is_empty() { "" } else { app.sandbox.fence(f.cfg, .Work, place) }
+    if !fence.is_empty() && app.sys.C.fence_ready(fence) == 0 { fence = "" }
+    f.team[i].shell = app.sys.C.proc_spawn_in(command, if stage == .Checking { f.team[i].cwd.clone() } else { "/" }, fence)
 }
 
 /// How long nothing can change without an event.
@@ -657,7 +661,7 @@ priv fn serve(mut f: Fleet, i: u64, now: u64) needs { app.sys.C, std.sys.Fs, std
     if f.team[i].stage == .Ready && !f.applying {
         f.applying = true
         let command = f.run[0].apply(f.team[i].item)
-        start_shell(mut f, i, .Applying, command, "Applying the patch")
+        start_shell(mut f, i, .Applying, command, "Applying the patch", "")
     }
     if f.team[i].stage != .Working {
         if f.team[i].stage != .Ready { serve_shell(mut f, i, now) }
@@ -676,7 +680,14 @@ priv fn serve(mut f: Fleet, i: u64, now: u64) needs { app.sys.C, std.sys.Fs, std
     for e in move events {
         match e {
             .TextEnd => { f.team[i].steps += 1 }
-            .CallBegan(call) => { f.team[i].doing = app.tools.doing(call) }
+            .CallBegan(call) => {
+                f.team[i].doing = app.tools.doing(call)
+                if call.name == "bash" && !f.fence_told {
+                    f.fence_told = true
+                    let warning = app.sandbox.warning(f.cfg, f.cwd)
+                    if !warning.is_empty() { say(mut f, warning) }
+                }
+            }
             .StepEnd => { f.team[i].doing = "" }
             .NeedApproval(call) => ask_file(mut f, i, call, now),
             .Question(_) => {
@@ -699,7 +710,9 @@ priv fn turn_done(mut f: Fleet, i: u64, now: u64) needs { app.sys.C, std.sys.Fs,
     } else {
         let item = f.team[i].item
         let command = if f.o.race { f.o.check.clone() } else { fill(f.o.check, f.items[item], f.lines[item], true) }
-        start_shell(mut f, i, .Checking, command, "Checking")
+        // It runs what the agent wrote, so it may do no more than the agent.
+        let place = if f.o.isolated { f.run[0].place(item) } else { f.cwd.clone() }
+        start_shell(mut f, i, .Checking, command, "Checking", place)
     }
 }
 
@@ -744,10 +757,8 @@ priv fn shell_done(mut f: Fleet, i: u64, ok: bool, text: str, now: u64) needs { 
         }
         let passed = ok && f.team[i].passed
         if !ok { f.team[i].why = "could not write the patch${last_line(text)}" }
-        if ok && f.team[i].paths.is_empty() {
-            std.sys.Fs.remove(f.run[0].patch(item)) ?? ()
-        } else {
-            f.team[i].patch = f.run[0].patch(item)
+        if ok && !f.team[i].paths.is_empty() {
+            f.team[i].patch = f.run[0].keep(item)
             if passed && !f.o.race {
                 f.team[i].stage = .Ready
                 return
@@ -773,6 +784,10 @@ priv fn check_done(mut f: Fleet, i: u64, ok: bool, text: str, now: u64) needs { 
     }
     let cut = text.floor_char_boundary(text.len().saturating_sub(CHECK_TEXT))
     let end: str = text[cut..].clone()
+    if f.cfg.mode != .Full && f.cfg.sandbox != .Off {
+        let note = app.sandbox.note(.Work, f.cfg.sandbox == .Offline, end, true, f.team[i].cwd)
+        if !note.is_empty() { end.push("\n$note") }
+    }
     if f.team[i].tries <= f.o.retries {
         f.team[i].tries += 1
         f.team[i].stage = .Working
@@ -796,7 +811,7 @@ priv fn last_line(text: str) -> str {
 
 /// The agent's work is over. From a copy it comes back as a patch, also when it did not pass.
 priv fn verdict(mut f: Fleet, i: u64, ok: bool, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
-    if f.run.is_empty() {
+    if !f.o.isolated {
         finish(mut f, i, ok, now)
         return
     }
@@ -805,7 +820,9 @@ priv fn verdict(mut f: Fleet, i: u64, ok: bool, now: u64) needs { app.sys.C, std
     f.team[i].added = 0
     f.team[i].removed = 0
     let command = f.run[0].collect(f.team[i].item)
-    start_shell(mut f, i, .Collecting, command, "Writing the patch")
+    // The agent may have changed the settings of repositories in its copy, and git runs programs that they name.
+    let place = f.run[0].place(f.team[i].item)
+    start_shell(mut f, i, .Collecting, command, "Writing the patch", place)
 }
 
 /// Books what the last turn used and changed.
@@ -841,7 +858,7 @@ priv fn dismiss(mut f: Fleet, i: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env
     for h in mut f.files {
         if h.last == item { h.holder = .None }
     }
-    for run in f.run { run.drop(item) }
+    if f.o.isolated { f.run[0].drop(item) }
     f.team[i] = nobody(f)
 }
 

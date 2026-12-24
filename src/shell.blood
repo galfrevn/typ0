@@ -5,6 +5,7 @@ priv const DEFAULT_TIMEOUT_MS: u64 = 120000
 priv const MAX_TIMEOUT_MS: u64 = 600000
 priv const LABEL_BYTES: u64 = 300
 priv const HEAD_CAP: u64 = 12288
+priv const MAX_PATHS: u64 = 64
 priv const TAIL_CAP: u64 = 1024 * 1024
 /// What the model gets of a long text: its start and its end.
 priv const HEADS: [u64; 3] = [3 * 1024, 12 * 1024, 16 * 1024]
@@ -611,4 +612,102 @@ pub fn read_only(command: str) -> bool {
         pos = seg.next
     }
     any
+}
+
+priv fn unclear(word: str) -> bool {
+    let marks: [u8] = "$$`*?{}()<|&;=:~"
+    for i in 0..marks.len {
+        if std.bytes.find_byte(word, 0, word.len(), marks[i]) < word.len() { return true }
+    }
+    false
+}
+
+/// The files in `cwd` that the words of a command name, there or not.
+@overflow(wrap)
+pub fn paths(command: str, cwd: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let b: [u8] = command
+    let pos: u64 = 0
+    let base = cwd.clone()
+    let inside = "$cwd/"
+    let buf = std.bytes.Bytes.new()
+    while next_segment(b, pos) is .Some(seg) {
+        pos = seg.next
+        let part = b[seg.start..seg.end]
+        let at: u64 = 0
+        let first = true
+        let moves = false
+        while next_word(part, mut at, mut buf) && out.len() < MAX_PATHS {
+            let word = std.text.from_utf8_lossy(buf.view_of())
+            // "2>x" and ">x"
+            while word.contains(">") { word = word[(word.find(">") ?? 0) + 1..].clone() }
+            if first && word == "cd" { moves = true }
+            let named = !first && !word.is_empty() && !word.starts_with("-") && !unclear(word)
+            first = false
+            if !named { continue }
+            let path = std.path.normalize(if word.starts_with("/") { word } else { std.path.join(base, word) })
+            if moves { base = path } else if path.starts_with(inside) && !path.contains("/.git/") && !out.contains(path) { out.push(path) }
+        }
+    }
+    out
+}
+
+/// True when nothing in the line but reading happens, and one program in it needs the keys that the sandbox hides: gh, or git at its remote.
+/// `git` says that nobody inside the sandbox can change what git itself runs.
+@overflow(wrap)
+pub fn needs_keys(command: str, git: bool) -> bool {
+    let b: [u8] = command
+    if unsafe_syntax(b) { return false }
+    let pos: u64 = 0
+    let any = false
+    let buf = std.bytes.Bytes.new()
+    while next_segment(b, pos) is .Some(seg) {
+        let part = b[seg.start..seg.end]
+        let at: u64 = 0
+        let named = next_word(part, mut at, mut buf)
+        if named && listed(buf.view_of(), "gh") {
+            while next_word(part, mut at, mut buf) {
+                if listed(buf.view_of(), "checkout\x00browse\x00--web\x00-w") { return false }
+            }
+            any = true
+        } else if git && plain_git(part, mut buf) {
+            // The hooks of a fetch would run outside, so the line has to be this one command, which is then started without them.
+            return seg.start == 0 && seg.next >= b.len
+        } else if !segment_read_only(part, mut buf) { return false }
+        pos = seg.next
+    }
+    any
+}
+
+/// `git fetch` from a remote by name, or `git init` here, and nothing that names a place or a program.
+priv fn plain_git(seg: [u8], mut buf: std.bytes.Bytes) -> bool {
+    let pos: u64 = 0
+    if !next_word(seg, mut pos, mut buf) || !listed(buf.view_of(), "git") { return false }
+    if !next_word(seg, mut pos, mut buf) { return false }
+    let fetch = listed(buf.view_of(), "fetch")
+    if !fetch && !listed(buf.view_of(), "init") { return false }
+    let names: u64 = 0
+    while next_word(seg, mut pos, mut buf) {
+        let w = buf.view_of()
+        if w.len == 0 { return false }
+        if w[0] == '-' {
+            if !listed(w, if fetch { "--all\x00--prune\x00-p\x00--tags\x00-t\x00--quiet\x00-q" } else { "-q\x00--quiet\x00--initial-branch=*" }) { return false }
+            continue
+        }
+        for i in 0..w.len {
+            let c = w[i]
+            if !(std.text.is_ascii_alnum(c) || c == '-' || c == '_' || c == '.' || (c == '/' && names > 0)) { return false }
+        }
+        names += 1
+        if !fetch || (names == 1 && !listed(w, "origin\x00upstream")) { return false }
+    }
+    true
+}
+
+/// How such a command starts: git without hooks, which are files that others can write.
+pub fn without_hooks(command: str) -> str {
+    if !command.starts_with("git ") { return command.clone() }
+    let out = "git -c core.hooksPath=/dev/null "
+    out.push(command[4..])
+    out
 }
