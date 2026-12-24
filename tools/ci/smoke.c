@@ -793,11 +793,11 @@ static void whose_key(void) {
     pause_ms = 0;
     type(fd, "go\r");
     check(shows(fd, "API key for corp", 5), "a refused key opens the question", seen);
-    type(fd, "again\r");
+    type(fd, "go on\r");
     check(shows(fd, "did not accept the key", 5), "what is typed at that moment is a prompt", seen);
     type(fd, "\33[200~sk-corp-the-last-key-of-the-smoke-test\33[201~\r");
-    check(shows(fd, "key saved", 5), "a key that is pasted right after its failure is a key", seen);
-    check(shows(fd, "API key for corp", 5), "and the turn tries it", seen);
+    check(shows(fd, "did not accept the key", 5) && strstr(seen, "key saved"), "a key that is pasted right after its failure is a key, and the turn tries it", seen);
+    usleep(300000);
     for (int i = 0; i < 3; i++) type(fd, "\33"), usleep(150000);
     type(fd, "/model openrouter/m\r");
     usleep(300000);
