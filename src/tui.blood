@@ -34,6 +34,7 @@ priv const MENU_THEME: u8 = 9
 priv const MENU_JOBS: u8 = 10
 priv const MENU_SANDBOX: u8 = 11
 priv const MENU_HISTORY: u8 = 12
+priv const MENU_SESSIONS: u8 = 13
 
 priv struct Mention {
     at: u64 = 0
@@ -386,13 +387,6 @@ priv fn app_build_frame(mut ui: App, now: u64) -> app.screen.Frame needs { app.s
     if ui.has_committed && !ui.gap_above && !(ui.stream_block && stream_tail.len() > 0) {
         app_push_row(mut live, "")
     }
-    if std.mem.take(mut ui.picker) is .Some(p) {
-        let top = live.len()
-        let view = app.picker.Picker.view(mut p, cols, ui.scr.rows, app.sys.C.unix_ms())
-        ui.picker = .Some(p)
-        std.Vec.append_move(mut live, move view.0)
-        return app.screen.Frame { commit: commit, live: live, row: top + view.1, col: view.2 }
-    }
     let has_body = false
     if stream_tail.len() > 0 {
         app_live_add(mut live, move stream_tail)
@@ -682,6 +676,7 @@ priv fn app_step_walk(mut ui: App, now: u64) needs { app.sys.C, std.sys.Fs } {
 }
 
 priv fn app_close_menu(mut ui: App) {
+    ui.picker = .None
     ui.menu_kind = MENU_NONE
     ui.menu = app.menu.Menu { title: "", items: [] }
     ui.paint_dirty = true
@@ -872,26 +867,61 @@ priv fn app_open_picker(mut ui: App, query: str) needs { app.sys.C, std.sys.Fs, 
         app_notice_block(mut ui, "No saved conversations", false)
         return
     }
-    app_close_menu(mut ui)
     ui.picker = .Some(p)
+    ui.menu.at = 0
+    app_fill_sessions(mut ui)
 }
 
-priv fn app_picker_key(mut ui: App, k: app.keys.Key) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
-    ui.paint_dirty = true
+/// Shows what the picker has now.
+priv fn app_fill_sessions(mut ui: App) needs { app.sys.C } {
     let .Some(p) = std.mem.take(mut ui.picker) else { return }
-    match p.key(k) {
-        .Close => {}
-        .Open { id, cwd } => {
-            if id != ui.a.session { app_load_session(mut ui, id) }
-        }
-        .None => { ui.picker = .Some(p) }
-    }
+    let at = ui.menu.at
+    ui.menu = p.menu(ui.scr.cols, app.sys.C.unix_ms())
+    ui.menu.rows = std.num.min(ui.menu.rows, std.num.max(1u64, ui.scr.rows.saturating_sub(8)))
+    ui.menu.at = at
+    ui.menu.step(0)
+    ui.menu_kind = MENU_SESSIONS
+    ui.picker = .Some(p)
+    ui.paint_dirty = true
 }
 
 priv fn app_step_picker(mut ui: App) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     let .Some(p) = std.mem.take(mut ui.picker) else { return }
-    if p.step() { ui.paint_dirty = true }
+    let changed = p.step()
     ui.picker = .Some(p)
+    if changed { app_fill_sessions(mut ui) }
+}
+
+/// The keys that only this menu has. False for the others.
+priv fn app_sessions_key(mut ui: App, k: app.keys.Key) -> bool needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    let .Some(p) = std.mem.take(mut ui.picker) else { return false }
+    let id = if app_picked(ui) is .Some(item) { item.value.clone() } else { "" }
+    let deletes = k is .Ctrl(c) && c == 'x'
+    if !deletes { p.disarm() }
+    let known = true
+    if k is .Ctrl(c) && c == 'c' {
+        app_close_menu(mut ui)
+        return true
+    }
+    if k is .Tab {
+        p.search(ui.menu.filter, !p.everywhere)
+        ui.menu.at = 0
+    } else if deletes && !id.is_empty() {
+        if p.delete(id) {
+            let everywhere = p.everywhere
+            let query = p.query.clone()
+            p = app.picker.Picker.open(ui.cwd, ui.a.session, query)
+            p.search(query, everywhere)
+        }
+    } else if k is .Ctrl(c) && c == 'r' && !id.is_empty() {
+        let title = if app.session.info(id) is .Some(i) { app.picker.clean(i.title) } else { "" }
+        app_close_menu(mut ui)
+        ui.comp.set("/rename $id $title")
+        return true
+    } else { known = false }
+    ui.picker = .Some(p)
+    if known { app_fill_sessions(mut ui) }
+    known
 }
 
 /// Goes on in the folder of a session, as if the program had been started there.
@@ -1509,6 +1539,7 @@ priv fn app_menu_accept(mut ui: App, now: u64) needs { app.sys.C, std.sys.Fs, st
             }
         }
         MENU_HISTORY => ui.comp.set(value),
+        MENU_SESSIONS => { if value != ui.a.session { app_load_session(mut ui, value) } }
         MENU_PROMPTS => { app_fork_prompt(mut ui, value, now) }
         MENU_JOBS => {
             ui.job_log = [ui.a.job_log(std.text.parse_u64(value) ?? 0)]
@@ -1761,9 +1792,14 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env } {
             if rest.is_empty() { app_open_sandbox_menu(mut ui) } else { app_set_sandbox(mut ui, rest) }
         }
         .Rename => {
+            // The session picker puts the id of another one before the title.
+            let space = rest.find(" ") ?? 0
+            let other = app.session.info(rest[0..space].clone()) is .Some(_)
+            let id = if other { rest[0..space].clone() } else { ui.a.session.clone() }
+            let title = if other { rest[space + 1..].clone() } else { rest.clone() }
             if rest.is_empty() {
                 app_notice_block(mut ui, "Say the title too: /rename Login page", true)
-            } else if app.session.rename(ui.a.session, app.picker.clean(rest)) {
+            } else if app.session.rename(id, app.picker.clean(title)) {
                 app_flash_note(mut ui, "Renamed", now)
             } else {
                 app_notice_block(mut ui, "Nothing to rename yet", false)
@@ -1948,6 +1984,7 @@ priv fn app_handle_menu_key(mut ui: App, k: app.keys.Key, now: u64) needs { app.
         if ui.a.jobs_stop(id) { app_open_monitor_menu(mut ui) } else { app_notice_block(mut ui, "Could not stop job", true) }
         return
     }
+    if app_sessions_key(mut ui, k) { return }
     let typed = ui.menu_kind == MENU_SLASH || ui.menu_kind == MENU_FILES
     if k is .Esc {
         if ui.menu_kind == MENU_FILES { ui.mention = Mention {} }
@@ -2012,6 +2049,11 @@ priv fn app_handle_menu_key(mut ui: App, k: app.keys.Key, now: u64) needs { app.
         }
         _ => {}
     }
+    if std.mem.take(mut ui.picker) is .Some(p) {
+        if p.query != ui.menu.filter { p.search(ui.menu.filter, p.everywhere) }
+        ui.picker = .Some(p)
+        app_fill_sessions(mut ui)
+    }
 }
 
 priv fn app_handle_composer_key(mut ui: App, k: app.keys.Key, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
@@ -2075,7 +2117,7 @@ priv fn app_handle_key(mut ui: App, key: app.keys.Key, now: u64) needs { app.sys
         return
     }
     if ui.picker is .Some(_) {
-        app_picker_key(mut ui, k)
+        app_handle_menu_key(mut ui, k, now)
         return
     }
     match k {
