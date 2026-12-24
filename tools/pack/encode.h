@@ -590,7 +590,9 @@ static int own_class(const coder *q, int i) {
 }
 static int group_of(int g) { return g < GROUPS - 1 ? g : GROUPS - 1; }
 static int next_context(int c, int g) { return c * GROUPS + group_of(g); }
-static uint32_t hint(const coder *q, int f, int c, int i) { return q->w[i - 1] >> q->shift[f][c] & 31; }
+/* What is known when part f comes, and the five bits of it that choose a table. */
+static uint64_t seen(const coder *q, int f, int i) { return f ? q->w[i - 1] | (uint64_t)(q->w[i] & 0x1f0000) << 32 : q->w[i - 1] >> 16; }
+static uint32_t hint(const coder *q, int f, int c, int i) { return seen(q, f, i) >> q->shift[f][c] & 31; }
 static int part_context(const coder *q, int f, int c, int i) { return c * 32 + (int)hint(q, f, c, i); }
 static uint32_t part_at(const coder *q, int f, int i) { return q->w[i] >> part_bit[f] & (uint32_t)(part_symbols[f] - 1); }
 static uint32_t part_value(const coder *q, int f, int c, int i) { return c < q->plain ? part_at(q, f, i) : 0; }
@@ -601,13 +603,13 @@ static uint32_t class_symbol(const coder *q, const step *t) {
     return (uint32_t)(c < q->count ? c : q->count + ESCAPE);
 }
 
-/* The five bits of the instruction before that tell most about part f of the instructions at these places. */
+/* The five bits of what is known that tell most about part f of the instructions at these places. */
 static int best_shift(const coder *q, const int *at, int n, int f) {
     int best = 0;
     double least = 0;
-    for (int shift = 0; shift < 28; shift++) {
+    for (int shift = 0; shift <= (f ? OWN_PART : 11); shift = shift == 27 ? OWN_PART : shift + 1) {
         double h[32][64] = {{0}}, cost = 0;
-        for (int i = 0; i < n; i++) h[q->w[at[i] - 1] >> shift & 31][part_at(q, f, at[i])]++;
+        for (int i = 0; i < n; i++) h[seen(q, f, at[i]) >> shift & 31][part_at(q, f, at[i])]++;
         for (int k = 0; k < 32; k++) {
             double total = 0, b = 0, used = 0;
             for (int s = 0; s < part_symbols[f]; s++) if (h[k][s] > 0) total += h[k][s], b -= h[k][s] * lg(h[k][s]), used++;
