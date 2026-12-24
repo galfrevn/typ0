@@ -3,7 +3,7 @@
 
 enum {
     MAX_BLOCKS = 128,
-    BLOCK_PAGES = 2, /* the size of a block of code */
+    BLOCK_PAGES = 2, /* the size of a block of code; those that unpack ahead have one page, so that the threads end together */
     GROUPS_AHEAD = 2,
 };
 
