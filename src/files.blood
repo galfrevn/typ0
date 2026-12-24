@@ -32,6 +32,7 @@ pub struct Undo {
     given: str = ""
     real: str = ""
     seen: Vec<Seen> = []
+    watch: app.snapshot.Watch = app.snapshot.Watch {}
     pub editor: Editor = Editor {}
 }
 
@@ -100,6 +101,11 @@ pub fn Undo.recall(mut u: Undo, msgs: Vec<app.types.Msg>, at: u64, cwd: str) nee
 
 /// The editor could not save the last change: the model knows the file as it was before.
 pub fn Undo.not_saved(mut u: Undo) { u.seen = std.mem.take(mut u.editor.known) }
+
+/// Around a command: what it changes in a git repository can be taken back too.
+pub fn Undo.before(mut u: Undo, command: str, cwd: str) needs { app.sys.C, std.sys.Fs, std.sys.Env } { u.watch.before(mut u.log, command, cwd) }
+
+pub fn Undo.after(mut u: Undo) needs { app.sys.C, std.sys.Fs, std.sys.Env } { u.watch.after(mut u.log) }
 
 priv fn Undo.saw(mut u: Undo, path: str, text: str) {
     u.seen.retain { s => s.path != path }
@@ -481,7 +487,7 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env } {
         if code != 0 { return .Some(app.checkpoint.reason(code)) }
     }
     let fresh = u.log.put(target, text)
-    u.log.add(app.checkpoint.Change { path: target.clone(), old: before, fresh: fresh, old_mode: file.mode, mode: file.mode, keep: near.len() })
+    u.log.add([app.checkpoint.Change { path: target.clone(), old: before, fresh: fresh, old_mode: file.mode, mode: file.mode, keep: near.len() }])
     u.saw(target, text)
     .None
 }

@@ -70,6 +70,7 @@ int32_t sys_file_look(const uint8_t *path, size_t len, uint64_t *out, size_t cap
 int64_t sys_file_read(const uint8_t *path, size_t len, uint8_t *buf, size_t cap);
 int32_t sys_file_save(const uint8_t *path, size_t len, const uint8_t *data, size_t size, uint32_t mode, uint64_t stamp);
 int32_t sys_file_remove(const uint8_t *path, size_t len, uint64_t stamp, size_t keep);
+int32_t sys_file_date(const uint8_t *path, size_t len, uint64_t ns);
 int64_t sys_run(const uint8_t *argv, size_t argv_len, const uint8_t *env, size_t env_len, const uint8_t *input, size_t input_len,
                 uint8_t *out, size_t cap, uint32_t ms);  // argv and env: parts that end in a zero byte
 #endif

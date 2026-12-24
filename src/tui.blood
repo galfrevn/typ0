@@ -28,6 +28,7 @@ priv const MENU_HELP: u8 = 7
 priv const MENU_PROMPTS: u8 = 8
 priv const MENU_THEME: u8 = 9
 priv const MENU_JOBS: u8 = 10
+priv const MENU_UNDO: u8 = 12
 
 priv struct Mention {
     at: u64 = 0
@@ -903,6 +904,22 @@ priv fn app_open_prompt_menu(mut ui: App) {
     app_show_menu(mut ui, "fork", move items, "↑↓ navigate     enter fork     esc close", 5, MENU_PROMPTS)
 }
 
+/// The turns that changed files; picking one takes back everything from there on.
+@inline(never)
+priv fn app_open_undo_menu(mut ui: App) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    let now = app.sys.C.unix_ms()
+    let items: Vec<app.menu.Item> = []
+    for t in ui.a.undo.log.turns() {
+        let files = if t.files == 1 { "1 file" } else { "${t.files} files" }
+        items.push(app.menu.Item { name: t.title.clone(), about: files, tail: app.session.ago(t.id, now), value: "${items.len() + 1}" })
+    }
+    if items.is_empty() {
+        app_notice_block(mut ui, "Nothing to undo in this session", false)
+        return
+    }
+    app_show_menu(mut ui, "undo", move items, "↑↓ navigate     enter back to before this turn     esc close", 8, MENU_UNDO)
+}
+
 priv fn app_start_get(ui: App, path: str, mut buf: std.bytes.Bytes) -> i32 needs { app.sys.C } {
     let url = ui.a.cfg.base.clone()
     url.push(path)
@@ -1251,6 +1268,7 @@ priv fn app_replace_agent(mut ui: App, sid: str, move msgs: Vec<app.types.Msg>) 
     next.hold_queue = true
     next.msgs = move msgs
     app.agent.Agent.move_jobs_to(mut ui.a, mut next)
+    ui.a.undo.log.close()
     ui.a = next
     ui.live = app.markdown.Live.new()
     ui.stream_block = false
@@ -1470,6 +1488,7 @@ priv fn app_menu_accept(mut ui: App, now: u64) needs { app.sys.C, std.sys.Fs, st
             }
         }
         MENU_PROMPTS => { app_fork_prompt(mut ui, value, now) }
+        MENU_UNDO => { app_cmd_undo(mut ui, value, false) }
         MENU_JOBS => {
             let id = std.text.parse_u64(value) ?? 0
             if ui.a.jobs_stop(id) { app_open_monitor_menu(mut ui) } else { app_notice_block(mut ui, "Could not stop job", true) }
@@ -1669,7 +1688,7 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env } {
             }
         }
         .Undo => {
-            app_cmd_undo(mut ui, rest, false)
+            if rest == "list" { app_open_undo_menu(mut ui) } else { app_cmd_undo(mut ui, rest, false) }
         }
         .Redo => { app_cmd_undo(mut ui, rest, true) }
         .Copy => { app_cmd_copy(mut ui, now) }
@@ -2738,6 +2757,7 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
         ui.a.cancel()
     }
     ui.a.jobs_stop_all()
+    ui.a.undo.log.close()
     let had_messages = ui.a.msgs.len() > 0 && !ui.a.session.is_empty()
     let session_id = ui.a.session.clone()
     ui.out.clear()
