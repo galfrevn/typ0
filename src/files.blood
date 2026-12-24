@@ -32,6 +32,19 @@ priv struct EditOutcome {
 /// Contents before each change, newest last. `None` means the file did not exist.
 pub struct Undo {
     pub paths: Vec<str> = [], pub olds: Vec<Option<str>> = []
+    pub editor: Editor = Editor {}
+}
+
+/// An editor that works on the same files. Its unsaved text counts, and changes go through it.
+pub struct Editor {
+    pub reads: bool = false
+    pub writes: bool = false
+    /// The file that `text` and `unsaved` are about, as the call names it.
+    pub path: str = ""
+    /// What the editor has for the next call.
+    pub text: Option<str> = .None
+    /// What the last call changed; the editor still has to save it.
+    pub unsaved: Option<str> = .None
 }
 
 /// Resolves a tool path against `cwd`; "~" is the home folder.
@@ -51,7 +64,7 @@ pub fn resolve(path: str, cwd: str) -> str needs {
     std.path.normalize(p)
 }
 
-pub fn read(args: str, cwd: str) -> app.types.ToolResult needs {
+pub fn read(args: str, cwd: str, u: Undo) -> app.types.ToolResult needs {
     std.sys.Fs, std.sys.Env
 } {
     let .Some(raw_path) = app.json.text_at(args, "path") else {
@@ -82,7 +95,7 @@ pub fn read(args: str, cwd: str) -> app.types.ToolResult needs {
         .Ok(t) => t,
         .Err(why) => return cant( .Read, label, rel, why),
     }
-    let text: str = match load_text(target) {
+    let text: str = match current_text(target, u) {
         .Ok( .Some(t)) => t,
         .Ok( .None) => return failure( .Read, move label, missing_message(rel, target)),
         .Err(why) => return cant( .Read, label, rel, why),
@@ -222,7 +235,7 @@ pub fn write(args: str, cwd: str, mut u: Undo) -> app.types.ToolResult needs {
         .Ok(t) => t,
         .Err(why) => return cant( .Write, label, rel, why),
     }
-    let old_opt: Option<str> = match load_text(target) {
+    let old_opt: Option<str> = match current_text(target, u) {
         .Ok(v) => v,
         .Err(why) => return cant( .Write, label, rel, why),
     }
@@ -248,7 +261,7 @@ pub fn write(args: str, cwd: str, mut u: Undo) -> app.types.ToolResult needs {
     }
     let stat: app.diff.Stat = app.diff.stat(old_for_diff, content)
     let diff: str = app.diff.unified(old_for_diff, content, rel)
-    match store_text(target, content) {
+    match save_text(target, path, content, mut u) {
         .Some(why) => return cant( .Write, label, rel, why),
         .None => { }
         ,
@@ -290,14 +303,14 @@ pub fn edit(args: str, cwd: str, mut u: Undo) -> app.types.ToolResult needs {
         .Ok(v) => v,
         .Err(msg) => return failure( .Edit, move label, msg),
     }
-    let outcome: EditOutcome = match make_edit(path, cwd, rel, edits) {
+    let outcome: EditOutcome = match make_edit(path, cwd, rel, edits, u) {
         .Ok(o) => o,
         .Err(msg) => return failure( .Edit, move label, msg),
     }
     let stat: app.diff.Stat = app.diff.stat(outcome.original, outcome.updated)
     let diff: str = app.diff.unified(outcome.original, outcome.updated, rel)
     let warn: str = app.syntax.quick(rel, outcome.original, outcome.updated.clone())
-    match store_text(outcome.target, outcome.updated) {
+    match save_text(outcome.target, path, outcome.updated, mut u) {
         .Some(why) => return cant( .Edit, label, rel, why),
         .None => { }
         ,
@@ -357,7 +370,7 @@ pub fn preview(name: str, args: str, cwd: str, cols: u64) -> Vec<str> needs {
         .Ok(v) => v,
         .Err(_) => return [],
     }
-    match make_edit(path, cwd, rel, edits) {
+    match make_edit(path, cwd, rel, edits, Undo {}) {
         .Ok(o) => app.diff.rows(o.original, o.updated, cols, PREVIEW_MAX_ROWS),
         .Err(_) => [],
     }
@@ -554,6 +567,16 @@ priv fn load_text(path: str) -> Result<Option<str>, str> needs {
         return .Err("it is a binary file")
     }
     .Ok( .Some(text))
+}
+
+/// The file as the editor has it, else as it is on disk.
+priv fn current_text(path: str, u: Undo) -> Result<Option<str>, str> needs {
+    std.sys.Fs
+} {
+    if u.editor.text is .Some(t) {
+        return .Ok( .Some(t.clone()))
+    }
+    load_text(path)
 }
 
 priv fn near_name(a: str, b: str) -> bool {
@@ -1293,14 +1316,14 @@ priv fn with_bom(s: str) -> str {
     out
 }
 
-priv fn make_edit(path: str, cwd: str, rel: str, edits: Vec<Edit>) -> Result<EditOutcome, str> needs {
+priv fn make_edit(path: str, cwd: str, rel: str, edits: Vec<Edit>, u: Undo) -> Result<EditOutcome, str> needs {
     std.sys.Fs
 } {
     let target: str = match real_target(path, cwd) {
         .Ok(t) => t,
         .Err(why) => return .Err(why.clone()),
     }
-    let original: str = match load_text(target) {
+    let original: str = match current_text(target, u) {
         .Ok( .Some(t)) => t,
         .Ok( .None) => return .Err(missing_message(rel, target)),
         .Err(why) => return .Err(cannot_edit(rel, why)),
@@ -1332,6 +1355,17 @@ priv fn make_edit(path: str, cwd: str, rel: str, edits: Vec<Edit>) -> Result<Edi
     .Ok(EditOutcome {
         target: target, original: original, updated: updated
     })
+}
+
+priv fn save_text(target: str, path: str, content: str, mut u: Undo) -> Option<str> needs {
+    std.sys.Fs
+} {
+    if !u.editor.writes {
+        return store_text(target, content)
+    }
+    u.editor.path = path.clone()
+    u.editor.unsaved = .Some(content.clone())
+    .None
 }
 
 priv fn store_text(path: str, content: str) -> Option<str> needs {

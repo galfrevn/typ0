@@ -15,6 +15,8 @@ void sys_watch_children(void);   // call before the first child: from then on sy
 uint32_t sys_wait(int32_t timeout_ms);
 int64_t sys_stdin_read(uint8_t *buf, size_t cap);            // >0 bytes, 0 nothing now, -1 end of input
 int32_t sys_stdout_write(const uint8_t *data, size_t len);   // writes everything, retries EINTR/EAGAIN; 0 ok
+void sys_pipe_open(void);        // another program talks over stdin and stdout; sys_wait watches both
+int64_t sys_pipe_write(const uint8_t *data, size_t len);     // bytes written, 0 when the reader is behind, -1 when it is gone
 uint64_t sys_now_ms(void);       // monotonic
 uint64_t sys_unix_ms(void);      // wall clock
 #define SYS_EV_STDIN 1u
@@ -22,6 +24,7 @@ uint64_t sys_unix_ms(void);      // wall clock
 #define SYS_EV_PROC 4u
 #define SYS_EV_RESIZE 8u
 #define SYS_EV_QUIT 16u
+#define SYS_EV_STDOUT 32u  // after sys_pipe_write could not write everything
 
 // ---- net.c: HTTPS over the system libcurl, loaded with dlopen in background threads
 void sys_net_warm(const uint8_t *url, size_t len);  // returns at once; loads libcurl, and connects to the host unless the URL is empty
