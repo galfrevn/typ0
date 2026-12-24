@@ -70,7 +70,25 @@ export function Try() {
       term.open(screen.current!)
       fit.fit()
       // The wheel scrolls the page until the reader has clicked into the terminal.
-      term.attachCustomWheelEventHandler(() => box.current?.contains(document.activeElement) ?? false)
+      let clicked = false
+      const click = (e: PointerEvent) => { clicked = box.current?.contains(e.target as Node) ?? false }
+      addEventListener("pointerdown", click)
+      term.attachCustomWheelEventHandler(() => clicked)
+      // Ready to type: it has the keyboard while it is in view and nothing else does. Not on touch screens, where a keyboard would pop up.
+      const free = () => document.activeElement === document.body || document.activeElement === null
+      const view = new IntersectionObserver(([e]) => {
+        if (e!.isIntersecting && free()) term.focus()
+        else if (!e!.isIntersecting) term.blur()
+      }, { threshold: .4 })
+      if (matchMedia("(hover: hover) and (pointer: fine)").matches) view.observe(box.current!)
+      const key = (e: KeyboardEvent) => {
+        if (!free() || e.key.length !== 1 || e.key === " " || e.ctrlKey || e.metaKey || e.altKey) return
+        e.preventDefault()
+        term.focus()
+        term.input(e.key)
+        box.current!.scrollIntoView({ block: "center" })
+      }
+      addEventListener("keydown", key)
       // The program keeps its input on the last rows, so the text above has to move with the bottom edge.
       const below = () => term.rows - 1 - term.buffer.active.cursorY
       const size = new ResizeObserver(() => {
@@ -89,7 +107,10 @@ export function Try() {
         if (data.length === 1 || data === "\x7f") playSfx("tick")
         host.current?.type(data)
       })
-      stop = () => { host.current?.quit(); size.disconnect(); term.dispose() }
+      stop = () => {
+        host.current?.quit(); size.disconnect(); view.disconnect(); term.dispose()
+        removeEventListener("pointerdown", click); removeEventListener("keydown", key)
+      }
       setState("live")
       while (!gone) {
         const next = new Host(term)
