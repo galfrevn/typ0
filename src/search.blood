@@ -802,7 +802,12 @@ priv fn compile_atom(p: [u8], from: u64, to: u64, mut re: Regex) {
             re.bad = true
             return
         }
-        let inner: [u8] = p[from + 1u64..to - 1u64]
+        let start: u64 = from + 1u64
+        let end: u64 = to - 1u64
+        if start + 1u64 < end && p[start] == '?' && p[start + 1u64] == ':' {
+            start += 2u64
+        }
+        let inner: [u8] = p[start..end]
         let i: u64 = 0u64
         compile_alt(inner, mut i, mut re)
         return
@@ -856,6 +861,9 @@ priv fn compile_piece(p: [u8], mut at: u64, mut re: Regex) {
     let from: u64 = at
     let ae: u64 = atom_end(p, at)
     let q: Quant = quant_at(p, ae)
+    if q.ok && q.next < p.len() && p[q.next] == '?' {
+        q.next += 1u64
+    }
     if !q.ok {
         compile_atom(p, from, ae, mut re)
         at = ae
@@ -1313,7 +1321,7 @@ priv fn grep_row(mut out: std.bytes.Bytes, disp: str, lineno: u64, data: [u8], f
     true
 }
 
-priv fn grep_file(abs: str, disp: str, re: Regex, ctx: u64, maxn: u64, mut out: std.bytes.Bytes, mut shown: u64, mut trunc: bool, mut vm: Vm, mut starts: Vec<u64>, mut ends: Vec<u64>, mut buf: std.bytes.Bytes) needs { std.sys.Fs } {
+priv fn grep_file(abs: str, disp: str, re: Regex, ctx: u64, maxn: u64, mut out: std.bytes.Bytes, mut shown: u64, mut trunc: bool, mut vm: Vm, mut starts: Vec<u64>, mut ends: Vec<u64>, mut hits: Vec<u64>, mut buf: std.bytes.Bytes) needs { std.sys.Fs } {
     buf.clear()
     try {
         std.sys.Fs.read_into(abs, mut buf)?
@@ -1376,53 +1384,57 @@ priv fn grep_file(abs: str, disp: str, re: Regex, ctx: u64, maxn: u64, mut out: 
         ends.push(e)
     }
     let cnt: u64 = starts.len()
-    let li: u64 = 0u64
-    let last: u64 = std.u64.MAX
-    while li < cnt {
+    hits.clear()
+    let room: u64 = std.u64.saturating_sub(maxn, shown)
+    let more: bool = false
+    for li in 0..cnt {
         if !line_matches(re, data[starts[li]..ends[li]], mut vm) {
-            li += 1u64
             continue
         }
-        if shown >= maxn {
+        if hits.len() >= room {
             trunc = true
-            return
+            more = true
+            break
         }
-        let before: u64 = if li < ctx {
+        hits.push(li)
+    }
+    let next: u64 = 0u64
+    let have: bool = false
+    let hitp: u64 = 0u64
+    for hi in 0..hits.len() {
+        let center: u64 = hits[hi]
+        let lo: u64 = if center < ctx {
             0u64
         } else {
-            li - ctx
+            center - ctx
         }
-        let k: u64 = before
-        while k < li {
-            if last == std.u64.MAX || k > last {
-                if !grep_row(mut out, disp, k + 1u64, data, starts[k], ends[k], true, mut trunc) {
-                    return
-                }
-                last = k
-            }
-            k += 1u64
-        }
-        if !grep_row(mut out, disp, li + 1u64, data, starts[li], ends[li], false, mut trunc) {
-            return
-        }
-        last = li
-        shown += 1u64
-        let k: u64 = li + 1u64
-        let lim: u64 = if li + ctx >= cnt {
-            cnt - 1u64
+        let hi_end: u64 = std.num.min(cnt, center + ctx + 1u64)
+        let begin: u64 = if have && next > lo {
+            next
         } else {
-            li + ctx
+            lo
         }
-        while k <= lim && k < cnt {
-            if last == std.u64.MAX || k > last {
-                if !grep_row(mut out, disp, k + 1u64, data, starts[k], ends[k], true, mut trunc) {
-                    return
-                }
-                last = k
+        if begin >= hi_end {
+            continue
+        }
+        for k in begin..hi_end {
+            while hitp < hits.len() && hits[hitp] < k {
+                hitp += 1u64
             }
-            k += 1u64
+            let is_hit: bool = hitp < hits.len() && hits[hitp] == k
+            if is_hit {
+                hitp += 1u64
+            }
+            if !grep_row(mut out, disp, k + 1u64, data, starts[k], ends[k], !is_hit, mut trunc) {
+                return
+            }
         }
-        li += 1u64
+        next = hi_end
+        have = true
+    }
+    shown += hits.len()
+    if more {
+        return
     }
 }
 
@@ -1472,6 +1484,7 @@ pub fn grep(args: str, cwd: str) -> app.types.ToolResult needs { std.sys.Fs, std
     let vm: Vm = Vm { }
     let starts: Vec<u64> = Vec.new<u64>()
     let ends: Vec<u64> = Vec.new<u64>()
+    let match_lines: Vec<u64> = Vec.new<u64>()
     let buf: std.bytes.Bytes = std.bytes.Bytes.new()
     let sc: GlobScratch = GlobScratch { }
     if st.kind is .Dir {
@@ -1495,11 +1508,11 @@ pub fn grep(args: str, cwd: str) -> app.types.ToolResult needs { std.sys.Fs, std
             if marked && hits.byte(i) == 0 { continue }
             let rel = Walk.path(walk, i)
             if rel.is_empty() || (!filt.is_empty() && path_matches(filt, rel, mut sc) == skip) { continue }
-            grep_file(std.path.join(root, rel), display_path(root, rel, cwd), re, ctx, maxn, mut out, mut shown, mut trunc, mut vm, mut starts, mut ends, mut buf)
+            grep_file(std.path.join(root, rel), display_path(root, rel, cwd), re, ctx, maxn, mut out, mut shown, mut trunc, mut vm, mut starts, mut ends, mut match_lines, mut buf)
         }
     } else if st.kind is .File {
         if filt.is_empty() || path_matches(filt, base_name(root), mut sc) != skip {
-            grep_file(root, display_path(root, "", cwd), re, ctx, maxn, mut out, mut shown, mut trunc, mut vm, mut starts, mut ends, mut buf)
+            grep_file(root, display_path(root, "", cwd), re, ctx, maxn, mut out, mut shown, mut trunc, mut vm, mut starts, mut ends, mut match_lines, mut buf)
         }
     } else {
         return app.types.ToolResult {

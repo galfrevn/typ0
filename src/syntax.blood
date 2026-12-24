@@ -312,7 +312,7 @@ priv fn brace(b: [u8], kind: u8) -> u64 {
     let smode: u8 = 0
     while i < n {
         let c = b[i]
-        if kind == 8 && (i == 0 || b[i - 1] == '\n') && (c == ' ' || c == '\t') {
+        if kind == 8 && st.n == 0 && (i == 0 || b[i - 1] == '\n') && (c == ' ' || c == '\t') {
             let j = i
             let sp = false
             let tb = false
@@ -433,6 +433,48 @@ priv fn brace(b: [u8], kind: u8) -> u64 {
             i += 2
             while i < n && b[i] != '\n' { i += 1 }
             continue
+        }
+        if kind == 6 && c == 'r' && i + 1 < n && (b[i + 1] == '"' || b[i + 1] == '\'') {
+            let q = b[i + 1]
+            let end = if i + 3 < n && b[i + 2] == q && b[i + 3] == q {
+                skip_triple(b, i + 1, q, false)
+            } else {
+                skip_plain(b, i + 1, q)
+            }
+            if end == u64.MAX { return (line_of(b, i) << 8) | 5 }
+            i = end
+            ctx = false
+            continue
+        }
+        if kind == 6 && c == '#' {
+            let j = i
+            while j < n && b[j] == '#' { j += 1 }
+            if j < n && b[j] == '"' {
+                let hashes = j - i
+                let q = j
+                let triple = q + 2 < n && b[q + 1] == '"' && b[q + 2] == '"'
+                let k = if triple { q + 3 } else { q + 1 }
+                let end = u64.MAX
+                while k < n {
+                    if !triple && (b[k] == '\n' || b[k] == '\r') { break }
+                    if b[k] == '"' && (!triple || (k + 2 < n && b[k + 1] == '"' && b[k + 2] == '"')) {
+                        let m = if triple { k + 3 } else { k + 1 }
+                        let ok = true
+                        for h in 0..hashes {
+                            if m + h >= n || b[m + h] != '#' { ok = false; break }
+                        }
+                        if ok {
+                            end = m + hashes
+                            break
+                        }
+                    }
+                    k += 1
+                }
+                if end == u64.MAX { return (line_of(b, i) << 8) | 5 }
+                i = end
+                ctx = false
+                continue
+            }
         }
         if (kind == 2 || kind == 4) && c == 'r' {
             let j = i + 1

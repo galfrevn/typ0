@@ -1337,8 +1337,17 @@ priv fn make_edit(path: str, cwd: str, rel: str, edits: Vec<Edit>) -> Result<Edi
 priv fn store_text(path: str, content: str) -> Option<str> needs {
     std.sys.Fs
 } {
+    let old_mode: u16 = try {
+        std.sys.Fs.lstat(path)?.mode
+    }
+    catch {
+        std.sys.IoError {
+            ..
+        } => 0u16,
+    }
     try {
         std.sys.Fs.write_atomic(path, content)?
+        keep_mode(path, old_mode)
         .None
     }
     catch {
@@ -1346,6 +1355,24 @@ priv fn store_text(path: str, content: str) -> Option<str> needs {
             kind,..
         } => .
         Some(std.sys.IoKind.message(kind)),
+    }
+}
+
+priv fn keep_mode(path: str, mode: u16) needs {
+    std.sys.Fs
+} {
+    if mode == 0 {
+        return
+    }
+    let fd: std.os.Fd = std.sys.Fs.open(path, .ReadWriteNoFollow) ?? return
+    defer std.sys.Fs.close_quiet(move fd)
+    try {
+        std.sys.set_file_mode(fd, mode.to_u32())?
+    }
+    catch {
+        std.sys.IoError {
+            ..
+        } => { }
     }
 }
 
