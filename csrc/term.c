@@ -49,6 +49,7 @@ static volatile sig_atomic_t g_stdin_hup;
 static int g_wake_r = -1;
 static int g_wake_w = -1;
 static atomic_uint g_pending;
+static int g_children;  // before the first child there is nothing to ask proc.c and mcp.c
 
 static void term_cook(const void *text, size_t n) {
     const char *p = text;
@@ -104,7 +105,10 @@ static void set_handler(int sig, void (*fn)(int), int flags) {
     (void)sigaction(sig, &sa, NULL);
 }
 
-void sys_watch_children(void) { set_handler(SIGCHLD, on_wake_signal, SA_NOCLDSTOP); }
+void sys_watch_children(void) {
+    if (!g_children) set_handler(SIGCHLD, on_wake_signal, SA_NOCLDSTOP);
+    g_children = 1;
+}
 
 // Signals write here to end a poll. Made by the first wait, after the first frame.
 static void wake_pipe(void) {
@@ -209,123 +213,53 @@ int32_t sys_stdout_write(const uint8_t *data, size_t len) {
 }
 
 uint32_t sys_wait(int32_t timeout_ms) {
-    uint64_t deadline = 0;
-    if (timeout_ms >= 0) deadline = sys_now_ms() + (uint64_t)timeout_ms;
+    enum { IN, NET, WAKE, CHILD };
+    uint64_t deadline = timeout_ms < 0 ? 0 : sys_now_ms() + (uint64_t)timeout_ms;
     wake_pipe();
-
     for (;;) {
-        int32_t proc_fds[MAX_PROC_FDS];
-        int proc_avail = sys_proc_fds(proc_fds, MAX_PROC_FDS);
-        if (proc_avail < 0) proc_avail = 0;
-        if (proc_avail > MAX_PROC_FDS) proc_avail = MAX_PROC_FDS;
+        int32_t fds[MAX_PROC_FDS + MAX_MCP_FDS];
+        int children = 0, child_ms = -1;
+        if (g_children) {
+            children = sys_proc_fds(fds, MAX_PROC_FDS);
+            if (g_mcp_watch > 0) children += sys_mcp_fds(fds + children, MAX_MCP_FDS);
+            child_ms = sys_proc_timeout_ms();
+        }
+        struct pollfd p[CHILD + MAX_PROC_FDS + MAX_MCP_FDS];  // poll skips the ones below 0
+        p[IN] = (struct pollfd){g_stdin_eof ? -1 : STDIN_FILENO, POLLIN, 0};
+        p[NET] = (struct pollfd){sys_net_wake_fd(), POLLIN, 0};
+        p[WAKE] = (struct pollfd){g_wake_r, POLLIN, 0};
+        for (int i = 0; i < children; i++) p[CHILD + i] = (struct pollfd){fds[i], POLLIN, 0};
 
-        int32_t mcp_fds[MAX_MCP_FDS];
-        int mcp_avail = 0;
-        if (g_mcp_watch > 0) {
-            mcp_avail = sys_mcp_fds(mcp_fds, MAX_MCP_FDS);
-            if (mcp_avail < 0) mcp_avail = 0;
-            if (mcp_avail > MAX_MCP_FDS) mcp_avail = MAX_MCP_FDS;
-        }
-
-        struct pollfd pfds[MAX_PROC_FDS + MAX_MCP_FDS + 5];
-        nfds_t nf = 0;
-        int i_stdin = -1, i_net = -1, i_proc = -1, i_mcp = -1, i_wake = -1;
-        if (!g_stdin_eof) {
-            i_stdin = (int)nf;
-            pfds[nf++] = (struct pollfd){STDIN_FILENO, POLLIN, 0};
-        }
-        int net_fd = sys_net_wake_fd();
-        if (net_fd >= 0) {
-            i_net = (int)nf;
-            pfds[nf++] = (struct pollfd){net_fd, POLLIN, 0};
-        }
-        i_proc = (int)nf;
-        int proc_count = 0;
-        for (int i = 0; i < proc_avail; i++) {
-            if (proc_fds[i] < 0) continue;
-            pfds[nf++] = (struct pollfd){proc_fds[i], POLLIN, 0};
-            proc_count++;
-        }
-        i_mcp = (int)nf;
-        int mcp_count = 0;
-        for (int i = 0; i < mcp_avail; i++) {
-            if (mcp_fds[i] < 0) continue;
-            pfds[nf++] = (struct pollfd){mcp_fds[i], POLLIN, 0};
-            mcp_count++;
-        }
-        if (g_wake_r >= 0) {
-            i_wake = (int)nf;
-            pfds[nf++] = (struct pollfd){g_wake_r, POLLIN, 0};
-        }
-
-        int32_t proc_tmo = sys_proc_timeout_ms();
-        int tmo = -1;
+        int wait_ms = -1;
         if (timeout_ms >= 0) {
             uint64_t now = sys_now_ms();
-            if (now >= deadline) {
-                tmo = 0;
-            } else {
-                uint64_t rem = deadline - now;
-                tmo = rem > 0x7fffffffu ? 0x7fffffff : (int)rem;
-            }
+            wait_ms = now < deadline ? (int)(deadline - now) : 0;
         }
-        if (proc_tmo >= 0 && (tmo < 0 || proc_tmo < tmo)) tmo = proc_tmo;
+        if (child_ms >= 0 && (wait_ms < 0 || child_ms < wait_ms)) wait_ms = child_ms;
+        if (atomic_load_explicit(&g_pending, memory_order_relaxed)) wait_ms = 0;
 
-        if (atomic_load_explicit(&g_pending, memory_order_relaxed)) tmo = 0;
-
-        int r = poll(pfds, nf, tmo);
-        int saved_errno = errno;
+        int r = poll(p, (nfds_t)(CHILD + children), wait_ms);
+        int failed = r < 0 && errno != EINTR;
         uint32_t ev = 0;
-
         if (r > 0) {
-            if (i_stdin >= 0) {
-                short re = pfds[i_stdin].revents;
-                if (re & (POLLIN | POLLHUP | POLLERR)) {
-                    if (re & (POLLHUP | POLLERR)) g_stdin_hup = 1;
-                    ev |= SYS_EV_STDIN;
-                }
-                if (re & POLLNVAL) {
-                    g_stdin_eof = 1;
-                    ev |= SYS_EV_STDIN;
-                }
-            }
-            if (i_net >= 0 && (pfds[i_net].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL))) {
+            if (p[IN].revents) ev |= SYS_EV_STDIN;
+            if (p[IN].revents & (POLLHUP | POLLERR)) g_stdin_hup = 1;
+            if (p[IN].revents & POLLNVAL) g_stdin_eof = 1;
+            if (p[NET].revents) {
                 sys_net_wake_drain();
                 ev |= SYS_EV_NET;
             }
-            if (i_proc >= 0) {
-                for (int i = 0; i < proc_count; i++) {
-                    if (pfds[i_proc + i].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) {
-                        ev |= SYS_EV_PROC;
-                        break;
-                    }
-                }
-            }
-            if (i_mcp >= 0) {
-                for (int i = 0; i < mcp_count; i++) {
-                    if (pfds[i_mcp + i].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) {
-                        ev |= SYS_EV_PROC;
-                        break;
-                    }
-                }
-            }
-            if (i_wake >= 0 && pfds[i_wake].revents) drain_wake_pipe();
+            if (p[WAKE].revents) drain_wake_pipe();
+            for (int i = 0; i < children; i++)
+                if (p[CHILD + i].revents) ev |= SYS_EV_PROC;
         }
-
         unsigned bits = atomic_exchange_explicit(&g_pending, 0, memory_order_relaxed);
-        if (bits & SIG_CONT) {
-            if (g_raw_on) (void)tcsetattr(STDIN_FILENO, TCSANOW, &g_raw);
-            bits |= SIG_RESIZE;
-        }
+        if ((bits & SIG_CONT) && g_raw_on) (void)tcsetattr(STDIN_FILENO, TCSANOW, &g_raw);
         if (bits & SIG_RESIZE) ev |= SYS_EV_RESIZE;
         if (bits & SIG_QUIT) ev |= SYS_EV_QUIT;
         if (bits & SIG_CHILD) ev |= SYS_EV_PROC;
-
-        if (ev != 0) return ev;
-        if (r > 0) continue;
-        if (r == 0) { if (proc_tmo >= 0) sys_proc_tick(); return 0; }
-        if (saved_errno == EINTR) continue;
-        return 0;
+        if (r == 0 && ev == 0 && child_ms >= 0) sys_proc_tick();
+        if (r == 0 || ev != 0 || failed) return ev;
     }
 }
 

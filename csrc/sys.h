@@ -10,7 +10,7 @@ int32_t sys_term_raw(void);      // raw mode, installs the signal handlers; 0 ok
 void sys_term_leave(const uint8_t *text, size_t len);  // cooked mode again, then the last text
 uint32_t sys_term_size(void);    // cols << 16 | rows, 80x24 when unknown
 int32_t sys_is_tty(int32_t fd);  // 1 or 0
-void sys_watch_children(void);   // SIGCHLD ends sys_wait with SYS_EV_PROC
+void sys_watch_children(void);   // call before the first child: from then on sys_wait asks for them, and SIGCHLD ends it
 // Blocks until something is ready or timeout_ms passes (-1 = forever). Returns a bit set of SYS_EV_*.
 uint32_t sys_wait(int32_t timeout_ms);
 int64_t sys_stdin_read(uint8_t *buf, size_t cap);            // >0 bytes, 0 nothing now, -1 end of input

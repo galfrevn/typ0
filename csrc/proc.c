@@ -36,7 +36,6 @@ typedef struct {
 
 static Slot g_slots[PROC_SLOTS];
 static Retired g_retired[PROC_RETIRED];
-static int g_started;  // a process ran, so there may be something to reap or to kill
 
 static void proc_slot_reset(Slot *s) { memset(s, 0, sizeof(*s)); s->fd = -1; s->pid = -1; }
 
@@ -49,13 +48,6 @@ static int proc_group_alive(pid_t pid) { return pid > 0 && (kill(-pid, 0) == 0 |
 static void proc_shutdown(void) {
     for (int i = 0; i < PROC_SLOTS; i++) if (g_slots[i].used && g_slots[i].pid > 0) kill(-g_slots[i].pid, SIGKILL);
     for (int i = 0; i < PROC_RETIRED; i++) if (g_retired[i].pid > 0) kill(-g_retired[i].pid, SIGKILL);
-}
-
-static void proc_init(void) {
-    if (g_started) return;
-    g_started = 1;
-    sys_watch_children();
-    (void)atexit(proc_shutdown);
 }
 
 static void proc_retire(pid_t pid, uint64_t due) {
@@ -109,10 +101,7 @@ static void proc_advance(void) {
     }
 }
 
-void sys_proc_tick(void) {
-    if (g_started) proc_advance();
-    mcp_tick_internal();
-}
+void sys_proc_tick(void) { proc_advance(); mcp_tick_internal(); }
 
 static void proc_due(uint64_t *best, int *has, uint64_t due) {
     if (!*has || due < *best) { *best = due; *has = 1; }
@@ -121,13 +110,13 @@ static void proc_due(uint64_t *best, int *has, uint64_t due) {
 int32_t sys_proc_timeout_ms(void) {
     uint64_t now = sys_now_ms(), best = 0;
     int has = 0;
-    for (int i = 0; g_started && i < PROC_SLOTS; i++) {
+    for (int i = 0; i < PROC_SLOTS; i++) {
         Slot *s = &g_slots[i];
         if (!s->used) continue;
         if (s->killed && !s->kill_done) proc_due(&best, &has, s->kill_ms);
         if (s->reaped && s->fd >= 0) proc_due(&best, &has, s->reaped_ms + PROC_GRACE_MS);
     }
-    for (int i = 0; g_started && i < PROC_RETIRED; i++)
+    for (int i = 0; i < PROC_RETIRED; i++)
         if (g_retired[i].pid > 0) proc_due(&best, &has, g_retired[i].due);
     int32_t mcp_rem = mcp_timeout_ms_internal();
     if (mcp_rem >= 0) {
@@ -349,8 +338,11 @@ static int proc_spawn_child(const char *path, char **argv, char *cwd, char **env
 }
 
 int32_t sys_proc_spawn(const uint8_t *cmd, size_t cmd_len, const uint8_t *cwd, size_t cwd_len) {
+    static int started;
     if (!cmd) return -1;
-    proc_init();
+    if (!started) (void)atexit(proc_shutdown);
+    started = 1;
+    sys_watch_children();
     proc_advance();
     int32_t slot = -1;
     for (int i = 0; i < PROC_SLOTS; i++)
@@ -461,7 +453,6 @@ void sys_proc_close(int32_t h) {
 }
 
 int32_t sys_proc_fds(int32_t *fds, int32_t cap) {
-    if (!g_started) return 0;
     proc_advance();
     int32_t n = 0;
     for (int i = 0; i < PROC_SLOTS && n < cap; i++) {

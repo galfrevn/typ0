@@ -48,7 +48,7 @@ else
         -c "$work/small.bc" -o "$work/small.o"
     tool order "$work/small.o" "$work/order.txt"
     wait
-    "$cc" "${target[@]}" -o "$out" "$work"/{small,term,net,proc,mcp,search,bind}.o "${link[@]}" "$order$work/order.txt"
+    "$cc" "${target[@]}" -o "$out" "$work"/{bind,term,small,net,proc,mcp,search}.o "${link[@]}" "$order$work/order.txt"
     if [ "$(uname -s)" = Darwin ]; then strip "$out" 2>/dev/null; fi
 fi
 
