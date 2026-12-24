@@ -3,6 +3,7 @@
 //   shrink2 std   IN.ll OUT.ll   the functions of csrc/std.c take the place of the std functions they are named after
 //   shrink2 slots IN.ll OUT.ll   constant texts stop being built on the stack, and locals that are never in use at the same time
 //                                share one place, which makes frames smaller and their offsets alike
+//   shrink2 constants IN.ll OUT.ll ORDER   constants go where the functions of the order file need them first
 //
 // Every name, type and attribute is read from the text, so an unknown form is left as it is.
 #include <ctype.h>
@@ -1193,7 +1194,90 @@ static void share_slots(void) {
     fprintf(stderr, "shrink2: %d locals in %d places, %d constant texts\n", before, after, constant_count);
 }
 
+// ---- constants: in the order of their first use, so that addresses go up by small steps and a part of the program finds its texts together
+
+static Map globals;       // @name to the line that defines it
+static bool *is_placed;   // by line
+static int *order;        // lines of constants
+static int order_count, order_cap;
+
+static bool is_constant(int line) { return has(lines[line], S(" constant ")); }
+
+// A constant comes before those that it points to.
+static void place_constants(Str rest) {
+    for (Str name; (name = next_name(&rest, '@')).len;) {
+        int *at = look(&globals, name, false);
+        if (!at || is_placed[*at]) continue;
+        is_placed[*at] = true;
+        if (is_constant(*at)) PUSH(order, order_count, order_cap, *at);
+        place_constants(skip(lines[*at], name.len));
+    }
+}
+
+// Those without pointers get one section. Its parts start on pages of their own, and a symbol tells where.
+static void put_constant(Str line, const char *section) {
+    Str rest = line, align = S(", align ");
+    next_name(&rest, '@');
+    const char *end = 0;
+    if (!next_name(&rest, '@').len) for (const char *at = line.at; (at = memmem(at, line.at + line.len - at, align.at, align.len)); at++) end = at;
+    if (end) fprintf(out, "%.*s, section \"%s\"%.*s\n", (int)(end - line.at), line.at, section, (int)(line.at + line.len - end), end);
+    else fprintf(out, "%.*s\n", (int)line.len, line.at);
+}
+
+// The order file has one symbol per line, on macOS after an underscore. A line that starts with # starts a new part.
+static void order_constants(const char *path) {
+    int first_global = line_count, functions = line_count;
+    Map defined = {0};
+    for (int i = 0; i < functions; i++) {
+        Str rest = lines[i], name;
+        if (starts(lines[i], S("define "))) name = next_name(&rest, '@'), *look(&defined, name, true) = i;
+        else if (starts(lines[i], S("@"))) name = name_at(lines[i]), *look(&globals, name, true) = i, first_global = i < first_global ? i : first_global;
+    }
+    is_placed = room(line_count, sizeof *is_placed);
+    bool *is_seen = room(line_count, sizeof *is_seen);
+    int starts_at[8] = {0}, parts = 1;
+    read_all(path);
+    bool macos = has(lines[functions], S("_")) && *lines[functions].at == '_';
+    for (int i = functions; i < line_count; i++) {
+        if (starts(lines[i], S("#"))) {
+            if (parts == 8) die("too many parts", lines[i]);
+            starts_at[parts++] = order_count;
+            continue;
+        }
+        Str name = skip(lines[i], macos);
+        int *at = look(&defined, text_from(print("@%.*s", (int)name.len, name.at)), false);
+        if (!at) at = look(&defined, text_from(print("@\"%.*s\"", (int)name.len, name.at)), false);
+        if (!at) continue;
+        is_seen[*at] = true;
+        for (int k = *at + 1; !starts(lines[k], S("}")); k++) place_constants(lines[k]);
+    }
+    int listed = order_count;
+    for (int i = 0; i < functions; i++) if (starts(lines[i], S("define ")) && !is_seen[i]) for (int k = i + 1; !starts(lines[k], S("}")); k++) place_constants(lines[k]);
+    if (order_count > listed) fprintf(stderr, "shrink2: %d constants of functions that the order file does not have\n", order_count - listed);
+    const char *section = macos ? "__TEXT,__const" : ".rodata";
+    for (int i = 0; i < functions; i++) {
+        if (i == first_global) for (int k = 0, part = 1; k < order_count; k++) {
+            for (; part < parts && starts_at[part] == k; part++)
+                fprintf(out, "@typ0_constants_%d = constant [16 x i8] zeroinitializer, section \"%s\", align 16384\n", part, section);
+            put_constant(lines[order[k]], section);
+        }
+        if (starts(lines[i], S("@")) && is_constant(i)) {
+            if (is_placed[i]) continue;
+            put_constant(lines[i], section); // only data points to it
+        } else {
+            fprintf(out, "%.*s\n", (int)lines[i].len, lines[i].at);
+        }
+    }
+}
+
 int main(int argc, char **argv) {
+    if (argc == 5 && !strcmp(argv[1], "constants")) {
+        read_all(argv[2]);
+        out = fopen(argv[3], "wb");
+        if (!out) die("cannot write", text_from(argv[3]));
+        order_constants(argv[4]);
+        return fclose(out) != 0;
+    }
     if (argc != 4) die("usage: shrink2 std|slots IN.ll OUT.ll", (Str){"", 0});
     read_all(argv[2]);
     out = fopen(argv[3], "wb");

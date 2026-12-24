@@ -36,6 +36,7 @@ static const char CALLS[] = CALL("0", "write", "{\\\"path\\\":\\\"hello.txt\\\",
                             CALL("1", "bash", "{\\\"command\\\":\\\"echo from-the-shell\\\"}") FINISH("tool_calls");
 static const char ANSWER[] = EVENT("{\"content\":\"**Smoke** test \"}", "}]}") EVENT("{\"content\":\"finished.\"}", "}]}") FINISH("stop");
 
+static const char *first_reply = CALLS, *last_reply = ANSWER;
 static const char *binary;
 static char root[] = "/tmp/typ0-smoke.XXXXXX";
 static int port;
@@ -62,7 +63,7 @@ static void reply(FILE *client, const char *body) {
     const char *kind = "application/json", *content = MODELS;
     if (*body) {
         kind = "text/event-stream";
-        content = strstr(body, TOOL_RESULT) ? ANSWER : CALLS;
+        content = strstr(body, TOOL_RESULT) ? last_reply : first_reply;
     }
     fprintf(client, "HTTP/1.1 200 OK\r\ncontent-type: %s\r\ncontent-length: %zu\r\n\r\n%s", kind, strlen(content), content);
     fflush(client);

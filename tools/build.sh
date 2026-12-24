@@ -25,7 +25,8 @@ else
     if [ "$(uname -s)" = Darwin ]; then
         cc=cc
         target=(--target=arm64-apple-macosx15.0 -mcpu=apple-m1 -mno-outline)
-        link=(-Wl,-dead_strip -Wl,-no_data_const -Wl,-no_function_starts)
+        link=(-Wl,-dead_strip -Wl,-no_data_const -Wl,-no_function_starts -Wl,-sectalign,__TEXT,__const,4000
+            -Wl,-u,_typ0_constants_1 -Wl,-u,_typ0_constants_2 -Wl,-u,_mix_unpack)
         order=-Wl,-order_file,
     else
         cc="$llvm/clang"
@@ -47,6 +48,8 @@ else
             -Xclang -disable-llvm-passes -S -emit-llvm "csrc/$file.c" -o "$work/$file.ll"
     done
     "$cc" "${target[@]}" -std=c11 -Oz -c csrc/bind.c -o "$work/bind.o"
+    "$llvm/clang" "${target[@]}" -std=gnu11 -O2 -fwrapv -fno-builtin -fno-stack-protector -fno-asynchronous-unwind-tables -fno-vectorize \
+        -fno-slp-vectorize -fno-unroll-loops -Wno-unused-function -c tools/pack/mix.c -o "$work/mix.o"
     blood build --emit ir -o "$work/ir" >/dev/null
     "$llvm/llvm-link" "$work"/ir/*.ll "$work"/{term,net,proc,fence,mcp,search,fleet,files,std}.ll -S -o "$work/linked.ll" 2>/dev/null
     "$work/shrink2" std "$work/linked.ll" "$work/all.ll"
@@ -58,12 +61,10 @@ else
     "$work/shrink2" slots "$work/named.ll" "$work/small.ll"
     "$llvm/clang" "${target[@]}" -Oz -Wno-override-module "${codegen[@]}" -c "$work/small.ll" -o "$work/small.o"
     tool order "$work/small.o" "$work/similar.txt"
-    if [ "$(uname -s)" = Darwin ]; then
-        tools/pack/hot.sh order "$work/similar.txt" > "$work/order.txt"
-    else
-        mv "$work/similar.txt" "$work/order.txt"
-    fi
-    "$cc" "${target[@]}" -o "$out" "$work"/{bind,small}.o "${link[@]}" "$order$work/order.txt"
+    tools/pack/hot.sh order "$work/similar.txt" > "$work/order.txt"
+    "$work/shrink2" constants "$work/small.ll" "$work/ordered.ll" "$work/order.txt"
+    "$llvm/clang" "${target[@]}" -Oz -Wno-override-module "${codegen[@]}" -c "$work/ordered.ll" -o "$work/small.o"
+    "$cc" "${target[@]}" -o "$out" "$work"/{bind,mix,small}.o "${link[@]}" "$order$work/order.txt"
     if [ "$(uname -s)" = Darwin ]; then
         if [ -n "${RECORD:-}" ]; then
             tools/pack/hot.sh list "$out" > "$work/hot.txt"

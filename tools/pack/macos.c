@@ -1,7 +1,8 @@
 /* The start of the packed program on macOS.
    The data is unpacked before the program runs, because it may pass any of it to the kernel, which fails on pages that are not there. Code is
-   unpacked when it first runs: until then its pages have no access, and the handler of the fault unpacks the block that it hit. Two threads
-   unpack what always runs in the meantime. pack.c has checked the layout, so nothing is checked here. */
+   unpacked when it first runs: until then its pages have no access, and the handler of the fault unpacks the block that it hit. So are the constants
+   that only such code uses: they are there before it runs. Two threads unpack what always runs in the meantime. pack.c has checked the layout, so
+   nothing is checked here. */
 #include <dlfcn.h>
 #include <errno.h>
 #include <pthread.h>
@@ -13,6 +14,7 @@
 #include <sys/ucontext.h>
 #include "codec.h"
 #include "macos.h"
+#include "mix.h" /* only for what mix_unpack takes */
 
 #define PAGE 0x4000u
 #define MAX_IMPORTS 256
@@ -71,9 +73,48 @@ static void unfilter(uint32_t pc, uint32_t end) {
 /* Unpacks a section of the model, which code needs. */
 static void load_section(uint32_t i) {
     const uint8_t *src = (const uint8_t *)&pack + pack.sections[i];
-    uint32_t end = i + 1 < SECTIONS ? pack.sections[i + 1] : pack.blocks[0].src;
+    uint32_t end = i + 1 < SECTIONS ? pack.sections[i + 1] : pack.classes;
     if (!unpack_section(&model, src, end - pack.sections[i])) __builtin_trap();
     atomic_fetch_add(&unpacked_sections, 1);
+}
+
+static void *(*map)(void *, size_t, int, int, int, off_t);
+static int (*unmap)(void *, size_t);
+static void load(uint32_t i);
+
+INLINE const uint8_t *source(uint32_t i) { return (const uint8_t *)&pack + pack.blocks[i].src; }
+INLINE int is_code(uint32_t i) { return pack.blocks[i].at < pack.constants; }
+
+/* The mixer is a part of the program that unpacks fast. It needs a few MB, only while it runs. */
+static void unpack_mixed(uint32_t i) {
+    const struct packed_block *b = &pack.blocks[i], *first = &pack.blocks[CONSTANTS + 1];
+    struct mix_work work = {.src = source(i), .n = b->raw / 4};
+    uint32_t known = 0;
+    for (uint32_t k = CODE; k < pack.mixed; k++) known += pack.blocks[k].raw / 4, load(k);
+    size_t size = sizeof(struct mixer) + sizeof(struct mix_list) + (known + work.n + 4) * 5;
+    struct mixer *m = map(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (m == MAP_FAILED) __builtin_trap();
+    work.memory = m;
+    if (is_code(i)) {
+        struct mix_list *list = (struct mix_list *)(m + 1);
+        uint32_t *w = work.words = (uint32_t *)(list + 1) + 4;
+        work.classes = list->bytes;
+        work.classes_end = list->bytes + pack.classes_size;
+        work.class_of = (uint8_t *)(w + known + work.n) + 4;
+        work.known = known;
+        /* It learns from the code before, as that was before `unfilter`. */
+        for (uint32_t k = CODE; k < pack.mixed; w += pack.blocks[k++].raw / 4)
+            if (!unpack_block(source(k), pack.blocks[k + 1].src - pack.blocks[k].src, (uint8_t *)w, pack.blocks[k].raw)) __builtin_trap();
+        if (!unpack_block((const uint8_t *)&pack + pack.classes, pack.blocks[0].src - pack.classes, list->bytes, pack.classes_size)) __builtin_trap();
+    } else {
+        work.text = image + pack.constants;
+        work.known = first->at + first->raw - pack.constants;
+        work.from = b->at - pack.constants;
+        work.to = work.from + b->raw;
+    }
+    ((void (*)(const struct mix_work *))(image + pack.mixer))(&work);
+    if (is_code(i)) for (uint32_t k = 0; k < work.n; k++) ((uint32_t *)(image + b->at))[k] = work.words[known + k];
+    unmap(m, size);
 }
 
 /* Makes a block ready that nobody has started. Until then no other thread can run any of it. */
@@ -84,16 +125,19 @@ static void unpack(uint32_t i) {
     uint8_t *p = image + b->at;
     uint32_t end = b->at + b->raw;
     if (i >= CODE) protect(p, b->raw, PROT_READ | PROT_WRITE);
-    while (i >= SHARED && atomic_load(&unpacked_sections) < SECTIONS) __asm__ volatile("yield");
-    if (!unpack_block((const uint8_t *)&pack + b->src, b[1].src - b->src, p, b->raw)) __builtin_trap();
-    if (i >= SHARED) {
+    while (is_code(i) && atomic_load(&unpacked_sections) < SECTIONS) __asm__ volatile("yield");
+    if (i >= pack.mixed) unpack_mixed(i);
+    else if (!unpack_block(source(i), b[1].src - b->src, p, b->raw)) __builtin_trap();
+    if (is_code(i)) {
         unfilter(b->at, end);
         for (uint32_t at = b->at; at < end; at += 64) __asm__ volatile("dc cvau, %0" :: "r"(image + at));
         __asm__ volatile("dsb ish");
         for (uint32_t at = b->at; at < end; at += 64) __asm__ volatile("ic ivau, %0" :: "r"(image + at));
         __asm__ volatile("dsb ish\nisb");
+        /* The constants that it uses, as it may give them to the kernel without looking at them. */
+        for (uint32_t k = pack.mixed; k < i; k++) if (!is_code(k)) load(k);
     }
-    if (i >= CODE) protect(p, b->raw, PROT_READ | PROT_EXEC);
+    if (i >= CODE) protect(p, b->raw, is_code(i) ? PROT_READ | PROT_EXEC : PROT_READ);
     atomic_store(&state[i], READY);
 }
 
@@ -112,7 +156,7 @@ static void load(uint32_t i) {
     }
 }
 
-/* Works on the queue of what to unpack ahead, which is the model, the constants, and then the blocks of code, up to the end of a group. */
+/* Works on the queue of what to unpack ahead, which is the model and then the blocks from the constants on, up to the end of a group. */
 static void work(uint32_t group) {
     uint32_t n = atomic_load(&taken);
     while (n < SECTIONS + pack.ahead[group] - CONSTANTS) {
@@ -132,7 +176,7 @@ static void *help(void *group) {
     if ((uintptr_t)group != KEYS || atomic_exchange(&wake, CALL(int (*)(uint32_t, void *, uint64_t), "__ulock_wake"))) return NULL;
     int (*sleep_on)(uint32_t, void *, uint64_t, uint32_t) = CALL(int (*)(uint32_t, void *, uint64_t, uint32_t), "__ulock_wait");
     while (!atomic_load(&wanted)) sleep_on(1, &wanted, 0, 0); /* 1: while it has this value, 0 */
-    work(PROMPT);
+    work(TOOLS);
     return NULL;
 }
 
@@ -149,16 +193,18 @@ static void on_fault(int sig, siginfo_t *info, void *context) {
 #ifdef RECORD
     if (record_hit(at, context)) return;
 #endif
-    /* 0x20: an instruction could not be fetched. The report can be about an older fault, and then the pc is another one. */
-    if (cpu->__es.__esr >> 26 == 0x20 && cpu->__es.__far == cpu->__ss.__pc && at < pack.blocks[SHARED].at) {
-        uint32_t i = CODE;
-        while (i + 1 < pack.nblocks && at >= pack.blocks[i + 1].at) i++;
-        if (i >= pack.ahead[KEYS] && !atomic_exchange(&wanted, 1) && atomic_load(&wake)) wake(1, &wanted, 0);
+    /* 0x20: an instruction could not be fetched. The report can be about an older fault, and then the pc is another one. 0x24: data, which only
+       happens where code gets at constants in a way that the packer cannot see. */
+    uint32_t i = CODE, kind = cpu->__es.__esr >> 26;
+    if ((kind == 0x20 && cpu->__es.__far == cpu->__ss.__pc) || kind == 0x24) while (i < pack.nblocks && at - pack.blocks[i].at >= ((pack.blocks[i].raw + PAGE - 1) & ~(PAGE - 1))) i++;
+    else i = pack.nblocks;
+    if (i < pack.nblocks && (kind == 0x20 || atomic_load(&state[i]) != READY)) {
+        if (i >= pack.mixed && !atomic_exchange(&wanted, 1) && atomic_load(&wake)) wake(1, &wanted, 0);
         load(i);
     } else {
         /* A crash, or a signal that somebody sent: nothing tells which. Both are the program's own matter from now on. Its handler may be in any
            block, and gets the signal as soon as this one returns. */
-        for (uint32_t i = CODE; i < pack.nblocks; i++) load(i);
+        for (i = CODE; i < pack.nblocks; i++) load(i);
         atomic_store(&given_back, 1);
         set_action(SIGBUS, &theirs, NULL);
         send(sig);
@@ -201,15 +247,18 @@ int main(int argc, char **argv, char **envp) {
     send = CALL(int (*)(int), "raise");
     process = CALL(pid_t (*)(void), "getpid");
     owner = process();
-    image = CALL(void *(*)(void *, size_t, int, int, int, off_t), "mmap")(NULL, pack.size + RECORD_ROOM, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    unmap = CALL(int (*)(void *, size_t), "munmap");
+    map = CALL(void *(*)(void *, size_t, int, int, int, off_t), "mmap");
+    image = map(NULL, pack.size + RECORD_ROOM, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (image == MAP_FAILED) return 127;
-    uint32_t shared = pack.blocks[SHARED].at;
-    protect(image + shared, pack.size - shared, PROT_READ | PROT_WRITE);
+    uint32_t first_constants = pack.blocks[CONSTANTS + 1].at + pack.blocks[CONSTANTS + 1].raw - pack.constants;
+    protect(image + pack.constants, first_constants, PROT_READ | PROT_WRITE);
+    protect(image + pack.writable, pack.size - pack.writable, PROT_READ | PROT_WRITE);
 
     unpack_with = &model;
     /* The helpers go on with the code for the first keys while the screen comes up. */
     uint32_t group = argc < 2 ? SCREEN : argv[1][0] == '-' ? OPTION : PROMPT;
-    uintptr_t further = group == SCREEN ? KEYS : group;
+    uintptr_t further = group == SCREEN ? KEYS : group == PROMPT ? TOOLS : group;
     for (int i = 0; i < HELPERS; i++) {
         pthread_t thread;
         CALL(int (*)(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *), "pthread_create")(&thread, NULL, help, (void *)further);
@@ -217,8 +266,8 @@ int main(int argc, char **argv, char **envp) {
     load(DATA);
     bind();
     work(group);
-    for (uint32_t i = CONSTANTS; i <= CODE; i++) load(i);
-    protect(image + shared, pack.writable - shared, PROT_READ | PROT_EXEC);
+    for (uint32_t i = CONSTANTS; i < CODE; i++) load(i);
+    protect(image + pack.constants, first_constants, PROT_READ);
 
     struct sigaction ours = {.sa_mask = ~0u, .sa_flags = SA_SIGINFO};
     ours.sa_sigaction = on_fault;

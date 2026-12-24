@@ -1,13 +1,14 @@
 /* Starts typ0 in the ways that people do and prints which functions each kind of start needs, for hot.sh.
    usage: record RECORDER SYMBOLS    RECORDER is typ0 packed with -DRECORD, SYMBOLS has a line "name address" for each function
-   Prints a line "group name" for each function: 1 options, 2 the first screen, 3 the first keys and leaving, 4 a first prompt, 0 none of them. */
+   Prints a line "group name" for each function: 1 options, 2 the first screen, 3 the first keys and leaving, 4 a first prompt, 5 the common tools and
+   what answers look like, 0 none of them. */
 #pragma clang diagnostic ignored "-Wreturn-type"
 #define main smoke_main /* only its gateway is of use here */
 #include "../ci/smoke.c"
 #undef main
 #include <sys/mman.h>
 
-enum { OPTION = 1, SCREEN, KEYS, PROMPT, MAX_FUNCTIONS = 16384 };
+enum { OPTION = 1, SCREEN, KEYS, PROMPT, TOOLS, MAX_FUNCTIONS = 16384 };
 
 /* `arguments` and `keys` are split at '|'; an empty key only waits. `home` is new, or used at the root of a repository or below it. */
 enum { NEW, USED, BELOW };
@@ -35,7 +36,19 @@ static const struct scenario SCENARIOS[] = {
     {KEYS, USED, "", 0, "\4", 30, 100}, {KEYS, USED, "", 0, TYPING, 30, 100}, {KEYS, USED, "", 0, EDITING, 30, 100},
     {PROMPT, NEW, "", 0, ASKING, 30, 100}, {PROMPT, USED, "", 0, ASKING, 30, 100}, {PROMPT, USED, "-c", 0, "", 30, 100},
     {PROMPT, NEW, "ask|--mode|full|say hello", 0, 0, 0, 0}, {PROMPT, USED, "ask|--mode|full|say hello", 0, 0, 0, 0},
+    {TOOLS, NEW, "--mode|full", 0, ASKING, 30, 100}, {TOOLS, USED, "", 0, ASKING, 40, 120}, {TOOLS, USED, "-c", 0, ASKING, 30, 100},
+    {TOOLS, NEW, "ask|--mode|full|look around", 0, 0, 0, 0},
 };
+
+/* What the gateway says in the scenarios of TOOLS. */
+static const char MORE_CALLS[] =
+    CALL("0", "list", "{}") CALL("1", "glob", "{\\\"pattern\\\":\\\"**/*.c\\\"}") CALL("2", "grep", "{\\\"pattern\\\":\\\"main|return\\\",\\\"context\\\":1}")
+    CALL("3", "read", "{\\\"path\\\":\\\"code.c\\\"}") CALL("4", "read", "{\\\"path\\\":\\\"a.txt\\\"}")
+    CALL("5", "edit", "{\\\"path\\\":\\\"a.txt\\\",\\\"old_text\\\":\\\"a\\\",\\\"new_text\\\":\\\"b\\\"}") CALL("6", "bash", "{\\\"command\\\":\\\"false\\\"}")
+    CALL("7", "write", "{\\\"path\\\":\\\"code.c\\\",\\\"content\\\":\\\"int main(void) {\\\\n    return 1;\\\\n}\\\\n\\\"}") FINISH("tool_calls");
+static const char MORE_ANSWER[] =
+    EVENT("{\"reasoning_content\":\"Let me think.\"}", "}]}") EVENT("{\"content\":\"# Title\\n\\nSome *text* with `code` and a [link](https://a.b).\\n\\n- one\\n- two\\n  1. three\\n\\n\"}", "}]}")
+    EVENT("{\"content\":\"```c\\nint x = 1; /* a */\\n```\\n\\n| a | b |\\n|---|---|\\n| 1 | 2 |\\n\\n> quoted\\n\\nDone.\\n\"}", "}]}") FINISH("stop");
 
 struct function { uint32_t at, ran, first; }; /* as in record.h */
 
@@ -147,6 +160,10 @@ int main(int argc, char **argv) {
     write_text(below, "main.c", "int main(void) { return 0; }\n");
     run(&(struct scenario){PROMPT, USED, "ask|--mode|full|hello there", 0, 0, 0, 0}, used, work, record); /* leaves a session */
 
+    char code[4096] = "#include <stdio.h>\n";
+    for (int i = 0; i < 40; i++) snprintf(code + strlen(code), 80, "\nstatic int f%d(int x) {\n    return x + %d;\n}\n", i, i);
+    write_text(work, "a.txt", "a\n");
+    write_text(work, "code.c", code);
     for (size_t i = 0; i < sizeof SCENARIOS / sizeof *SCENARIOS; i++) {
         const struct scenario *s = &SCENARIOS[i];
         char new_home[PATH_MAX], new_work[PATH_MAX];
@@ -155,6 +172,8 @@ int main(int argc, char **argv) {
         snprintf(new_work, sizeof new_work, "%s/%zu/work", root, i);
         write_text(new_home, ".profile", "");
         write_text(new_work, "a.txt", "a\n");
+        write_text(new_work, "code.c", code);
+        if (s->group == TOOLS) first_reply = MORE_CALLS, last_reply = MORE_ANSWER;
         run(s, s->home == NEW ? new_home : used, s->home == NEW ? new_work : s->home == USED ? work : below, record);
         for (int k = 0; k < count; k++) if (functions[k].ran && !groups[k]) groups[k] = s->group;
     }

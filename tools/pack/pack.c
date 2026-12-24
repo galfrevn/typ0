@@ -1,9 +1,11 @@
 /* Turns a program into the payload of a launcher (macos.c, linux.c), and a linked launcher into the file to ship. pack.sh runs it.
-   usage: pack macos PROGRAM PAYLOAD CUTS   CUTS: the pages where the groups of hot.txt end, as hot.sh prints them
+   usage: pack macos PROGRAM PAYLOAD CUTS   CUTS: the pages where groups of code end and constants start, as hot.sh prints them,
+                                                   and after another slash where mix_unpack is
           pack macos-finish LAUNCHER        drops what the launcher does not need and signs it
           pack linux PROGRAM PAYLOAD
           pack linux-finish LAUNCHER        cuts what no segment has */
 #include "encode.h"
+#include "mix_encode.h"
 #include "linux.h"
 #include "x86_words.h"
 
@@ -174,42 +176,81 @@ static void pack_macos(const char *in, const char *out, const char *cuts) {
     /* The blocks, in the order that macos.h gives. */
     static block b[MAX_BLOCKS];
     int nb = 0;
-    uint32_t code_end = p.stubs.at + p.stubs.size, shared = code_end & ~(PAGE - 1u), constants_end = h.writable, at = 0, group = 0;
+    uint32_t code_end = p.stubs.at + p.stubs.size, at = 0, constants_end = h.writable, starts[3];
+    h.constants = (code_end + PAGE - 1) & ~(PAGE - 1u);
+    for (uint32_t i = code_end; i < h.constants; i++) if (image[i]) die("the constants do not start on a page of their own");
     filter_arm64(image, 0, code_end);
     while (!image[constants_end - 1]) constants_end--;
-    uint32_t middle = code_end + (constants_end - code_end) / 2;
+    const char *more = strchr(cuts, '/');
+    starts[0] = h.constants;
+    for (int i = 1; i < 3; i++) starts[i] = more ? (uint32_t)strtoul(more + 1, (char **)&more, 10) * PAGE : constants_end;
+    for (int i = 1; i < 3; i++) if (starts[i] < starts[i - 1] || starts[i] > constants_end) die("the parts of the constants are out of order");
+    h.mixer = more && *more == '/' ? (uint32_t)strtoul(more + 1, NULL, 10) : 0;
+    uint32_t first_end = starts[1], middle;
+    while (!image[first_end - 1]) first_end--;
+    middle = starts[0] + (first_end - starts[0]) / 2;
     add_block(b, &nb, image, h.writable, h.names_end, 1);
-    add_block(b, &nb, image, code_end, middle, 1);
-    add_block(b, &nb, image, middle, constants_end, 1);
-    add_block(b, &nb, image, shared, code_end, 4);
-    while (at < shared) {
-        uint32_t cut = (uint32_t)strtoul(cuts, (char **)&cuts, 10) * PAGE;
+    add_block(b, &nb, image, starts[0], middle, 1);
+    add_block(b, &nb, image, middle, first_end, 1);
+    for (uint32_t group = 0; at < code_end || group <= GROUPS_AHEAD; group++) {
+        uint32_t cut = (uint32_t)strtoul(cuts, (char **)&cuts, 10) * PAGE, part = group == PROMPT ? 1 : 2;
         cuts += *cuts == ',';
-        if (!cut || cut > shared) cut = shared;
+        if (!cut || cut > code_end) cut = code_end;
+        if (group == PROMPT) h.mixed = (uint32_t)nb;
+        if ((group == PROMPT || group == GROUPS_AHEAD) && starts[part] < constants_end) {
+            uint32_t end = part == 1 ? starts[2] : constants_end;
+            while (!image[end - 1]) end--;
+            add_block(b, &nb, image, starts[part], end, 1);
+        }
+        uint32_t pages = (cut - at + PAGE - 1) / PAGE, size = BLOCK_PAGES * PAGE;
+        if (group >= PROMPT) for (uint32_t parts = (pages + MIXED_PAGES - 1) / MIXED_PAGES; parts; parts = 0) size = (pages + parts - 1) / parts * PAGE;
         while (at < cut) {
-            uint32_t pages = group < PROMPT ? 1 : BLOCK_PAGES, to = cut - at > pages * PAGE ? at + pages * PAGE : cut;
+            uint32_t to = cut - at > size ? at + size : cut;
             add_block(b, &nb, image, at, to, 4);
             at = to;
         }
-        if (group < GROUPS_AHEAD) h.ahead[group++] = (uint32_t)nb;
+        if (group < GROUPS_AHEAD) h.ahead[group] = (uint32_t)nb;
     }
-    while (group < GROUPS_AHEAD) h.ahead[group++] = (uint32_t)nb;
     h.nblocks = (uint32_t)nb;
 
-    bytes sections[SECTIONS], payload = {0};
+    bytes sections[SECTIONS], payload = {0}, classes = {0}, hot = {0}, rest = {0};
     struct packed_block table[MAX_BLOCKS + 1] = {{0}};
-    compress(b, nb, sections);
+    int plain = (int)h.mixed;
+    if (plain < nb && (!h.mixer || h.mixer >= b[plain - 1].bytes + b[plain - 1].size - image)) die("mix_unpack is not in the code that unpacks fast");
+    compress(b, plain, sections);
+    for (int i = CODE; i < nb; i++) if (b[i].unit == 4) put(i < plain ? &hot : &rest, b[i].bytes, (size_t)b[i].size);
+    block list = {.unit = 1};
+    if (rest.n) {
+        classes = choose_patterns((const uint32_t *)(void *)rest.p, (int)(rest.n / 4));
+        list.bytes = classes.p;
+        list.size = (int)classes.n;
+        pack_bytes(&list);
+        h.classes_size = (uint32_t)classes.n;
+        if (classes.n > sizeof(struct mix_list)) die("the list of classes is too long");
+    }
+    for (int i = plain; i < nb; i++) {
+        uint32_t from = (uint32_t)(b[i].bytes - image) - h.constants;
+        bytes out = b[i].unit == 4 ? mix_instructions(&classes, (const uint32_t *)(void *)hot.p, (uint32_t)hot.n / 4, (const uint32_t *)(const void *)b[i].bytes, (uint32_t)b[i].size / 4)
+            : mix_bytes(image + h.constants, first_end - h.constants, from, from + (uint32_t)b[i].size);
+        b[i].packed = out.p;
+        b[i].packed_size = out.n;
+    }
+
     uint32_t src = (uint32_t)(sizeof h + sizeof *table * (size_t)(nb + 1));
     for (int s = 0; s < SECTIONS; s++) h.sections[s] = src, src += (uint32_t)sections[s].n;
+    h.classes = src;
+    src += (uint32_t)list.packed_size;
     for (int i = 0; i < nb; i++) table[i] = (struct packed_block){(uint32_t)(b[i].bytes - image), (uint32_t)b[i].size, src}, src += (uint32_t)b[i].packed_size;
     table[nb].src = src;
     put(&payload, &h, sizeof h);
     put(&payload, table, sizeof *table * (size_t)(nb + 1));
     for (int s = 0; s < SECTIONS; s++) put(&payload, sections[s].p, sections[s].n);
+    put(&payload, list.packed, list.packed_size);
     for (int i = 0; i < nb; i++) put(&payload, b[i].packed, b[i].packed_size);
     put(&payload, "\0\0\0", 4);
     write_file(out, &payload);
-    fprintf(stderr, "%u bytes in %d blocks, and a model of %u, from %u\n", src, nb, table[0].src - h.sections[0], h.size);
+    if (getenv("VERBOSE")) for (int i = 0; i < nb; i++) fprintf(stderr, "%3d %s%s at %6x: %6d to %5zu\n", i, i < plain ? "" : "mixed ", b[i].unit == 4 ? "code" : "bytes", table[i].at, b[i].size, b[i].packed_size);
+    fprintf(stderr, "%u bytes in %d blocks, %d of them mixed, and a model of %u, from %u\n", src, nb, nb - plain, h.classes - h.sections[0], h.size);
 }
 
 static void put_network(bytes *b, uint64_t v, int n) {
