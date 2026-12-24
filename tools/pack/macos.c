@@ -37,8 +37,8 @@ static pid_t owner;
 static atomic_uchar state[MAX_BLOCKS];
 static atomic_uint taken;
 static uint32_t ahead;
-/* What the program wants done on SIGSEGV and SIGBUS. It takes effect at the first fault that is not about packed code. */
-static struct sigaction theirs[2];
+/* What the program wants done on SIGBUS, the signal for a page without access. It takes effect at the first one that is not about packed code. */
+static struct sigaction theirs;
 static atomic_uchar given_back;
 
 static void *find(const char *name) {
@@ -126,18 +126,17 @@ static void on_fault(int sig, siginfo_t *info, void *context) {
     int saved = errno;
     const _STRUCT_MCONTEXT64 *cpu = ((const ucontext_t *)context)->uc_mcontext;
     uint64_t at = cpu->__es.__far - (uint64_t)image;
-    /* 0x20: an instruction could not be fetched. A stale report of an older fault has another pc. */
+    /* 0x20: an instruction could not be fetched. The report can be about an older fault, and then the pc is another one. */
     if (cpu->__es.__esr >> 26 == 0x20 && cpu->__es.__far == cpu->__ss.__pc && at < pack.blocks[SHARED].at) {
         uint32_t i = CODE;
         while (i + 1 < pack.nblocks && at >= pack.blocks[i + 1].at) i++;
         load(i);
     } else {
-        /* A crash, or a signal that somebody sent, and nothing tells which: the kernel reports the address of an older fault with a sent one. Both
-           are the program's own matter from now on. Its handler may be in any block, and gets the signal as soon as this one returns. */
+        /* A crash, or a signal that somebody sent: nothing tells which. Both are the program's own matter from now on. Its handler may be in any
+           block, and gets the signal as soon as this one returns. */
         for (uint32_t i = CODE; i < pack.nblocks; i++) load(i);
         atomic_store(&given_back, 1);
-        set_action(SIGSEGV, &theirs[0], NULL);
-        set_action(SIGBUS, &theirs[1], NULL);
+        set_action(SIGBUS, &theirs, NULL);
         send(sig);
     }
     errno = saved;
@@ -145,10 +144,9 @@ static void on_fault(int sig, siginfo_t *info, void *context) {
 
 /* What the program calls as sigaction, so that it does not replace on_fault. */
 static int hook_sigaction(int sig, const struct sigaction *new, struct sigaction *old) {
-    if ((sig != SIGSEGV && sig != SIGBUS) || atomic_load(&given_back)) return set_action(sig, new, old);
-    struct sigaction *t = &theirs[sig == SIGBUS];
-    struct sigaction before = *t;
-    if (new) *t = *new;
+    if (sig != SIGBUS || atomic_load(&given_back)) return set_action(sig, new, old);
+    struct sigaction before = theirs;
+    if (new) theirs = *new;
     if (old) *old = before;
     return 0;
 }
@@ -199,7 +197,6 @@ int main(int argc, char **argv, char **envp) {
 
     struct sigaction ours = {.sa_mask = ~0u, .sa_flags = SA_SIGINFO};
     ours.sa_sigaction = on_fault;
-    set_action(SIGSEGV, &ours, NULL);
     set_action(SIGBUS, &ours, NULL);
     for (uint32_t i = 0; i < pack.inits_size; i += 4) ((void (*)(void))(image + *(uint32_t *)(image + pack.inits + i)))();
     return ((int (*)(int, char **, char **))(image + pack.entry))(argc, argv, envp);
