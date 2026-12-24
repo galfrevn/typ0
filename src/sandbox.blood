@@ -68,17 +68,30 @@ pub fn guard(cfg: app.config.Config, kind: Kind, cwd: str) -> i32 needs { app.sy
 
 /// Whether PATH finds every program of the line in places that no fence opens for writing, so that it is the program the user has.
 pub fn known_programs(command: str, cwd: str) -> bool needs { std.sys.Fs, std.sys.Env } {
-    let ws = std.path.resolve(cwd) ?? cwd.clone()
     for name in app.shell.programs(command) {
-        for entry in (std.sys.Env.var("PATH") ?? "").split(":") {
-            if !entry.starts_with("/") { return false }
-            if !exists(std.path.join(entry, name)) { continue }
-            let dir = std.path.resolve(entry) ?? ""
-            if dir.is_empty() || dir == ws || dir.starts_with("$ws/") || open_place(dir, ws) || dir.contains("/.cache/") || dir.contains("/Caches/") { return false }
+        for dir in (std.sys.Env.var("PATH") ?? "").split(":") {
+            if !dir.starts_with("/") { return false }
+            if !exists(std.path.join(dir, name)) { continue }
+            if open_folder(dir, cwd) { return false }
             break
         }
     }
     true
+}
+
+/// The path of a program that typ0 itself runs outside: PATH can start with folders of the workspace, where commands may have put another one.
+pub fn program(name: str, cwd: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    for dir in (std.sys.Env.var("PATH") ?? "").split(":") {
+        let path = std.path.join(dir, name)
+        if dir.starts_with("/") && exists(path) && !open_folder(dir, cwd) { return path }
+    }
+    ""
+}
+
+priv fn open_folder(dir: str, cwd: str) -> bool needs { std.sys.Fs } {
+    let ws = std.path.resolve(cwd) ?? cwd.clone()
+    let real = std.path.resolve(dir) ?? ""
+    real.is_empty() || real == ws || real.starts_with("$ws/") || open_place(real, ws) || real.contains("/.cache/") || real.contains("/Caches/")
 }
 
 /// The fences of one agent, made anew for each step, while the model thinks: the files that they are about can change.
