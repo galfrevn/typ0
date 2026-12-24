@@ -60,17 +60,12 @@ else
     fi
 fi
 
-python=python3
-pack=(linux --arch "$(uname -m | sed 's/aarch64/arm64/')")
 if [ "$(uname -s)" = Darwin ]; then
-    pack=(macos --pages "${pages:-}")
-    if ! python3 -c 'import brotli' 2>/dev/null; then
-        python=build/venv/bin/python
-        [ -x "$python" ] || { python3 -m venv build/venv && "$python" -m pip install --quiet --require-hashes -r tools/pack/requirements.txt; } >&2
-    fi
+    tools/pack/pack.sh macos "$out" build/typ0 "${pages:-}"
+else
+    [ -x "$llvm/ld.lld" ] && export LD_LLD="$llvm/ld.lld"
+    cc="$llvm/clang"
+    [ -x "$cc" ] || cc=clang
+    CC="$cc" python3 tools/pack/pack.py --arch "$(uname -m | sed 's/aarch64/arm64/')" --in "$out" --out build/typ0 >&2
 fi
-[ -x "$llvm/ld.lld" ] && export LD_LLD="$llvm/ld.lld"
-cc="$llvm/clang"
-[ -x "$cc" ] || cc=clang
-CC="$cc" "$python" tools/pack/pack.py "${pack[@]}" --in "$out" --out build/typ0 >&2
 printf '%s bytes\n' "$(wc -c < build/typ0 | tr -d '[:space:]')"
