@@ -124,7 +124,7 @@ static const char *events_of(const char *text) {
 
 enum { WEB = 1, ZIPPED, MOVED }; /* the pages */
 /* The model calls two tools, and answers once their results are back. */
-static void reply(FILE *client, const char *body, int page, int known) {
+static void reply(FILE *client, const char *body, int page, int known, int head) {
     const char *kind = page ? "text/html" : "application/json", *content = page ? PAGE : models;
     if (!*body && (page == ZIPPED || page == MOVED)) {
         size_t size = page == ZIPPED ? sizeof PACKED : 0;
@@ -155,6 +155,8 @@ static void reply(FILE *client, const char *body, int page, int known) {
         fprintf(client, "0\r\nx-end: 1\r\n\r\n");
     } else if (*body && way == OLD) fprintf(client, "HTTP/1.0 200 OK\n\n");
     else fprintf(client, "HTTP/1.1 200 OK\r\ncontent-type: %s\r\ncontent-length: %zu\r\n\r\n", kind, strlen(content));
+    /* typ0 opens its connection with a HEAD. A body after it would be read as the answer to the prompt that follows. */
+    if (head) content = "";
     for (const char *next; *content; content = next) {
         const char *end = strstr(content, "\n\n");
         next = end ? end + 2 : content + strlen(content);
@@ -168,9 +170,10 @@ static void *serve(void *arg) {
     FILE *in = fdopen((int)(long)arg, "r"), *out = fdopen(dup((int)(long)arg), "w");
     char line[4096], path[128] = "", *body = calloc(1, sizeof last_request);
     size_t length = 0;
-    int page = 0, open = 0, known = 0, asked = 0;
+    int page = 0, open = 0, known = 0, asked = 0, head = 0;
     while (fgets(line, sizeof line, in)) {
         if (!strncmp(line, "GET ", 4)) page = !strncmp(line + 4, "/page", 5) ? WEB : !strncmp(line + 4, "/packed", 7) ? ZIPPED : !strncmp(line + 4, "/moved", 6) ? MOVED : 0;
+        if (strstr(line, " HTTP/1.1")) head = !strncmp(line, "HEAD ", 5);
         if (strstr(line, " HTTP/1.1")) snprintf(path, sizeof path, "%s", strchr(line, '/')), path[strcspn(path, " ")] = 0;
         if (!strncasecmp(line, "authorization: Bearer ", 22) && strlen(keys_sent) + sizeof path + strlen(line) < sizeof keys_sent) sprintf(keys_sent + strlen(keys_sent), "%s %s", path, line + 22);
         if (strstr(line, " HTTP/1.1")) open = page || strstr(line, "/models"), known = 0;
@@ -181,7 +184,7 @@ static void *serve(void *arg) {
         body[length] = 0;
         if (length) strcpy(last_request, body);
         if (length && ++asked == 2 && way == FORGETFUL) break;
-        reply(out, body, page, open || known || !wanted_key);
+        reply(out, body, page, open || known || !wanted_key, head);
         if (length && way == OLD) break;
         length = 0;
     }
