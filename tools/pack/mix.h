@@ -1,5 +1,5 @@
 /* The stronger compression, for code and texts that can wait: context mixing. Every bit is predicted from what came after the same contexts before,
-   by eight models whose votes are weighed by how well they did. It takes a fifth of a microsecond or more for an instruction, and 2 MB while it runs.
+   by eight models whose votes are weighed by how well they did. It takes a fifth of a microsecond or more for an instruction, and 1 MB while it runs.
    An instruction is a class and up to four numbers. Classes are operations, or those with some of their numbers fixed. A decoder first learns from
    the code or text that is there already (PRIME), which costs little and says a lot about what follows. mix_encode.h writes the format.
    mix.c is a part of the program itself, so that it is packed too; the launcher calls it there. */
@@ -32,7 +32,7 @@ INLINE votes change_of(votes x, int32_t error) { return add_votes((votes)_mm_mul
 
 enum {
     HISTORIES = 4, GUESSES = 4, CONTEXTS = HISTORIES + GUESSES,
-    HISTORY_BITS = 20, GUESS_BITS = 18, /* the sizes of their tables */
+    HISTORY_BITS = 19, GUESS_BITS = 17, /* the sizes of their tables */
     KINDS = 6,      /* of symbols: the class, the four numbers, and rare operations. In a text, its bytes are of kind 0 */
     SYMBOLS = 256,
     CERTAIN = 1 << 13, /* half of the range of a sum of votes */
@@ -186,7 +186,7 @@ INLINE uint32_t mix_class(const struct mixer *m, uint32_t w) {
 static __attribute__((noinline)) void mix_instruction(struct mixer *m, int mode, uint32_t *w, uint8_t *c) {
     uint32_t a = w[-1], b = w[-2], c1 = c[-1], c2 = c[-2], c3 = c[-3], c4 = c[-4], known = 0;
     uint32_t class = SYMBOL(0, c1, CLASSES, m->classes, *c, (c1 << 8 | (a & 31)) * H1, (c1 << 8 | c2) * H2, 0, c1 * H3,
-        (c1 | c2 << 8 | c3 << 16 | c4 << 24) * H4, a * H5, b * H6 + c1 * H3, (c1 << 10 | (a & 1023)) * H2);
+        (c1 | c2 << 8 | c3 << 16 | c4 << 24) * H4, a * H5, b * H6 + c1 * H3, (a >> 25 | b >> 25 << 8 | w[-3] >> 25 << 16) * H2);
     uint32_t x = m->value[class], mask = m->mask[class], all = mode == DECODE ? 0 : *w;
     if (!class) {
         x = SYMBOL(5, 0, FIVE_BITS, 32, all >> 27, 0) << 27;
@@ -196,22 +196,22 @@ static __attribute__((noinline)) void mix_instruction(struct mixer *m, int mode,
 #define NUMBER(kind, shift, bits, ...) { \
         uint32_t ones = (1u << bits) - 1, number = x >> shift & ones; \
         if (!(mask >> shift & 1)) { \
-            uint32_t so_far = (class + known) * H5, in_a = a >> shift & ones, in_b = b >> shift & ones, in_last = last >> shift & ones; \
-            (void)in_a, (void)in_b, (void)in_last; \
+            uint32_t so_far = (class + known) * H5, in_a = a >> shift & ones, in_last = last >> shift & ones; \
+            (void)in_a, (void)in_last; \
             number = SYMBOL(kind, class, bits - 4, ones + 1, all >> shift & ones, __VA_ARGS__); \
             x |= number << shift; \
         } \
         known = (known + number) * H1; \
     }
-    NUMBER(1, 0, 5, so_far + in_a * H1, so_far + c1 * H2, so_far, (top | in_a) * H4,
+    NUMBER(1, 0, 5, so_far + in_a * H1, known * H2, so_far, (top | in_a) * H4,
            (class | c1 << 8 | (a & 31) << 16) * H2 + (c2 | (b & 31) << 8) * H6, so_far + a * H3, so_far + (c2 | c3 << 8) * H6,
            class * H3 + ((a & 31) | (b & 31) << 5 | (w[-3] & 31) << 10) * H4)
-    NUMBER(2, 5, 5, so_far, class * H3, (class | c2 << 8 | in_b << 16) * H4, (top | in_a) * H4,
-           (class | c1 << 8 | (a & 31) << 16) * H2, so_far + (c2 | (b & 31) << 8) * H6, so_far + (c1 | in_a << 8) * H1, class * H3)
+    NUMBER(2, 5, 5, so_far, class * H3, known * H2, (top | in_a) * H4, (class | c1 << 8 | (a & 31) << 16) * H2,
+           so_far + (c2 | (b & 31) << 8) * H6, so_far + (c1 | in_a << 8) * H1, class * H3)
     NUMBER(3, 10, 6, class * H3, (x >> 24) * H6 + known * H2, (class | c1 << 8) * H1, (class | in_last << 8) * H2,
-           (class | c1 << 8) * H2 + (a >> 10 & 0xfff) * H6, so_far, so_far + b * H4, so_far + w[-3] * H4)
-    NUMBER(4, 16, 5, class * H3, (top | in_a) * H4, (class | in_last << 8) * H2, (class | c2 << 8 | in_b << 16) * H4,
-           so_far + (c1 | in_a << 8) * H1, (x >> 24) * H6 + known * H2, so_far + (last >> 10 & 0x7ff) * H6, (class | c1 << 8 | (a & 31) << 16) * H2)
+           (class | c1 << 8) * H2 + (a >> 10 & 0xfff) * H6, so_far, so_far + b * H4, so_far + (a >> 10 & 0xfff) * H4)
+    NUMBER(4, 16, 5, class * H3, (top | in_a) * H4, (class | in_last << 8) * H2, known * H2, so_far + (c1 | in_a << 8) * H1,
+           (x >> 24) * H6 + known * H2, so_far + (last >> 10 & 0x7ff) * H6, (class | c1 << 8 | (a & 31) << 16) * H2)
 #undef NUMBER
     m->last[x >> 21] = x;
     *w = x;
@@ -332,7 +332,8 @@ static __attribute__((noinline)) void mix_prime(struct mixer *m, uint32_t *w, ui
 /* The list of classes for mix_read_classes takes no more than this. */
 struct mix_list { uint8_t bytes[SYMBOLS * 7]; };
 
-/* What the launcher wants unpacked: n instructions behind the `known` ones at `words`, or n bytes to `text`, after learning from known ones. */
+/* What the launcher wants unpacked: n instructions to `words`, after learning from the known ones that are there, or n bytes to `text`, after learning
+   from others. */
 struct mix_work {
     struct mixer *memory; /* zeros */
     const uint8_t *src;

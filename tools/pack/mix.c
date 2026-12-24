@@ -10,5 +10,10 @@ void mix_unpack(const struct mix_work *work) {
     }
     mix_read_classes(m, work->classes, work->classes_end);
     mix_prime(m, work->words, work->class_of, work->known);
-    mix_unpack_instructions(m, work->src, work->words + work->known, work->class_of + work->known, work->n);
+    /* Of those it needs the last four from now on, and what it unpacks can take the place of the others. */
+    for (int32_t i = -4; i < 0; i++) {
+        work->words[i] = work->words[(int32_t)work->known + i];
+        work->class_of[i] = work->class_of[(int32_t)work->known + i];
+    }
+    mix_unpack_instructions(m, work->src, work->words, work->class_of, work->n);
 }
