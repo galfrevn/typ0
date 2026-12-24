@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Builds build/typ0, one file that unpacks itself in memory, and build/typ0-raw, the same program before packing, for debuggers.
-# With LLVM 21 or later (LLVM_BIN, Homebrew or apt) the IR goes through tools/shrink.blood on its way; without it, this is a plain build.
-# Repeated code stays (no outliner), because the compressor folds it better.
+# With LLVM 21 or later (LLVM_BIN, Homebrew or apt) the IR goes through tools/shrink.blood and tools/shrink2.c on its way, and csrc/std.c
+# replaces large parts of Blood's std; without it, this is a plain build.
+# Repeated code stays (no outliner), because the compressor folds it better. For the same reason code generation is kept plain: the basic
+# register allocator, no scheduling and nothing hoisted give more instructions, but the same ones again and again.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.blood/bin:$PATH"
@@ -19,6 +21,7 @@ tool() { # NAME ARGS...: runs tools/NAME.blood, which blood compiles only when i
 if [ -z "$llvm" ]; then
     blood build --release --opt z --lto full -o "$out"
 else
+    plain=(-regalloc=basic -enable-misched=false -disable-machine-licm -disable-machine-cse -phi-elim-split-all-critical-edges)
     if [ "$(uname -s)" = Darwin ]; then
         cc=cc
         target=(--target=arm64-apple-macosx15.0 -mcpu=apple-m1 -mno-outline)
@@ -26,34 +29,41 @@ else
         order=-Wl,-order_file,
     else
         cc="$llvm/clang"
-        target=(-ffunction-sections -fdata-sections -fPIE -fno-ident -fno-asynchronous-unwind-tables)
-        [ "$(uname -m)" = x86_64 ] && target+=(-mllvm -x86-cmov-converter=false)
+        target=(-ffunction-sections -fdata-sections -fPIE -fno-ident)
         link=(-pie "--ld-path=$llvm/ld.lld" -Wl,--gc-sections -Wl,--icf=all -Wl,-O2 -Wl,-s -Wl,-z,norelro -Wl,--build-id=none
             -Wl,--no-warn-symbol-ordering -lm -ldl -pthread)
         order=-Wl,--symbol-ordering-file,
     fi
+    if [ "$(uname -m)" = x86_64 ]; then plain+=(-x86-cmov-converter=false); else plain+=(-homogeneous-prolog-epilog -frame-helper-size-threshold=6); fi
+    codegen=(-mllvm -disable-lsr -mllvm -enable-machine-outliner=never)
+    for flag in "${plain[@]}"; do codegen+=(-mllvm "$flag"); done
     work="$(mktemp -d)"
     trap 'rm -rf "$work"' EXIT
 
-    # The C files compile meanwhile; if one fails, so does the link.
-    for file in term net proc mcp search bind; do "$cc" "${target[@]}" -std=c11 -Oz -Icsrc -c "csrc/$file.c" -o "$work/$file.o" & done
+    # The C files go through the optimizer together with Blood's code, all but the assembly of bind.c.
+    "$cc" -std=c11 -O2 -D_GNU_SOURCE tools/shrink2.c -o "$work/shrink2"
+    for file in term net proc mcp search std; do
+        "$llvm/clang" "${target[@]}" -std=c23 -Oz -Icsrc -fno-stack-protector -fno-asynchronous-unwind-tables \
+            -Xclang -disable-llvm-passes -S -emit-llvm "csrc/$file.c" -o "$work/$file.ll"
+    done
+    "$cc" "${target[@]}" -std=c11 -Oz -c csrc/bind.c -o "$work/bind.o"
     blood build --emit ir -o "$work/ir" >/dev/null
-    "$llvm/llvm-link" "$work"/ir/*.ll -S -o "$work/all.ll" 2>/dev/null
+    "$llvm/llvm-link" "$work"/ir/*.ll "$work"/{term,net,proc,mcp,search,std}.ll -S -o "$work/linked.ll" 2>/dev/null
+    "$work/shrink2" std "$work/linked.ll" "$work/all.ll"
     tool shrink early "$work/all.ll" "$work/early.ll"
-    "$llvm/opt" -internalize-public-api-list=main -enable-gvn-hoist -enable-gvn-sink -disable-licm-promotion \
+    "$llvm/opt" -internalize-public-api-list=main -disable-licm-promotion -inline-threshold=0 \
         -passes='internalize,default<O2>,lto<O2>,mergefunc,globaldce' "$work/early.ll" -S -o "$work/opt.ll"
     tool shrink late "$work/opt.ll" "$work/late.ll"
-    "$llvm/opt" -passes='function(simplifycfg,dce,adce,simplifycfg),mergefunc,globaldce' "$work/late.ll" -o "$work/small.bc"
-    "$llvm/clang" "${target[@]}" -Oz -Wno-override-module -mllvm -disable-lsr -mllvm -enable-machine-outliner=never \
-        -c "$work/small.bc" -o "$work/small.o"
+    "$llvm/opt" -passes='function(simplifycfg,dce,adce,simplifycfg),mergefunc,globaldce,function(instnamer)' "$work/late.ll" -S -o "$work/named.ll"
+    "$work/shrink2" slots "$work/named.ll" "$work/small.ll"
+    "$llvm/clang" "${target[@]}" -Oz -Wno-override-module "${codegen[@]}" -c "$work/small.ll" -o "$work/small.o"
     tool order "$work/small.o" "$work/similar.txt"
     if [ "$(uname -s)" = Darwin ]; then
         tools/pack/hot.sh order "$work/similar.txt" > "$work/order.txt"
     else
         mv "$work/similar.txt" "$work/order.txt"
     fi
-    wait
-    "$cc" "${target[@]}" -o "$out" "$work"/{bind,term,small,net,proc,mcp,search}.o "${link[@]}" "$order$work/order.txt"
+    "$cc" "${target[@]}" -o "$out" "$work"/{bind,small}.o "${link[@]}" "$order$work/order.txt"
     if [ "$(uname -s)" = Darwin ]; then
         pages="$(tools/pack/hot.sh pages "$out")"
         strip "$out" 2>/dev/null

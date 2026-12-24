@@ -16,7 +16,8 @@ if [ "$1" = order ]; then cat "$2"; else nm -n "$2" | awk 'NF == 3 { print $3, $
         return name
     }
     function hashed(name) { return match(name, /_[0-9a-f]+$/) && RLENGTH > 20 }
-    function group(name) { return name in of ? of[name] : plain(name) in of ? of[plain(name)] : groups + 1 }
+    # The shared starts and ends of functions run with whatever runs first.
+    function group(name) { return name ~ /^_OUTLINED_FUNCTION_/ ? 1 : name in of ? of[name] : plain(name) in of ? of[plain(name)] : groups + 1 }
     function offset(hex, i, n) {
         for (i = length(hex) - 7; i <= length(hex); i++) n = n * 16 + index("123456789abcdef", substr(hex, i, 1))
         return n
