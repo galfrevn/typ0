@@ -681,3 +681,124 @@ pub fn unified(old: str, new: str, path: str) -> str {
     }
     std.bytes.Bytes.into_str_lossy(move out)
 }
+
+/// Changed lines: bytes `from..to` of the base became bytes `at..end` of the other text.
+@derive(Copy) priv struct Hunk { from: u64, to: u64, at: u64, end: u64 }
+
+priv fn hunks(base: str, other: str) -> Vec<Hunk> {
+    let a: Vec<Line> = []
+    let b: Vec<Line> = []
+    split_lines(base, mut a)
+    split_lines(other, mut b)
+    let out: Vec<Hunk> = []
+    let x: u64 = 0
+    let y: u64 = 0
+    let open = false
+    for op in build_ops(a, base, b, other) {
+        if op.kind is .Equal {
+            x = after_line(a[op.old_idx])
+            y = after_line(b[op.new_idx])
+            open = false
+            continue
+        }
+        if !open { out.push(Hunk { from: x, to: x, at: y, end: y }) }
+        open = true
+        let last = out.len() - 1
+        if op.kind is .Remove {
+            x = after_line(a[op.old_idx])
+            out[last].to = x
+        } else {
+            y = after_line(b[op.new_idx])
+            out[last].end = y
+        }
+    }
+    out
+}
+
+priv fn after_line(l: Line) -> u64 { l.end + (if l.nl { 1 } else { 0 }) }
+
+/// Both changes of `base` in one text, or None when they touch the same or neighbouring lines in different ways.
+pub fn merge(base: str, ours: str, theirs: str) -> Option<str> {
+    let a = hunks(base, ours)
+    let b = hunks(base, theirs)
+    let out = std.bytes.Bytes.with_capacity(ours.len() + 64)
+    let done: u64 = 0
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len() || j < b.len() {
+        let mine = j == b.len() || (i < a.len() && a[i].from <= b[j].from)
+        let h = if mine { a[i] } else { b[j] }
+        let text: view str = if mine { ours[h.at..h.end] } else { theirs[h.at..h.end] }
+        if i < a.len() && j < b.len() && a[i].from <= b[j].to && b[j].from <= a[i].to {
+            if a[i].from != b[j].from || a[i].to != b[j].to || ours[a[i].at..a[i].end] != theirs[b[j].at..b[j].end] { return .None }
+            i += 1
+            j += 1
+        } else if mine {
+            i += 1
+        } else {
+            j += 1
+        }
+        out.push_str(base[done..h.from])
+        out.push_str(text)
+        done = h.to
+    }
+    out.push_str(base[done..])
+    .Some(out.into_str() ?? return .None)
+}
+
+priv const SIGNS: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+/// Four signs for every line of `text`: enough for `since` to find the changed ones, without keeping the text.
+pub fn digest(text: str) -> str {
+    let out = std.text.with_capacity(text.len() / 6 + 8)
+    let lines: Vec<Line> = []
+    split_lines(text, mut lines)
+    for l in lines {
+        for i in 0..4 { out.push_byte(SIGNS.byte((l.hash >> (i * 6)) & 63)) }
+        if l.nl { out.push_byte('\n') }
+    }
+    out
+}
+
+/// The changed lines of `text` against the digest of its older version, with their numbers, at most `cap` of them.
+pub fn since(old: str, text: str, cap: u64) -> str {
+    let now = digest(text)
+    let a: Vec<Line> = []
+    let b: Vec<Line> = []
+    let lines: Vec<Line> = []
+    split_lines(old, mut a)
+    split_lines(now, mut b)
+    split_lines(text, mut lines)
+    let ops = build_ops(a, old, b, now)
+    let out = ""
+    let shown: u64 = 0
+    let line: u64 = 0
+    let i: u64 = 0
+    while i < ops.len() {
+        if ops[i].kind is .Equal {
+            line = ops[i].new_idx + 1
+            i += 1
+            continue
+        }
+        let gone: u64 = 0
+        let first = line
+        while i < ops.len() && !(ops[i].kind is .Equal) {
+            if ops[i].kind is .Add { line = ops[i].new_idx + 1 } else { gone += 1 }
+            i += 1
+        }
+        if shown + line - first > cap {
+            out.push("[more changes from line ${first + 1} on]\n")
+            break
+        }
+        shown += line - first
+        if line == first {
+            out.push("[$gone lines gone after line $line]\n")
+        } else if gone == 0 {
+            out.push("[new lines after line $first]\n")
+        } else {
+            out.push("[$gone old lines replaced after line $first]\n")
+        }
+        for k in first..line { out.push("${k + 1}\t${text[lines[k].start..lines[k].end]}\n") }
+    }
+    out
+}

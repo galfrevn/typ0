@@ -147,7 +147,8 @@ pub struct Agent {
 }
 
 pub fn Agent.new(move cfg: app.config.Config, cwd: str, session: str) -> Agent {
-    Agent { cfg: move cfg, cwd: cwd.clone(), session: session.clone() }
+    let undo = app.files.Undo { log: app.checkpoint.Log { session: session.clone() } }
+    Agent { cfg: move cfg, cwd: cwd.clone(), session: session.clone(), undo: undo }
 }
 
 /// The session's blood type from the last turn's tools and usage.
@@ -162,6 +163,7 @@ pub fn Agent.submit(mut a: Agent, prompt: str) needs { app.sys.C, std.sys.Fs, st
         return
     }
     agent_prepare_turn(mut a)
+    a.undo.log.begin(prompt, app.sys.C.unix_ms())
     agent_flush_job_notes(mut a)
     a.msgs.push(app.types.Msg { role: .User, text: prompt.clone() })
     agent_save_new(mut a)
@@ -471,6 +473,7 @@ priv fn agent_prepare_turn(mut a: Agent) needs { app.sys.C, std.sys.Fs, std.sys.
         a.msgs.push(sys)
         std.Vec.append_move(mut a.msgs, move old)
     }
+    if !a.session_synced && a.msgs.len() > 1 { a.undo.recall(a.msgs, app.session.saved_at(a.session), a.cwd) }
     a.step = 0
     a.used = app.types.Usage {}
     a.results.clear()
@@ -661,6 +664,7 @@ priv fn agent_finish_turn(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, 
 
 priv fn agent_start_queued_turn(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     agent_prepare_turn(mut a)
+    a.undo.log.begin(a.queued[0], app.sys.C.unix_ms())
     agent_flush_job_notes(mut a)
     agent_append_queued(mut a)
     agent_save_new(mut a)
@@ -938,8 +942,8 @@ priv fn agent_may_run(mut a: Agent, pos: u64, call: app.types.ToolCall) -> bool 
     if pos >= a.calls.len() { return false }
     if call.name == "ask_user" { a.calls[pos].approved = true; return true }
     if a.calls[pos].approved { return true }
-    let key = agent_approval_key(call.clone())
-    let gate = agent_gate_call(call)
+    let gate = a.undo.gate(agent_gate_call(call), a.cwd)
+    let key = agent_approval_key(gate)
     let ok = a.session_allowed.contains(key) || app.permit.check(a.cfg.mode, gate, a.cwd) == .Run
     if ok {
         a.calls[pos].approved = true
@@ -1480,8 +1484,8 @@ priv fn agent_script_advance(mut a: Agent, mut out: Vec<Event>) needs { app.sys.
             continue
         }
         if !a.script_approved {
-            let key = agent_approval_key(call.clone())
-            let gate = agent_gate_call(call.clone())
+            let gate = a.undo.gate(agent_gate_call(call.clone()), a.cwd)
+            let key = agent_approval_key(gate)
             let allowed = call.name == "ask_user" || a.session_allowed.contains(key) ||
                 app.permit.check(a.cfg.mode, gate.clone(), a.cwd) == .Run
             if !allowed {
@@ -1547,7 +1551,7 @@ priv fn agent_poll_tools(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, s
             if !agent_may_run(mut a, pos, call.clone()) {
                 a.approval_pos = pos.to_i64()
                 a.phase = .Approval
-                out.push(.NeedApproval(agent_gate_call(call)))
+                out.push(.NeedApproval(a.undo.gate(agent_gate_call(call), a.cwd)))
                 return
             }
         }
@@ -1910,6 +1914,7 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env } {
         agent_record_result(mut a, pos, mut r, mut out)
         return
     }
+    let _ = std.hot.with_box_mut<app.subagent.Pool, bool>(a.pool) { p => { app.subagent.Pool.share(mut p, a.undo.log); true } }
     agent_began(mut a, pos, call, mut out)
     a.task_pos = pos.to_i64()
     a.task_used = app.types.Usage {}
