@@ -68,4 +68,12 @@ void sys_forget_typed(void);  // what was typed before a question is no answer t
 int32_t sys_grep_scan(const uint8_t *root, size_t root_len, const uint8_t *rels, size_t rels_len,
                       const uint8_t *needle, size_t needle_len, int32_t flags,
                       uint8_t *hits, size_t hits_len);
+
+// ---- files.c: files by their real path, without following any link
+int32_t sys_file_look(const uint8_t *path, size_t len, uint64_t *out, size_t cap);
+int64_t sys_file_read(const uint8_t *path, size_t len, uint8_t *buf, size_t cap);
+int32_t sys_file_save(const uint8_t *path, size_t len, const uint8_t *data, size_t size, uint32_t mode, uint64_t stamp);
+int32_t sys_file_remove(const uint8_t *path, size_t len, uint64_t stamp, size_t keep);
+int64_t sys_run(const uint8_t *argv, size_t argv_len, const uint8_t *env, size_t env_len, const uint8_t *input, size_t input_len,
+                uint8_t *out, size_t cap, uint32_t ms);  // argv and env: parts that end in a zero byte
 #endif
