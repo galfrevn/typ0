@@ -207,6 +207,8 @@ priv fn app_ask_key(mut ui: App, name: str) {
     ui.login = true
     ui.secret.secret = true
     ui.secret.set("")
+    // Whoever asks for the question answers it at once; a key must not land in the prompt.
+    ui.quiet_until = 0
 }
 
 priv fn app_busy(a: App) -> bool {
@@ -334,6 +336,8 @@ priv fn app_key_rows(ui: App, cols: u64, now: u64) -> Vec<str> {
     else { ask.push("enter save    esc not now; /model also has models on your own computer") }
     let rows: Vec<str> = [""]
     for row in app.width.wrap(ask, cols, "  ", "  ") { rows.push(app.style.paint(app.style.DIM, row)) }
+    // What is typed stays in a small window.
+    rows.truncate(ui.scr.rows.saturating_sub(2))
     rows
 }
 
@@ -718,6 +722,11 @@ priv fn app_step_walk(mut ui: App, now: u64) needs { app.sys.C, std.sys.Fs } {
 }
 
 priv fn app_close_menu(mut ui: App) {
+    if ui.menu_kind == MENU_THEME {
+        ui.theme = ui.theme_prev
+        ui.theme_chosen = ui.theme_chosen_prev
+        ui.force_live = true
+    }
     ui.picker = .None
     ui.menu_kind = MENU_NONE
     ui.menu = app.menu.Menu { title: "", items: [] }
@@ -1296,6 +1305,7 @@ priv fn app_replace_agent(mut ui: App, sid: str, move msgs: Vec<app.types.Msg>) 
     ui.stuck = false
     app.agent.Agent.move_jobs_to(mut ui.a, mut next)
     ui.a.stop_all()
+    next.told = std.mem.take(mut ui.a.told)
     ui.a.undo.log.close()
     // What is typed and what waits belongs to the user, not to the conversation; the notes are about files that this one never saw.
     app_take_back(mut ui)
@@ -1587,11 +1597,12 @@ priv fn app_take_key(mut ui: App, key: str, now: u64) needs { app.sys.C, std.sys
 priv fn app_poll_key(mut ui: App, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     let key = ui.check.key.clone()
     let .Some(v) = ui.check.poll() else { return }
-    if ui.login {
+    // By now the question may be closed, or about a provider, who must not get this key. /credits asks with the one in use.
+    if key != ui.a.cfg.key || (ui.login && ui.login_name.is_empty()) {
+        ui.login_name = ""
         app_use_key(mut ui, key, v, now)
         return
     }
-    app_clear_note(mut ui)
     app_notice_block(mut ui, if v.text.is_empty() { "Could not read credits" } else { v.text }, !v.good)
 }
 
@@ -1599,11 +1610,14 @@ priv fn app_poll_key(mut ui: App, now: u64) needs { app.sys.C, std.sys.Fs, std.s
 @inline(never)
 priv fn app_use_key(mut ui: App, key: str, move v: app.login.Verdict, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     let works = v.good
-    ui.secret.set("")
-    ui.login = !v.keep
-    v.save(ui.login_name, key)
+    let asked = std.mem.replace(mut ui.login, false)
+    let name = ui.login_name.clone()
+    if v.keep { ui.secret.set("") } else { app_ask_key(mut ui, name) }
+    v.save(name, key)
     app_notice_block(mut ui, v.text, !v.good)
     if ui.login { return }
+    // A panel may have waited under the question: what is typed now is no answer to it.
+    if asked { ui.quiet_until = std.u64.saturating_add(now, QUIET_MS) }
     if ui.login_name.is_empty() { ui.a.cfg.key = key.clone() } else { ui.a.cfg.providers = app.config.load().providers }
     let held = std.mem.replace(mut ui.held, false)
     if !works { return }
@@ -1802,8 +1816,9 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
         }
         .Credits => {
             if ui.a.cfg.key.is_empty() { app_ask_key(mut ui, "") } else {
+                ui.check.stop()
                 ui.check = app.login.start(ui.a.cfg.base, ui.a.cfg.key)
-                app_stick_note(mut ui, app.login.ASKING.clone())
+                app_flash_note(mut ui, app.login.ASKING.clone(), now)
             }
         }
         .Theme => {
@@ -2007,11 +2022,6 @@ priv fn app_handle_menu_key(mut ui: App, k: app.keys.Key, now: u64) needs { app.
     let typed = ui.menu_kind == MENU_SLASH || ui.menu_kind == MENU_FILES
     if k is .Esc {
         if ui.menu_kind == MENU_FILES { ui.mention = Mention {} }
-        if ui.menu_kind == MENU_THEME {
-            ui.theme = ui.theme_prev
-            ui.theme_chosen = ui.theme_chosen_prev
-            ui.force_live = true
-        }
         app_close_menu(mut ui)
         return
     }
@@ -2558,9 +2568,7 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env } {
             }
             .StepEnd => {
                 app_flush_tool_group(mut ui, cols)
-                for notice in [ui.a.undo.notice(), std.mem.take(mut ui.a.told).trim()] {
-                    if !notice.is_empty() { app_notice_block(mut ui, notice, false) }
-                }
+                app_tell(mut ui)
                 ui.spinner_word = "Working"
                 ui.paint_dirty = true
             }
@@ -2607,12 +2615,21 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     }
 }
 
+/// What the user must hear about the commands that have ended.
+@inline(never)
+priv fn app_tell(mut ui: App) {
+    for notice in [ui.a.undo.notice(), std.mem.take(mut ui.a.told).trim()] {
+        if !notice.is_empty() { app_notice_block(mut ui, notice, false) }
+    }
+}
+
 @inline(never)
 priv fn app_turn_end(mut ui: App, now: u64) needs { app.sys.C, std.sys.Env } {
     let cols = ui.scr.cols
     app_take_reply(mut ui)
     app_set_approval_none(mut ui)
     app_flush_tool_group(mut ui, cols)
+    app_tell(mut ui)
     let elapsed = app_now_sub(now, ui.turn_started_ms)
     let used = ui.a.ended
     ui.last_results = ui.turn_results.clone()
