@@ -303,7 +303,7 @@ priv fn push_styled(mut out: std.text.Builder, paint: str, text: str, a: u64, b:
 
 priv fn tok(mut out: std.text.Builder, text: str, run: u64, a: u64, b: u64, paint: str) {
     if b <= a { return }
-    if a > run && a >= run { out.push_str_range(text, run, a - run) }
+    if a > run { out.push_str_range(text, run, a - run) }
     push_styled(mut out, paint, text, a, b)
 }
 
@@ -466,53 +466,28 @@ priv fn emit_string(mut out: std.text.Builder, text: str, a: u64, b: u64, esc: u
     let i = a
     while i < b {
         let c = text.byte(i)
+        let e: u64 = 0
+        let mark: str = app.style.INTERP
         if (interp & 16) != 0 && c == '\\' && i + 1 < b && text.byte(i + 1) == '(' {
-            let e = find_paren(text, i + 2, b)
-            emit_part(mut out, text, seg, i, e, paint, app.style.INTERP)
-            i = e
-            seg = i
-            continue
-        }
-        if esc == 1 && c == '\\' {
-            let e = if i + 1 < b { hl_step(text, i + 1, b) } else { b }
-            emit_part(mut out, text, seg, i, e, paint, app.style.ESCAPE)
-            i = e
-            seg = i
-            continue
-        }
-        if esc == 2 && (c == '"' || c == '\'') && i + 1 < b && text.byte(i + 1) == c {
-            emit_part(mut out, text, seg, i, i + 2, paint, app.style.ESCAPE)
-            i += 2
-            seg = i
-            continue
-        }
-        if (interp & 1) != 0 && c == '#' && i + 1 < b && text.byte(i + 1) == '{' {
-            let e = find_brace(text, i + 2, b)
-            emit_part(mut out, text, seg, i, e, paint, app.style.INTERP)
-            i = e
-            seg = i
-            continue
-        }
-        if (interp & 2) != 0 && c == '$' && i + 1 < b && text.byte(i + 1) == '{' {
-            let e = find_brace(text, i + 2, b)
-            emit_part(mut out, text, seg, i, e, paint, app.style.INTERP)
-            i = e
-            seg = i
-            continue
-        }
-        if (interp & 4) != 0 && c == '$' {
-            let e = var_end(text, i, b)
-            if e > i {
-                emit_part(mut out, text, seg, i, e, paint, app.style.INTERP)
-                i = e
-                seg = i
-                continue
-            }
-        }
-        if (interp & 8) != 0 && c == '{' {
+            e = find_paren(text, i + 2, b)
+        } else if esc == 1 && c == '\\' {
+            e = if i + 1 < b { hl_step(text, i + 1, b) } else { b }
+            mark = app.style.ESCAPE
+        } else if esc == 2 && (c == '"' || c == '\'') && i + 1 < b && text.byte(i + 1) == c {
+            e = i + 2
+            mark = app.style.ESCAPE
+        } else if (((interp & 1) != 0 && c == '#') || ((interp & 2) != 0 && c == '$'))
+            && i + 1 < b && text.byte(i + 1) == '{' {
+            e = find_brace(text, i + 2, b)
+        } else if (interp & 4) != 0 && c == '$' {
+            let v = var_end(text, i, b)
+            if v > i { e = v }
+        } else if (interp & 8) != 0 && c == '{' {
             if i + 1 < b && text.byte(i + 1) == '{' { i += 2; continue }
-            let e = find_brace(text, i + 1, b)
-            emit_part(mut out, text, seg, i, e, paint, app.style.INTERP)
+            e = find_brace(text, i + 1, b)
+        }
+        if e > i {
+            emit_part(mut out, text, seg, i, e, paint, mark)
             i = e
             seg = i
             continue
@@ -521,7 +496,6 @@ priv fn emit_string(mut out: std.text.Builder, text: str, a: u64, b: u64, esc: u
     }
     if seg < b { push_styled(mut out, paint, text, seg, b) }
 }
-
 priv fn hash16(text: str, a: u64, b: u64) -> u64 {
     let h: u64 = 5381
     let i = a
@@ -532,6 +506,29 @@ priv fn hash16(text: str, a: u64, b: u64) -> u64 {
     h
 }
 
+// Character classes for numeric scanning.
+priv const NUMCLASS: [u8; 256] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 64, 0, 64, 64, 0, 125, 125, 117, 117, 117, 117, 117, 117, 101, 101, 64, 0,
+    0, 0, 0, 0, 0, 36, 36, 36, 36, 36, 36, 32, 32, 32, 32, 32, 32, 32, 32, 32,
+    32, 32, 32, 32, 96, 32, 32, 32, 32, 32, 96, 0, 0, 0, 0, 37, 0, 36, 36, 36,
+    36, 36, 36, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32, 32,
+    32, 32, 32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 101, 101,
+    0, 0, 0, 0, 0, 101, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+]
+
+priv fn run_mask(text: str, j0: u64, n: u64, mask: u64) -> u64 {
+    let j = j0
+    while j < n && (NUMCLASS[text.byte(j).to_u64()].to_u64() & mask) != 0 { j += 1 }
+    j
+}
+
 @inline(never)
 priv fn scan_num(text: str, i: u64, n: u64, toml: bool, css: bool) -> u64 {
     let j = i
@@ -540,46 +537,28 @@ priv fn scan_num(text: str, i: u64, n: u64, toml: bool, css: bool) -> u64 {
     let d: u64 = if j < n { text.byte(j).to_u64() } else { 0 }
     if d == '0' && j + 1 < n {
         let x = lower(text.byte(j + 1))
-        if x == 'x' {
-            j += 2
-            while j < n && (is_digit(text.byte(j)) || (lower(text.byte(j)) >= 'a' && lower(text.byte(j)) <= 'f') || text.byte(j) == '_') { j += 1 }
-            return j
-        }
-        if x == 'b' {
-            j += 2
-            while j < n && (text.byte(j) == '0' || text.byte(j) == '1' || text.byte(j) == '_') { j += 1 }
-            return j
-        }
-        if x == 'o' {
-            j += 2
-            while j < n && ((text.byte(j) >= '0' && text.byte(j) <= '7') || text.byte(j) == '_') { j += 1 }
-            return j
-        }
+        if x == 'x' { return run_mask(text, j + 2, n, 4) }
+        if x == 'b' { return run_mask(text, j + 2, n, 8) }
+        if x == 'o' { return run_mask(text, j + 2, n, 16) }
     }
-    while j < n && (is_digit(text.byte(j)) || text.byte(j) == '_') { j += 1 }
+    j = run_mask(text, j, n, 1)
     if j + 1 < n && text.byte(j) == '.' && is_digit(text.byte(j + 1)) {
-        j += 1
-        while j < n && (is_digit(text.byte(j)) || text.byte(j) == '_') { j += 1 }
+        j = run_mask(text, j + 1, n, 1)
     }
     if j < n && (text.byte(j) == 'e' || text.byte(j) == 'E') {
         let k = j + 1
         if k < n && (text.byte(k) == '+' || text.byte(k) == '-') { k += 1 }
         if k < n && is_digit(text.byte(k)) {
-            j = k + 1
-            while j < n && (is_digit(text.byte(j)) || text.byte(j) == '_') { j += 1 }
+            j = run_mask(text, k + 1, n, 1)
         }
     }
-    while j < n && (is_alpha(text.byte(j)) || text.byte(j) == '_' || is_digit(text.byte(j))) { j += 1 }
+    j = run_mask(text, j, n, 32)
     if css && j < n && text.byte(j) == '%' { j += 1 }
     if toml && j > i && j < n && (text.byte(j) == '-' || text.byte(j) == ':') {
-        while j < n {
-            let x = text.byte(j)
-            if is_digit(x) || x == '-' || x == ':' || x == '.' || x == 'T' || x == 'Z' || x == '+' { j += 1 } else { break }
-        }
+        j = run_mask(text, j, n, 64)
     }
     j
 }
-
 priv fn all_caps(text: str, s: u64, e: u64) -> bool {
     let k = s
     while k < e && text.byte(k) == '_' { k += 1 }
@@ -656,65 +635,45 @@ priv fn md_inline(mut out: std.text.Builder, text: str, from: u64, n: u64) {
     let i = from
     while i < n {
         let c = text.byte(i)
+        let e: u64 = 0
+        let mark: str = ""
         if c == '`' {
             let close = find_plain(text, i + 1, "`")
-            if close < n {
-                if i > run { out.push_str_range(text, run, i - run) }
-                push_styled(mut out, app.style.STRING, text, i, close + 1)
-                i = close + 1
-                run = i
-                continue
-            }
+            if close < n { e = close + 1; mark = app.style.STRING }
         }
         if c == '[' || (c == '!' && i + 1 < n && text.byte(i + 1) == '[') {
             let b = if c == '!' { i + 2 } else { i + 1 }
             let rb = find_plain(text, b, "]")
             if rb < n && rb + 1 < n && text.byte(rb + 1) == '(' {
                 let rp = find_plain(text, rb + 2, ")")
-                if rp < n {
-                    if i > run { out.push_str_range(text, run, i - run) }
-                    push_styled(mut out, app.style.LINK, text, i, rp + 1)
-                    i = rp + 1
-                    run = i
-                    continue
-                }
+                if rp < n { e = rp + 1; mark = app.style.LINK }
             }
         }
         if (c == '*' || c == '_') && i + 1 < n && text.byte(i + 1) == c {
             let needle = if c == '*' { "**" } else { "__" }
             let close = find_plain(text, i + 2, needle)
-            if close < n {
-                if i > run { out.push_str_range(text, run, i - run) }
-                push_styled(mut out, app.style.KEYWORD, text, i, close + 2)
-                i = close + 2
-                run = i
-                continue
-            }
+            if close < n { e = close + 2; mark = app.style.KEYWORD }
         }
         if c == '\\' && i + 1 < n {
-            if i > run { out.push_str_range(text, run, i - run) }
-            let e = hl_step(text, i + 1, n)
-            push_styled(mut out, app.style.ESCAPE, text, i, e)
-            i = e
-            run = i
-            continue
+            e = hl_step(text, i + 1, n)
+            mark = app.style.ESCAPE
         }
         if c == '&' {
             let j = i + 1
             while j < n && j - i < 12 && (is_alpha(text.byte(j)) || is_digit(text.byte(j)) || text.byte(j) == '#') { j += 1 }
-            if j < n && text.byte(j) == ';' {
-                if i > run { out.push_str_range(text, run, i - run) }
-                push_styled(mut out, app.style.CONSTANT, text, i, j + 1)
-                i = j + 1
-                run = i
-                continue
-            }
+            if j < n && text.byte(j) == ';' { e = j + 1; mark = app.style.CONSTANT }
+        }
+        if e > i {
+            if i > run { out.push_str_range(text, run, i - run) }
+            push_styled(mut out, mark, text, i, e)
+            i = e
+            run = i
+            continue
         }
         i += 1
     }
     if run < n { out.push_str_range(text, run, n - run) }
 }
-
 priv fn md_line(text: str) -> str {
     let n = text.len()
     let out = std.text.Builder.with_capacity(n + 32)
@@ -980,14 +939,8 @@ priv fn line_raw(text: str, lang: str, mut state: u64) -> str {
         if state != 0 {
             let kind = state & 15
             let par = state >> 4
-            if kind == 3 {
-                let (end, closed) = triple_str(mut out, text, run, i, i, n, '\'', (par >> 8) & 3, par & 255)
-                i = end
-                run = i
-                if closed { state = 0; continue }
-                break
-            } else if kind == 4 {
-                let (end, closed) = triple_str(mut out, text, run, i, i, n, '"', (par >> 8) & 3, par & 255)
+            if kind == 3 || kind == 4 {
+                let (end, closed) = triple_str(mut out, text, run, i, i, n, if kind == 3 { '\'' } else { '"' }, (par >> 8) & 3, par & 255)
                 i = end
                 run = i
                 if closed { state = 0; continue }
@@ -1137,34 +1090,13 @@ priv fn line_raw(text: str, lang: str, mut state: u64) -> str {
             run = i
             continue
         }
-        if (fl & F_SLASH) != 0 && b == '/' && i + 1 < n && text.byte(i + 1) == '/' {
-            let doc = i + 2 < n && (text.byte(i + 2) == '/' || text.byte(i + 2) == '!')
-            let paint = if doc { app.style.DOC } else { app.style.COMMENT }
-            tok(mut out, text, run, i, n, paint)
-            i = n
-            run = n
-            break
-        }
-        if (fl & F_HASH) != 0 && b == '#' {
-            tok(mut out, text, run, i, n, app.style.COMMENT)
-            i = n
-            run = n
-            break
-        }
-        if (fl & F_HASH_WS) != 0 && b == '#' && (i == 0 || is_ws(text.byte(i - 1))) {
-            tok(mut out, text, run, i, n, app.style.COMMENT)
-            i = n
-            run = n
-            break
-        }
-        if is_ini && b == ';' && (i == 0 || is_ws(text.byte(i - 1))) {
-            tok(mut out, text, run, i, n, app.style.COMMENT)
-            i = n
-            run = n
-            break
-        }
-        if (fl & F_DASH) != 0 && b == '-' && i + 1 < n && text.byte(i + 1) == '-' {
-            if (fl & F_LUA) != 0 && i + 3 < n && text.matches_at(i, "--[[") {
+        let slash_c = (fl & F_SLASH) != 0 && b == '/' && i + 1 < n && text.byte(i + 1) == '/'
+        let hash_c = ((fl & F_HASH) != 0 && b == '#')
+            || ((fl & F_HASH_WS) != 0 && b == '#' && (i == 0 || is_ws(text.byte(i - 1))))
+        let ini_c = is_ini && b == ';' && (i == 0 || is_ws(text.byte(i - 1)))
+        let dash_c = (fl & F_DASH) != 0 && b == '-' && i + 1 < n && text.byte(i + 1) == '-'
+        if slash_c || hash_c || ini_c || dash_c {
+            if dash_c && (fl & F_LUA) != 0 && i + 3 < n && text.matches_at(i, "--[[") {
                 let close = find_plain(text, i + 4, "]]")
                 if close < n {
                     tok(mut out, text, run, i, close + 2, app.style.COMMENT)
@@ -1178,17 +1110,23 @@ priv fn line_raw(text: str, lang: str, mut state: u64) -> str {
                 run = n
                 break
             }
-            let doc = (id == 21) && i + 2 < n && text.byte(i + 2) == '|'
+            let doc = if slash_c { i + 2 < n && (text.byte(i + 2) == '/' || text.byte(i + 2) == '!') }
+                else if dash_c { id == 21 && i + 2 < n && text.byte(i + 2) == '|' }
+                else { false }
             let paint = if doc { app.style.DOC } else { app.style.COMMENT }
             tok(mut out, text, run, i, n, paint)
             i = n
             run = n
             break
         }
-        if (fl & F_BLOCK) != 0 && b == '/' && i + 1 < n && text.byte(i + 1) == '*' {
-            let doc = i + 2 < n && (text.byte(i + 2) == '*' || text.byte(i + 2) == '!')
+        let blk_c = (fl & F_BLOCK) != 0 && b == '/' && i + 1 < n && text.byte(i + 1) == '*'
+        let hblk_c = (fl & F_HBLOCK) != 0 && b == '{' && i + 1 < n && text.byte(i + 1) == '-'
+        if blk_c || hblk_c {
+            let c2 = if i + 2 < n { text.byte(i + 2) } else { 0 }
+            let doc = if blk_c { c2 == '*' || c2 == '!' } else { c2 == '|' }
             let paint = if doc { app.style.DOC } else { app.style.COMMENT }
-            let close = find_plain(text, i + 2, "*/")
+            let needle = if blk_c { "*/" } else { "-}" }
+            let close = find_plain(text, i + 2, needle)
             if close < n {
                 tok(mut out, text, run, i, close + 2, paint)
                 i = close + 2
@@ -1196,23 +1134,7 @@ priv fn line_raw(text: str, lang: str, mut state: u64) -> str {
                 continue
             }
             tok(mut out, text, run, i, n, paint)
-            state = 1 | (if doc { 16 } else { 0 })
-            i = n
-            run = n
-            break
-        }
-        if (fl & F_HBLOCK) != 0 && b == '{' && i + 1 < n && text.byte(i + 1) == '-' {
-            let doc = i + 2 < n && text.byte(i + 2) == '|'
-            let paint = if doc { app.style.DOC } else { app.style.COMMENT }
-            let close = find_plain(text, i + 2, "-}")
-            if close < n {
-                tok(mut out, text, run, i, close + 2, paint)
-                i = close + 2
-                run = i
-                continue
-            }
-            tok(mut out, text, run, i, n, paint)
-            state = 8 | (if doc { 16 } else { 0 })
+            state = (if blk_c { 1 } else { 8 }) | (if doc { 16 } else { 0 })
             i = n
             run = n
             break
