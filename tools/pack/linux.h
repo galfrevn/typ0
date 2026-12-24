@@ -1,7 +1,8 @@
 /* What pack.c writes for linux.c: the program file in blocks. Places are offsets, in the file and in the payload. */
 #include <stdint.h>
 
-enum { BLOCK_WORDS = 8192, BLOCK_BYTES = 24576, LINUX_BLOCKS = 128 };
+/* The data before the code fits one block: it brings its tables once, and unpacks in the time of a block of code. */
+enum { BLOCK_WORDS = 8192, BLOCK_BYTES = 1 << 17, LINUX_BLOCKS = 128 };
 
 /* In a block of code `words` says how many instructions, or words of x86.h, unpack to its `raw` bytes; it is 0 in a block of bytes.
    For x86-64 block 0 is not of the file but the operations of x86.h. */
