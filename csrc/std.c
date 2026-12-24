@@ -22,7 +22,7 @@ typedef struct { u8 *at; u64 cap; } Block;
 
 #define STD(result, id, name, ...) result id(__VA_ARGS__) __asm__("blood$std." name); result id(__VA_ARGS__)
 // What the replaced functions looked like when this file was written; tools/shrink2.c stops the build when one of them has changed.
-const char digest[] __asm__("blood$digest") = "a3c18017df00eee7";
+const char digest[] __asm__("blood$digest") = "2f3ff9a4d4501bea";
 
 #define LENT __attribute__((noescape))  // a pointer the function does not keep
 #define TRAP() __builtin_trap()
@@ -555,86 +555,6 @@ STD(void, bytes_lossy, "bytes.Bytes.into_str_lossy", Buf *out, LENT Bytes *b) {
     }
     str_lossy(out, b->at, b->used);
     if ((int64_t)b->cap > 0) give(b->at, b->cap);
-}
-
-// ---- JSON strings
-
-static int hex4(const u8 *at, u64 n) {
-    int v = 0;
-    if (n < 4) return -1;
-    for (int i = 0; i < 4; i++) {
-        u8 c = at[i] | 32;
-        int d = at[i] >= '0' && at[i] <= '9' ? at[i] - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
-        if (d < 0) return -1;
-        v = v << 4 | d;
-    }
-    return v;
-}
-
-static void add_char(Bytes *b, unsigned c) {
-    u8 out[4];
-    u64 n = 0;
-    if (c < 0x80) out[n++] = c;
-    else if (c < 0x800) out[n++] = 0xC0 | c >> 6;
-    else if (c < 0x10000) out[n++] = 0xE0 | c >> 12, out[n++] = 0x80 | (c >> 6 & 63);
-    else out[n++] = 0xF0 | c >> 18, out[n++] = 0x80 | (c >> 12 & 63), out[n++] = 0x80 | (c >> 6 & 63);
-    if (c >= 0x80) out[n++] = 0x80 | (c & 63);
-    add(b, out, n);
-}
-
-typedef struct { u8 failed; union { Buf text; u64 rest[8]; }; } JsonText;
-
-// The string at `*pos`, unescaped; half a surrogate pair becomes U+FFFD. A string that ends but holds nonsense fails behind its end.
-STD(void, json_text, "json.get_str", JsonText *out, LENT const u8 *at, u64 n, u64 *pos) {
-    u64 i = *pos, end;
-    memset(out, 0, sizeof *out);
-    out->failed = 1;
-    while (i < n && (at[i] == ' ' || at[i] == '\t' || at[i] == '\n' || at[i] == '\r')) i++;
-    if (i >= n || at[i] != '"') return;
-    for (end = ++i; end < n && at[end] != '"'; end++) {
-        if (at[end] == '\\') end++;
-        if (end >= n || at[end] < ' ') return;
-    }
-    if (end >= n) return;
-    *pos = end + 1;
-    if (valid(at + i, end - i) != end - i) return;
-    Bytes b = {0, 0, 0, 0};
-    for (;;) {
-        const u8 *slash = memchr(at + i, '\\', end - i);
-        u64 plain = (slash ? (u64)(slash - at) : end) - i;
-        if (!slash && !b.used) {
-            join(&out->text, at + i, plain, 0, 0);
-            break;
-        }
-        add(&b, at + i, plain);
-        if (!slash) {
-            into_str(&out->text, &b);
-            break;
-        }
-        i += plain + 2;
-        u8 c = at[i - 1];
-        const char *named = strchr("\"\"\\\\//b\bf\fn\nr\rt\t", c);
-        if (named) {
-            add(&b, named + 1, 1);
-            continue;
-        }
-        int unit = c == 'u' ? hex4(at + i, end - i) : -1, low;
-        if (unit < 0) {
-            if (b.at) give(b.at, b.cap);
-            return;
-        }
-        i += 4;
-        if (unit >= 0xD800 && unit < 0xE000) {
-            if (unit < 0xDC00 && end - i >= 6 && at[i] == '\\' && at[i + 1] == 'u' && (low = hex4(at + i + 2, 4)) >= 0xDC00 && low < 0xE000) {
-                unit = 0x10000 + ((unit - 0xD800) << 10) + (low - 0xDC00);
-                i += 6;
-            } else {
-                unit = 0xFFFD;
-            }
-        }
-        add_char(&b, unit);
-    }
-    out->failed = 0;
 }
 
 // ---- paths: the text only, no links

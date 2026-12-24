@@ -150,7 +150,7 @@ pub fn shorten(diff: str, cwd: str) -> str needs { std.sys.Fs, std.sys.Env } {
     for line in diff.split("\n") {
         if line.starts_with("diff --git ") {
             in_hunk = false
-            parts.push(Part { name: line[(line.rfind(" b/") ?? 8) + 3..].clone(), note: "" })
+            parts.push(Part { name: line[(app.text.last(line, " b/") ?? 8) + 3..].clone(), note: "" })
             continue
         }
         if parts.is_empty() { continue }
@@ -197,7 +197,7 @@ pub fn shorten(diff: str, cwd: str) -> str needs { std.sys.Fs, std.sys.Env } {
         let room = if size(p) <= share { size(p) } else { share / std.num.max(p.hunks.len(), 1) }
         for h in p.hunks {
             if h.len() <= room { out.push(h); continue }
-            let cut = h[0..h.floor_char_boundary(room)].rfind("\n") ?? 0
+            let cut = app.text.last(h[0..h.floor_char_boundary(room)], "\n") ?? 0
             if cut > 0 { out.push(h[0..cut + 1]) }
             out.push("[cut]\n")
         }
@@ -218,7 +218,7 @@ priv fn quoted(s: str) -> str {
 }
 
 priv fn is_generated(path: str) -> bool {
-    let name: str = path[(path.rfind("/") ?? 0)..].clone()
+    let name: str = path[(app.text.last(path, "/") ?? 0)..].clone()
     if GENERATED.contains(" ${name.replace("/", "")} ") { return true }
     for end in GENERATED_ENDS {
         if path.ends_with(end) { return true }
@@ -231,9 +231,7 @@ priv fn clean(answer: str) -> str {
     let out = ""
     for raw in answer.trim().split("\n") {
         if raw.starts_with("```") || is_trailer(raw) { continue }
-        for c in raw.chars() {
-            if c >= 32 && (c < 127 || c > 159) { std.text.push_char(mut out, c) }
-        }
+        out.push(app.text.clean(raw, ""))
         out.push("\n")
     }
     out.trim()
@@ -260,7 +258,7 @@ priv fn finish(text: str, yes: bool) -> u8 needs { app.sys.C, std.sys.Fs, std.sy
         std.sys.Stdio.write_err_bytes("\nCommit with this message? y yes, e edit, n no: ") ?? ()
         let line = std.bytes.Bytes.new()
         let _ = std.sys.Stdio.read_in(mut line) ?? 0
-        let said = std.text.ascii_lower_str(std.text.from_utf8_lossy(line.view_of()).trim())
+        let said = app.text.lower(std.text.from_utf8_lossy(line.view_of()).trim())
         edit = said == "e" || said == "edit"
         if !edit && said != "y" && said != "yes" {
             std.sys.Stdio.eprintln("not committed")
