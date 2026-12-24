@@ -95,64 +95,66 @@ pub fn parse(argv: Vec<str>) -> Args {
     let command = ""
     let ask_only = ""
     let options = true
+    let why = ""
     let i: u64 = 0
-    while i < argv.len() {
+    while i < argv.len() && why.is_empty() {
         let arg = argv[i]
         i += 1
-        if !options || arg.len() < 2 || !arg.starts_with("-") {
-            if words.is_empty() && command.is_empty() && options && closest(arg, COMMANDS) == arg { command = arg.clone() } else { words.push(arg.clone()) }
-            continue
-        }
-        if arg == "--" {
-            options = false
-            continue
-        }
-        let eq = if arg.starts_with("--") { arg.find("=") ?? arg.len() } else { arg.len() }
-        let name: str = arg[0..eq].clone()
-        let at: u64 = 0
-        while at < NAMES.len() && NAMES[at] != name { at += 1 }
-        if at == NAMES.len() { return bad("unknown option $name (did you mean ${closest(name, NAMES)}?)") }
-        let value = ""
-        let given = eq < arg.len()
-        if given {
-            if at < RESUME { return bad("$name does not take a value") }
-            value = arg[eq + 1..].clone()
-        } else if at >= RESUME && i < argv.len() && (at >= VALUES || is_session(argv[i])) {
-            given = true
-            value = argv[i].clone()
-            i += 1
-        }
-        if at >= VALUES && !given { return bad("$name needs a value") }
-        if at == 0 || at == 1 { return Args { action: .Help } }
-        if at <= 4 { return Args { action: .Version } }
-        if (at >= 8 && at <= 10) || (at >= 20 && at <= 23) { ask_only = name.clone() }
-        let why = set(mut a, name, value, given)
-        if !why.is_empty() { return bad("$name $why") }
+        if arg == "--" && options { options = false }
+        else if options && arg.len() > 1 && arg.starts_with("-") { why = option(mut a, argv, mut i, mut ask_only) }
+        else if words.is_empty() && command.is_empty() && options && closest(arg, COMMANDS) == arg { command = arg.clone() }
+        else { words.push(arg.clone()) }
     }
-    if command == "help" { return Args { action: .Help } }
-    if command == "version" { return Args { action: .Version } }
-    if command == "each" { return bad("$command comes first, its options after it") }
+    if command == "help" { a.action = .Help } else if command == "version" { a.action = .Version }
+    if !(a.action is .Tui) && why.is_empty() { return a }
     a.action = if command == "ask" { .Ask } else if command == "commit" { .Commit } else if command == "login" { .Login }
         else if command == "models" { .Models } else if command == "sessions" { .Sessions } else if command == "acp" { .Acp } else if command == "upgrade" { .Upgrade } else { .Tui }
-    if !(a.action is .Ask) && !ask_only.is_empty() { return bad("$ask_only only works with ask") }
-    if a.action is .Ask {
-        if a.pick { return bad("--resume needs a session id or \"last\" here") }
-        if !words.is_empty() && words[words.len() - 1] == "-" {
-            a.wait_input = true
-            words.truncate(words.len() - 1)
-        }
-    }
+    let count = words.len()
+    let first = if count > 0 { words[0].clone() } else { "" }
+    let near = closest(first, COMMANDS)
     // An editor starts its own command line with "login" at the end.
-    if a.action is .Acp && words.len() == 1 && words[0] == "login" { return Args { action: .Login, once: true } }
-    if (a.action is .Acp || a.action is .Upgrade || a.action is .Models || a.action is .Sessions) && !words.is_empty() { return bad("unexpected argument ${words[0]}") }
-    if a.action is .Tui && options && words.len() == 1 && !a.pick {
-        let near = closest(words[0], COMMANDS)
-        if words[0].len() > 3 && distance(words[0], near) <= 2 {
-            return bad("no command ${words[0]} (did you mean $near? As a prompt: -- ${words[0]})")
-        }
+    if a.action is .Acp && count == 1 && first == "login" {
+        a.once = true
+        a.action = .Login
+        return a
+    }
+    if !why.is_empty() {}
+    else if command == "each" { why = "$command comes first, its options after it" }
+    else if !(a.action is .Ask) && !ask_only.is_empty() { why = "$ask_only only works with ask" }
+    else if a.action is .Ask && a.pick { why = "--resume needs a session id or \"last\" here" }
+    else if a.action is .Acp | .Upgrade | .Models | .Sessions && count > 0 { why = "unexpected argument $first" }
+    else if a.action is .Tui && options && count == 1 && !a.pick && first.len() > 3 && distance(first, near) <= 2 {
+        why = "no command $first (did you mean $near? As a prompt: -- $first)"
+    }
+    if !why.is_empty() { a.action = .Bad(why) }
+    if a.action is .Ask && count > 0 && words[count - 1] == "-" {
+        a.wait_input = true
+        words.truncate(count - 1)
     }
     a.prompt = std.text.join(words, " ")
     a
+}
+
+/// Reads the option before `i`, and its value. What is wrong with it, or "".
+priv fn option(mut a: Args, argv: Vec<str>, mut i: u64, mut ask_only: str) -> str {
+    let arg = argv[i - 1]
+    let eq = if arg.starts_with("--") { arg.find("=") ?? arg.len() } else { arg.len() }
+    let name: str = arg[0..eq].clone()
+    let at: u64 = 0
+    while at < NAMES.len() && NAMES[at] != name { at += 1 }
+    let given = eq < arg.len()
+    let value = if given { arg[eq + 1..].clone() } else { "" }
+    if !given && at >= RESUME && at < NAMES.len() && i < argv.len() && (at >= VALUES || is_session(argv[i])) {
+        given = true
+        value = argv[i].clone()
+        i += 1
+    }
+    if (at >= 8 && at <= 10) || (at >= 20 && at <= 23) { ask_only = name.clone() }
+    if at == NAMES.len() { return "unknown option $name (did you mean ${closest(name, NAMES)}?)" }
+    if given != (at >= RESUME) && at != RESUME && at != RESUME + 1 { return if given { "$name does not take a value" } else { "$name needs a value" } }
+    if at <= 1 { a.action = .Help } else if at <= 4 { a.action = .Version }
+    let why = if at <= 4 { "" } else { set(mut a, name, value, given) }
+    if why.is_empty() { "" } else { "$name $why" }
 }
 
 /// Takes an option in; the answer says what is wrong with its value, or "".
@@ -187,8 +189,6 @@ priv fn set(mut a: Args, name: str, value: str, given: bool) -> str {
     }
     ""
 }
-
-priv fn bad(move why: str) -> Args { Args { action: .Bad(why) } }
 
 /// "last", or 12 letters and digits as `app.session.new_id` makes them.
 priv fn is_session(s: str) -> bool {

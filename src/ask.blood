@@ -37,7 +37,7 @@ priv struct Run {
     results: Vec<app.types.ToolResult> = []
 }
 
-pub fn run(args: app.cli.Args, move cfg: app.config.Config, cwd: str) -> u8
+pub fn run(move args: app.cli.Args, move cfg: app.config.Config, cwd: str) -> u8
 needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     if !args.model.is_empty() { cfg.model = args.model.clone() }
     if !args.effort.is_empty() { cfg.effort = args.effort.clone() }
@@ -52,7 +52,7 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     if args.last { for info in app.session.recent(cwd, 1) { sid = info.id.clone() } }
     let resuming = args.last || !sid.is_empty()
     if !resuming { sid = app.session.new_id(app.sys.C.unix_ms()) }
-    let x = Run { args: args.clone(), agent: app.agent.Agent.new(move cfg, cwd, sid), styled: std.sys.Stdio.is_tty(2) && app.style.colors() }
+    let x = Run { args: args, agent: app.agent.Agent.new(move cfg, cwd, sid), styled: std.sys.Stdio.is_tty(2) && app.style.colors() }
     if resuming {
         if app.session.load(sid) is .Some(loaded) {
             x.agent.pics = app.images.labelled(loaded)
@@ -73,14 +73,14 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     }
     app.sys.C.watch_quit()
     let start_ms = app.sys.C.now_ms()
-    if args.max_ms > 0 { x.end_ms = start_ms + args.max_ms }
-    if args.stream { x.event("start", [("session_id", x.agent.session.clone()), ("model", x.agent.cfg.model.clone()), ("cwd", cwd.clone())]) }
+    if x.args.max_ms > 0 { x.end_ms = start_ms + x.args.max_ms }
+    if x.args.stream { x.event("start", [("session_id", x.agent.session.clone()), ("model", x.agent.cfg.model.clone()), ("cwd", cwd.clone())]) }
     while x.step() {}
     x.agent.jobs_stop_all()
     x.count_turn()
     x.staying = app.detached.farewell(sid)
     if !x.staying.is_empty() { std.sys.Stdio.write_err_bytes(x.staying) ?? () }
-    if !args.save { app.spill.drop(sid) }
+    if !x.args.save { app.spill.drop(sid) }
     x.report(app.sys.C.now_ms() - start_ms)
     x.code
 }
