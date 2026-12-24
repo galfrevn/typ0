@@ -82,7 +82,8 @@ static void unpack_mixed(uint32_t i, uint8_t *text, struct mix_work *work, uint8
     uint32_t known = 0;
     for (uint32_t k = pack.learned; k < pack.learned_end; k++) known += pack.blocks[k].words;
     const uint32_t room = known > b->words ? known : b->words;
-    for (uint32_t k = CODE; k < pack.ahead[KEYS]; k++) load(k); /* the mixer is in there */
+    /* The mixer is in these blocks, and its tables. Whoever took them from the queue need not be done. */
+    for (uint32_t k = CONSTANTS; k < pack.ahead[KEYS]; k++) load(k);
     for (unsigned now = FREE; !atomic_compare_exchange_strong(&mixer, &now, BUSY); now = FREE)
         if (now == AWAITED || atomic_compare_exchange_strong(&mixer, &now, AWAITED)) sleep_while(&mixer, AWAITED);
     *size = sizeof(struct mixer) + sizeof(struct mix_list) + (room + 4) * 5;
