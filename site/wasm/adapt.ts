@@ -42,3 +42,4 @@ await patch("main.blood", "    provide { std.sys.Host, app.sys.C } {\n",
         app.web.seed()
 `)
 await patch("config.blood", "make_dir_all(path[0..i])", "make_dir_all(path[0..i].clone())")
+await patch("images.blood", "create_dir_mode(dir[0..dir.len() - 7], 448)", "create_dir_mode(dir[0..dir.len() - 7].clone(), 448)")

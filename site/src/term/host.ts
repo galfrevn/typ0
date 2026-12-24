@@ -19,6 +19,19 @@ class Ended { constructor(readonly code: number) {} }
 
 const enc = new TextEncoder(), dec = new TextDecoder()
 
+/** When the gateway refuses a key or an empty account, its answer lacks the header that lets a page read it, and `fetch` just fails.
+ *  Its answer about credits has that header, so it tells why. */
+async function refusal(url: string, headers: [string, string][]): Promise<{ status: number; body: string } | null> {
+  const auth = headers.filter(([name]) => name.toLowerCase() === "authorization")
+  if (!auth.length || !url.endsWith("/chat/completions")) return null
+  try {
+    const res = await fetch(url.replace(/chat\/completions$/, "credits"), { headers: auth, credentials: "omit", referrerPolicy: "no-referrer" })
+    const body = await res.text()
+    if (!res.ok) return { status: res.status, body }
+    return Number(JSON.parse(body).balance) <= 0 ? { status: 402, body: '{"error":{"message":"add some at https://vercel.com/ai-gateway"}}' } : null
+  } catch { return null }
+}
+
 export class Host {
   /** Every return from sys_wait: which events woke the program. 0 is a timer. */
   onWake: (events: number) => void = () => {}
@@ -95,8 +108,10 @@ export class Host {
         const reader = res.body?.getReader()
         for (let r = await reader?.read(); r && !r.done; r = await reader!.read()) push(r.value)
       } catch (e) {
+        const why = !net.status && !net.abort.signal.aborted ? await refusal(url, sent) : null
+        if (why) { net.status = why.status; push(enc.encode(why.body)) }
         if (!net.status) net.status = -1
-        net.error = `this page could not reach ${URL.canParse(url) ? new URL(url).host : url}: ${e instanceof Error ? e.message : e}`
+        if (!why) net.error = `this page could not reach ${URL.canParse(url) ? new URL(url).host : url}: ${e instanceof Error ? e.message : e}`
       }
       net.done = true
       this.raise(EV.net)
