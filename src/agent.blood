@@ -186,6 +186,7 @@ pub struct Agent {
     /// Files whose latest edit failed.
     unedited: Vec<str> = []
     last_input: u64 = 0
+    squeezes: u64 = 0
     last_req_ms: u64 = 0
     script: Option<app.script.Script> = .None
     script_outer: u64 = 0
@@ -641,6 +642,10 @@ priv fn agent_schedule_retry(mut a: Agent) -> bool needs { app.sys.C } {
 priv fn agent_begin_job(mut a: Agent, job: Job, after: AfterCompact) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     if job == .Compact {
         a.after_compact = after
+        // After a refusal nobody knows the limit, only that this was above it.
+        let room = if after == .RetryStep || a.context == 0 { app.compact.estimate(a.msgs) / 2 } else { a.context / 10 * 9 }
+        app.compact.squeeze(mut a.msgs, room)
+        a.squeezes = 0
     } else {
         a.step += 1
         a.cut_retry_used = false
@@ -679,7 +684,7 @@ priv fn agent_open_net(mut a: Agent, job: Job) -> str needs { app.sys.C, std.sys
         let idle = if a.last_req_ms > 0 && now > a.last_req_ms { now - a.last_req_ms } else { 0 }
         let context = a.context
         let cold = idle > CACHE_MS[if a.cfg.model.starts_with("anthropic/") { 0 } else { 1 }]
-        let _ = app.prune.run(mut a.msgs, context, cold)
+        a.last_input = std.u64.saturating_sub(a.last_input, app.prune.run(mut a.msgs, context, cold))
         if app.images.any(a.msgs) {
             app.images.forget(mut a.msgs, a.last_req_ms == 0 || cold || a.sent_model != a.cfg.model)
             if a.prep.start(mut a.msgs, mut a.eyes, a.cfg) { return "" }
@@ -1459,7 +1464,7 @@ priv fn agent_handle_chat_eof(mut a: Agent, mut out: Vec<Event>) needs { app.sys
             agent_save_new(mut a)
         }
         agent_reset_attempt(mut a)
-        if a.context > 0 && !a.single && app.compact.needed(a.msgs, a.context) {
+        if a.context > 0 && !a.single && app.compact.needed(agent_size(a), a.context) {
             agent_begin_job(mut a, .Compact, .EndTurn)
         } else {
             agent_finish_turn(mut a, mut out)
@@ -1508,6 +1513,12 @@ priv fn agent_blames_media(status: i32, text: str) -> bool {
 
 priv fn agent_handle_status_error(mut a: Agent, mut out: Vec<Event>, status: i32) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     let text = app.stream.error_text(status, a.http_body.view_of())
+    if a.job == .Compact && a.squeezes < 3 && agent_too_long(text) {
+        a.squeezes += 1
+        app.compact.squeeze(mut a.msgs, app.compact.estimate(a.msgs) / 2)
+        agent_reopen_job(mut a, mut out, .Compact)
+        return
+    }
     if a.job == .Chat && agent_too_long(text) && !a.len_compacted {
         a.len_compacted = true
         agent_begin_job(mut a, .Compact, .RetryStep)
@@ -1546,6 +1557,7 @@ priv fn agent_handle_compact_eof(mut a: Agent, mut out: Vec<Event>) needs { app.
     if !a.session.is_empty() && a.save {
         app.session.replace(a.session, a.cwd, a.msgs)
     }
+    a.last_input = 0
     a.saved = a.msgs.len()
     agent_reset_attempt(mut a)
     a.job = .None
@@ -2064,8 +2076,22 @@ priv fn agent_finish_tool_step(mut a: Agent, mut out: Vec<Event>) needs { app.sy
     agent_next_step(mut a)
 }
 
+/// Tokens of the next request: what the server counted last time and an estimate of what came since, or an estimate of it all.
+priv fn agent_size(a: Agent) -> u64 {
+    let guess = app.compact.estimate(a.msgs)
+    if a.last_input == 0 { return guess }
+    let size = a.last_input
+    let i = a.msgs.len()
+    while i > 0 {
+        i -= 1
+        size += app.compact.msg_cost(a.msgs[i])
+        if a.msgs[i].role == .Assistant { break }
+    }
+    std.num.max(size, guess)
+}
+
 priv fn agent_next_step(mut a: Agent) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
-    if !app.compact.needed(a.msgs, a.context) {
+    if !app.compact.needed(agent_size(a), a.context) {
         agent_begin_job(mut a, .Chat, .Idle)
     } else if a.context == 0 {
         agent_ask_window(mut a)
