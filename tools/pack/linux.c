@@ -3,12 +3,11 @@
 #include "codec.h"
 #include "linux.h"
 
-#define THREADS 4
-
 /* A thread that nobody waits for comes with 0x50f00: CLONE_VM, FS, FILES, SIGHAND, THREAD and SYSVSEM. */
 
 #if defined(__x86_64__)
 #include "x86.h"
+#define THREADS 3 /* two of them often share a core, so a fourth costs more than it saves */
 enum { SYS_mmap = 9, SYS_exit = 60, SYS_ftruncate = 77, SYS_futex = 202, SYS_sched_getaffinity = 204, SYS_exit_group = 231, SYS_memfd_create = 319, SYS_execveat = 322 };
 static long call(long n, long a, long b, long c, long d, long e, long f) {
     register long r10 __asm__("r10") = d, r8 __asm__("r8") = e, r9 __asm__("r9") = f;
@@ -39,6 +38,7 @@ __asm__(".text\n"
         "call help\n"
         "1: ret\n");
 #elif defined(__aarch64__)
+#define THREADS 4
 enum { SYS_ftruncate = 46, SYS_exit = 93, SYS_exit_group = 94, SYS_futex = 98, SYS_sched_getaffinity = 123, SYS_mmap = 222, SYS_memfd_create = 279, SYS_execveat = 281 };
 static long call(long n, long a, long b, long c, long d, long e, long f) {
     register long x8 __asm__("x8") = n, x0 __asm__("x0") = a, x1 __asm__("x1") = b, x2 __asm__("x2") = c, x3 __asm__("x3") = d, x4 __asm__("x4") = e, x5 __asm__("x5") = f;

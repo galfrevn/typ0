@@ -9,7 +9,7 @@ enum {
     ROUNDS = 6,
     WHOLE = 40, /* classes for whole instructions */
     /* How many tables to share. More of them pack better and take longer to unpack. */
-    MOST_CLASS_TABLES = 40, MOST_PART_TABLES = 28,
+    MOST_CLASS_TABLES = 48, MOST_PART_TABLES = 32,
 };
 
 /* What a table costs in the model, in bits: each symbol, each gap between symbols, each change of table from one context to the next. */
