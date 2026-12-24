@@ -41,6 +41,8 @@ static const char ANSWER[] = EVENT("{\"content\":\"**Smoke** test \"}", "}]}") E
 static const char PAGE[] = "<html><body><p>caf&#233; &euro;</p></body></html>";
 
 static const char *models = MODELS, *first_reply = CALLS, *last_reply = ANSWER;
+static const char *refusal;    /* the status and the message for each request to the model */
+static const char *wanted_key; /* every other one is refused */
 static int pause_ms; /* between the events of an answer */
 static const char *binary;
 static char root[] = "/tmp/typ0-smoke.XXXXXX";
@@ -116,8 +118,14 @@ static const char *events_of(const char *text) {
 }
 
 /* The model calls two tools, and answers once their results are back. */
-static void reply(FILE *client, const char *body, int page) {
+static void reply(FILE *client, const char *body, int page, int known) {
     const char *kind = page ? "text/html" : "application/json", *content = page ? PAGE : models;
+    if (!known || (*body && refusal)) {
+        const char *why = known ? refusal : "401 Unauthorized\r\n\r\n{\"error\":{\"message\":\"Authentication failed.\"}}";
+        fprintf(client, "HTTP/1.1 %.*s\r\ncontent-length: %zu%s", (int)strcspn(why, "\r"), why, strlen(strstr(why, "\r\n\r\n") + 4), strchr(why, '\r'));
+        fflush(client);
+        return;
+    }
     if (*body) {
         kind = "text/event-stream";
         content = strstr(body, TOOL_RESULT) || strstr(body, "was cut off") ? last_reply : first_reply;
@@ -136,15 +144,17 @@ static void *serve(void *arg) {
     FILE *in = fdopen((int)(long)arg, "r"), *out = fdopen(dup((int)(long)arg), "w");
     char line[4096], *body = calloc(1, sizeof last_request);
     size_t length = 0;
-    int page = 0;
+    int page = 0, open = 0, known = 0;
     while (fgets(line, sizeof line, in)) {
         if (!strncmp(line, "GET ", 4)) page = !strncmp(line + 4, "/page", 5);
+        if (strstr(line, " HTTP/1.1")) open = page || strstr(line, "/models"), known = 0;
+        if (wanted_key && !strncasecmp(line, "authorization: Bearer ", 22)) known = !strncmp(line + 22, wanted_key, strcspn(line + 22, "\r")) && strlen(wanted_key) == strcspn(line + 22, "\r");
         if (!strncasecmp(line, "content-length:", 15)) length = strtoul(line + 15, NULL, 10);
         if (strcmp(line, "\r\n")) continue;
         if (length >= sizeof last_request || fread(body, 1, length, in) != length) break;
         body[length] = 0;
         if (length) strcpy(last_request, body);
-        reply(out, body, page);
+        reply(out, body, page, open || known || !wanted_key);
         length = 0;
     }
     fclose(in);
@@ -608,6 +618,37 @@ static void address(void) {
     check(strstr(seen, "TYP0_BASE_URL") != NULL, "the error names TYP0_BASE_URL", seen);
 }
 
+static void key(void) {
+    static const char KEY[] = "vck_the-right-key-of-the-smoke-test";
+    int fd;
+    first_reply = last_reply = ANSWER;
+    wanted_key = KEY;
+    pid_t pid = open_session("key", "", &fd);
+    type(fd, "say hello\r");
+    check(shows(fd, "goes on with this turn: /login", 10), "a key that is refused ends the turn at once", seen);
+    usleep(600000); /* what somebody types in this moment is meant for the prompt */
+    type(fd, "\33[200~vck_a-wrong-key-of-the-smoke-test\33[201~\r");
+    check(shows(fd, "API key not saved", 10), "a wrong key is not saved", seen);
+    type(fd, "\33[200~ export AI_GATEWAY_API_KEY=\"vck_the-right-key-of-the-smoke-test\"\n\33[201~\r");
+    check(shows(fd, "finished.", 10), "the line that sets the right key is enough, and the turn goes on", seen);
+    check(!strstr(seen, KEY) && strstr(file("key-home/.typ0/config.json"), KEY), "the key is in the settings and never on the screen", seen);
+    close_session(pid, fd);
+    wanted_key = NULL;
+    /* The proxy is a port where nobody listens: nothing reaches the real gateway. */
+    pid = start("no-key", "unset AI_GATEWAY_API_KEY TYP0_BASE_URL; https_proxy=http://127.0.0.1:1 exec \"$TYP0\" 'say hello'", 1, &fd);
+    check(shows(fd, "goes out once the key works", 10), "without a key the first thing is the question for one", seen);
+    type(fd, "\33[200~vck_nobody-can-check\33[201~\r");
+    check(shows(fd, "No answer from the gateway", 10), "without a network the program says so", seen);
+    type(fd, "\r");
+    check(shows(fd, "say hello", 5), "and enter sends the prompt, which was not lost", seen);
+    type(fd, "\33");
+    close_session(pid, fd);
+    refusal = "429 Too Many Requests\r\n\r\n{\"error\":{\"message\":\"Free credits temporarily have rate limits in place due to abuse.\"}}";
+    time_t before = time(NULL);
+    ask("free-credits", "exec \"$TYP0\" ask hello", ANSWER, ANSWER, 1, "a refusal that waiting does not change ends with code 1");
+    check(time(NULL) - before < 5, "and at once", seen);
+}
+
 static void broken(void) {
     ask("broken", "exec \"$TYP0\" ask hello", EVENT("{\"content\":\"The first half \"}", "}]}") FINISH("error"), ANSWER, 0,
         "a reply that the provider breaks off goes on");
@@ -633,7 +674,7 @@ static void sign_in(void) {
     int fd;
     pid_t pid = open_session("login", "", &fd);
     type(fd, "/login\r");
-    check(shows(fd, "Enter your API key", 5), "/login asks for a key", seen);
+    check(shows(fd, "Paste your API key", 5), "/login asks for a key", seen);
     type(fd, "sk-smoke\r");
     check(shows(fd, "key saved", 10) && !strstr(seen, "sk-smoke"), "the key is saved and not shown", seen);
     type(fd, "\33[A");
@@ -687,7 +728,7 @@ static const struct {
     {"headless", headless}, {"interactive", interactive}, {"keys", keys}, {"page", page}, {"comment", comment}, {"long", long_reply}, {"undo", undo},
     {"diff", diff}, {"resume", resume}, {"theme", theme}, {"earlier", earlier}, {"upgrade", upgrade}, {"each", each}, {"secrets", secrets}, {"tricks", tricks},
     {"git-settings", git_settings}, {"other-git", other_git}, {"strict", strict},
-    {"codes", codes}, {"doctor", doctor}, {"broken", broken}, {"endless", endless}, {"login", sign_in}, {"address", address}, {"starts", starts}, {"refused", refused},
+    {"codes", codes}, {"doctor", doctor}, {"broken", broken}, {"endless", endless}, {"login", sign_in}, {"address", address}, {"key", key}, {"starts", starts}, {"refused", refused},
 };
 
 int main(int argc, char **argv) {
@@ -703,6 +744,7 @@ int main(int argc, char **argv) {
         if (argc == 3 && strcmp(argv[2], CASES[i].name)) continue;
         ran = 1;
         pause_ms = with_escapes = 0;
+        refusal = wanted_key = NULL;
         models = MODELS;
         if (!setjmp(next_case)) CASES[i].run();
     }
