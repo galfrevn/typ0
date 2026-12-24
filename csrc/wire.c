@@ -30,7 +30,8 @@ extern char **environ;
 // for the library without a number is ended. The declarations are those of OpenSSL 1.1. Without the file or any of the functions: -2.
 
 enum { NOBODY, DIALING, SHAKING, JUDGING, OPEN, LOST };
-enum { WIRES = 512, ADDRESSES = 8, DIAL_MS = 15000, SILENT_MS = 300000, IDLE_MS = 60000, NEXT_MS = 250, SIX_MS = 50, UNZIP_MAX = 64 << 20 };
+enum { WIRES = 512, ADDRESSES = 8, DIAL_MS = 15000, SILENT_MS = 300000, IDLE_MS = 60000, NEXT_MS = 250, SIX_MS = 50, UNZIP_MAX = 64 << 20,
+       TURN = 4 << 20 };  // so much may one wire bring between two looks at the keys and the clock
 
 typedef struct Wire {
     uint8_t stage, held, how, reused;
@@ -40,7 +41,7 @@ typedef struct Wire {
     uint8_t started, blocked, deaf, count;  // deaf: the resolver itself failed
     int8_t fault;
     uint16_t port;
-    int fd, error;
+    int fd, error, turn;  // turn: the bytes since the last such look
     int tries[ADDRESSES];  // for each address the socket on its way there, -1 before, -2 when it failed
     struct sockaddr_in6 to[ADDRESSES];
     uint64_t due, pace;  // when the patience ends, when the next address may be tried
@@ -652,7 +653,7 @@ int64_t sys_wire_recv(int32_t h, uint8_t *to, size_t cap) {
     Wire *w = wire_of(h);
     ssize_t r;
     if (!w || w->stage != OPEN) return -2;
-    if (!w->in || !cap) return 0;
+    if (!w->in || !cap || w->turn > TURN) return 0;
     if (w->tls) {
         begin();
         r = ssl.read(w->tls, to, cap > 1 << 20 ? 1 << 20 : (int)cap);
@@ -670,6 +671,7 @@ int64_t sys_wire_recv(int32_t h, uint8_t *to, size_t cap) {
         if ((size_t)r < cap && !w->ended) w->in = 0;  // empty now; the kernel tells when it is not
     }
     w->due = sys_now_ms() + SILENT_MS;
+    w->turn += (int)r;
     return r;
 }
 int64_t sys_wire_why(int32_t h, uint8_t *to, size_t cap) {
@@ -760,6 +762,8 @@ int32_t sys_wire_tick(void) {
     for (int i = 0; i < g_top; i++) {
         Wire *w = g_wires[i];
         if (w->stage == NOBODY || w->stage == LOST) continue;
+        if (w->turn > TURN) next = now;
+        w->turn = 0;
         // Who was stopped for a while finds here what came in the meantime.
         if (now >= w->due && w->stage == OPEN && w->held && poll(&(struct pollfd){w->fd, POLLIN, 0}, 1, 0) > 0) {
             w->in = 1;
