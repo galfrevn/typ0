@@ -94,9 +94,12 @@ priv fn load(path: str) -> Option<Job> needs { std.sys.Fs } {
 }
 
 priv fn tail(path: str) -> str needs { std.sys.Fs } {
-    let data: Vec<u8> = std.sys.Fs.read(path) ?? return ""
-    let from = data.len().saturating_sub(LOG_SHOWN)
-    let text = std.text.from_utf8_lossy(data.view_of()[from..])
+    let fd = std.sys.Fs.open(path, .Read) ?? return ""
+    defer std.sys.Fs.close_quiet(move fd)
+    let size = (std.sys.Fs.stat_fd(fd) ?? return "").len
+    let from = size.saturating_sub(LOG_SHOWN)
+    let data: Vec<u8> = std.sys.Fs.read_exact_at(fd, from, size - from) ?? return ""
+    let text = std.text.from_utf8_lossy(data.view_of())
     if from > 0 { "[…]\n$text" } else if text.trim().is_empty() { "(nothing yet)" } else { text }
 }
 
