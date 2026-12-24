@@ -30,7 +30,15 @@ pub enum Event {
 /// The limit that ended a turn.
 @derive(Copy, Eq) pub enum Limit { None, Steps, Cost }
 
-const RETRY_WAITS: [u64; 4] = [500, 1000, 2000, 4000]
+const RETRY_WAITS: [u64; 7] = [500, 1000, 2000, 4000, 8000, 16_000, 30_000]
+const RETRY_WAIT_MAX: u64 = 3_600_000
+/// Replies in a row that are empty, blocked or no reply at all, and replies that the output limit cut.
+const MAX_BAD: u64 = 3
+const MAX_CUTS: u64 = 8
+/// The same call may fail so often until the model hears about it; once more ends the turn.
+const SAME_FAILURES: u64 = 3
+const SMALLER: str = "Your last reply reached the output limit inside a tool call, so nothing of it ran. Send the call again in smaller parts: write a file in several steps."
+const NOT_EMPTY: str = "Your last reply was empty. Go on with the task, or answer if it is done."
 const READ_BUF: u64 = 8192
 const FETCH_TEXT_MAX: u64 = 512 * 1024
 const FETCH_RAW_MAX: u64 = 1024 * 1024
@@ -85,6 +93,9 @@ priv struct FetchJob {
     search: bool = false
     args: str = ""
 }
+
+/// A call that failed with this output, and in how many steps it did.
+priv struct Failure { key: str, count: u64 = 1, step: u64 }
 
 /// How well a turn went, apart from what it used.
 @derive(Copy) pub struct Meter {
@@ -142,21 +153,32 @@ pub struct Agent {
     sealed_to: u64 = 0
     /// Who sealed the reasoning in `msgs`.
     sealer: str = ""
-    stream_finish: bool = false
-    stream_truncated: bool = false
-    stream_shown: bool = false
+    /// Why the reply ended, or "" while it has not.
+    stream_finish: str = ""
     stream_fail: str = ""
     text_end_sent: bool = false
-    cut_retry_used: bool = false
+    /// The last message is the start of a reply that was cut; the next one goes on from it.
+    cut: bool = false
+    cuts: u64 = 0
+    /// Goes with the next request only, as the user's words.
+    nudge: str = ""
     len_compacted: bool = false
     calls: Vec<CallItem> = []
     tool_cursor: u64 = 0
     proc_jobs: Vec<ProcJob> = []
     fetch_jobs: Vec<FetchJob> = []
     step: u64 = 0
-    retry_index: u64 = 0
-    retry_deadline: u64 = 0
-    has_retry: bool = false
+    /// Failed tries of the running request, and the reason of the last one.
+    pub tries: u64 = 0
+    pub retry_why: str = ""
+    pub retry_deadline: u64 = 0
+    pub has_retry: bool = false
+    /// How long failures may go on before the turn ends, 0 for as long as they last.
+    pub retry_budget_ms: u64 = 300_000
+    /// What the server asked for.
+    retry_after_ms: u64 = 0
+    failing_since: u64 = 0
+    bad_replies: u64 = 0
     queued: Vec<str> = []
     /// After a failure the prompts that wait stay so, instead of starting a turn that will fail too.
     pub hold_queue: bool = false
@@ -177,8 +199,9 @@ pub struct Agent {
     editor_asked: bool = false
     after_compact: AfterCompact = .Idle
     cancel_pending: bool = false
-    fail_key: str = ""
-    fail_count: u64 = 0
+    fails: Vec<Failure> = []
+    /// Why the turn has to end after this step.
+    stuck: str = ""
     pending_fail: str = ""
     seen_paths: Vec<str> = []
     rules: app.rules.Rules = app.rules.Rules {}
@@ -544,8 +567,8 @@ priv fn agent_prepare_turn(mut a: Agent) needs { app.sys.C, std.sys.Fs, std.sys.
     a.unedited.clear()
     a.results.clear()
     a.started_ms = app.sys.C.now_ms()
-    a.fail_key = ""
-    a.fail_count = 0
+    a.fails.clear()
+    a.stuck = ""
 }
 
 priv fn agent_save_new(mut a: Agent) needs { std.sys.Fs, std.sys.Env } {
@@ -615,9 +638,7 @@ priv fn agent_reset_attempt(mut a: Agent) {
     a.stream_reason.clear()
     a.stream_sealed.clear()
     a.sealed_to = 0
-    a.stream_finish = false
-    a.stream_truncated = false
-    a.stream_shown = false
+    a.stream_finish = ""
     a.stream_fail = ""
     a.text_end_sent = false
     a.calls.clear()
@@ -637,13 +658,22 @@ priv fn agent_reset_attempt(mut a: Agent) {
     a.undo.editor.unsaved = .None
 }
 
-priv fn agent_schedule_retry(mut a: Agent) -> bool needs { app.sys.C } {
-    if a.retry_index >= 4 { return false }
-    let wait: u64 = RETRY_WAITS[a.retry_index]
-    a.retry_index += 1
-    a.retry_deadline = std.u64.saturating_add(app.sys.C.now_ms(), wait)
+/// Plans the next try. False when there were too many.
+priv fn agent_schedule_retry(mut a: Agent, why: str, bad: bool) -> bool needs { app.sys.C } {
+    let now = app.sys.C.now_ms()
+    if a.tries == 0 { a.failing_since = now }
+    let planned = RETRY_WAITS[std.num.min(a.tries, RETRY_WAITS.len() - 1)]
+    // Many clients that failed together must not come back together.
+    let wait = if a.retry_after_ms > 0 { std.num.min(a.retry_after_ms, RETRY_WAIT_MAX) } else { planned + now % (planned / 4) }
+    a.retry_after_ms = 0
+    a.tries += 1
+    if bad { a.bad_replies += 1 }
+    let late = std.u64.saturating_add(now, wait) - a.failing_since
+    if a.bad_replies >= MAX_BAD || (a.retry_budget_ms > 0 && late > a.retry_budget_ms) { return false }
+    a.retry_why = why.clone()
+    a.retry_deadline = std.u64.saturating_add(now, wait)
     a.has_retry = true
-    return true
+    true
 }
 
 priv fn agent_begin_job(mut a: Agent, job: Job, after: AfterCompact) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
@@ -655,10 +685,13 @@ priv fn agent_begin_job(mut a: Agent, job: Job, after: AfterCompact) needs { app
         a.squeezes = 0
     } else {
         a.step += 1
-        a.cut_retry_used = false
+        a.cut = false
+        a.cuts = 0
+        a.nudge = ""
         a.len_compacted = false
     }
-    a.retry_index = 0
+    a.tries = 0
+    a.bad_replies = 0
     a.has_retry = false
     agent_reset_attempt(mut a)
     a.job = job
@@ -666,9 +699,7 @@ priv fn agent_begin_job(mut a: Agent, job: Job, after: AfterCompact) needs { app
     let err = agent_open_net(mut a, job)
     if err.len() > 0 {
         agent_close_net(mut a)
-        if !agent_schedule_retry(mut a) {
-            a.pending_fail = err
-        }
+        if !agent_schedule_retry(mut a, err, false) { a.pending_fail = err }
     }
 }
 
@@ -679,9 +710,7 @@ priv fn agent_reopen_job(mut a: Agent, mut out: Vec<Event>, job: Job) needs { ap
     let err = agent_open_net(mut a, job)
     if err.len() > 0 {
         agent_close_net(mut a)
-        if !agent_schedule_retry(mut a) {
-            agent_fail_turn(mut a, mut out, err)
-        }
+        if !agent_schedule_retry(mut a, err, false) { agent_fail_turn(mut a, mut out, err) }
     }
 }
 
@@ -728,6 +757,7 @@ priv fn agent_open_net(mut a: Agent, job: Job) -> str needs { app.sys.C, std.sys
     }
     let n = a.msgs.len()
     if job == .Compact { a.msgs.push(app.types.Msg { role: .User, text: app.compact.request() }) }
+    else if !a.nudge.is_empty() { a.msgs.push(app.types.Msg { role: .User, text: a.nudge.clone() }) }
     app.request.body(mut a.body, a.msgs, opts)
     a.msgs.truncate(n)
     let headers = app.request.headers(a.cfg.key)
@@ -794,15 +824,29 @@ priv fn agent_fail_turn(mut a: Agent, mut out: Vec<Event>, msg: str) needs { app
     agent_finish_turn(mut a, mut out)
 }
 
-priv fn agent_handle_transport_error(mut a: Agent, mut out: Vec<Event>, msg: str) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+/// After a failure: asks again, or goes on from the text that is already on the screen. `bad` is a reply that no waiting makes better.
+priv fn agent_try_again(mut a: Agent, mut out: Vec<Event>, why: str, bad: bool) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     agent_close_net(mut a)
-    if !a.stream_shown && agent_schedule_retry(mut a) {
-        let job = a.job
-        agent_reset_attempt(mut a)
-        if job == .Compact { a.phase = .Compacting } else { a.phase = .Waiting }
+    let text = a.job == .Chat && a.stream_text.len() > 0
+    if text || a.stream_finish == "cut call" {
+        // Something came, so the count of failures starts again, but not for ever.
+        a.cuts += 1
+        a.tries = 0
+        if a.cuts > MAX_CUTS { a.bad_replies = MAX_BAD }
+    }
+    if !agent_schedule_retry(mut a, why, bad) {
+        agent_fail_turn(mut a, mut out, why)
         return
     }
-    agent_fail_turn(mut a, mut out, msg)
+    if text {
+        agent_commit_stream_partial(mut a)
+        a.cut = true
+        let sent = a.stream_text.to_str() ?? ""
+        let end: view str = sent[sent.floor_char_boundary(sent.len().saturating_sub(40))..]
+        a.nudge = "Your reply was cut off. Go on with the very next character, also when it is a space, a comma or a line break, and repeat nothing. Its last words were:\n\n$end"
+    }
+    agent_reset_attempt(mut a)
+    a.phase = if a.job == .Compact { .Compacting } else { .Waiting }
 }
 
 priv fn agent_merge_assistant(mut a: Agent, calls: Vec<app.types.ToolCall>) -> bool {
@@ -830,7 +874,7 @@ priv fn agent_merge_assistant(mut a: Agent, calls: Vec<app.types.ToolCall>) -> b
 
 @inline(never)
 priv fn agent_push_assistant(mut a: Agent, calls: Vec<app.types.ToolCall>) {
-    if a.cut_retry_used && agent_merge_assistant(mut a, calls) { return }
+    if a.cut && agent_merge_assistant(mut a, calls) { return }
     a.msgs.push(app.types.Msg {
         role: .Assistant,
         text: a.stream_text.to_str() ?? "",
@@ -843,7 +887,10 @@ priv fn agent_push_assistant(mut a: Agent, calls: Vec<app.types.ToolCall>) {
 priv fn agent_commit_assistant(mut a: Agent) {
     let calls: Vec<app.types.ToolCall> = []
     for i in 0..a.calls.len() {
-        calls.push(agent_call_of(a.calls[i]))
+        let call = agent_call_of(a.calls[i])
+        // The model hears what was wrong; servers refuse a conversation with broken JSON in it.
+        if !app.json.is_object(call.args) { call.args = "{}" }
+        calls.push(call)
     }
     agent_push_assistant(mut a, calls)
 }
@@ -1067,29 +1114,32 @@ priv fn agent_may_run(mut a: Agent, pos: u64, call: app.types.ToolCall) -> bool 
     a.calls[pos].approved
 }
 
-priv fn agent_note_failure(mut a: Agent, name: str, args: str, mut r: app.types.ToolResult) {
+/// Counts a call that keeps failing the same way: the model hears it once, then the turn ends.
+priv fn agent_note_failure(mut a: Agent, call: app.types.ToolCall, mut r: app.types.ToolResult) {
     if r.ok {
-        a.fail_key = ""
-        a.fail_count = 0
+        // After a change the same call may well work.
+        let changed = r.act == .Write || r.act == .Edit || (call.name == "bash" && !agent_call_parallel(call))
+        if changed { a.fails.clear() }
         return
     }
-    let kb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(name.len() + 1 + args.len())
-    kb.push_str(name)
-    kb.push_byte(0)
-    kb.push_str(args)
-    let key = kb.into_str() ?? ""
-    if key == a.fail_key {
-        a.fail_count += 1
-    } else {
-        a.fail_key = key
-        a.fail_count = 1
+    let key = "${call.name}\0${call.args}\0${r.output}"
+    let step = a.step
+    let count: u64 = 1
+    for f in mut a.fails {
+        if f.key != key { continue }
+        if f.step != step {
+            f.step = step
+            f.count += 1
+        }
+        count = f.count
     }
-    if a.fail_count >= 3 {
-        let note = "\n\nNote: this exact call failed the same way three times in a row. Try a different approach."
-        let ob: std.bytes.Bytes = std.bytes.Bytes.with_capacity(r.output.len() + note.len())
-        ob.push_str(r.output)
-        ob.push_str(note)
-        r.output = ob.into_str() ?? ""
+    if count == 1 {
+        a.fails.push(Failure { key: key, step: step })
+    } else if count == SAME_FAILURES {
+        r.output.push("\n\nNote: this exact call has now failed the same way $count times. Do not send it again: try another way, or say what is in the way.")
+    } else if count > SAME_FAILURES {
+        let doing = app.tools.doing(call).replace("\n", " ")
+        a.stuck = "Stopped: the model repeats a call that fails each time: ${app.width.fit(doing, 100)}"
     }
 }
 
@@ -1114,7 +1164,7 @@ needs { std.sys.Fs, std.sys.Env } {
     r.id = call.id.clone()
     agent_began(mut a, pos, call, mut out)
     agent_measure(mut a, call, r)
-    agent_note_failure(mut a, call.name, call.args, mut r)
+    agent_note_failure(mut a, call, mut r)
     let n = call.name
     let hinted = n == "grep" || n == "glob" || n == "list" || n == "read" ||
         ((n == "bash" || n == "shell") && !r.ok)
@@ -1209,17 +1259,11 @@ priv fn agent_process_events(mut a: Agent, mut out: Vec<Event>) needs { app.sys.
         match ev {
             .Text(s) => {
                 a.stream_text.push_str(s)
-                if chat {
-                    a.stream_shown = true
-                    out.push(.Text(s))
-                }
+                if chat { out.push(.Text(s)) }
             }
             .Reasoning(s) => {
                 a.stream_reason.push_str(s)
-                if chat {
-                    a.stream_shown = true
-                    out.push(.Reasoning(s))
-                }
+                if chat { out.push(.Reasoning(s)) }
             }
             .Sealed { signed, fields } => agent_seal(mut a, signed, fields)
             .CallStart { index, id, name } => {
@@ -1243,14 +1287,9 @@ priv fn agent_process_events(mut a: Agent, mut out: Vec<Event>) needs { app.sys.
                 }
             }
             .Finish(reason) => {
-                if chat && reason == "length" && agent_cut_open(a) {
-                    a.stream_truncated = true
-                } else {
-                    a.stream_finish = true
-                    if chat {
-                        agent_complete_open_calls(mut a, mut out)
-                    }
-                }
+                let cut = chat && reason == "length" && agent_cut_open(a)
+                if chat && !cut && reason != "content_filter" { agent_complete_open_calls(mut a, mut out) }
+                a.stream_finish = if cut { "cut call" } else { reason.clone() }
             }
             .Used(u) => {
                 if chat && u.input > 0 {
@@ -1364,6 +1403,11 @@ priv fn agent_poll_net(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, std
         return
     }
     if agent_retry_ready(mut a) {
+        if job == .Chat && !a.cut {
+            // What the user sent in the meantime goes along.
+            agent_append_queued(mut a, mut out)
+            agent_save_new(mut a)
+        }
         agent_reopen_job(mut a, mut out, job)
         return
     }
@@ -1382,8 +1426,7 @@ priv fn agent_poll_net(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, std
         return
     }
     if status < 0 {
-        let msg = agent_error_msg(mut a, h, "Network error")
-        agent_handle_transport_error(mut a, mut out, msg)
+        agent_reply_ended(mut a, mut out)
         return
     }
     if status == 200 {
@@ -1412,53 +1455,69 @@ priv fn agent_poll_net(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, std
             if a.decoded.len() > 0 {
                 agent_process_events(mut a, mut out)
             }
-            if job == .Compact {
-                agent_handle_compact_eof(mut a, mut out)
-            } else {
-                agent_handle_chat_eof(mut a, mut out)
-            }
+            agent_reply_ended(mut a, mut out)
         }
         return
     }
     if agent_drain(mut a.buf, h, mut a.http_body, READ_BUF) {
+        a.retry_after_ms = app.sys.C.net_retry_after(h).to_u64() * 1000
         agent_close_net(mut a)
         agent_handle_status_error(mut a, mut out, status)
     }
 }
 
-priv fn agent_handle_chat_eof(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+/// The connection has nothing more: a whole reply, or something to try again.
+priv fn agent_reply_ended(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    let h = a.net_h
+    let lost = app.sys.C.net_status(h) < 0
+    let why = if lost { "Connection lost: ${agent_error_msg(mut a, h, "network error")}" } else { a.stream_fail.clone() }
     agent_close_net(mut a)
-    if a.stream_fail.len() > 0 {
-        let msg = a.stream_fail.clone()
+    if a.job == .Chat && a.stream_fail.is_empty() && (!a.stream_finish.is_empty() || a.stream_text.len() + a.stream_reason.len() > 0) {
+        app.images.accepted(mut a.msgs)
+    }
+    if a.stream_finish.is_empty() {
+        if agent_outgrown(mut a, mut out, why) { return }
         // GPT refuses a broken picture with an error that does not say so. Twice in a row is no accident.
-        if a.retry_index > 0 && !a.stream_shown && app.images.refused(mut a.msgs, msg) {
+        if !lost && a.tries > 0 && !why.is_empty() && a.stream_text.len() == 0 && app.images.refused(mut a.msgs, why) {
             agent_reopen_job(mut a, mut out, .Chat)
             return
         }
-        agent_handle_transport_error(mut a, mut out, msg)
+        let silent = why.is_empty() && a.stream_text.len() == 0 && a.stream_reason.len() == 0 && a.calls.len() == 0
+        if silent { why = "The server's answer was not a chat completion" }
+        if why.is_empty() { why = "The connection closed before the reply was finished" }
+        // The server says no each time.
+        if !lost && a.tries >= 9 { a.bad_replies = MAX_BAD }
+        agent_try_again(mut a, mut out, why, silent)
         return
     }
-    app.images.accepted(mut a.msgs)
-    if !a.stream_finish || a.stream_truncated {
-        let has_stuff = a.stream_text.len() > 0 || a.calls.len() > 0
-        if has_stuff && !a.cut_retry_used {
-            a.cut_retry_used = true
-            if !a.text_end_sent {
-                a.text_end_sent = true
-                out.push(.TextEnd)
-            }
-            agent_commit_stream_partial(mut a)
-            agent_reopen_job(mut a, mut out, .Chat)
-            return
-        }
-        let msg = if a.stream_truncated {
-            "The response was cut off"
-        } else {
-            "Connection closed before the response finished"
-        }
-        agent_handle_transport_error(mut a, mut out, msg)
-        return
+    if a.job == .Compact { agent_handle_compact_eof(mut a, mut out) } else { agent_handle_chat_eof(mut a, mut out) }
+}
+
+/// True when the reply is no answer, or only a part of one, and the turn goes on without it.
+priv fn agent_bad_reply(mut a: Agent, mut out: Vec<Event>) -> bool needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    let empty = a.stream_text.len() == 0
+    if a.stream_finish == "content_filter" {
+        let why = "The provider's content filter blocked the reply"
+        if empty { agent_try_again(mut a, mut out, why, true) } else { agent_fail_turn(mut a, mut out, why) }
+        return true
     }
+    if a.stream_finish == "cut call" || (a.stream_finish == "length" && a.calls.len() == 0) {
+        let call = a.calls.len() > 0
+        // A model that spent it all on thinking gets one more chance: it costs as much again.
+        if empty && !call { a.bad_replies += 1 }
+        agent_try_again(mut a, mut out, "The reply reached the output limit", empty && !call)
+        if call { a.nudge = SMALLER }
+        a.retry_deadline = 0
+        return true
+    }
+    if !empty || a.calls.len() > 0 || a.cut { return false }
+    a.nudge = NOT_EMPTY
+    agent_try_again(mut a, mut out, "The model sent an empty reply", true)
+    true
+}
+
+priv fn agent_handle_chat_eof(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    if agent_bad_reply(mut a, mut out) { return }
     if !a.text_end_sent {
         a.text_end_sent = true
         out.push(.TextEnd)
@@ -1467,12 +1526,7 @@ priv fn agent_handle_chat_eof(mut a: Agent, mut out: Vec<Event>) needs { app.sys
         agent_commit_assistant(mut a)
     }
     if a.calls.len() == 0 {
-        if a.stream_text.len() > 0 || a.cut_retry_used {
-            agent_save_new(mut a)
-        } else {
-            a.msgs.push(app.types.Msg { role: .Assistant, text: "Empty response" })
-            agent_save_new(mut a)
-        }
+        agent_save_new(mut a)
         agent_reset_attempt(mut a)
         if a.context > 0 && !a.single && app.compact.needed(agent_size(a), a.context) {
             agent_begin_job(mut a, .Compact, .EndTurn)
@@ -1521,43 +1575,41 @@ priv fn agent_blames_media(status: i32, text: str) -> bool {
     status == 413 || (status == 400 || status == 422) && (agent_has_ci(text, "image") || agent_has_ci(text, "media") || agent_has_ci(text, "pdf") || agent_has_ci(text, "document"))
 }
 
-priv fn agent_handle_status_error(mut a: Agent, mut out: Vec<Event>, status: i32) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
-    let text = app.stream.error_text(status, a.http_body.view_of())
-    if a.job == .Compact && a.squeezes < 3 && agent_too_long(text) {
+/// The server says that the conversation is too long: makes it shorter and asks again. False when that is not it, or did not help.
+priv fn agent_outgrown(mut a: Agent, mut out: Vec<Event>, why: str) -> bool needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    if !agent_too_long(why) { return false }
+    if a.job == .Compact && a.squeezes < 3 {
         a.squeezes += 1
         app.compact.squeeze(mut a.msgs, app.compact.estimate(a.msgs) / 2)
         agent_reopen_job(mut a, mut out, .Compact)
-        return
+        return true
     }
-    if a.job == .Chat && agent_too_long(text) && !a.len_compacted {
-        a.len_compacted = true
-        agent_begin_job(mut a, .Compact, .RetryStep)
-        return
-    }
+    if a.job != .Chat || a.len_compacted { return false }
+    a.len_compacted = true
+    agent_begin_job(mut a, .Compact, .RetryStep)
+    true
+}
+
+priv fn agent_handle_status_error(mut a: Agent, mut out: Vec<Event>, status: i32) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    let text = app.stream.error_text(status, a.http_body.view_of())
+    if agent_outgrown(mut a, mut out, text) { return }
     if a.job == .Chat && agent_blames_media(status, text) && app.images.refused(mut a.msgs, text) {
         agent_reopen_job(mut a, mut out, .Chat)
         return
     }
-    let retryable = status == 408 || status == 409 || status == 429 || status >= 500
-    if retryable && (a.job == .Compact || !a.stream_shown) {
-        agent_handle_transport_error(mut a, mut out, text)
+    if status == 408 || status == 409 || status == 429 || status >= 500 {
+        agent_try_again(mut a, mut out, text, false)
     } else {
         agent_fail_turn(mut a, mut out, text)
     }
 }
 
 priv fn agent_handle_compact_eof(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
-    agent_close_net(mut a)
-    if a.stream_fail.len() > 0 {
-        let msg = a.stream_fail.clone()
-        agent_handle_transport_error(mut a, mut out, msg)
-        return
-    }
-    if !a.stream_finish {
-        agent_handle_transport_error(mut a, mut out, "Connection closed before the response finished")
-        return
-    }
     let summary = a.stream_text.to_str() ?? ""
+    if summary.trim_view().is_empty() {
+        agent_try_again(mut a, mut out, "The model sent no summary", true)
+        return
+    }
     let old = std.mem.take(mut a.msgs)
     a.msgs = app.compact.apply(move old, summary)
     app.images.forget(mut a.msgs, true)
@@ -1587,7 +1639,7 @@ priv fn agent_handle_compact_eof(mut a: Agent, mut out: Vec<Event>) needs { app.
             agent_begin_job(mut a, .Chat, .Idle)
         }
     } else if after == .RetryStep {
-        a.retry_index = 0
+        a.tries = 0
         a.has_retry = false
         agent_append_queued(mut a, mut out)
         agent_save_new(mut a)
@@ -2081,6 +2133,10 @@ priv fn agent_finish_tool_step(mut a: Agent, mut out: Vec<Event>) needs { app.sy
     agent_flush_job_notes(mut a)
     agent_save_new(mut a)
     out.push(.StepEnd)
+    if !a.stuck.is_empty() {
+        agent_fail_turn(mut a, mut out, a.stuck.clone())
+        return
+    }
     if agent_stop_at_limit(mut a, mut out) { return }
     agent_reset_attempt(mut a)
     agent_append_queued(mut a, mut out)
