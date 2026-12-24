@@ -9,8 +9,6 @@ priv const CHECK_TEXT: u64 = 8000
 /// Between two starts, so that not hundreds of connections open at once.
 priv const START_MS: u64 = 5
 priv const LONGEST_PAUSE_MS: u64 = 60_000
-/// After so many pauses without one answer the agents may give up.
-priv const MAX_PAUSES: u64 = 10
 
 /// With copies: Preparing makes one, Collecting writes its patch, and Ready waits until the patch before is in.
 @derive(Copy, Eq) priv enum Stage { Free, Preparing, Working, Checking, Collecting, Ready, Applying }
@@ -101,6 +99,8 @@ priv struct Fleet {
     pauses: u64 = 0
     turn: u64 = 0
     gap: u64 = 0
+    /// Requests were cut off, and nobody says what they cost.
+    cut_off: bool = false
     /// Why nothing more starts, and the exit code for it.
     stop: str = ""
     code: u8 = 0
@@ -284,6 +284,27 @@ priv fn parse(argv: Vec<str>, mut cfg: app.config.Config) -> Result<Options, str
         if o.jobs == 0 { o.jobs = std.num.max(o.models.len(), 3) }
     }
     .Ok(o)
+}
+
+/// The words of a line as a shell sees them, for /race.
+pub fn words(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word = std.bytes.Bytes.new()
+    let quote: u8 = 0
+    let open = false
+    for i in 0..line.len() {
+        let c = line.byte(i)
+        if quote == 0 && (c == ' ' || c == '\n') {
+            if open { out.push(word.to_str() ?? "") }
+            word.clear()
+            open = false
+            continue
+        }
+        open = true
+        if c == quote { quote = 0 } else if quote == 0 && (c == '"' || c == '\'') { quote = c } else { word.push_byte(c) }
+    }
+    if open { out.push(word.to_str() ?? "") }
+    out
 }
 
 priv fn set_option(mut o: Options, mut cfg: app.config.Config, name: str, value: str) -> bool {
@@ -548,6 +569,8 @@ priv fn start_agent(mut f: Fleet, i: u64) needs { app.sys.C, std.sys.Fs, std.sys
     if !f.o.models.is_empty() { cfg.model = f.o.models[item % f.o.models.len()].clone() }
     let system = if f.o.isolated { "${app.prompt.system(f.team[i].cwd, cfg.model)}$ALONE" } else { f.system.clone() }
     let agent = app.agent.Agent.new(move cfg, f.team[i].cwd, "")
+    // The time limit of the agent ends its patience.
+    agent.retry_budget_ms = 0
     agent.gate_writes = !f.o.isolated && f.o.jobs > 1
     agent.msgs.push(app.types.Msg { role: .System, text: system })
     agent.submit(if f.o.race { f.o.prompt.clone() } else { fill(f.o.prompt, f.items[item], f.lines[item], false) })
@@ -797,6 +820,7 @@ priv fn dismiss(mut f: Fleet, i: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env
     // A patch goes in as a whole.
     while f.team[i].stage == .Applying && f.team[i].shell >= 0 && app.sys.C.proc_exit(f.team[i].shell) < 0 { let _ = app.sys.C.wait(20) }
     bank(mut f, i)
+    if f.team[i].agent.phase == .Waiting || f.team[i].agent.phase == .Streaming { f.cut_off = true }
     f.team[i].agent.cancel()
     f.team[i].agent.jobs_stop_all()
     if f.team[i].shell >= 0 { app.sys.C.proc_close(f.team[i].shell) }
@@ -874,11 +898,11 @@ priv fn hold_back(mut f: Fleet, i: u64, now: u64) {
         f.team[i].refused = true
         if now >= f.opens {
             f.pauses += 1
-            f.opens = now + std.num.min(LONGEST_PAUSE_MS, 500 << std.num.min(f.pauses, 8))
+            // The agent's own time is later when the server said how long to wait.
+            f.opens = std.num.max(now + std.num.min(LONGEST_PAUSE_MS, 500 << std.num.min(f.pauses, 8)), f.team[i].agent.retry_deadline)
             f.turn = f.opens
             f.gap = std.num.min(f.gap * 2 + 8, 1000)
         }
-        if f.pauses < MAX_PAUSES { f.team[i].agent.retry_index = 0 }
     }
     f.team[i].agent.retry_deadline = f.turn
     f.turn += f.gap
@@ -1020,7 +1044,7 @@ priv fn paint(mut f: Fleet, now: u64, last: bool) needs { app.sys.C, std.sys.Std
 
 priv fn doing(w: Worker) -> str {
     if !w.want.is_empty() { return "Waiting for ${w.want}" }
-    if w.refused { return "Waiting for the gateway" }
+    if w.refused { return "Waiting: ${w.agent.retry_why}" }
     if w.doing.is_empty() { "Thinking" } else { w.doing.clone() }
 }
 
@@ -1030,7 +1054,7 @@ priv fn totals(f: Fleet, busy: u64, now: u64) -> str {
     if busy > 0 { out.push(" · $busy running") }
     out.push(" · ${app.activity.time_text(now.saturating_sub(f.started))}")
     let cost = cost_now(f)
-    if cost > 0 { out.push(" · ${app.activity.cost_text(cost)}") }
+    if cost > 0 { out.push(" · ${if f.cut_off { "at least " } else { "" }}${app.activity.cost_text(cost)}") }
     if now < f.opens { out.push(" · the gateway refuses, next try in ${(f.opens - now) / 1000 + 1}s") }
     out
 }

@@ -7,6 +7,7 @@
 // ---- term.c: terminal and the one blocking wait of the program
 int32_t sys_term_run(const uint8_t *cmd, size_t len);  // cmd ends in a zero byte
 int32_t sys_term_raw(void);      // raw mode, installs the signal handlers; 0 ok, -1 not a tty
+void sys_term_cooked(void);      // the terminal as it was, until the next sys_term_raw
 void sys_term_exit(const uint8_t *text, size_t len, int32_t code);  // cooked mode again, the last text, and the end
 void sys_watch_quit(void);       // from now on Ctrl+C and the like end a sys_wait with SYS_EV_QUIT and not the program
 uint32_t sys_term_size(void);    // cols << 16 | rows, 80x24 when unknown
@@ -35,6 +36,7 @@ int32_t sys_net_open(const uint8_t *url, size_t url_len, const uint8_t *headers,
                       const uint8_t *body, size_t body_len);
 int64_t sys_net_read(int32_t h, uint8_t *buf, size_t cap);   // >0 bytes, 0 nothing yet, -1 finished
 int32_t sys_net_status(int32_t h);                           // HTTP status, 0 before headers, -1 transport error
+int32_t sys_net_retry_after(int32_t h);                      // seconds the server asked to wait, 0 when it did not
 int64_t sys_net_error(int32_t h, uint8_t *buf, size_t cap);  // transport error text
 void sys_net_close(int32_t h);                               // cancels if still running and frees the slot
 int32_t sys_net_wake_fd(void);   // used by sys_wait; -1 until started
