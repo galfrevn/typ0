@@ -2,6 +2,8 @@
 namespace app.login
 
 const LONGEST_MS: u64 = 10000
+/// The door for the browser does not stay open behind a user who has gone.
+const SIGN_IN_MS: u64 = 900_000
 /// The page is the one that makes keys, for whatever team is signed in.
 priv const WHERE: str = "vercel.com/d?to=%2F%5Bteam%5D%2F%7E%2Fai-gateway%2Fapi-keys"
 /// Stands for the server that has no name yet.
@@ -173,7 +175,8 @@ pub fn Check.where_to(c: Check) -> str { c.sign.how.clone() }
 /// The first part of an account: the browser, or the end at OpenAI. Then it is asked for its models like any other server.
 @inline(never)
 priv fn Check.poll_sign(mut c: Check) -> Option<Verdict> needs { app.sys.C, std.sys.Fs, std.sys.Env } {
-    let why = c.sign.poll() ?? return .None
+    let late = !c.where_to().is_empty() && app.sys.C.now_ms() >= c.since + SIGN_IN_MS
+    let why = c.sign.poll() ?? if late { "Nobody said yes in the browser" } else { return .None }
     let leaving = c.sign.leaving
     c.sign.stop()
     if leaving || !why.is_empty() {

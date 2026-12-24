@@ -1071,7 +1071,7 @@ static void responses(void) {
 }
 
 /* OpenAI as the server of an account: every refresh token is good once. */
-static struct { char nonce[64], answer[2048], verifier[80]; int issued, revoked, reused, over, limit; const char *refused; } plan;
+static struct { char nonce[64], answer[2048], verifier[80]; int issued, revoked, reused, over, limit, keep, no_plan; const char *refused; } plan;
 static pthread_mutex_t plan_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static void url_base64(char *out, const char *text) {
@@ -1098,7 +1098,9 @@ static const char *plan_server(const char *path, const char *body, const char *k
             snprintf(claims, sizeof claims, "{\"iss\":\"https://auth.openai.com\",\"aud\":[\"oaiapp_smoke\"],\"sub\":\"user-1\",\"email\":\"smoke@example.com\",\"nonce\":\"%s\",\"exp\":%ld}", plan.nonce, (long)time(NULL) + 3600);
             url_base64(id, claims);
             plan.issued++;
-            snprintf(plan.answer, sizeof plan.answer, "200 {\"access_token\":\"access-%d-of-the-smoke-test\",\"refresh_token\":\"refresh-%d-of-the-smoke-test\",\"expires_in\":3600,\"scope\":\"openid chatgpt.tokens.use.direct\",\"id_token\":\"e30.%s.c2ln\"}", plan.issued, plan.issued, id);
+            /* The name of the refresh token says whether there is a new one. */
+            snprintf(plan.answer, sizeof plan.answer, "200 {\"access_token\":\"access-%d-of-the-smoke-test\",\"%s\":\"refresh-%d-of-the-smoke-test\",\"expires_in\":3600,\"scope\":\"openid%s\",\"id_token\":\"e30.%s.c2ln\"}",
+                     plan.issued, plan.keep ? "nothing" : "refresh_token", plan.issued, plan.no_plan ? "" : " chatgpt.tokens.use.direct", id);
             answer = plan.answer;
         }
     } else if (!strncmp(path, "/v1/", 4)) {
@@ -1166,6 +1168,8 @@ static void chatgpt(void) {
     value_of(plan.nonce, sizeof plan.nonce, text, "&nonce=");
     check(strstr(text, " 302 ") && strstr(text, "/api/accounts/authorize?client_id=dynamic_agent_client&agent_name_hint=typ0&ext_agent_host_id=urn%3Auuid%3A") &&
           strstr(text, "chatgpt.tokens.use.direct&resource=https%3A%2F%2Fapi.openai.com%2Fv1&") && strlen(state) == 43, "it leads to OpenAI, which hears who asks", text);
+    value_of(path, sizeof path, text, "&ext_agent_host_id=urn%3Auuid%3A");
+    check(strspn(path, "0123456789abcdef-") == 36 && !path[36] && path[14] == '4', "from a computer with a name of its own", path);
     snprintf(path, sizeof path, "/auth/callback?code=the-code&scope=openid&state=%s&client_id=oaiapp_smoke", state);
     check(strstr(browse(door, path), "close this page") != NULL, "the browser can go", seen);
     check(shows(fd, "chatgpt/gpt-smoke", 10) && strstr(seen, "the plan of smoke@example.com") && !strstr(seen, "gpt-secret"), "the account is connected and shows its models", seen);
@@ -1192,6 +1196,12 @@ static void chatgpt(void) {
     plan.limit = 0;
     close_session(pid, fd);
     end_token("chatgpt");
+    if (getuid()) {
+        int had = plan.issued;
+        snprintf(command, sizeof command, "%sexport HOME=%s/chatgpt-home; chmod 500 ~/.typ0; \"$TYP0\" ask hello; code=$?; chmod 700 ~/.typ0; exit $code", SETUP, root);
+        ask("chatgpt-full", command, first_reply, DONE, 1, "a file that cannot take a new token ends the task");
+        check(plan.issued == had && strstr(seen, "chatgpt.json cannot be written"), "before the old token is used up", seen);
+    }
     snprintf(command, sizeof command, "%sexport HOME=%s/chatgpt-home; for i in 1 2 3 4; do \"$TYP0\" ask --mode full hello & all=\"$all $!\"; done; for one in $all; do wait $one || bad=1; done; [ -z \"$bad\" ]", SETUP, root);
     int before = plan.issued;
     ask("chatgpt-four", command, first_reply, DONE, 0, "four programs at once end with code 0");
@@ -1202,6 +1212,13 @@ static void chatgpt(void) {
     ask("chatgpt-over", command, first_reply, DONE, 1, "a sign-in that OpenAI has ended ends the task");
     check(strstr(seen, "/login chatgpt") && !strstr(file("chatgpt-over-home/.typ0/chatgpt.json"), "of-the-smoke-test"), "it says what to do and forgets the tokens", seen);
     plan.over = 0;
+    plan.keep = 1;
+    snprintf(command, sizeof command, "%sexport HOME=%s/chatgpt-home; exec \"$TYP0\" ask hello", SETUP, root);
+    ask("chatgpt-keep", command, first_reply, DONE, 0, "an answer without a new refresh token will do");
+    snprintf(path, sizeof path, "\"refresh\":\"refresh-%d-", plan.issued - 1);
+    check(!strstr(seen, "of-the-smoke-test") && strstr(file("chatgpt-home/.typ0/chatgpt.json"), path), "the old one stays, and nobody sees the answer", seen);
+    plan.keep = 0;
+    plan.issued--; /* that one is still good */
     pid = start("chatgpt-out", (snprintf(command, sizeof command, "%sexport HOME=%s/chatgpt-home; exec \"$TYP0\"", SETUP, root), command), 1, &fd);
     check(shows(fd, "/help", 20), "the first frame shows", seen);
     type(fd, "/logout chatgpt\r");
@@ -1214,6 +1231,20 @@ static void chatgpt(void) {
     snprintf(path, sizeof path, "/auth/callback?error=access_denied&state=%s", state);
     browse(door, path);
     check(shows(fd, "did not allow it", 5) && !*browse(door, page), "a no in the browser ends it and closes the door", seen);
+    for (plan.no_plan = 1;; plan.no_plan = 0) {
+        type(fd, "\33");
+        usleep(600000);
+        type(fd, "/login chatgpt\r");
+        check(shows(fd, "ssh -L", 5) && sscanf(strstr(seen, "http://127.0.0.1:"), "http://127.0.0.1:%d%63[^ \r\n]", &door, page) == 2, "one more", seen);
+        strcpy(text, browse(door, page));
+        if (!plan.no_plan) break;
+        value_of(state, sizeof state, text, "&state=");
+        value_of(plan.nonce, sizeof plan.nonce, text, "&nonce=");
+        snprintf(path, sizeof path, "/auth/callback?code=the-code&state=%s", state);
+        browse(door, path);
+        check(shows(fd, "did not allow typ0 to use its plan", 10) && !strstr(file("chatgpt-home/.typ0/chatgpt.json"), "of-the-smoke-test"), "a sign-in without the plan leaves no tokens", seen);
+    }
+    check(strstr(text, "?client_id=oaiapp_smoke&prompt=consent&") != NULL, "the next one asks for it again", text);
     type(fd, "\33");
     usleep(600000);
     type(fd, "/logout chatgpt\r");

@@ -7,10 +7,13 @@ pub const USAGE: str = "https://chatgpt.com/settings/usage"
 priv const AUTH: str = "https://auth.openai.com"
 priv const API: str = "https://api.openai.com/v1"
 pub const LIMIT: str = "The limit of your ChatGPT plan, or of this program in it, is reached. See https://chatgpt.com/settings/usage"
+priv const HERE: str = "http://127.0.0.1:"
 priv const PLAN: str = "chatgpt.tokens.use.direct"
 /// A token lasts an hour. It is renewed so long before its end that a slow request still arrives with a good one.
 priv const EARLY_MS: u64 = 300_000
 priv const MAX_ANSWER: u64 = 65536
+priv const NO_TOKENS: str = "OpenAI sent no tokens"
+priv const UNWRITTEN: str = "~/.typ0/chatgpt.json cannot be written"
 
 /// The account in ~/.typ0/chatgpt.json. `text` is the file: "host" names this computer, "client" is what OpenAI calls typ0 for this account, and
 /// "access", "refresh" and "expires" are gone after a sign-out.
@@ -21,7 +24,8 @@ pub fn load() -> Login needs { std.sys.Fs, std.sys.Env } {
     l.text = std.sys.Fs.read_text(l.path) ?? ""
     if !app.json.is_object(l.text) { l.text = "{}" }
     let test_server = std.sys.Env.var("TYP0_CHATGPT") ?? ""
-    if test_server.starts_with("http://127.0.0.1:") { l.auth = test_server }
+    // The tokens go there, so it is a port of this computer and nothing else.
+    if test_server.starts_with(HERE) && (std.text.parse_u64(test_server[HERE.len()..]) ?? 0) > 0 { l.auth = test_server }
     l
 }
 
@@ -41,7 +45,7 @@ priv fn Login.save(l: Login) -> bool needs { app.sys.C } {
 priv fn Login.lock(mut l: Login) -> i32 needs { app.sys.C } {
     let lock = app.sys.C.hold("${l.path}.lock")
     if lock < 0 { return lock }
-    let buf: [u8; 16384] = [0; 16384]
+    let buf: [u8; 65536] = [0; 65536]
     let n = app.sys.C.file_read(l.path, mut buf)
     if n > 0 { l.text = std.text.from_utf8_lossy(buf[0..n.to_u64()]) }
     lock
@@ -53,10 +57,10 @@ priv fn Login.clear(mut l: Login) -> bool needs { app.sys.C } {
     l.save()
 }
 
-/// Takes the tokens out of an answer. False when there are none in it.
+/// Takes the tokens out of an answer. False when there are none in it. The refresh token stays when no other comes (RFC 6749, 6).
 priv fn Login.take(mut l: Login, answer: str) -> bool needs { app.sys.C } {
     let access = app.json.text_at(answer, "access_token") ?? ""
-    let refresh = app.json.text_at(answer, "refresh_token") ?? ""
+    let refresh = app.json.text_at(answer, "refresh_token") ?? l.get("refresh")
     // It becomes a line of the request.
     if access.is_empty() || refresh.is_empty() || access != app.login.visible(access) { return false }
     l.set("access", access)
@@ -95,14 +99,14 @@ priv fn pair(mut out: str, name: str, value: str) {
         let c = value.byte(i)
         if std.text.is_ascii_alnum(c) || c == '-' || c == '_' || c == '.' { out.push_byte(c) } else {
             out.push_byte('%')
-            push_hex(mut out, c)
+            push_hex(mut out, "0123456789ABCDEF", c)
         }
     }
 }
 
-priv fn push_hex(mut out: str, c: u8) {
-    out.push_byte("0123456789ABCDEF".byte((c >> 4).to_u64()))
-    out.push_byte("0123456789ABCDEF".byte((c & 15).to_u64()))
+priv fn push_hex(mut out: str, digits: str, c: u8) {
+    out.push_byte(digits.byte((c >> 4).to_u64()))
+    out.push_byte(digits.byte((c & 15).to_u64()))
 }
 
 /// A form for the address that gives tokens.
@@ -141,8 +145,9 @@ pub fn open(old: str, refused: bool, url: str, headers: str, move body: std.byte
         return app.net.open(url, headers.replace(old, login.get("access")), body)
     }
     let r = Renewal { login, lock, url: url.clone(), headers: headers.clone(), old: old.clone(), body: body }
-    if lock < 0 || r.login.get("refresh").is_empty() {
-        r.why = if lock < 0 { "another window is renewing the ChatGPT sign-in" } else { "signed out of ChatGPT" }
+    // The old refresh token is worth nothing once the answer is here, so a file that cannot take the new one is found out before.
+    if lock < 0 || r.login.get("refresh").is_empty() || !r.login.save() {
+        r.why = if lock < 0 { "another window is renewing the ChatGPT sign-in" } else if r.login.get("refresh").is_empty() { "signed out of ChatGPT" } else { UNWRITTEN }
         r.stop()
         return app.net.after(app.net.none(), r)
     }
@@ -172,7 +177,8 @@ pub fn Renewal.done(mut r: Renewal, status: i32, why: str) -> bool needs { app.s
         let _ = r.login.clear()
         r.why = "The ChatGPT sign-in has ended"
     } else {
-        r.why = if status < 0 { why.clone() } else { r.login.hide(app.stream.error_text("OpenAI", status, r.answer.view_of())) }
+        // An answer with status 200 has tokens in it, so nobody gets to see it.
+        r.why = if status < 0 { why.clone() } else if status == 200 { NO_TOKENS } else { r.login.hide(app.stream.error_text("OpenAI", status, r.answer.view_of())) }
         if r.why.is_empty() { r.why = "no answer from OpenAI" }
     }
     r.stop()
@@ -309,7 +315,7 @@ pub fn sign_in() -> SignIn needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     s.page = "http://127.0.0.1:$port/${secret_code()[0..12]}"
     s.how = "Say yes in your browser. If it did not open, go to ${s.page}\nWhen ${app.NAME} runs on another computer than the browser, connect with: ssh -L $port:127.0.0.1:$port"
     if std.sys.Env.var("SSH_CONNECTION") is .None {
-        let _ = app.sys.C.proc_detach("open ${s.page} || xdg-open ${s.page}", "", "", "/dev/null")
+        let _ = app.sys.C.proc_detach("${app.sandbox.path_line(".")}open ${s.page} || xdg-open ${s.page}", "", "", "/dev/null")
     }
     s
 }
@@ -320,6 +326,8 @@ priv fn SignIn.address(s: SignIn) -> str {
     let client = s.login.get("client")
     pair(mut out, "client_id", if client.is_empty() { "dynamic_agent_client" } else { client })
     if client.is_empty() { pair(mut out, "agent_name_hint", app.NAME) }
+    let prompt = s.login.get("prompt")
+    if !prompt.is_empty() { pair(mut out, "prompt", prompt) }
     pair(mut out, "ext_agent_host_id", s.login.get("host"))
     pair(mut out, "response_type", "code")
     pair(mut out, "redirect_uri", s.back)
@@ -341,7 +349,7 @@ priv fn new_uuid() -> str needs { app.sys.C } {
     let out = ""
     for i in 0..16 {
         if i == 4 || i == 6 || i == 8 || i == 10 { out.push_byte('-') }
-        push_hex(mut out, bytes[i])
+        push_hex(mut out, "0123456789abcdef", bytes[i])
     }
     out
 }
@@ -363,7 +371,7 @@ pub fn SignIn.poll(mut s: SignIn) -> Option<str> needs { app.sys.C } {
     let status = finish(mut s.net, mut s.answer) ?? return .None
     let why = if status < 0 { s.net.error() } else if status == 200 { "" } else { s.login.hide(app.stream.error_text("OpenAI", status, s.answer.view_of())) }
     if s.leaving {
-        if !s.login.clear() { why = "~/.${app.NAME}/$NAME.json cannot be written" }
+        if !s.login.clear() { why = UNWRITTEN }
         else if !why.is_empty() { why = "Signed out here, but OpenAI did not confirm it ($why). You can disconnect ${app.NAME} in the settings of ChatGPT." }
     } else if why.is_empty() { why = s.take() }
     s.net.close()
@@ -422,14 +430,18 @@ priv fn SignIn.take(mut s: SignIn) -> str needs { app.sys.C } {
         || audience != app.json.quoted(s.client) || ends < app.sys.C.unix_ms() { return "OpenAI's answer does not belong to this sign-in" }
     let before = s.login.get("sub")
     if !before.is_empty() && before != whose { return "That is another account than before. /logout $NAME twice forgets the old one" }
-    if !(app.json.text_at(answer, "scope") ?? "").split(" ").contains(PLAN) {
-        return "The account did not allow ${app.NAME} to use its plan. Allow it with /login $NAME, or take an API key: /login openai"
-    }
     s.login.set("client", s.client)
     s.login.set("sub", whose)
     s.login.set("email", app.stream.plain(app.json.text_at(id, "email") ?? ""))
-    if !s.login.take(answer) { return "OpenAI sent no tokens" }
-    if s.login.save() { "" } else { "~/.${app.NAME}/$NAME.json cannot be written" }
+    let allowed = (app.json.text_at(answer, "scope") ?? "").split(" ").contains(PLAN)
+    // OpenAI asks a client that it knows only when told to.
+    s.login.set("prompt", if allowed { "" } else { "consent" })
+    if !allowed {
+        let _ = s.login.clear()
+        return "The account did not allow ${app.NAME} to use its plan. Allow it with /login $NAME, or take an API key: /login openai"
+    }
+    if !s.login.take(answer) { return NO_TOKENS }
+    if s.login.save() { "" } else { UNWRITTEN }
 }
 
 pub fn SignIn.stop(mut s: SignIn) needs { app.sys.C } {
@@ -446,7 +458,7 @@ pub fn sign_out() -> SignIn needs { std.sys.Fs, std.sys.Env } { SignIn { login: 
 priv fn SignIn.leave(mut s: SignIn) -> bool needs { app.sys.C } {
     let refresh = s.login.get("refresh")
     if refresh.is_empty() {
-        for name in ["client", "sub", "email"] { s.login.set(name, "") }
+        for name in ["client", "sub", "email", "prompt"] { s.login.set(name, "") }
         let _ = s.login.clear()
         return false
     }
