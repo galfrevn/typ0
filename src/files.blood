@@ -436,13 +436,16 @@ priv fn encoded(before: [u8], text: str) -> Option<Vec<u8>> {
     if before.is_valid_utf8() { return .Some(std.bytes.of_str(text)) }
     let wide = is_utf16(before)
     let out: Vec<u8> = []
-    for c in text.chars() {
-        let unit: u32 = c
+    let at: u64 = 0
+    while at < text.len() {
+        let c = std.text.decode_char(text, at)
+        at += c.len
+        let unit: u32 = c.c
         if wide && unit > 0xffff {
             unit = 0xd800 + ((unit - 0x10000) >> 10)
             out.push(unit.to_u8())
             out.push((unit >> 8).to_u8())
-            unit = 0xdc00 + (c & 0x3ff)
+            unit = 0xdc00 + (c.c & 0x3ff)
         }
         if wide && unit == 0 { continue }
         if !wide && unit > 0xff { return .None }
@@ -479,7 +482,8 @@ priv fn denied(name: str, args: str, cwd: str) -> bool needs { std.sys.Fs, std.s
 priv fn display_path(path: str, cwd: str) -> str {
     let base: str = std.path.normalize(cwd)
     let rel: str = std.path.relative(base, path)
-    if rel.len() == 0 {
+    // Far away the whole path says more than a row of "../".
+    if rel.is_empty() || rel.len() > path.len() {
         path.clone()
     } else {
         rel
