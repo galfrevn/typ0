@@ -25,9 +25,11 @@ pub fn parse_level(s: str) -> Option<Level> {
 
 // Folders and files below the home folder. Its entries that start with a dot, and Library, are closed: that is where programs keep keys, sessions
 // and history. Open for reading are the ones that builds need:
-priv const TOOLS: str = ".cargo:.rustup:.npm:.nvm:.bun:.cache:.local:.pyenv:.rbenv:.rvm:.asdf:.mise:.sdkman:.jenv:.volta:.fnm:.deno:.gradle:.m2:.ivy2:.sbt:.nuget:.dotnet:.pub-cache:.gem:.bundle:.cocoapods:.swiftpm:.android:.expo:.stack:.cabal:.ghcup:.opam:.elan:.julia:.conda:.conan2:.vcpkg:.moon:.proto:.blood:.yarn:.yarnrc:.yarnrc.yml:.node-gyp:.nix-profile:.nix-defexpr:.hex:.mix:.matplotlib:.composer:.gitconfig:.gitignore:.gitignore_global:.gitattributes:.CFUserTextEncoding:.tool-versions:.agents/skills:.claude/skills:.typ0/skills:.config/git:.config/go:.config/pip:.config/pnpm:.config/uv:.config/yarn:.config/mise:.config/nix:Library/Caches:Library/Developer:Library/pnpm:Library/Python:Library/Java:Library/Android:Library/Fonts:Library/org.swift.swiftpm:Library/Application Support/go:Library/Application Support/fnm"
+priv const TOOLS: str = ".cargo:.rustup:.npm:.nvm:.bun:.cache:.local/bin:.local/lib:.local/include:.local/share/uv:.local/share/pnpm:.local/share/mise:.local/share/virtualenvs:.local/share/pypoetry:.local/share/pipx:.local/share/fnm:.local/share/cargo:.local/share/gem:.local/share/man:.pyenv:.rbenv:.rvm:.asdf:.mise:.sdkman:.jenv:.volta:.fnm:.deno:.gradle:.m2:.ivy2:.sbt:.nuget:.dotnet:.pub-cache:.gem:.bundle:.cocoapods:.swiftpm:.android:.expo:.stack:.cabal:.ghcup:.opam:.elan:.julia:.conda:.conan2:.vcpkg:.moon:.proto:.blood:.yarn:.yarnrc:.node-gyp:.nix-profile:.nix-defexpr:.hex:.mix:.matplotlib:.composer:.gitconfig:.gitignore:.gitignore_global:.gitattributes:.CFUserTextEncoding:.tool-versions:.agents/skills:.claude/skills:.typ0/skills:.config/git:.config/go:.config/pip:.config/pnpm:.config/uv:.config/yarn:.config/mise:.config/nix:Library/Caches:Library/Developer:Library/pnpm:Library/Python:Library/Java:Library/Android:Library/Fonts:Library/org.swift.swiftpm:Library/Application Support/go:Library/Application Support/fnm"
 // Closed inside them:
-priv const SECRETS: str = ".local/share/keyrings:.local/share/kwalletd:.m2/settings-security.xml:.android/adbkey"
+priv const SECRETS: str = ".m2/settings-security.xml:.android/adbkey:.cache/huggingface/token:.cache/huggingface/stored_tokens"
+// Closed too, but as if they were not there: tools give up when they may not read them, and do without them when they are missing.
+priv const ABSENT: str = ".npmrc:.yarnrc.yml:.netrc:.pypirc:.git-credentials"
 // Files with these beginnings, right below a folder with a dot, are closed too: .cargo/credentials.toml, .codex/auth.json.
 priv const SECRET_FILES: str = "auth:credential:token:secret"
 // Open for writing, because builds fill them. None of them holds programs that a shell finds, nor settings that a build tool runs.
@@ -259,7 +261,7 @@ priv fn path_folders(home: str) -> Vec<str> needs { std.sys.Env } {
         // bin/tool finds its files in bin/.., unless that is the home folder itself.
         if dir.ends_with("/bin") || dir.ends_with("/shims") {
             let up = std.path.normalize(std.path.join(dir, ".."))
-            if up != home { dir = up }
+            if up != home && up != "$home/.local" { dir = up }
         }
         if !out.contains(dir) { out.push(dir) }
     }
@@ -275,7 +277,7 @@ priv fn is_secret_file(name: str) -> bool {
     false
 }
 
-// ---- Seatbelt: the last rule that fits decides
+// ---- Seatbelt: the last rule that fits decides, but one for file-read-data goes before all for file-read*
 
 priv const BASE: str = r#"(version 1)
 (deny default)
@@ -298,7 +300,7 @@ priv const ONLINE: str = r#"(allow network-outbound (remote ip) (literal "/priva
 "#
 priv const STRICT: str = r#"(allow signal (target same-sandbox))
 (deny file-write-unlink)
-(allow file-write* (regex "^/private/var/folders/[^/]+/[^/]+/T/typ0/"))
+(allow file-write-unlink (regex "^/private/var/folders/[^/]+/[^/]+/T/typ0/"))
 "#
 
 /// `text` in a quoted string; `pattern` when it is part of a regular expression.
@@ -323,6 +325,21 @@ priv fn any_of(mut out: std.bytes.Bytes, list: str) {
         first = false
     }
     out.push_byte(')')
+}
+
+/// (regex "^path/(a|b)tail"), more than one when the list is long: a string of a profile ends at 1023 bytes.
+priv fn any_below(mut out: std.bytes.Bytes, path: str, list: str, tail: str) {
+    let start = out.len()
+    for name in list.split(":") {
+        if out.len() == start || out.len() - start > 600 {
+            if out.len() > start { out.push_str("$tail\")") }
+            start = out.len()
+            below(mut out, path)
+            out.push_byte('(')
+        } else { out.push_byte('|') }
+        put(mut out, name, true)
+    }
+    out.push_str("$tail\")")
 }
 
 /// The same for capitals and small letters, which are one to the file system.
@@ -373,41 +390,35 @@ priv fn seatbelt(mut out: std.bytes.Bytes, p: Plan) {
     }
     below(mut out, p.home)
     out.push_str("([.]|Library(/|$))\"))\n(allow file-read-data")
-    below(mut out, p.home)
-    any_of(mut out, TOOLS)
-    out.push_str("(/|$)\")")
+    any_below(mut out, p.home, TOOLS, ")(/|$$)")
     for dir in p.reads { subpath(mut out, dir) }
     out.push_str(")\n(deny file-read-data")
-    below(mut out, p.home)
-    any_of(mut out, SECRETS)
-    out.push_str("(/|$)\")")
+    any_below(mut out, p.home, SECRETS, ")(/|$$)")
     below(mut out, p.home)
     out.push_str("[.][^/]+/[.]?")
     any_of(mut out, SECRET_FILES)
     out.push_str("[^/]*$\")")
     below(mut out, p.home)
     out.push_str("(.*/)?[.]env([.][^/]*)?$\"))\n")
-    // yarn gives up when it may not read this one, and does without it when it is not there.
-    out.push_str("(deny file-test-existence file-read-metadata file-read-data (with errno ENOENT) (literal \"")
-    put(mut out, p.home, false)
-    out.push_str("/.npmrc\"))\n")
+    out.push_str("(deny file-test-existence file-read-metadata file-read-data (with errno ENOENT)")
+    any_below(mut out, p.home, ABSENT, ")$$")
+    out.push_str(")\n")
     if !p.strict {
         out.push_str("(allow file-write*")
-        below(mut out, p.home)
-        any_of(mut out, CACHES)
-        out.push_str("(/|$|-|[.]lock$)\"))\n(deny file-write*")
+        any_below(mut out, p.home, CACHES, ")(/|$$|-|[.]lock$$)")
+        out.push_str(")\n(deny file-write*")
         below(mut out, p.home)
         out.push_str("[.]cache/[^/]*")
         any_of(mut out, SHELL_CACHES)
         out.push_str("\"))\n")
     }
     if !p.holds_home {
-        out.push_str(if p.strict { "(allow file-read*" } else { "(allow file-read* file-write* network-outbound network-bind" })
+        out.push_str(if p.strict { "(allow file-read-data" } else { "(allow file-read-data file-write* network-outbound network-bind" })
         subpath(mut out, p.ws)
         out.push_str(")\n")
     }
     for dir in p.git {
-        out.push_str(if p.strict { "(allow file-read*" } else { "(allow file-read* file-write*" })
+        out.push_str(if p.strict { "(allow file-read-data" } else { "(allow file-read-data file-write*" })
         subpath(mut out, dir)
         out.push_str(")\n")
     }
@@ -562,6 +573,7 @@ priv fn landlock(mut out: std.bytes.Bytes, p: Plan) needs { std.sys.Fs, std.sys.
         for name in GIT_RUNS.split(":") { entry(mut out, 'p', std.path.join(dir, name)) }
     }
     if p.git.len() > 0 && !p.git.contains(std.path.join(p.ws, ".git")) { entry(mut out, 'p', std.path.join(p.ws, ".git")) }
+    for rel in ABSENT.split(":") { entry(mut out, 'h', std.path.join(p.home, rel)) }
     entry(mut out, 'h', "/run/user/$uid")
     entry(mut out, 'h', "/tmp/tmux-$uid")
     for path in "/run/docker.sock:/run/podman:/run/containerd:/run/dbus/system_bus_socket:/run/snapd.socket:/run/screen:/tmp/.X11-unix".split(":") { entry(mut out, 'h', path) }
