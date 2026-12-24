@@ -1,5 +1,5 @@
-/* Runs a built typ0 against a scripted gateway on this machine: one headless task and one interactive session.
-   usage: cc -o build/smoke tools/ci/smoke.c && build/smoke build/typ0
+/* Runs a built typ0 against a scripted gateway on this machine, in the ways that went wrong before.
+   usage: cc -o build/smoke tools/ci/smoke.c && build/smoke build/typ0 [CASE]     CASE is a name from CASES, at the end
    In C because a session needs a pseudo terminal, which Blood's standard library does not have. */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -7,12 +7,14 @@
 #include <limits.h>
 #include <poll.h>
 #include <pthread.h>
+#include <setjmp.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 #include <sys/ioctl.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -36,35 +38,85 @@ static const char CALLS[] = CALL("0", "write", "{\\\"path\\\":\\\"hello.txt\\\",
                             CALL("1", "bash", "{\\\"command\\\":\\\"echo from-the-shell\\\"}") FINISH("tool_calls");
 static const char ANSWER[] = EVENT("{\"content\":\"**Smoke** test \"}", "}]}") EVENT("{\"content\":\"finished.\"}", "}]}") FINISH("stop");
 
+static const char PAGE[] = "<html><body><p>caf&#233; &euro;</p></body></html>";
+
 static const char *models = MODELS, *first_reply = CALLS, *last_reply = ANSWER;
 static int pause_ms; /* between the events of an answer */
 static const char *binary;
 static char root[] = "/tmp/typ0-smoke.XXXXXX";
 static int port;
-static char seen[1 << 20];         /* what the program wrote since the last check */
+static _Atomic int connections;    /* how many the gateway has had */
+static char seen[1 << 20];         /* what the program wrote since the last check, without escape sequences */
 static char last_request[1 << 20]; /* written by the gateway before it answers */
-
-static pid_t running;
+static char ending[96];            /* how the last wait for a program ended */
+static struct rusage usage;        /* of the program that ended last */
+static struct { pid_t pid; int fd; } running[8];
+static pid_t refused_pid;           /* runs beside the other cases */
+static jmp_buf next_case;
+static int failures;
 
 static void clean_up(void) {
     char command[64];
-    if (running > 0) kill(running, SIGKILL); /* one that hangs */
+    for (int i = 0; i < 8; i++) if (running[i].pid) kill(running[i].pid, SIGKILL);
     snprintf(command, sizeof command, "rm -rf %s", root);
     if (system(command)) perror(command);
 }
 
+static void describe(int status) {
+    if (WIFSIGNALED(status)) snprintf(ending, sizeof ending, "it ended with signal %d", WTERMSIG(status));
+    else snprintf(ending, sizeof ending, "it ended with code %d", WEXITSTATUS(status));
+}
+
+/* On macOS a killed program does not end while somebody could still read its terminal, so that is closed first. */
+static void stop(int slot, int *status) {
+    kill(running[slot].pid, SIGKILL);
+    close(running[slot].fd);
+    waitpid(running[slot].pid, status, 0);
+    running[slot].pid = 0;
+}
+
+/* A failure ends its case and what that has started; the other cases still run. */
 static void check(int ok, const char *what, const char *detail) {
-    if (!ok) {
-        fprintf(stderr, "FAIL: %s\n%s\n", what, detail);
-        exit(1);
+    if (ok) {
+        printf("ok: %s\n", what);
+        fflush(stdout);
+        return;
     }
-    printf("ok: %s\n", what);
-    fflush(stdout);
+    size_t length = strlen(detail);
+    usleep(200000); /* one that crashed may need a moment */
+    for (int i = 0; i < 8; i++) if (running[i].pid && running[i].pid != refused_pid) {
+        int status;
+        if (waitpid(running[i].pid, &status, WNOHANG) <= 0) stop(i, &status);
+        else {
+            if (status) describe(status);
+            close(running[i].fd);
+            running[i].pid = 0;
+        }
+    }
+    fprintf(stderr, "FAIL: %s\n%s; the end of what there was:\n%s\n", what, ending, detail + (length > 2000 ? length - 2000 : 0));
+    failures++;
+    longjmp(next_case, 1);
+}
+
+/* The events of a text that comes some words at a time. */
+static const char *events_of(const char *text) {
+    char *events = malloc(strlen(text) * 3 + 256), *out = events;
+    while (*text) {
+        const char *from = text;
+        out += sprintf(out, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"");
+        for (; *text && (text - from < 100 || *text != ' '); text++) {
+            if (*text == '"' || *text == '\\' || *text == '\n') *out++ = '\\';
+            *out++ = *text == '\n' ? 'n' : *text;
+        }
+        out += sprintf(out, "\"}}]}\n\n");
+    }
+    strcpy(out, FINISH("stop"));
+    return events;
 }
 
 /* The model calls two tools, and answers once their results are back. */
-static void reply(FILE *client, const char *body) {
-    const char *kind = "application/json", *content = models;
+static void reply(FILE *client, const char *body, int page) {
+    const char *kind = page ? "text/html" : "application/json", *content = page ? PAGE : models;
     if (*body) {
         kind = "text/event-stream";
         content = strstr(body, TOOL_RESULT) ? last_reply : first_reply;
@@ -83,13 +135,15 @@ static void *serve(void *arg) {
     FILE *in = fdopen((int)(long)arg, "r"), *out = fdopen(dup((int)(long)arg), "w");
     char line[4096], *body = calloc(1, sizeof last_request);
     size_t length = 0;
+    int page = 0;
     while (fgets(line, sizeof line, in)) {
+        if (!strncmp(line, "GET ", 4)) page = !strncmp(line + 4, "/page", 5);
         if (!strncasecmp(line, "content-length:", 15)) length = strtoul(line + 15, NULL, 10);
         if (strcmp(line, "\r\n")) continue;
         if (length >= sizeof last_request || fread(body, 1, length, in) != length) break;
         body[length] = 0;
         if (length) strcpy(last_request, body);
-        reply(out, body);
+        reply(out, body, page);
         length = 0;
     }
     fclose(in);
@@ -102,6 +156,7 @@ static void *accept_clients(void *arg) {
     for (;;) {
         pthread_t thread;
         int client = accept((int)(long)arg, NULL, NULL);
+        connections += client >= 0;
         if (client >= 0 && !pthread_create(&thread, NULL, serve, (void *)(long)client)) pthread_detach(thread);
     }
 }
@@ -111,7 +166,7 @@ static void start_gateway(void) {
     socklen_t size = sizeof address;
     pthread_t thread;
     int server = socket(AF_INET, SOCK_STREAM, 0);
-    if (bind(server, (void *)&address, size) || listen(server, 16) || getsockname(server, (void *)&address, &size) ||
+    if (bind(server, (void *)&address, size) || listen(server, 64) || getsockname(server, (void *)&address, &size) ||
         pthread_create(&thread, NULL, accept_clients, (void *)(long)server)) {
         perror("gateway");
         exit(1);
@@ -119,95 +174,367 @@ static void start_gateway(void) {
     port = ntohs(address.sin_port);
 }
 
-/* Starts typ0 in a new workspace; *fd is its terminal, or its standard output when it has none. */
-static pid_t start(const char *name, char *const argv[], int terminal, int *fd) {
-    char home[128], work[128], home_var[160], pwd_var[160], url_var[96];
-    int out[2];
+/* Runs a shell command, which ends in the start of $TYP0, in a new workspace; *fd is its terminal, or its output when it has none. */
+static pid_t start(const char *name, const char *command, int terminal, int *fd) {
+    char home[128], work[128], home_var[160], pwd_var[160], url_var[96], binary_var[PATH_MAX + 8];
+    int out[2], slot = 0;
     struct winsize size = {.ws_row = 30, .ws_col = 100};
     snprintf(home, sizeof home, "%s/%s-home", root, name);
     snprintf(work, sizeof work, "%s/%s", root, name);
     snprintf(home_var, sizeof home_var, "HOME=%s", home);
     snprintf(pwd_var, sizeof pwd_var, "PWD=%s", work);
     snprintf(url_var, sizeof url_var, "TYP0_BASE_URL=http://127.0.0.1:%d/v1", port);
-    char *env[] = {home_var, pwd_var, url_var, "PATH=/usr/bin:/bin", "SHELL=/bin/sh", "TERM=xterm-256color", "LANG=C.UTF-8", "AI_GATEWAY_API_KEY=smoke",
-                   NULL};
-    if (mkdir(home, 0700) || mkdir(work, 0700) || pipe(out)) return -1;
+    snprintf(binary_var, sizeof binary_var, "TYP0=%s", binary);
+    char *env[] = {home_var, pwd_var, url_var, binary_var, "PATH=/usr/bin:/bin", "SHELL=/bin/sh", "TERM=xterm-256color", "LANG=C.UTF-8",
+                   "AI_GATEWAY_API_KEY=smoke", NULL};
+    char *argv[] = {"sh", "-c", (char *)command, NULL};
+    if (mkdir(home, 0700) || mkdir(work, 0700) || pipe(out)) perror(name), exit(1);
+    fcntl(out[0], F_SETFD, FD_CLOEXEC);
     pid_t pid = terminal ? forkpty(fd, NULL, NULL, &size) : fork();
     if (pid == 0) {
         if (!terminal) {
             dup2(open("/dev/null", O_RDONLY), 0);
             dup2(out[1], 1);
+            dup2(out[1], 2);
         }
-        close(out[0]);
         close(out[1]);
         signal(SIGPIPE, SIG_DFL);
-        if (!chdir(work)) execve(binary, argv, env);
+        if (!chdir(work)) execve("/bin/sh", argv, env);
         _exit(127);
     }
+    if (pid < 0) perror(name), exit(1);
     close(out[1]);
     if (terminal) close(out[0]); else *fd = out[0];
-    return running = pid;
+    fcntl(*fd, F_SETFD, FD_CLOEXEC);
+    while (running[slot].pid) slot++;
+    running[slot].fd = *fd;
+    return running[slot].pid = pid;
 }
 
-/* Reads until the text shows, the program closes its side or the time is over. */
+/* Adds to `seen` what is not part of an escape sequence. */
+static size_t keep_text(size_t length, const char *text, ssize_t n) {
+    static enum { TEXT, ESCAPE, CONTROL, TITLE } within;
+    for (; n-- > 0; text++) {
+        if (*text == '\33') within = ESCAPE;
+        else if (within == ESCAPE) within = *text == '[' ? CONTROL : *text == ']' ? TITLE : TEXT;
+        else if (within == CONTROL) within = *text >= '@' ? TEXT : CONTROL;
+        else if (within == TITLE) within = *text == '\7' ? TEXT : TITLE;
+        else seen[length++] = *text ? *text : ' ';
+    }
+    seen[length] = 0;
+    return length;
+}
+
+/* Reads until the text shows, the program closes its side or the time is over. Without a text, until it closes its side. */
 static int shows(int fd, const char *text, int seconds) {
-    size_t length = 0;
+    char fresh[4096];
+    size_t length = keep_text(0, "", 0), known = 0;
     time_t end = time(NULL) + seconds;
-    seen[0] = 0;
-    while (!strstr(seen, text) && time(NULL) <= end && length < sizeof seen - 1) {
+    while (time(NULL) <= end) {
         struct pollfd ready = {.fd = fd, .events = POLLIN};
         if (poll(&ready, 1, 100) <= 0) continue;
-        ssize_t n = read(fd, seen + length, sizeof seen - 1 - length);
-        if (n <= 0) break;
-        for (ssize_t i = 0; i < n; i++) if (!seen[length + i]) seen[length + i] = ' ';
-        seen[length += n] = 0;
+        ssize_t n = read(fd, fresh, sizeof fresh);
+        if (n <= 0) {
+            snprintf(ending, sizeof ending, "the program closed its output");
+            return !text;
+        }
+        if (length + sizeof fresh >= sizeof seen) length -= sizeof seen / 2, memmove(seen, seen + sizeof seen / 2, length);
+        known = text && length > strlen(text) ? length - strlen(text) : 0;
+        length = keep_text(length, fresh, n);
+        if (text && strstr(seen + known, text)) return 1;
     }
-    return strstr(seen, text) != NULL;
+    snprintf(ending, sizeof ending, "nothing of it after %d s", seconds);
+    return 0;
 }
 
-static int leaves_with_zero(pid_t pid, int fd) {
-    int status = -1;
-    shows(fd, "\1 never", 5); /* until it closes its side */
-    for (int tries = 0; tries < 100 && !waitpid(pid, &status, WNOHANG); tries++) usleep(50000);
-    if (status == -1) kill(pid, SIGKILL);
-    running = 0;
-    return status == 0;
+/* Waits for the end of a program; one that hangs is killed. */
+static int leaves_with(int code, pid_t pid, int fd, int seconds) {
+    int status = -1, slot = 0;
+    int closed = shows(fd, NULL, seconds);
+    pid_t left = 0;
+    while (running[slot].pid != pid) slot++;
+    for (int tries = closed ? 500 : 0; !(left = wait4(pid, &status, WNOHANG, &usage)) && tries; tries--) usleep(10000);
+    if (!left) {
+        stop(slot, &status);
+        snprintf(ending, sizeof ending, "it did not end within %d s and was killed", seconds);
+        return 0;
+    }
+    describe(status);
+    running[slot].pid = 0;
+    close(fd);
+    return WIFEXITED(status) && WEXITSTATUS(status) == code;
+}
+
+static const char *file(const char *path) {
+    static char text[256];
+    char full[256];
+    snprintf(full, sizeof full, "%s/%s", root, path);
+    int fd = open(full, O_RDONLY);
+    ssize_t n = read(fd, text, sizeof text - 1);
+    close(fd);
+    text[n > 0 ? n : 0] = 0;
+    return text;
+}
+
+/* What the tools said in the last request. */
+static const char *results(void) {
+    static char text[2000];
+    const char *from = strstr(last_request, TOOL_RESULT);
+    snprintf(text, sizeof text, "%s", from ? from : "no tool results");
+    return text;
+}
+
+static void type(int fd, const char *keys) {
+    if (write(fd, keys, strlen(keys)) < 0) perror("the terminal");
+}
+
+/* Starts a session in which everything is allowed. */
+static pid_t open_session(const char *name, const char *before, int *fd) {
+    char command[512];
+    snprintf(command, sizeof command, "%sexec \"$TYP0\" --mode full", before);
+    pid_t pid = start(name, command, 1, fd);
+    check(shows(*fd, "/help", 20), "the first frame shows", seen);
+    return pid;
+}
+
+static void close_session(pid_t pid, int fd) {
+    usleep(300000);
+    type(fd, "\4");
+    check(leaves_with(0, pid, fd, 10), "ctrl+d leaves with code 0", seen);
+}
+
+/* Runs one task whose first answer is `calls`. */
+static void ask(const char *name, const char *command, const char *calls, const char *answer, int code, const char *what) {
+    int fd;
+    first_reply = calls;
+    last_reply = answer;
+    pid_t pid = start(name, command, 0, &fd);
+    check(leaves_with(code, pid, fd, 30), what, seen);
 }
 
 static void headless(void) {
-    int fd;
-    char path[128], text[16] = "";
-    char *const argv[] = {(char *)binary, "ask", "--mode", "full", "say hello", NULL};
-    pid_t pid = start("headless", argv, 0, &fd);
-    check(shows(fd, "finished.", 60) && leaves_with_zero(pid, fd), "the headless task answers", seen);
-    snprintf(path, sizeof path, "%s/headless/hello.txt", root);
-    check(read(open(path, O_RDONLY), text, sizeof text - 1) == 6 && !strcmp(text, "hello\n"), "the write tool wrote the file", text);
+    ask("headless", "exec \"$TYP0\" ask --mode full 'say hello'", CALLS, ANSWER, 0, "the headless task ends with code 0");
+    check(strstr(seen, "finished.") != NULL, "the headless task answers", seen);
+    check(!strcmp(file("headless/hello.txt"), "hello\n"), "the write tool wrote the file", file("headless/hello.txt"));
     const char *first = strstr(last_request, TOOL_RESULT), *second = first ? strstr(first + 1, TOOL_RESULT) : NULL;
-    check(second && strstr(second, "from-the-shell") && !strstr(second + 1, TOOL_RESULT), "both tool results went back in order", last_request);
+    check(second && strstr(second, "from-the-shell") && !strstr(second + 1, TOOL_RESULT), "both tool results went back in order", results());
 }
 
 static void interactive(void) {
     int fd;
-    char *const argv[] = {(char *)binary, NULL};
-    pid_t pid = start("interactive", argv, 1, &fd);
-    check(shows(fd, "/help", 20), "the first frame shows", seen);
-    write(fd, "/mode full\r", 11);
+    first_reply = CALLS;
+    last_reply = ANSWER;
+    pid_t pid = open_session("interactive", "", &fd);
+    type(fd, "/mode full\r");
     usleep(500000);
-    write(fd, "say hello\r", 10);
+    type(fd, "say hello\r");
     check(shows(fd, "finished.", 20), "the interactive reply shows", seen);
-    usleep(500000);
-    write(fd, "\4", 1);
-    check(leaves_with_zero(pid, fd), "ctrl+d leaves with code 0", seen);
+    close_session(pid, fd);
 }
 
+/* Terminals with the kitty protocol send a character as its number. */
+static void keys(void) {
+    static const char *const KEYS[][2] = {{"\33[81u", "Q"}, {"\33[122u", "z"}, {"\33[233u", "é"}, {"\33[8364u", "€"}, {"\33[128512u", "😀"}};
+    int fd;
+    first_reply = last_reply = ANSWER;
+    pid_t pid = open_session("keys", "", &fd);
+    for (size_t i = 0; i < sizeof KEYS / sizeof *KEYS; i++) {
+        char what[64];
+        snprintf(what, sizeof what, "the key %s shows in the composer", KEYS[i][1]);
+        type(fd, KEYS[i][0]);
+        check(shows(fd, KEYS[i][1], 5), what, seen);
+    }
+    type(fd, "\r");
+    check(shows(fd, "finished.", 20) && strstr(last_request, "Qzé€😀"), "the model gets the typed characters", last_request);
+    close_session(pid, fd);
+}
+
+static void page(void) {
+    char calls[1024];
+    snprintf(calls, sizeof calls, CALL("0", "fetch", "{\\\"url\\\":\\\"http://127.0.0.1:%d/page\\\"}") FINISH("tool_calls"), port);
+    ask("page", "exec \"$TYP0\" ask --mode full 'read the page'", calls, ANSWER, 0, "a task fetches a page");
+    check(strstr(last_request, "café €") != NULL, "characters that the page writes as numbers and names arrive", results());
+}
+
+static void comment(void) {
+    int fd;
+    first_reply = CALL("0", "edit", "{\\\"path\\\":\\\"a.js\\\",\\\"old_text\\\":\\\"foo()\\\",\\\"new_text\\\":\\\"// foo()\\\"}") FINISH("tool_calls");
+    last_reply = ANSWER;
+    pid_t pid = open_session("comment", "echo 'foo()' > a.js; ", &fd);
+    type(fd, "comment it out\r");
+    check(shows(fd, "finished.", 20), "the session goes on after an edit that comments out a line", seen);
+    check(strstr(seen, "// foo()") != NULL, "the edit is drawn", seen);
+    check(!strcmp(file("comment/a.js"), "// foo()\n"), "the line is a comment", file("comment/a.js"));
+    type(fd, "/undo\r");
+    check(shows(fd, "a.js", 10) && !strcmp(file("comment/a.js"), "foo()\n"), "/undo takes the edit back", seen);
+    close_session(pid, fd);
+}
+
+/* Every language gets lines of all of them, so most blocks have strings and comments that nothing closes. */
+static void long_reply(void) {
+    static const char *const LANGUAGES[] = {"rust", "blood", "zig", "c", "c++", "objective-c", "c#", "java", "kotlin", "swift", "go", "js", "ts", "jsx", "tsx",
+        "python", "ruby", "php", "lua", "elixir", "haskell", "sh", "bash", "zsh", "fish", "json", "yaml", "toml", "ini", "sql", "html", "xml", "css", "scss",
+        "dockerfile", "makefile", "markdown", "diff", "graphql", "proto", "unknown", ""};
+    static const char *const LINES[] = {
+        "fn main<'a>(x: &'a str) -> u8 { b'\\n' } // a comment", "let s = r#\"raw \"text\" here\"#; let c = '\\u{1F600}';", "/* a /* nested */ comment",
+        "still in it */ #define MAX(a, b) ((a) > (b) ? (a) : (b))", "text = f\"\"\"three {quotes!r} and", "no end of them", "'''another one''' + 'it''s' # why",
+        "const t = `a ${b + `c ${d}`} e`; /[/\\]]+/g.test(t)", "return <A b={{c: 1}} d=\"e\">text &amp; {f}</A>;", "<!-- a comment --> <a href='#x'>y</a> <br/",
+        "cat <<'EOF' > \"$HOME/a\" && echo ${x:-$(date +%s)}", "$1 \\", "EOF", "puts \"a #{b[\"c\"]} d\" if x =~ /y/ # %w[a b]", "--[[ long ]] local s = [==[ a ]] ]==]",
+        "{- block -} main = do { x <- y; -- line", "SELECT 'it''s', \"a\" FROM t -- where", "@media (min-width: 40em) { .a::before { content: \"\\201C\"; } }",
+        "key: [1, 2.5e-3, 0xFF, true, null] # yaml", "- &anchor |", "    folded: >-", "[table.\"a b\"] ; ini", "{\"json\": \"\\u00e9\\\\\", \"n\": -1.0E+9,}",
+        "RUN apk add --no-cache git \\", "all: $(OBJ) ; @echo $< $@", "@@ -1,3 +1,4 @@ fn", "+added line", "-removed line", "message M { optional int32 a = 1; }",
+        "query Q($id: ID!) { user(id: $id) @include(if: $x) { ...F } }", "# Title with `code` and **bold", "\\", "", "\"", "'", "é漢😀 // wide",
+    };
+    enum { LANGUAGE_COUNT = sizeof LANGUAGES / sizeof *LANGUAGES, LINE_COUNT = sizeof LINES / sizeof *LINES, ROUNDS = 3 };
+    static char text[1 << 18];
+    char *out = text, what[96];
+    int fd;
+    for (int i = 0; i < LANGUAGE_COUNT * ROUNDS; i++) {
+        out += sprintf(out, "Some *words* before it:\n\n```%s\n", LANGUAGES[i % LANGUAGE_COUNT]);
+        for (int k = 0; k < LINE_COUNT; k++) out += sprintf(out, "%s\n", LINES[(i * 5 + k) % LINE_COUNT]);
+        out += sprintf(out, "```\n\n");
+    }
+    strcpy(out, "All blocks are finished.");
+    first_reply = last_reply = events_of(text);
+    pause_ms = 1;
+    pid_t pid = open_session("long", "", &fd);
+    type(fd, "show me code\r");
+    check(shows(fd, "blocks are finished.", 20), "a long reply with code in many languages ends", seen);
+    pause_ms = 0;
+    close_session(pid, fd);
+#ifdef __APPLE__
+    long megabytes = usage.ru_maxrss >> 20;
+#else
+    long megabytes = usage.ru_maxrss >> 10;
+#endif
+    snprintf(what, sizeof what, "it took %ld MB of memory, at most 64", megabytes);
+    check(megabytes <= 64, what, "");
+}
+
+static void undo(void) {
+    int fd;
+    first_reply = CALL("0", "bash", "{\\\"command\\\":\\\"rm notes.bin; ls\\\"}") FINISH("tool_calls");
+    last_reply = ANSWER;
+    pid_t pid = open_session("undo", "git init -q; git -c user.name=smoke -c user.email=smoke commit -q --allow-empty -m one; "
+                                     "printf 'a\\r\\n\\377\\001\\tb' > notes.bin; ", &fd);
+    type(fd, "tidy up\r");
+    check(shows(fd, "finished.", 20) && !*file("undo/notes.bin"), "a command deletes a file that git does not know", seen);
+    usleep(300000);
+    type(fd, "/undo\r");
+    check(shows(fd, "notes.bin", 10) && !strcmp(file("undo/notes.bin"), "a\r\n\377\1\tb"), "/undo brings it back byte for byte", seen);
+    close_session(pid, fd);
+}
+
+static void diff(void) {
+    int fd;
+    pid_t pid = open_session("diff", "git init -q; echo 'foo()' > a.js; git add a.js; git -c user.name=smoke -c user.email=smoke commit -q -m one; "
+                                     "echo '// foo()' > a.js; ", &fd);
+    type(fd, "/diff\r");
+    check(shows(fd, "// foo()", 10), "/diff shows what changed", seen);
+    close_session(pid, fd);
+}
+
+static void resume(void) {
+    int fd;
+    first_reply = CALLS;
+    last_reply = ANSWER;
+    pid_t pid = open_session("resume", "\"$TYP0\" ask --mode full 'say hello' > /dev/null 2>&1; ", &fd);
+    type(fd, "/resume\r");
+    check(shows(fd, "say hello", 10), "/resume lists the session", seen);
+    type(fd, "\r");
+    check(shows(fd, "finished.", 10) && strstr(seen, "hello.txt"), "the session shows its tool calls and its answer again", seen);
+    close_session(pid, fd);
+}
+
+static void each(void) {
+    ask("each", "seq 10 > lines; exec \"$TYP0\" each -j 4 --mode full 'do {}' < lines",
+        CALL("0", "bash", "{\\\"command\\\":\\\"echo x >> done\\\"}") FINISH("tool_calls"), ANSWER, 0, "each ends with code 0");
+    check(!strcmp(file("each/done"), "x\nx\nx\nx\nx\nx\nx\nx\nx\nx\n"), "each of 10 lines had its agent", seen);
+}
+
+static void secrets(void) {
+    ask("secrets", "echo 'PASSWORD=from-env' > .env; echo 'PASSWORD=from-code' > code.txt; exec \"$TYP0\" ask --mode full 'search'",
+        CALL("0", "grep", "{\\\"pattern\\\":\\\"PASSWORD\\\"}") FINISH("tool_calls"), ANSWER, 0, "a task searches a folder with a .env file");
+    check(strstr(last_request, "from-code") && !strstr(last_request, "from-env"), "grep finds the other file and leaves .env out", results());
+}
+
+static void codes(void) {
+    ask("steps", "exec \"$TYP0\" ask --mode full --max-steps 2 'go on'", CALLS, CALLS, 3, "too many steps end with code 3");
+    ask("schema", "echo '{\"type\":\"object\"}' > s.json; exec \"$TYP0\" ask --schema s.json 'an object'", ANSWER, ANSWER, 6,
+        "an answer that does not fit the schema ends with code 6");
+}
+
+/* A broken program may take the address of the real gateway: as its proxy, this one hears of that. */
+static void address(void) {
+    int before = connections;
+    ask("address", "export https_proxy=${TYP0_BASE_URL%/v1} http_proxy=${TYP0_BASE_URL%/v1}; TYP0_BASE_URL=http://example.com/v1 exec \"$TYP0\" ask hello",
+        ANSWER, ANSWER, 1, "an address that cannot be used ends with code 1");
+    check(connections == before, "no request leaves", seen);
+    check(strstr(seen, "TYP0_BASE_URL") != NULL, "the error names TYP0_BASE_URL", seen);
+}
+
+static int refused_fd;
+static time_t refused_at;
+
+static void start_refused(void) {
+    refused_at = time(NULL);
+    refused_pid = start("refused", "TYP0_BASE_URL=http://127.0.0.1:1/v1 exec \"$TYP0\" ask hello", 0, &refused_fd);
+}
+
+static void refused(void) {
+    int left = 25 - (int)(time(NULL) - refused_at);
+    check(leaves_with(1, refused_pid, refused_fd, left > 0 ? left : 0), "a host that refuses the connection ends with code 1 within 25 s", seen);
+}
+
+static void starts(void) {
+    enum { STARTS = 200, TOGETHER = 4 };
+    first_reply = CALLS;
+    last_reply = ANSWER;
+    char name[32], what[64];
+    for (int i = 0; i < STARTS; i += TOGETHER) {
+        pid_t pid[TOGETHER];
+        int fd[TOGETHER];
+        for (int k = 0; k < TOGETHER; k++) {
+            snprintf(name, sizeof name, "start-%d", i + k);
+            pid[k] = start(name, k % 2 ? "exec \"$TYP0\"" : "exec \"$TYP0\" ask --mode full 'say hello'", k % 2, &fd[k]);
+        }
+        for (int k = 0; k < TOGETHER; k++) {
+            int ok = 1;
+            if (k % 2) {
+                ok = shows(fd[k], "/help", 10);
+                type(fd[k], "\4");
+            }
+            snprintf(what, sizeof what, "start %d of %d, %s", i + k + 1, STARTS, k % 2 ? "a session" : "a task");
+            if (!ok || !leaves_with(0, pid[k], fd[k], 10)) check(0, what, seen);
+        }
+    }
+    check(1, "200 starts, 4 at a time", "");
+}
+
+static const struct {
+    const char *name;
+    void (*run)(void);
+} CASES[] = {
+    {"refused", start_refused}, /* it takes the longest, so the others run meanwhile */
+    {"headless", headless}, {"interactive", interactive}, {"keys", keys}, {"page", page}, {"comment", comment}, {"long", long_reply}, {"undo", undo},
+    {"diff", diff}, {"resume", resume}, {"each", each}, {"secrets", secrets}, {"codes", codes}, {"address", address}, {"starts", starts}, {"refused", refused},
+};
+
 int main(int argc, char **argv) {
-    if (argc != 2 || !(binary = realpath(argv[1], NULL)) || !mkdtemp(root)) {
-        fprintf(stderr, "usage: smoke PATH_TO_TYP0\n");
+    static int ran;
+    if (argc < 2 || argc > 3 || !(binary = realpath(argv[1], NULL)) || !mkdtemp(root)) {
+        fprintf(stderr, "usage: smoke PATH_TO_TYP0 [CASE]\n");
         return 2;
     }
     atexit(clean_up);
     signal(SIGPIPE, SIG_IGN); /* a client may leave before its answer */
     start_gateway();
-    headless();
-    interactive();
+    for (volatile size_t i = 0; i < sizeof CASES / sizeof *CASES; i++) {
+        if (argc == 3 && strcmp(argv[2], CASES[i].name)) continue;
+        ran = 1;
+        pause_ms = 0;
+        if (!setjmp(next_case)) CASES[i].run();
+    }
+    if (!ran) fprintf(stderr, "smoke: no case %s\n", argv[2]);
+    return !ran || failures;
 }
