@@ -89,6 +89,7 @@ priv struct ProcJob {
     kind: app.sandbox.Kind = .Open
     offline: bool = false
     named: Vec<app.checkpoint.Named> = []
+    look: app.sandbox.Look = app.sandbox.Look {}
     pub output: app.shell.Output = app.shell.Output.new()
     /// Output ended or the process exited: no event may follow, so poll soon.
     eof: bool = false
@@ -211,6 +212,8 @@ pub struct Agent {
     /// Keys of `app.permit.grant`.
     session_allowed: Vec<str> = []
     box: app.sandbox.Box = app.sandbox.Box {}
+    /// What the user must hear about commands, once.
+    pub told: str = ""
     refusal: str = ""
     refusal_words: str = ""
     approval_pos: i64 = -1
@@ -469,7 +472,7 @@ priv fn agent_flush_job_notes(mut a: Agent) {
 
 pub fn Agent.jobs_count(a: Agent) -> u64 { app.monitor.Jobs.count(a.jobs) }
 
-pub fn Agent.poll_jobs(mut a: Agent) -> Vec<str> needs { app.sys.C } {
+pub fn Agent.poll_jobs(mut a: Agent) -> Vec<str> needs { app.sys.C, std.sys.Fs } {
     let notes = app.monitor.Jobs.poll(mut a.jobs)
     for n in notes { a.job_notes.push(n.clone()) }
     notes
@@ -494,12 +497,15 @@ pub fn Agent.job_log(a: Agent, id: u64) -> app.types.ToolResult needs { app.sys.
 
 pub fn Agent.jobs_stop(mut a: Agent, id: u64) -> bool needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     if app.detached.call("stop", id, a.cwd) is .Some(_) { return true }
-    app.monitor.Jobs.call(mut a.jobs, "{\"action\":\"stop\",\"id\":$id}").ok
+    let r = app.monitor.Jobs.call(mut a.jobs, "{\"action\":\"stop\",\"id\":$id}")
+    let at = r.output.find("\n[Sandbox: ") ?? r.output.len()
+    a.told.push(r.output[at..])
+    r.ok
 }
 
 /// Ends its jobs and its MCP servers.
-pub fn Agent.stop_all(mut a: Agent) needs { app.sys.C } {
-    app.monitor.Jobs.stop_all(mut a.jobs)
+pub fn Agent.stop_all(mut a: Agent) needs { app.sys.C, std.sys.Fs } {
+    a.told.push(app.monitor.Jobs.stop_all(mut a.jobs))
     if a.hub.len() > 0 { app.mcp.Hub.stop(mut a.hub[0]) }
 }
 
@@ -609,6 +615,13 @@ priv fn agent_tell_stopped(mut a: Agent, mut out: Vec<Event>) {
     for r in move std.mem.take(mut a.stopped) { out.push(.CallDone(r)) }
 }
 
+/// Once a command has ended: what it did to what git runs is taken back. Tells the user, and answers what the model should know.
+priv fn agent_mend(mut a: Agent, look: app.sandbox.Look) -> str needs { app.sys.C, std.sys.Fs } {
+    let text = look.mend(false)
+    a.told.push(text)
+    text
+}
+
 /// What a command had printed is kept, for the model and for the transcript.
 priv fn agent_kill_jobs(mut a: Agent) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     if a.proc_jobs.len() > 0 {
@@ -619,9 +632,11 @@ priv fn agent_kill_jobs(mut a: Agent) needs { app.sys.C, std.sys.Fs, std.sys.Env
                 app.sys.C.proc_close(j.handle)
             }
             a.undo.named.append_move(j.named)
+            let mended = agent_mend(mut a, j.look)
             if j.slot >= a.calls.len() { continue }
             let r = app.shell.finish(move j.output, j.command, 130, "interrupted")
             app.shell.shorten(mut r, j.command, a.session, "bash-${a.step}")
+            r.output.push(mended)
             r.command = j.command
             r.tool = "bash"
             a.stopped.push(r.clone())
@@ -1108,6 +1123,7 @@ priv fn agent_place(mut a: Agent, call: app.types.ToolCall) -> app.permit.Place 
         if !a.box.work.is_empty() { guard = app.sys.C.fence_ready(a.box.work) }
     }
     let p = app.permit.place(a.cfg.mode, call, a.cwd, guard)
+    if p.kind == .Strict && a.box.strict.is_empty() { a.box.strict = app.sandbox.fence(a.cfg, .Strict, a.cwd) }
     if p.kind == .Strict && app.sys.C.fence_ready(a.box.strict) == 0 { return app.permit.Place { ask: true, kind: .Work } }
     if p.keys && !app.sandbox.known_programs(app.json.text_at(call.args, "command") ?? "", a.cwd) { return app.permit.Place { ask: p.ask, kind: .Work } }
     p
@@ -1950,7 +1966,9 @@ priv fn agent_begin_bash(mut a: Agent, call: app.types.ToolCall, slot: u64, para
     }
     let timeout = if spec.timeout_ms == 0 { DEFAULT_BASH_TIMEOUT_MS } else { spec.timeout_ms }
     let p = agent_place(mut a, call)
-    let named: Vec<app.checkpoint.Named> = if app.shell.read_only(spec.command) { [] } else { app.checkpoint.named(spec.command, a.cwd) }
+    let reads = app.shell.read_only(spec.command)
+    let named: Vec<app.checkpoint.Named> = if reads { [] } else { app.checkpoint.named(spec.command, a.cwd) }
+    let look = if reads { app.sandbox.Look {} } else { agent_look(a, p.kind) }
     let h = app.sys.C.proc_spawn_in(spec.command, a.cwd, app.sandbox.Box.fence(a.box, p.kind))
     // It may have made a repository, whose settings the next command must not reach.
     if p.keys { a.box = app.sandbox.Box {} }
@@ -1967,40 +1985,12 @@ priv fn agent_begin_bash(mut a: Agent, call: app.types.ToolCall, slot: u64, para
         kind: p.kind,
         offline: a.cfg.sandbox == .Offline,
         named: named,
+        look: look,
     })
 }
 
-priv fn agent_fetch_host(url: str) -> str {
-    let start: u64 = if url.starts_with("https://") {
-        8
-    } else if url.starts_with("http://") {
-        7
-    } else {
-        return ""
-    }
-    if start >= url.len() { return "" }
-    let rest: view str = url[start..]
-    let end = rest.len()
-    let scanning = true
-    for i in 0..rest.len() {
-        if !scanning { break }
-        let b = rest.byte(i)
-        if b == '/' || b == '?' || b == '#' {
-            end = i
-            scanning = false
-        }
-    }
-    let authority: view str = rest[0..end]
-    let at: u64 = 0
-    let has_at = false
-    for i in 0..authority.len() {
-        if authority.byte(i) == '@' {
-            at = i + 1
-            has_at = true
-        }
-    }
-    let host: view str = if has_at { authority[at..] } else { authority }
-    return host.to_owned()
+priv fn agent_look(a: Agent, kind: app.sandbox.Kind) -> app.sandbox.Look needs { app.sys.C, std.sys.Fs } {
+    app.sandbox.look(kind, a.cwd, if a.box.work.is_empty() { 2 } else { app.sys.C.fence_ready(a.box.work) })
 }
 
 @inline(never)
@@ -2028,7 +2018,7 @@ priv fn agent_begin_fetch(cfg: app.config.Config, call: app.types.ToolCall, slot
         if !url.starts_with("http://") && !url.starts_with("https://") {
             return .Err(agent_failed(.Fetch, "Only http and https URLs can be fetched", "Invalid URL"))
         }
-        host = agent_fetch_host(url)
+        host = app.permit.url_host(url)
         if host.len() == 0 { return .Err(agent_failed(.Fetch, "Invalid URL", "Invalid URL")) }
         failed = std.text.concat("Could not fetch ", host)
         why = failed
@@ -2099,7 +2089,7 @@ priv fn agent_run_now(mut a: Agent, call: app.types.ToolCall) -> app.types.ToolR
         a.undo.log.miss("a background job was started", false)
         let fence = app.sandbox.Box.fence(a.box, kind)
         if app.json.bool_at(call.args, "detach") ?? false { return app.detached.start(call.args, a.cwd, a.session, fence) }
-        return app.monitor.Jobs.start(mut a.jobs, call.args, a.cwd.clone(), kind, fence)
+        return app.monitor.Jobs.start(mut a.jobs, call.args, a.cwd.clone(), kind, fence, agent_look(a, kind))
     }
     let action = app.json.text_at(call.args, "action") ?? ""
     if app.detached.call(action, app.json.num_at(call.args, "id") ?? 0, a.cwd) is .Some(r) { return r }
@@ -2152,6 +2142,7 @@ priv fn agent_poll_procs(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, s
             let note = app.sandbox.note(kind, offline, r.output, code != 0, a.cwd)
             if slot != SCRIPT_SLOT { app.shell.shorten(mut r, j.command, a.session, "bash-${a.step}") }
             r.output.push(note)
+            r.output.push(agent_mend(mut a, j.look))
             agent_job_result(mut a, slot, mut r, mut out)
         } else {
             j.eof = eof || code != -1
