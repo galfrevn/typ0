@@ -47,6 +47,7 @@ static char root[] = "/tmp/typ0-smoke.XXXXXX";
 static int port;
 static _Atomic int connections;    /* how many the gateway has had */
 static char seen[1 << 20];         /* what the program wrote since the last check, without escape sequences */
+static int with_escapes;           /* keep them in `seen` */
 static char last_request[1 << 20]; /* written by the gateway before it answers */
 static char ending[96];            /* how the last wait for a program ended */
 static struct rusage usage;        /* of the program that ended last */
@@ -215,7 +216,8 @@ static pid_t start(const char *name, const char *command, int terminal, int *fd)
 static size_t keep_text(size_t length, const char *text, ssize_t n) {
     static enum { TEXT, ESCAPE, CONTROL, TITLE } within;
     for (; n-- > 0; text++) {
-        if (*text == '\33') within = ESCAPE;
+        if (with_escapes) seen[length++] = *text ? *text : ' ';
+        else if (*text == '\33') within = ESCAPE;
         else if (within == ESCAPE) within = *text == '[' ? CONTROL : *text == ']' ? TITLE : TEXT;
         else if (within == CONTROL) within = *text >= '@' ? TEXT : CONTROL;
         else if (within == TITLE) within = *text == '\7' ? TEXT : TITLE;
@@ -450,6 +452,22 @@ static void resume(void) {
     close_session(pid, fd);
 }
 
+/* Dropped names of 0.0.5 lead to another theme; the menu shows a theme while its name is typed, and keeps the chosen one. */
+static void theme(void) {
+    int fd;
+    with_escapes = 1;
+    pid_t pid = open_session("theme", "mkdir ~/.typ0; echo '{\"theme\":\"plasma\"}' > ~/.typ0/config.json; export COLORTERM=truecolor; ", &fd);
+    check(strstr(seen, "38;2;254;128;25m") != NULL, "the theme plasma is gruvbox now", seen);
+    type(fd, "/theme\r");
+    check(shows(fd, "everforest", 10), "/theme lists the themes", seen);
+    type(fd, "drac");
+    check(shows(fd, "48;2;189;147;249m", 10), "a theme shows its colors before it is chosen", seen);
+    type(fd, "\r");
+    check(shows(fd, "Theme set to dracula", 10) && strstr(file("theme-home/.typ0/config.json"), "\"dracula\""), "enter keeps it", seen);
+    with_escapes = 0;
+    close_session(pid, fd);
+}
+
 /* What version 0.0.5 left behind: messages without rows, a summary in place of the first ones, and a setting of the user's own. */
 static void earlier(void) {
     ask("earlier", "mkdir -p ~/.typ0/sessions; echo '{\"model\":\"a/b\",\"effort\":\"high\",\"mode\":\"full\",\"theme\":\"bone\",\"own\":[1]}' > ~/.typ0/config.json; "
@@ -563,7 +581,7 @@ static const struct {
 } CASES[] = {
     {"refused", start_refused}, /* it takes the longest, so the others run meanwhile */
     {"headless", headless}, {"interactive", interactive}, {"keys", keys}, {"page", page}, {"comment", comment}, {"long", long_reply}, {"undo", undo},
-    {"diff", diff}, {"resume", resume}, {"earlier", earlier}, {"upgrade", upgrade}, {"each", each}, {"secrets", secrets}, {"tricks", tricks}, {"codes", codes}, {"address", address}, {"starts", starts}, {"refused", refused},
+    {"diff", diff}, {"resume", resume}, {"theme", theme}, {"earlier", earlier}, {"upgrade", upgrade}, {"each", each}, {"secrets", secrets}, {"tricks", tricks}, {"codes", codes}, {"address", address}, {"starts", starts}, {"refused", refused},
 };
 
 int main(int argc, char **argv) {
@@ -578,7 +596,7 @@ int main(int argc, char **argv) {
     for (volatile size_t i = 0; i < sizeof CASES / sizeof *CASES; i++) {
         if (argc == 3 && strcmp(argv[2], CASES[i].name)) continue;
         ran = 1;
-        pause_ms = 0;
+        pause_ms = with_escapes = 0;
         models = MODELS;
         if (!setjmp(next_case)) CASES[i].run();
     }

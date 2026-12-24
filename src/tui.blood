@@ -304,7 +304,7 @@ priv fn app_composer_view(mut ui: App, cols: u64) -> app.composer.View {
     if !ui.login {
         let v = ui.comp.view(cols, maxr)
         if ui.comp.text.starts_with("!") {
-            for row in mut v.rows { row = row.replace(app.style.BRIGHT, app.style.BLOOD) }
+            for row in mut v.rows { row = row.replace(app.style.BLOOD, app.style.YELLOW) }
         }
         return v
     }
@@ -434,6 +434,7 @@ priv fn app_build_frame(mut ui: App, now: u64) -> app.screen.Frame needs { app.s
         app_push_row(mut live, "")
     }
     if !ui.queued.is_empty() { app_waiting_rows(ui, mut live) }
+    if ui.menu_kind == MENU_THEME && ui.scr.rows >= 34 { app_theme_sample(cols, mut live) }
     let cv = app_composer_view(mut ui, cols)
     let comp_top = live.len()
     std.Vec.append_move(mut live, move cv.rows)
@@ -442,6 +443,18 @@ priv fn app_build_frame(mut ui: App, now: u64) -> app.screen.Frame needs { app.s
     let foot = app_frame_footer(ui, cols, now)
     std.Vec.append_move(mut live, move foot)
     app.screen.Frame { commit: commit, live: live, row: cursor_row, col: cursor_col }
+}
+
+/// What a theme colors, above the list of themes: the rows further up keep the colors they were written in.
+@inline(never)
+priv fn app_theme_sample(cols: u64, mut live: Vec<str>) {
+    app_live_gap(mut live)
+    app_live_add(mut live, app.activity.prompt_card("what color is blood?", cols))
+    app_live_gap(mut live)
+    app_live_add(mut live, app.markdown.render("## Red\nBut `veins` look blue, see [why](https://en.wikipedia.org/wiki/Vein).", cols))
+    app_live_gap(mut live)
+    app_live_add(mut live, app.diff.paint("@@ -1 +1 @@\n-let blood = \"blue\" // 1\n+let blood = \"red\" // 1", ".rs", cols, 9))
+    app_push_row(mut live, "")
 }
 
 @inline(never)
@@ -828,7 +841,7 @@ priv fn app_open_theme_menu(mut ui: App) {
             value: app.theme.name(i),
         })
     }
-    app_show_menu(mut ui, "theme", move items, "", 9, MENU_THEME)
+    app_show_menu(mut ui, "theme", move items, "", 12, MENU_THEME)
     ui.theme_prev = ui.theme
     ui.theme_chosen_prev = ui.theme_chosen
     if ui.theme < app.theme.count() { ui.menu.at = ui.theme }
@@ -2043,7 +2056,7 @@ priv fn app_handle_menu_key(mut ui: App, k: app.keys.Key, now: u64) needs { app.
             _ => 0,
         }
         ui.menu.step(by)
-        if ui.menu_kind == MENU_THEME { app_preview_theme(mut ui) }
+        app_preview_theme(mut ui)
         ui.paint_dirty = true
         return
     }
@@ -2118,6 +2131,7 @@ priv fn app_handle_menu_key(mut ui: App, k: app.keys.Key, now: u64) needs { app.
         }
         _ => {}
     }
+    app_preview_theme(mut ui)
     if std.mem.take(mut ui.picker) is .Some(p) {
         if p.query != ui.menu.filter { p.search(ui.menu.filter, p.everywhere) }
         ui.picker = .Some(p)
@@ -2731,10 +2745,10 @@ priv fn app_read_keys(mut ui: App, mut keys: Vec<app.keys.Key>) needs { app.sys.
 }
 
 priv fn app_flush_out(mut ui: App, last: bool) needs { app.sys.C } {
-    let themed = !ui.colors || (ui.theme != 0 && ui.truecolor)
+    let themed = !ui.colors || ui.theme != 0
     if themed {
         ui.tint.clear()
-        if ui.colors { app.theme.recolor(ui.theme, ui.out.view_of(), mut ui.tint) } else { app.theme.uncolor(ui.out.view_of(), mut ui.tint) }
+        if ui.colors { app.theme.recolor(ui.theme, ui.truecolor, ui.out.view_of(), mut ui.tint) } else { app.theme.uncolor(ui.out.view_of(), mut ui.tint) }
     }
     let text: [u8] = if themed { ui.tint.view_of() } else { ui.out.view_of() }
     if last { app.sys.C.term_exit(text, ui.exit_code.to_i32()) } else { let _ = app.sys.C.stdout_write(text) }
