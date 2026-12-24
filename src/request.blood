@@ -17,6 +17,8 @@ priv const CACHE_CONTROL: str = ",\"cache_control\":{\"type\":\"ephemeral\"}"
 /// Writes over `out`, which the next step can use again.
 pub fn body(mut out: std.bytes.Bytes, msgs: [app.types.Msg], o: Options) needs { std.sys.Fs, std.sys.Env } {
     let anthropic: bool = o.model.starts_with("anthropic/")
+    // These three only take sealed reasoning back.
+    let echo = !anthropic && !o.model.starts_with("openai/") && !o.model.starts_with("google/")
     let last: Option<u64> = last_break(msgs)
     out.clear()
     out.reserve(cap_body(msgs, o))
@@ -27,7 +29,7 @@ pub fn body(mut out: std.bytes.Bytes, msgs: [app.types.Msg], o: Options) needs {
         if i > 0 {
             out.push_byte(',')
         }
-        write_msg(mut out, msgs[i], anthropic, is_at(last, i), o.eyes)
+        write_msg(mut out, msgs[i], anthropic, is_at(last, i), echo, o.eyes)
     }
     out.push_str("],\"stream\":true,\"stream_options\":{\"include_usage\":true}")
     if !o.tools.is_empty() {
@@ -90,7 +92,7 @@ priv fn is_at(last: Option<u64>, i: u64) -> bool {
     }
 }
 
-priv fn write_msg(mut out: std.bytes.Bytes, m: app.types.Msg, anthropic: bool, mark_last: bool, eyes: app.images.Eyes) needs { std.sys.Fs, std.sys.Env } {
+priv fn write_msg(mut out: std.bytes.Bytes, m: app.types.Msg, anthropic: bool, mark_last: bool, echo: bool, eyes: app.images.Eyes) needs { std.sys.Fs, std.sys.Env } {
     match m.role {
         .System => {
             out.push_str("{\"role\":\"system\",\"content\":")
@@ -115,6 +117,14 @@ priv fn write_msg(mut out: std.bytes.Bytes, m: app.types.Msg, anthropic: bool, m
                 out.push_str("null")
             } else {
                 app.json.quote(mut out, m.text)
+            }
+            if !m.sealed.is_empty() {
+                out.push_str(",\"reasoning_details\":[")
+                out.push_str(m.sealed)
+                out.push_byte(']')
+            } else if echo && !m.reasoning.is_empty() {
+                out.push_str(",\"reasoning\":")
+                app.json.quote(mut out, m.reasoning)
             }
             if !m.calls.is_empty() {
                 out.push_str(",\"tool_calls\":[")
@@ -164,7 +174,7 @@ priv fn write_content(mut out: std.bytes.Bytes, m: app.types.Msg, parts: bool, m
 priv fn cap_body(msgs: [app.types.Msg], o: Options) -> u64 {
     let n: u64 = 256 + o.model.len() + o.tools.len() + o.effort.len()
     for m in msgs {
-        n += 96 + m.text.len() + m.call_id.len()
+        n += 96 + m.text.len() + m.reasoning.len() + m.sealed.len() + m.call_id.len()
         if m.media.len() > 0 { n += app.images.part_bytes(m) }
         for c in m.calls {
             n += 64 + c.id.len() + c.name.len() + c.args.len()
