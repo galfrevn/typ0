@@ -1,0 +1,65 @@
+/// The terminal on the landing page: the real program on an in-memory disk. JavaScript is the terminal, the clock,
+/// the network and the shell (site/src/term/host.ts).
+namespace app.web
+
+priv const FILE_MAX: u64 = 262_144
+priv const FILES_MAX: u64 = 400
+
+priv fn web_text(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    out.push_bytes(bytes)
+    out.into_str_lossy()
+}
+
+/// Copies the project to JavaScript before a command runs.
+priv fn push_tree(dir: str, mut left: u64) needs { std.sys.Fs, app.sys.J } {
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir) ?? []
+    for e in entries {
+        if left == 0 || e.name == ".git" { continue }
+        let path = "${dir}/${e.name}"
+        if e.kind == std.sys.FileKind.Dir {
+            app.sys.J.web_dir(path)
+            push_tree(path, mut left)
+        } else {
+            let data = std.sys.Fs.read_text(path) ?? continue
+            app.sys.J.web_put(path, data)
+            left -= 1
+        }
+    }
+}
+
+/// Applies what the command changed. Kinds: 1 file, 2 folder, 3 removed.
+priv fn pull_changes() needs { std.sys.Fs, app.sys.J } {
+    let name = std.bytes.Bytes.zeroed(4096u64)
+    let data = std.bytes.Bytes.zeroed(FILE_MAX)
+    loop {
+        let kind = app.sys.J.web_kind()
+        if kind == 0 { return }
+        let np: [u8] = name.slice_mut(0, 4096u64)
+        let n = app.sys.J.web_name(mut np)
+        let dp: [u8] = data.slice_mut(0, FILE_MAX)
+        let d = app.sys.J.web_data(mut dp)
+        let path = web_text(name.view_of()[0..n.to_u64()])
+        if kind == 1 {
+            let text = web_text(data.view_of()[0..d.to_u64()])
+            let _ = app.config.write_private(path, text)
+        } else if kind == 2 {
+            std.sys.Fs.make_dir_all(path) ?? ()
+        } else {
+            std.sys.Fs.remove_tree(path) ?? ()
+        }
+    }
+}
+
+/// The sample project and the settings come from JavaScript, the same way a command's changes do.
+pub fn seed() needs { std.sys.Fs, app.sys.J } { pull_changes() }
+
+pub fn spawn(cmd: [u8], cwd: [u8]) -> i32 needs { std.sys.Fs, app.sys.J } {
+    let root = web_text(cwd)
+    let left = FILES_MAX
+    app.sys.J.web_begin()
+    push_tree(root, mut left)
+    let h = app.sys.J.proc_spawn(cmd, cwd)
+    pull_changes()
+    h
+}
