@@ -42,6 +42,7 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     let steps: u64 = 0
     let ok = true
     let finished = false
+    let told = false
     let stderr_tty = std.sys.Stdio.is_tty(2)
     while !finished {
         let ev = app.sys.C.wait(app.agent.Agent.timeout_ms(agent))
@@ -83,7 +84,13 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
                     if !why.is_empty() { std.sys.Stdio.eprintln("error: $why") }
                 }
                 .Reasoning(_) => {}
-                .CallBegan(_) => {}
+                .CallBegan(call) => {
+                    let c = agent.cfg
+                    if call.name == "bash" && !told && c.mode != .Full && c.sandbox != .Off && app.sandbox.guard(c, .Work, cwd) == 0 {
+                        told = true
+                        std.sys.Stdio.eprintln("the sandbox does not work on this system; commands run as you")
+                    }
+                }
                 .Compacted => {}
             }
         }

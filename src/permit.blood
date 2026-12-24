@@ -15,6 +15,62 @@ pub fn check(mode: app.types.Mode, call: app.types.ToolCall, workspace: str) -> 
     }
 }
 
+/// Where a command runs, and whether the user is asked first. What the user approves because the rules stop it runs outside the sandbox.
+/// `keys`: it runs outside without a question, because the rules know all of it and it needs the user's keys.
+@derive(Copy) pub struct Place { pub ask: bool = true, pub kind: app.sandbox.Kind = .Open, pub keys: bool = false }
+
+/// `guard` comes from app.sandbox.guard.
+pub fn place(mode: app.types.Mode, call: app.types.ToolCall, workspace: str, guard: i32) -> Place {
+    let nb: [u8] = call.name
+    if guard == 0 || mode == .Full || !b_eq(nb, b"bash") {
+        return Place { ask: check(mode, call, workspace) == .Ask }
+    }
+    if asks_outside(call.args) { return Place {} }
+    let cmd = targ(call.args, "command")
+    let risky = cmd == "" || command_risky(cmd, workspace, 0)
+    let keys = !risky && app.shell.needs_keys(cmd, guard == 2)
+    let outside = risky || keys || has_word(cmd, OUTSIDERS)
+    if mode == .Ask {
+        if !outside && app.shell.read_only(cmd) { return Place { ask: false, kind: .Work } }
+        return Place { ask: true, kind: if outside { .Open } else { .Work } }
+    }
+    if risky && !has_word(cmd, NOT_ALONE) && !(has_word(cmd, " git ") && has_word(cmd, GIT_CHANGES)) && !names_secret(cmd) { return Place { ask: false, kind: .Strict } }
+    if keys { return Place { ask: false, keys: true } }
+    Place { ask: outside, kind: if outside { .Open } else { .Work } }
+}
+
+pub fn asks_outside(args: str) -> bool { app.json.bool_at(args, "outside") ?? false }
+
+// Programs that only talk to others which run outside.
+priv const OUTSIDERS: str = " docker podman colima nerdctl osascript open launchctl systemctl pbcopy pbpaste security xcodebuild simctl tmux screen "
+// The strict sandbox stops what these do, so the user is asked at once. That it stops them does not depend on this list.
+priv const NOT_ALONE: str = " rm rmdir unlink rmtree removedirs remove delete truncate shred dd mkfs sudo doas su chown kill pkill killall reboot shutdown halt crontab ssh scp rsync sftp ftp telnet nc ncat socat gpg curl wget http https socket requests urllib httpx aiohttp smtplib gh npm npx pnpm yarn bunx pip brew apt cargo gem publish env printenv environ export declare typeset docker podman colima nerdctl osascript launchctl systemctl pbcopy pbpaste security xcodebuild simctl tmux screen "
+priv const GIT_CHANGES: str = " push pull fetch clean reset checkout switch restore add commit stash rebase merge cherry am apply branch tag clone config alias init "
+
+/// Whether one of the words of `text` is in `list`, whose words stand between spaces.
+priv fn has_word(text: str, list: str) -> bool {
+    let b: [u8] = text
+    let start: u64 = 0
+    let probe = std.bytes.Bytes.with_capacity(32)
+    for i in 0..b.len + 1 {
+        if i < b.len && (std.text.is_ascii_alnum(b[i]) || b[i] == '_') { continue }
+        if i > start && i - start < 24 {
+            probe.clear()
+            probe.push_byte(' ')
+            probe.push_bytes(b[start..i])
+            probe.push_byte(' ')
+            if b_ci_has(list, probe.view_of()) { return true }
+        }
+        start = i + 1
+    }
+    false
+}
+
+priv fn names_secret(cmd: str) -> bool {
+    let b: [u8] = cmd
+    sensitive_word(b) || any_ci_sub(b, b"credential .env .ssh .aws .gnupg .npmrc .netrc .pem .p12 .pfx .ppk id_rsa id_ed id_ec id_dsa keychain _key")
+}
+
 priv fn decide(call: app.types.ToolCall, ws: str, ask: bool) -> Verdict {
     let nb: [u8] = call.name
     if is_read_tool(nb) {
@@ -26,6 +82,7 @@ priv fn decide(call: app.types.ToolCall, ws: str, ask: bool) -> Verdict {
     }
     if b_eq(nb, b"bash") {
         let cmd = targ(call.args, "command")
+        if asks_outside(call.args) { return .Ask }
         if cmd != "" && !command_risky(cmd, ws, 0) && (!ask || app.shell.read_only(cmd)) {
             return .Run
         }
@@ -376,6 +433,9 @@ priv fn b_path_ok(b: [u8], ws: str) -> bool {
     under_workspace(std.text.from_utf8_lossy(b), ws)
 }
 
+/// Whether files with this name hold secrets, such as .env or id_rsa.
+pub fn secret_name(name: str) -> bool { component_secret(name) }
+
 priv fn component_secret(c: [u8]) -> bool {
     if in_list(c, SECRET_NAMES, 0) {
         return true
@@ -489,7 +549,9 @@ pub fn panel(call: app.types.ToolCall, preview: Vec<str>, at: u64, cols: u64) ->
     panel_add(mut rows, panel_split("  \x1b[1mPermission needed · Choose one\x1b[0m", "\x1b[38;5;245mCommand\x1b[0m", cols), cols)
     panel_add(mut rows, "  \x1b[1mWould you like to run the following command?\x1b[0m", cols)
     panel_add(mut rows, "", cols)
-    panel_add(mut rows, "\x1b[38;5;255m\x1b[1m  $ # runs in your shell (/bin/zsh)\x1b[0m", cols)
+    let where = targ(call.args, "place")
+    let about = if where == "" { "runs in your shell (/bin/zsh)" } else { where }
+    panel_add(mut rows, "\x1b[38;5;255m\x1b[1m  $ # $about\x1b[0m", cols)
     for line in targ(call.args, "command").lines() {
       panel_add(mut rows, panel_cmd(line), cols)
     }

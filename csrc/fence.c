@@ -22,6 +22,7 @@
 
 enum { PREPARING, READY, WRAPPED, FAILED };
 
+// The text starts with a letter, "s" for a strict fence or "w", and goes on with a Seatbelt profile or a list of Landlock rules.
 struct fence {
     char *text;
     size_t len;
@@ -38,6 +39,13 @@ struct fence {
 };
 static struct fence g_fences[FENCES];
 static unsigned g_next;
+
+// Makes a folder that is this user's alone; another one's, or a link, is none.
+static int own_folder(const char *path) {
+    struct stat st;
+    mkdir(path, 0700);
+    return lstat(path, &st) == 0 && S_ISDIR(st.st_mode) && st.st_uid == geteuid();
+}
 
 #if defined(__APPLE__)
 #include <dlfcn.h>
@@ -72,7 +80,7 @@ static void prepare(struct fence *f) {
     f->child = fork();
     if (f->child == 0) {
         char *why = NULL;
-        struct profile *p = g_compile(f->text, 0, &why);
+        struct profile *p = g_compile(f->text + 1, 0, &why);
         // Only what this system accepts is worth sending.
         if (p && p->size && enter(p->code, p->size) == 0 && write(fds[1], p->code, p->size) < 0) _exit(1);
         _exit(0);
@@ -82,7 +90,7 @@ static void prepare(struct fence *f) {
 }
 
 static int wrapper_works(const struct fence *f) {
-    char *argv[] = {(char *)"/usr/bin/sandbox-exec", (char *)"-p", f->text, (char *)"/usr/bin/true", NULL};
+    char *argv[] = {(char *)"/usr/bin/sandbox-exec", (char *)"-p", f->text + 1, (char *)"/usr/bin/true", NULL};
     int st = 1;
     pid_t pid;
     if (posix_spawn(&pid, argv[0], NULL, NULL, argv, NULL) != 0) return 0;
@@ -124,7 +132,7 @@ static void discard(struct fence *f) {
 
 int fence_enter(const struct fence *f) { return enter(f->code, f->size); }
 
-const char *fence_wrapper(const struct fence *f) { return f->state == WRAPPED ? f->text : NULL; }
+const char *fence_wrapper(const struct fence *f) { return f->state == WRAPPED ? f->text + 1 : NULL; }
 
 // Other programs keep sockets in the user's temporary folder that lead out of the sandbox. Commands get a folder in it, the only one with sockets
 // that they may connect to.
@@ -133,8 +141,7 @@ const char *fence_temp(void) {
     size_t n = confstr(_CS_DARWIN_USER_TEMP_DIR, var + 7, 1024);
     if (n == 0 || n > 1024) return NULL;
     strcpy(var + 7 + n - 1, "typ0");
-    mkdir(var + 7, 0700);
-    return var;
+    return own_folder(var + 7) ? var : NULL;
 }
 
 #else
@@ -186,7 +193,7 @@ static int own_mounts(const struct fence *f) {
     put("/proc/self/setgroups", "deny");
     if (put("/proc/self/uid_map", g_uid_map) || put("/proc/self/gid_map", g_gid_map)) return -1;
     if (mount(NULL, "/", NULL, MS_REC | MS_SLAVE, NULL) != 0) return -1;
-    for (const char *e = f->text; e < f->text + f->len; e += strlen(e) + 1) {
+    for (const char *e = f->text + 1; e < f->text + f->len; e += strlen(e) + 1) {
         const char *path = e + 1;
         struct stat st;
         if ((*e != 'p' && *e != 'q' && *e != 'h') || stat(path, &st) != 0) continue;
@@ -239,8 +246,9 @@ static void prepare(struct fence *f) {
     f->rules = -1;
     f->mode = 0;
     f->state = FAILED;
+    if (!fence_temp()) return;
     long version = syscall(CREATE_RULESET, NULL, 0, 1);
-    for (const char *e = f->text; e < f->text + f->len; e += strlen(e) + 1)
+    for (const char *e = f->text + 1; e < f->text + f->len; e += strlen(e) + 1)
         if (*e == 'n' || *e == 'o') f->mode = *e;
     // Without the second version nothing can move between folders, and without the third truncate(2) is free to all.
     if (version < (f->mode == 'n' ? 3 : 2)) return;
@@ -248,7 +256,7 @@ static void prepare(struct fence *f) {
     if (version > 5 && f->mode == 'n') all.scoped = 3;  // no signals to the outside
     f->rules = (int)syscall(CREATE_RULESET, &all, version > 5 ? sizeof all : sizeof all.fs, 0);
     if (f->rules < 0) return;
-    for (const char *e = f->text; e < f->text + f->len; e += strlen(e) + 1) {
+    for (const char *e = f->text + 1; e < f->text + f->len; e += strlen(e) + 1) {
         uint64_t want = *e == 'l' ? READ_DIR : *e == 'r' ? READING : *e == 'w' ? all.fs : *e == 'k' ? all.fs & ~(uint64_t)(REMOVE_DIR | REMOVE_FILE) : 0;
         struct path_attr rule = {want, want ? open(e + 1, O_PATH | O_CLOEXEC) : -1};
         struct stat st;
@@ -269,8 +277,15 @@ static void finish(struct fence *f) { (void)f; }
 static void discard(struct fence *f) { if (f->rules >= 0) close(f->rules); }
 int fence_enter(const struct fence *f) { return enter(f, g_mounts); }
 const char *fence_wrapper(const struct fence *f) { (void)f; return NULL; }
-const char *fence_temp(void) { return NULL; }
+
+const char *fence_temp(void) {
+    static char var[40];
+    snprintf(var, sizeof var, "TMPDIR=/tmp/typ0-%u", geteuid());
+    return own_folder(var + 7) ? var : NULL;
+}
 #endif
+
+int fence_strict(const struct fence *f) { return f->text[0] == 's'; }
 
 static struct fence *fence_find(const uint8_t *text, size_t len) {
     for (int i = 0; i < FENCES; i++)

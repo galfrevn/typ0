@@ -588,3 +588,63 @@ pub fn read_only(command: str) -> bool {
     }
     any
 }
+
+/// True when nothing in the line but reading happens, and one program in it needs the keys that the sandbox hides: gh, or git at its remote.
+/// `git` says that nobody inside the sandbox can change what git itself runs.
+@overflow(wrap)
+pub fn needs_keys(command: str, git: bool) -> bool {
+    let b: [u8] = command
+    if unsafe_syntax(b) { return false }
+    let pos: u64 = 0
+    let any = false
+    let buf = std.bytes.Bytes.new()
+    while next_segment(b, pos) is .Some(seg) {
+        let part = b[seg.start..seg.end]
+        let at: u64 = 0
+        let named = next_word(part, mut at, mut buf)
+        if named && listed(buf.view_of(), "gh") {
+            while next_word(part, mut at, mut buf) {
+                if listed(buf.view_of(), "checkout\x00browse\x00--web\x00-w") { return false }
+            }
+            any = true
+        } else if git && plain_git(part, mut buf) {
+            // The hooks of a fetch would run outside, so the line has to be this one command, which is then started without them.
+            return seg.start == 0 && seg.next >= b.len
+        } else if !segment_read_only(part, mut buf) { return false }
+        pos = seg.next
+    }
+    any
+}
+
+/// `git fetch` from a remote by name, or `git init` here, and nothing that names a place or a program.
+priv fn plain_git(seg: [u8], mut buf: std.bytes.Bytes) -> bool {
+    let pos: u64 = 0
+    if !next_word(seg, mut pos, mut buf) || !listed(buf.view_of(), "git") { return false }
+    if !next_word(seg, mut pos, mut buf) { return false }
+    let fetch = listed(buf.view_of(), "fetch")
+    if !fetch && !listed(buf.view_of(), "init") { return false }
+    let names: u64 = 0
+    while next_word(seg, mut pos, mut buf) {
+        let w = buf.view_of()
+        if w.len == 0 { return false }
+        if w[0] == '-' {
+            if !listed(w, if fetch { "--all\x00--prune\x00-p\x00--tags\x00-t\x00--quiet\x00-q" } else { "-q\x00--quiet\x00--initial-branch=*" }) { return false }
+            continue
+        }
+        for i in 0..w.len {
+            let c = w[i]
+            if !(std.text.is_ascii_alnum(c) || c == '-' || c == '_' || c == '.' || (c == '/' && names > 0)) { return false }
+        }
+        names += 1
+        if !fetch || (names == 1 && !listed(w, "origin\x00upstream")) { return false }
+    }
+    true
+}
+
+/// How such a command starts: git without hooks, which are files that others can write.
+pub fn without_hooks(command: str) -> str {
+    if !command.starts_with("git ") { return command.clone() }
+    let out = "git -c core.hooksPath=/dev/null "
+    out.push(command[4..])
+    out
+}

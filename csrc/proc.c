@@ -250,20 +250,33 @@ static int proc_env_overridden(const char *e, int temp_too) {
     return 0;
 }
 
-static char **proc_env_build(const char *temp) {
+// Commands behind a strict fence run without a question, so they see no variable that may be a secret.
+static int proc_env_open(const char *e) {
+    static const char names[] =
+        " PATH HOME USER LOGNAME SHELL LANG TZ PWD COLUMNS LINES VIRTUAL_ENV CONDA_PREFIX PYTHONPATH PYTHONHOME NODE_PATH NVM_DIR"
+        " JAVA_HOME GOPATH GOROOT CARGO_HOME RUSTUP_HOME DEVELOPER_DIR SDKROOT ";
+    const char *end = strchr(e, '=');
+    size_t n = end ? (size_t)(end - e) : 0;
+    if (strncmp(e, "LC_", 3) == 0) return 1;
+    for (const char *p = names; n && (p = memmem(p, strlen(p), e, n)); p++)
+        if (p[-1] == ' ' && p[n] == ' ') return 1;
+    return 0;
+}
+
+static char **proc_env_build(const char *temp, int strict) {
     static const char *add[] = {
         "AI_AGENT=1", "PAGER=cat", "GIT_PAGER=cat", "GIT_TERMINAL_PROMPT=0", "TERM=dumb"
     };
     size_t keep = 0;
     if (environ)
         for (char **e = environ; *e; e++)
-            if (!proc_env_overridden(*e, temp != NULL)) keep++;
+            if (!proc_env_overridden(*e, temp != NULL) && (!strict || proc_env_open(*e))) keep++;
     char **out = (char **)malloc((keep + 7) * sizeof(char *));
     if (!out) return NULL;
     size_t k = 0;
     if (environ)
         for (char **e = environ; *e; e++)
-            if (!proc_env_overridden(*e, temp != NULL)) out[k++] = *e;
+            if (!proc_env_overridden(*e, temp != NULL) && (!strict || proc_env_open(*e))) out[k++] = *e;
     for (int i = 0; i < 5; i++) out[k++] = (char *)add[i];
     if (temp) out[k++] = (char *)temp;
     out[k] = NULL;
@@ -323,6 +336,9 @@ static pid_t proc_start_child(const struct start *s) {
     if (!bad && s->fence) {
         pid = fork();
         if (pid == 0) {
+            // With SETEXEC, what closes on exec is closed before the file actions.
+            fcntl(g_devnull, F_SETFD, 0);
+            fcntl(s->out, F_SETFD, 0);
             if (fence_enter(s->fence) == 0) {
                 if (s->path) spawn(NULL, s->path, &fa, &attr, s->argv, s->envp);
                 spawn(NULL, s->shell[0], &fa, &attr, s->shell, s->envp);
@@ -368,7 +384,7 @@ static pid_t proc_start(const uint8_t *cmd, size_t cmd_len, const uint8_t *cwd, 
     const char *profile = f ? fence_wrapper(f) : NULL;
     if (fence_len && !f) return -1;
     char *line = proc_dup_bytes(cmd, cmd_len), *dir = proc_dup_bytes(cwd, cwd_len);
-    char **envp = proc_env_build(f ? fence_temp() : NULL);
+    char **envp = proc_env_build(f ? fence_temp() : NULL, f && fence_strict(f));
     char *sh = (char *)proc_shell();
     char *plain[] = {sh, (char *)"-c", line, NULL};
     char *wrapped[] = {(char *)"/usr/bin/sandbox-exec", (char *)"-p", (char *)profile, sh, (char *)"-c", line, NULL};
