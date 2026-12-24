@@ -58,9 +58,17 @@ static void clean_up(void) {
     if (system(command)) perror(command);
 }
 
+static void describe(int status) {
+    if (WIFSIGNALED(status)) snprintf(ending, sizeof ending, "it ended with signal %d", WTERMSIG(status));
+    else snprintf(ending, sizeof ending, "it ended with code %d", WEXITSTATUS(status));
+}
+
 static void check(int ok, const char *what, const char *detail) {
     if (!ok) {
         size_t length = strlen(detail);
+        int status;
+        usleep(200000);
+        for (int i = 0; i < 8; i++) if (running[i] && waitpid(running[i], &status, WNOHANG) > 0) describe(status), running[i] = 0;
         fprintf(stderr, "FAIL: %s\n%s; the end of what there was:\n%s\n", what, ending, detail + (length > 2000 ? length - 2000 : 0));
         exit(1);
     }
@@ -226,8 +234,7 @@ static int leaves_with(int code, pid_t pid, int fd, int seconds) {
         kill(pid, SIGKILL);
         waitpid(pid, &status, 0);
         snprintf(ending, sizeof ending, "it did not end within %d s and was killed", seconds);
-    } else if (WIFSIGNALED(status)) snprintf(ending, sizeof ending, "it ended with signal %d", WTERMSIG(status));
-    else snprintf(ending, sizeof ending, "it ended with code %d", WEXITSTATUS(status));
+    } else describe(status);
     while (running[slot] != pid) slot++;
     running[slot] = 0;
     close(fd);
