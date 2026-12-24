@@ -3,6 +3,7 @@ namespace app.shell
 
 priv const DEFAULT_TIMEOUT_MS: u64 = 120000
 priv const MAX_TIMEOUT_MS: u64 = 600000
+priv const LABEL_BYTES: u64 = 300
 priv const HEAD_CAP: u64 = 12288
 priv const MAX_PATHS: u64 = 64
 priv const TAIL_CAP: u64 = 1024 * 1024
@@ -253,7 +254,7 @@ pub fn finish(move o: Output, command: str, code: i32, why: str) -> app.types.To
     if body.is_empty() { body.push_str("(no output)") }
     let suffix = ""
     if why == "timed out" { suffix = "[timed out]" }
-    else if why == "interrupted" { suffix = "[interrupted]" }
+    else if why == "interrupted" { suffix = "[interrupted by the user]" }
     else if code != 0 {
         let s = std.bytes.Bytes.new()
         s.push_str("[exit code ")
@@ -299,6 +300,11 @@ pub fn shorten(mut r: app.types.ToolResult, command: str, session: str, name: st
     r.output = out
 }
 
+/// The start of a command in one row.
+pub fn one_line(command: str) -> str {
+    command[0..command.floor_char_boundary(LABEL_BYTES)].trim().replace("\n", " ")
+}
+
 @overflow(wrap)
 priv fn result_label(command: str, code: i32, why: str) -> str {
     let out = std.bytes.Bytes.new()
@@ -308,24 +314,9 @@ priv fn result_label(command: str, code: i32, why: str) -> str {
         out.push_str("Exited ")
         out.push_i64(code.to_i64())
     } else { out.push_str("Ran") }
-    append_programs(mut out, command)
+    out.push_str(" ")
+    out.push_str(app.style.paint(app.style.SOFT, one_line(command)))
     out.into_str_lossy()
-}
-
-@overflow(wrap)
-priv fn append_programs(mut out: std.bytes.Bytes, command: str) {
-    let ps = programs(command)
-    let n = ps.len()
-    if n == 0 { return }
-    out.push_byte(' ')
-    let lim = if n < 4 { n } else { 4 }
-    for i in 0..lim {
-        if i > 0 { out.push_str(", ") }
-        out.push_str(app.style.SOFT)
-        out.push_str(ps[i])
-        out.push_str(app.style.RESET)
-    }
-    if n > 4 { out.push_str(", …") }
 }
 
 @overflow(wrap)

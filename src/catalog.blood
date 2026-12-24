@@ -1,0 +1,175 @@
+/// Loads the model lists of the gateway and of the providers, side by side.
+namespace app.catalog
+
+priv const MAX_BYTES: u64 = 4_194_304
+priv const SLOW_MS: u64 = 15_000
+/// A local server answers at once or is not there.
+priv const LOCAL_MS: u64 = 700
+
+priv struct Source {
+    name: str
+    base: str
+    handle: i32
+    deadline: u64
+    /// Asks for the context that Ollama gave to its running models.
+    running: bool = false
+    body: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+pub struct Catalog {
+    /// The models of the providers, then those of the gateway.
+    pub models: Vec<app.types.Model> = []
+    /// Providers of the config file, or the gateway, that gave no list.
+    pub failed: Vec<str> = []
+    sources: Vec<Source> = []
+    /// Remote lists that are here already.
+    loaded: Vec<str> = []
+}
+
+pub fn Catalog.busy(c: Catalog) -> bool { c.sources.len() > 0 }
+
+/// Asks for the list of the server behind the model in use.
+pub fn Catalog.start(mut c: Catalog, cfg: app.config.Config) needs { app.sys.C, std.sys.Env } {
+    let r = app.providers.route(cfg, cfg.model)
+    ask(mut c, r)
+}
+
+/// Asks every server: again when it is local, because its models come and go.
+pub fn Catalog.start_all(mut c: Catalog, cfg: app.config.Config) needs { app.sys.C, std.sys.Env } {
+    c.failed.clear()
+    for name in app.providers.names(cfg) {
+        let r = app.providers.route(cfg, "$name/")
+        ask(mut c, r)
+    }
+    ask(mut c, app.providers.Route { base: cfg.base.clone(), key: cfg.key.clone() })
+}
+
+/// Asks Ollama how much context the running model has: it cuts what does not fit without a word.
+pub fn Catalog.ask_context(mut c: Catalog, r: app.providers.Route) needs { app.sys.C } {
+    if r.name != "ollama" || !r.base.ends_with("/v1") { return }
+    open(mut c, r, "${r.base[0..r.base.len() - 3]}/api/ps", true)
+}
+
+priv fn ask(mut c: Catalog, r: app.providers.Route) needs { app.sys.C } {
+    if c.loaded.contains(r.name) || (!r.problem.is_empty() && !r.name.is_empty()) { return }
+    for s in c.sources { if s.name == r.name { return } }
+    // Only its own list tells the context of LM Studio's models.
+    let path = if r.name == "lmstudio" && r.base.ends_with("/v1") { "${r.base[0..r.base.len() - 3]}/api/v0/models" } else { "${r.base}/models" }
+    open(mut c, r, path, false)
+}
+
+priv fn open(mut c: Catalog, r: app.providers.Route, url: str, running: bool) needs { app.sys.C } {
+    let headers = "Accept: application/json\n${r.headers}"
+    if !r.key.is_empty() && !app.request.has_line_break(r.key) { headers.push("Authorization: Bearer ${r.key}\n") }
+    let body = std.bytes.Bytes.new()
+    let handle = app.sys.C.net_open(url, headers, body)
+    if handle < 0 { return }
+    let wait = if is_local(r.base) { LOCAL_MS } else { SLOW_MS }
+    c.sources.push(Source {
+        name: r.name.clone(), base: r.base.clone(), handle: handle, running: running,
+        deadline: std.u64.saturating_add(app.sys.C.now_ms(), wait),
+    })
+}
+
+priv fn is_local(base: str) -> bool { base.starts_with("http:") }
+
+/// Takes what has arrived. True when the list changed or loading ended.
+pub fn Catalog.poll(mut c: Catalog, cfg: app.config.Config) -> bool needs { app.sys.C } {
+    let changed = false
+    let i: u64 = 0
+    while i < c.sources.len() {
+        let done = step(mut c.sources[i])
+        let .Some(ok) = done else {
+            i += 1
+            continue
+        }
+        let s = c.sources.swap_remove(i) ?? return changed
+        app.sys.C.net_close(s.handle)
+        changed = true
+        if s.running { take_context(mut c, s) } else { take_models(mut c, cfg, s, ok) }
+    }
+    changed
+}
+
+/// How long `wait` may sleep, -1 when nothing is loading.
+pub fn Catalog.timeout_ms(c: Catalog) -> i64 needs { app.sys.C } {
+    let best: i64 = -1
+    let now = app.sys.C.now_ms()
+    for s in c.sources {
+        let left = s.deadline.saturating_sub(now).to_i64()
+        if best < 0 || left < best { best = left }
+    }
+    best
+}
+
+pub fn Catalog.stop(mut c: Catalog) needs { app.sys.C } {
+    for s in c.sources { app.sys.C.net_close(s.handle) }
+    c.sources.clear()
+}
+
+pub fn Catalog.has(c: Catalog, id: str) -> bool {
+    for m in c.models { if m.id == id { return true } }
+    false
+}
+
+pub fn Catalog.context_of(c: Catalog, id: str) -> u64 {
+    for m in c.models { if m.id == id || m.id == "$id:latest" { return m.context } }
+    0
+}
+
+/// None while the answer is on its way, then whether it is a good one.
+priv fn step(mut s: Source) -> Option<bool> needs { app.sys.C } {
+    let status = app.sys.C.net_status(s.handle)
+    if status != 0 && status != 200 { return .Some(false) }
+    let buf: [u8; 8192] = [0; 8192]
+    while status == 200 {
+        let n = app.sys.C.net_read(s.handle, mut buf)
+        if n < 0 { return .Some(app.sys.C.net_status(s.handle) == 200) }
+        if n == 0 { break }
+        if s.body.len() < MAX_BYTES { s.body.push_bytes(buf[0..std.num.min(n.to_u64(), 8192)]) }
+    }
+    if app.sys.C.now_ms() >= s.deadline { .Some(false) } else { .None }
+}
+
+priv fn take_models(mut c: Catalog, cfg: app.config.Config, s: Source, ok: bool) {
+    if !ok {
+        if s.name.is_empty() || !app.json.raw_at(cfg.providers, s.name).is_empty() { c.failed.push(s.name.clone()) }
+        if s.name.is_empty() { return }
+    }
+    let fresh = if ok { app.models.parse(s.body.view_of(), s.name) } else { [] }
+    // What /api/ps told stays.
+    for m in mut fresh { if m.context == 0 { m.context = c.context_of(m.id) } }
+    let rest: Vec<app.types.Model> = []
+    for m in move std.mem.take(mut c.models) {
+        if app.providers.name_of(cfg, m.id) != s.name { rest.push(m) }
+    }
+    if s.name.is_empty() {
+        // The user's own provider of the same name comes first.
+        for m in move fresh { if app.providers.name_of(cfg, m.id).is_empty() { rest.push(m) } }
+        c.models = rest
+    } else {
+        std.Vec.append_move(mut fresh, move rest)
+        c.models = fresh
+    }
+    if ok && !is_local(s.base) { c.loaded.push(s.name.clone()) }
+}
+
+priv fn take_context(mut c: Catalog, s: Source) {
+    let body: [u8] = s.body.view_of()
+    let text = std.text.from_utf8_lossy(body)
+    let list = app.json.raw_at(text, "models")
+    let bytes: [u8] = list
+    for item in app.json.array_items(bytes, 0, bytes.len) ?? [] {
+        let one: str = list[item.0..item.1].clone()
+        let id = "${s.name}/${app.json.text_at(one, "model") ?? ""}"
+        let context = app.json.num_at(one, "context_length") ?? 0
+        let found = false
+        for m in mut c.models {
+            if m.id == id {
+                m.context = context
+                found = true
+            }
+        }
+        if !found { c.models.push(app.types.Model { id: id, context: context, max_output: 0, price_in: 0, price_out: 0, reasoning: false, vision: true, files: false }) }
+    }
+}
