@@ -1374,6 +1374,7 @@ priv fn app_load_session(mut ui: App, id: str) needs { app.sys.C, std.sys.Fs, st
             let moved = !cwd.is_empty() && cwd != ui.cwd
             app_enter_folder(mut ui, cwd)
             app_replace_agent(mut ui, id, msgs)
+            app_recall_files(mut ui)
             app_clear_transcript(mut ui)
             app_replay_msgs(mut ui)
             if moved { app_notice_block(mut ui, "Working in ${ui.cwd}", false) }
@@ -1595,6 +1596,14 @@ priv fn app_cmd_status(mut ui: App) {
     let rows = app.activity.notice(text, false, ui.scr.cols)
     app_commit_block(mut ui, rows)
     ui.paint_dirty = true
+}
+
+/// After a resume: what the model knew of the files, and an /undo that no prompt followed.
+priv fn app_recall_files(mut ui: App) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    let saved = app.session.saved_at(ui.a.session)
+    ui.a.undo.recall(ui.a.msgs, saved, ui.cwd)
+    let untold = ui.a.undo.log.untold(saved / 1_000_000)
+    if !untold.is_empty() { ui.bang_notes = "<user-command>\n$untold</user-command>\n" }
 }
 
 /// Takes back the last turns' file changes, or brings them back, and lets the model know with the next prompt.
@@ -2581,6 +2590,7 @@ priv fn app_resume_at_start(mut ui: App, id: str) needs { app.sys.C, std.sys.Fs,
     }
     if app.session.info(id) is .Some(i) { app_enter_folder(mut ui, i.cwd) }
     app_replace_agent(mut ui, id, msgs)
+    app_recall_files(mut ui)
     app_replay_msgs(mut ui)
     ui.paint_dirty = true
 }
