@@ -1,0 +1,369 @@
+/// The session picker: every saved conversation, found by its title or by anything said in it.
+namespace app.picker
+
+/// Work between two looks at the keyboard: files opened, and bytes searched by C and by Blood.
+priv const HEADS: u64 = 256
+priv const SCAN_BYTES: u64 = 33_554_432
+priv const PROVE_BYTES: u64 = 2_097_152
+priv const ROWS: u64 = 10
+priv const EXCERPT_BEFORE: u64 = 32
+priv const EXCERPT_MAX: u64 = 240
+
+/// Hit: C has seen the longest word in the file. Found: all words are there, in what was said.
+@derive(Copy, Eq) priv enum Match { Unknown, Hit, Found, No }
+
+priv struct Entry {
+    id: str
+    changed_ms: u64
+    size: u64
+    title: str = ""
+    cwd: str = ""
+    named: bool = false
+    state: Match = .Unknown
+    excerpt: str = ""
+}
+
+pub enum Choice { None, Close, Open { id: str, cwd: str } }
+
+pub struct Picker {
+    /// The session on screen, which cannot be deleted here.
+    current: str
+    here: str
+    home: str
+    entries: Vec<Entry> = []
+    /// Entries whose first line has been read, and entries the search has passed.
+    read: u64 = 0
+    searched: u64 = 0
+    everywhere: bool = false
+    query: str = ""
+    shown: Vec<u64> = []
+    at: u64 = 0
+    top: u64 = 0
+    renaming: bool = false
+    name: str = ""
+    /// The session that a second ctrl+x deletes.
+    armed: str = ""
+}
+
+pub fn Picker.open(cwd: str, current: str, query: str) -> Picker needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    let p = Picker { current: current.clone(), here: cwd.clone(), home: std.sys.home_dir() ?? "", query: query.clone() }
+    for f in app.session.files() { p.entries.push(Entry { id: f.id.clone(), changed_ms: f.changed_ms, size: f.size }) }
+    let _ = p.step()
+    // Without a session in this folder the others are what is wanted.
+    while p.shown.is_empty() && p.query.is_empty() && p.read < p.entries.len() { let _ = p.step() }
+    if p.shown.is_empty() && p.query.is_empty() {
+        p.everywhere = true
+        p.refresh()
+    }
+    p
+}
+
+pub fn Picker.is_empty(p: Picker) -> bool { p.entries.is_empty() }
+
+/// True while there is more to read or to search: call `step` again soon.
+pub fn Picker.busy(p: Picker) -> bool {
+    p.read < p.entries.len() || (!p.words().is_empty() && p.searched < p.entries.len())
+}
+
+/// Does a little work. True when the screen may have changed.
+pub fn Picker.step(mut p: Picker) -> bool needs { std.sys.Fs, std.sys.Env, app.sys.C } {
+    if p.read < p.entries.len() {
+        let end = std.num.min(p.read + HEADS, p.entries.len())
+        while p.read < end {
+            if app.session.info(p.entries[p.read].id) is .Some(i) {
+                p.entries[p.read].title = clean(i.title)
+                p.entries[p.read].cwd = i.cwd
+                p.entries[p.read].named = i.named
+            }
+            p.read += 1
+        }
+        p.refresh()
+        return true
+    }
+    let words = p.words()
+    if words.is_empty() || p.searched >= p.entries.len() { return false }
+    p.scan(words)
+    let budget: u64 = 0
+    while p.searched < p.entries.len() && budget < PROVE_BYTES {
+        let i = p.searched
+        if p.entries[i].state == .Unknown && p.in_reach(i) && !p.by_title(i, words) { break }
+        if p.entries[i].state == .Hit {
+            budget += p.entries[i].size
+            p.entries[i].excerpt = prove("${p.home}/.typ0/sessions/${p.entries[i].id}.jsonl", words)
+            p.entries[i].state = if p.entries[i].excerpt.is_empty() { .No } else { .Found }
+        }
+        p.searched += 1
+    }
+    p.refresh()
+    true
+}
+
+/// Lets C mark the next sessions that have the longest word, unless some are marked already.
+priv fn Picker.scan(mut p: Picker, words: Vec<str>) needs { app.sys.C } {
+    let batch: Vec<u64> = []
+    let names = std.bytes.Bytes.new()
+    let bytes: u64 = 0
+    for i in p.searched..p.entries.len() {
+        if p.entries[i].state == .Hit { return }
+        if p.entries[i].state != .Unknown || !p.in_reach(i) || p.by_title(i, words) { continue }
+        if bytes >= SCAN_BYTES { break }
+        bytes += p.entries[i].size
+        batch.push(i)
+        names.push_str("${p.entries[i].id}.jsonl\0")
+    }
+    if batch.is_empty() { return }
+    let needle = std.bytes.Bytes.new()
+    app.json.quote(mut needle, longest(words))
+    let hits = std.bytes.Bytes.zeroed(batch.len())
+    let marks: [u8] = hits.slice_mut(0, batch.len())
+    let ok = app.sys.C.grep_scan("${p.home}/.typ0/sessions", names.view_of(), needle.view_of()[1..needle.len() - 1], 3, mut marks) == 0
+    for k in 0..batch.len() { p.entries[batch[k]].state = if ok && hits.byte(k) == 0 { .No } else { .Hit } }
+}
+
+/// Text around the first place where a word was said, or "" when the words are not all in the session.
+priv fn prove(path: str, words: Vec<str>) -> str needs { std.sys.Fs } {
+    let data: Vec<u8> = std.sys.Fs.read(path) ?? return ""
+    let raw: [u8] = data.view_of()
+    let main = longest(words)
+    for w in words {
+        if w != main && find(raw, w, 0) >= raw.len() { return "" }
+    }
+    let inner = std.bytes.Bytes.new()
+    app.json.quote(mut inner, main)
+    let needle: str = std.text.from_utf8_lossy(inner.view_of()[1..inner.len() - 1])
+    // The first line is the title.
+    let at = std.bytes.find_byte(raw, 0, raw.len(), '\n')
+    loop {
+        at = find(raw, needle, at)
+        if at >= raw.len() { return "" }
+        let from = at
+        while from > 0 && raw[from - 1] != '\n' { from -= 1 }
+        let end = std.bytes.find_byte(raw, at, raw.len(), '\n')
+        let line = std.text.from_utf8_slice(raw[from..end]) ?? ""
+        let text = app.json.text_at(line, "text") ?? ""
+        let hit = find(text, main, 0)
+        if hit < text.len() { return excerpt(text, hit) }
+        for call in app.session.calls_of(line) {
+            let place = find(call.args, main, 0)
+            if place < call.args.len() { return excerpt(call.args, place) }
+        }
+        at = end
+    }
+}
+
+priv fn excerpt(text: str, at: u64) -> str {
+    let from = text.floor_char_boundary(at.saturating_sub(EXCERPT_BEFORE))
+    let to = text.floor_char_boundary(std.num.min(text.len(), from + EXCERPT_MAX))
+    let part = clean(text[from..to].clone())
+    if from > 0 { "…$part" } else { part }
+}
+
+/// The place of `word`, which has small letters, in any case, or the length of `text`.
+@overflow(wrap)
+priv fn find(text: [u8], word: str, from: u64) -> u64 {
+    let w: [u8] = word
+    let n = text.len()
+    if w.len() == 0 { return from }
+    let first = w[0]
+    let i = from
+    while i + w.len() <= n {
+        if lower(text[i]) == first {
+            let k: u64 = 1
+            while k < w.len() && lower(text[i + k]) == w[k] { k += 1 }
+            if k == w.len() { return i }
+        }
+        i += 1
+    }
+    n
+}
+
+priv fn lower(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { b + 32 } else { b } }
+
+priv fn Picker.words(p: Picker) -> Vec<str> {
+    [w.clone() for w in std.text.ascii_lower_str(p.query).split(" ") if !w.is_empty()]
+}
+
+priv fn longest(words: Vec<str>) -> str {
+    let best = ""
+    for w in words { if w.len() > best.len() { best = w.clone() } }
+    best
+}
+
+priv fn Picker.in_reach(p: Picker, i: u64) -> bool {
+    i < p.read && !p.entries[i].cwd.is_empty() && (p.everywhere || p.entries[i].cwd == p.here)
+}
+
+priv fn Picker.by_title(p: Picker, i: u64, words: Vec<str>) -> bool {
+    for w in words {
+        let title = p.entries[i].title
+        let cwd = p.entries[i].cwd
+        if find(title, w, 0) >= title.len() && (!p.everywhere || find(cwd, w, 0) >= cwd.len()) { return false }
+    }
+    true
+}
+
+/// Titles that fit come first, then what the search has found so far.
+priv fn Picker.refresh(mut p: Picker) {
+    let words = p.words()
+    let titles: Vec<u64> = []
+    let said: Vec<u64> = []
+    for i in 0..p.read {
+        if !p.in_reach(i) { continue }
+        if p.by_title(i, words) { titles.push(i) } else if p.entries[i].state == .Found { said.push(i) }
+    }
+    std.Vec.append_move(mut titles, move said)
+    p.shown = titles
+    if p.at >= p.shown.len() { p.at = p.shown.len().saturating_sub(1) }
+}
+
+/// A longer query cannot find what the shorter one did not.
+priv fn Picker.search(mut p: Picker, query: str) {
+    let narrower = !p.query.trim().is_empty() && query.starts_with(p.query)
+    for e in mut p.entries {
+        if !narrower || e.state != .No { e.state = .Unknown }
+        e.excerpt = ""
+    }
+    p.query = query.clone()
+    p.searched = 0
+    p.at = 0
+    p.top = 0
+    p.refresh()
+}
+
+pub fn Picker.key(mut p: Picker, k: app.keys.Key) -> Choice needs { std.sys.Fs, std.sys.Env } {
+    let armed = std.mem.take(mut p.armed)
+    let i = if p.at < p.shown.len() { p.shown[p.at] } else { p.entries.len() }
+    if p.renaming {
+        match k {
+            .Text(t) | .Paste(t) => p.name.push(clean(t)),
+            .Backspace => { p.name = shorter(p.name) },
+            .Ctrl(c) if c == 'u' => { p.name = "" },
+            .Enter => {
+                p.renaming = false
+                let title = p.name.trim()
+                if !title.is_empty() && i < p.entries.len() && app.session.rename(p.entries[i].id, title) {
+                    p.entries[i].title = title
+                    p.entries[i].named = true
+                    p.refresh()
+                }
+            },
+            .Esc => { p.renaming = false },
+            .Ctrl(c) if c == 'c' => { p.renaming = false },
+            _ => {}
+        }
+        return .None
+    }
+    match k {
+        .Esc => return .Close,
+        .Ctrl(c) if c == 'c' || c == 'd' => return .Close,
+        .Text(t) | .Paste(t) => {
+            let q = p.query.clone()
+            q.push(clean(t))
+            p.search(q)
+        },
+        .Backspace => p.search(shorter(p.query)),
+        .Ctrl(c) if c == 'u' => p.search(""),
+        .Tab => {
+            p.everywhere = !p.everywhere
+            p.searched = 0
+            p.at = 0
+            p.top = 0
+            p.refresh()
+        },
+        .Up => { p.at = p.at.saturating_sub(1) },
+        .Down => p.move_to(p.at + 1),
+        .PageUp => { p.at = p.at.saturating_sub(ROWS) },
+        .PageDown => p.move_to(p.at + ROWS),
+        .Enter if i < p.entries.len() => return .Open { id: p.entries[i].id.clone(), cwd: p.entries[i].cwd.clone() },
+        .Ctrl(c) if c == 'r' && i < p.entries.len() => {
+            p.renaming = true
+            p.name = p.entries[i].title.clone()
+        },
+        .Ctrl(c) if c == 'x' && i < p.entries.len() => {
+            if armed != p.entries[i].id {
+                p.armed = p.entries[i].id.clone()
+            } else if armed != p.current && app.session.remove(armed) {
+                let _ = try p.entries.remove(i)
+                p.read -= 1
+                if p.searched > i { p.searched -= 1 }
+                p.refresh()
+            }
+        },
+        _ => {}
+    }
+    .None
+}
+
+priv fn Picker.move_to(mut p: Picker, at: u64) { p.at = std.num.min(at, p.shown.len().saturating_sub(1)) }
+
+priv fn shorter(s: str) -> str { s[0..s.floor_char_boundary(s.len().saturating_sub(1))].clone() }
+
+/// Rows, and where the cursor is.
+pub fn Picker.view(mut p: Picker, cols: u64, rows: u64, now_ms: u64) -> (Vec<str>, u64, u64) {
+    let out: Vec<str> = []
+    let dim = app.style.DIM
+    let rule = app.style.paint(app.style.RULE, std.text.repeat("─", cols))
+    out.push(rule.clone())
+    let head = if p.everywhere { "sessions in all folders" } else { "sessions in ${short_path(p.here, p.home)}" }
+    head.push(" · ${p.shown.len()}")
+    if p.busy() && !p.entries.is_empty() {
+        head.push(if p.read < p.entries.len() { " · reading" } else { " · searching ${p.searched * 100 / p.entries.len()}%" })
+    }
+    out.push(app.width.fit(app.style.paint(dim, head), cols))
+    let line = if p.renaming { "  title: ${p.name}" } else { "  ${p.query}" }
+    let col = app.width.cells(line)
+    if p.query.is_empty() && !p.renaming { line.push(app.style.paint(dim, "type to search titles and everything that was said")) }
+    out.push(app.width.fit(line, cols))
+    out.push("")
+    let height = std.num.clamp(rows.saturating_sub(10), 1, ROWS)
+    if p.at < p.top { p.top = p.at }
+    if p.at >= p.top + height { p.top = p.at + 1 - height }
+    let folder_w: u64 = if p.everywhere && cols >= 70 { 22 } else { 0 }
+    let title_w = cols.saturating_sub(folder_w + 22)
+    for k in p.top..p.top + height {
+        if k >= p.shown.len() {
+            out.push(if k == 0 && !p.busy() { app.style.paint(dim, if p.everywhere { "  no matches" } else { "  no matches here, tab looks in all folders" }) } else { "" })
+            continue
+        }
+        let e = p.entries[p.shown[k]]
+        let title = if e.title.is_empty() { "(no prompt)" } else { e.title.clone() }
+        if e.id == p.current { title.push(" · open now") }
+        let row = "  ${app.width.pad(app.width.fit(title, title_w), title_w)}  "
+        if folder_w > 0 { row.push(app.width.pad(app.width.fit(last_folder(e.cwd), folder_w - 2), folder_w)) }
+        row.push("${app.width.pad(app.session.ago(e.changed_ms, now_ms), 9)}${size_text(e.size)}")
+        out.push(app.width.fit(app.style.paint(if k == p.at { "${app.style.BRIGHT}${app.style.BOLD}" } else { dim }, row), cols))
+    }
+    let said = if p.at < p.shown.len() { p.entries[p.shown[p.at]].excerpt.clone() } else { "" }
+    out.push(app.width.fit(app.style.paint(dim, "  $said"), cols))
+    out.push(rule)
+    let hint = if p.renaming { "enter save     esc keep the old title" }
+        else if p.armed.is_empty() { "enter resume     tab ${if p.everywhere { "this folder" } else { "all folders" }}     ctrl+r rename     ctrl+x delete     esc close" }
+        else if p.armed == p.current { "this session is open now and cannot be deleted here" }
+        else { "ctrl+x again deletes this session for good; any other key keeps it" }
+    out.push(app.width.fit(app.style.paint(if p.armed.is_empty() { dim } else { app.style.RED }, hint), cols))
+    (out, 2, std.num.min(col, cols))
+}
+
+priv fn short_path(path: str, home: str) -> str {
+    clean(if !home.is_empty() && path.starts_with(home) { "~${path[home.len()..]}" } else { path.clone() })
+}
+
+priv fn last_folder(path: str) -> str {
+    let name: str = path[(path.rfind("/") ?? 0)..].clone()
+    clean(name.replace("/", ""))
+}
+
+priv fn size_text(n: u64) -> str {
+    if n < 1024 { return "$n B" }
+    if n < 1_048_576 { return "${n / 1024} KB" }
+    "${n / 1_048_576}.${n % 1_048_576 * 10 / 1_048_576} MB"
+}
+
+/// Text of a conversation as one line without control characters.
+pub fn clean(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        if c == '\n' || c == '\t' { out.push(" ") } else if c >= 32 && (c < 127 || c > 159) { std.text.push_char(mut out, c) }
+    }
+    out
+}
