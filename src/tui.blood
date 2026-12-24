@@ -99,8 +99,8 @@ priv struct App {
     armed_until: u64 = 0
     /// The program asks for a key: `secret` takes the keys, and `comp` keeps what the user wanted to say.
     login: bool = false
-    /// The question has closed, and nothing was typed since.
-    just_closed: bool = false
+    /// The question has closed a moment ago, and nothing was typed since.
+    closed_until: u64 = 0
     secret: app.composer.Composer = app.composer.Composer.new()
     /// Prompts on their way back to the box, or, when `held`, those that go out once the key works.
     back: str = ""
@@ -236,8 +236,8 @@ priv fn app_ask_key(mut ui: App, move whose: app.login.Account) {
 priv fn app_leave_key(mut ui: App, now: u64) {
     ui.login = false
     ui.held = false
-    ui.just_closed = true
-    ui.quiet_until = std.u64.saturating_add(now, QUIET_MS)
+    ui.closed_until = std.u64.saturating_add(now, QUIET_MS)
+    ui.quiet_until = ui.closed_until
 }
 
 priv fn app_busy(a: App) -> bool {
@@ -2124,8 +2124,13 @@ priv fn app_handle_menu_key(mut ui: App, k: app.keys.Key, now: u64) needs { app.
     if app_sessions_key(mut ui, k) { return }
     let typed = ui.menu_kind == MENU_SLASH || ui.menu_kind == MENU_FILES
     if ui.menu_kind == MENU_LOGIN && k is .Text(_) | .Paste(_) {
-        // It may be a key, which must not show: the question for the provider that is chosen takes it.
+        // It may be a key, which must not show: the question for its provider takes it, or for the one that is chosen.
         let name = if app_picked(ui) is .Some(item) && !app.providers.is_local(item.value) { item.value.clone() } else { "" }
+        let typed = match k {
+            .Text(t) | .Paste(t) => t.trim(),
+            _ => "",
+        }
+        if app.providers.owner("", typed) is .Some(owner) { name = owner }
         app_ask_key(mut ui, app.login.Account { name: name })
         app_login_key(mut ui, k, now)
         return
@@ -2256,12 +2261,12 @@ priv fn app_handle_key(mut ui: App, k: app.keys.Key, now: u64) needs { app.sys.C
         _ => "",
     }
     let secret = typed.len() >= 20 && app.login.is_secret(typed)
-    if ui.just_closed && now < ui.quiet_until {
+    if now < ui.closed_until {
         // This was for the question, which has closed a moment ago, maybe by itself.
         if k is .Enter { return }
         if secret { app_ask_key(mut ui, ui.whose.clone()) }
     }
-    if !typed.is_empty() { ui.just_closed = false }
+    if !typed.is_empty() { ui.closed_until = 0 }
     // Whoever types while a turn ends for its key does not mean the question. Who pastes a key or wants to leave does.
     if ui.login && ui.under is .None && (now >= ui.quiet_until || secret || k is .Esc || (k is .Ctrl(c) && c == 'c')) {
         if secret { ui.quiet_until = 0 }
