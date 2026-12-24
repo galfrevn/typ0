@@ -10,7 +10,6 @@ priv const ESC_MS: u64 = 30
 priv const FILE_CAP: u64 = 2000
 priv const FUZZY_CAP: u64 = 20
 priv const MAX_BODY_BYTES: u64 = 4_194_304
-priv const IO_BUF: u64 = 16_384
 priv const HINT_TEXT: str = "interactive mode needs a terminal; use `ask` for a single request"
 
 priv const SKILL: str = "Skill"
@@ -490,7 +489,7 @@ priv fn app_paint(mut ui: App, now: u64) needs { app.sys.C } {
 priv fn app_draw(mut ui: App, now: u64) needs { app.sys.C } {
     app_paint(mut ui, now)
     if ui.out.len() > 0 {
-        app_flush_out(mut ui)
+        app_flush_out(mut ui, false)
     }
 }
 
@@ -837,27 +836,15 @@ priv fn app_start_get(ui: App, path: str, mut buf: std.bytes.Bytes) -> i32 needs
     app.sys.C.net_open(url, hdrs, body)
 }
 
+/// Moves what has arrived into `out`, up to `cap` bytes; true at the end of the body.
 @inline(never)
-priv fn app_net_eof(h: i32, mut out: std.bytes.Bytes, cap: u64, mut tmp: std.bytes.Bytes) -> bool needs { app.sys.C } {
-    let eof = false
-    let going = true
-    while going {
-        let dst: [u8] = tmp.slice_mut(0, 8192u64)
-        let n = app.sys.C.net_read(h, mut dst)
-        if n > 0 {
-            let len = n.to_u64()
-            let take = if len > 8192u64 { 8192u64 } else { len }
-            let room = app_now_sub(cap, out.len())
-            let add = if take > room { room } else { take }
-            if add > 0 { out.push_bytes(dst[0..add]) }
-        } else if n < 0 {
-            eof = true
-            going = false
-        } else {
-            going = false
-        }
+priv fn app_net_eof(h: i32, mut out: std.bytes.Bytes, cap: u64) -> bool needs { app.sys.C } {
+    let buf: [u8; 8192] = [0; 8192]
+    loop {
+        let n = app.sys.C.net_read(h, mut buf)
+        if n <= 0 { return n < 0 }
+        out.push_bytes(buf[0..std.num.min(n.to_u64(), app_now_sub(cap, out.len()))])
     }
-    eof
 }
 
 priv fn app_start_catalog(mut ui: App) needs { app.sys.C } {
@@ -872,7 +859,7 @@ priv fn app_start_catalog(mut ui: App) needs { app.sys.C } {
 }
 
 @inline(never)
-priv fn app_poll_catalog(mut ui: App, mut tmp: std.bytes.Bytes) needs { app.sys.C } {
+priv fn app_poll_catalog(mut ui: App) needs { app.sys.C } {
     if ui.cat_h < 0 { return }
     let h = ui.cat_h
     let status = app.sys.C.net_status(h)
@@ -886,7 +873,7 @@ priv fn app_poll_catalog(mut ui: App, mut tmp: std.bytes.Bytes) needs { app.sys.
         }
         return
     }
-    if !app_net_eof(h, mut ui.cat_buf, MAX_BODY_BYTES, mut tmp) { return }
+    if !app_net_eof(h, mut ui.cat_buf, MAX_BODY_BYTES) { return }
     app.sys.C.net_close(h)
     ui.cat_h = -1
     ui.catalog = app.models.parse(ui.cat_buf.view_of())
@@ -918,7 +905,7 @@ priv fn app_start_credits(mut ui: App) needs { app.sys.C } {
 }
 
 @inline(never)
-priv fn app_poll_credits(mut ui: App, mut tmp: std.bytes.Bytes) needs { app.sys.C } {
+priv fn app_poll_credits(mut ui: App) needs { app.sys.C } {
     if ui.credits_h < 0 { return }
     let h = ui.credits_h
     let status = app.sys.C.net_status(h)
@@ -930,7 +917,7 @@ priv fn app_poll_credits(mut ui: App, mut tmp: std.bytes.Bytes) needs { app.sys.
         app_notice_block(mut ui, "Could not read credits", true)
         return
     }
-    if !app_net_eof(h, mut ui.credits_buf, 4096u64, mut tmp) { return }
+    if !app_net_eof(h, mut ui.credits_buf, 4096u64) { return }
     app.sys.C.net_close(h)
     ui.credits_h = -1
     let line = app.credits.text(ui.credits_buf.view_of())
@@ -994,31 +981,21 @@ priv fn app_finish_bang(mut ui: App, code: i32) {
 }
 
 @inline(never)
-priv fn app_poll_diff(mut ui: App, mut tmp: std.bytes.Bytes) needs { app.sys.C } {
+priv fn app_poll_diff(mut ui: App) needs { app.sys.C } {
     if ui.diff_h < 0 { return }
     let h = ui.diff_h
-    let eof = false
-    let going = true
-    while going {
-        let dst: [u8] = tmp.slice_mut(0, 8192u64)
-        let n = app.sys.C.proc_read(h, mut dst)
-        if n > 0 {
-            let len = n.to_u64()
-            let take = if len > 8192u64 { 8192u64 } else { len }
-            ui.diff_buf.push_bytes(dst[0..take])
-            if ui.diff_buf.len() > BANG_BYTES {
-                app.sys.C.proc_kill(h)
-                going = false
-            }
-        } else if n < 0 {
-            eof = true
-            going = false
-        } else {
-            going = false
+    let buf: [u8; 8192] = [0; 8192]
+    let n = app.sys.C.proc_read(h, mut buf)
+    while n > 0 {
+        ui.diff_buf.push_bytes(buf[0..std.num.min(n.to_u64(), 8192)])
+        if ui.diff_buf.len() > BANG_BYTES {
+            app.sys.C.proc_kill(h)
+            break
         }
+        n = app.sys.C.proc_read(h, mut buf)
     }
     let code = app.sys.C.proc_exit(h)
-    if !(eof || code != -1) { return }
+    if n >= 0 && code == -1 { return }
     app.sys.C.proc_close(h)
     ui.diff_h = -1
     if !ui.bang.is_empty() {
@@ -1780,12 +1757,6 @@ priv fn app_handle_key(mut ui: App, key: app.keys.Key, now: u64) needs { app.sys
         _ => {}
     }
     ui.help_hint = false
-    if !ui.warmed {
-        // libcurl costs 9 MB: load it and connect while the user types, not at start.
-        ui.warmed = true
-        app.sys.C.net_warm("${ui.a.cfg.base}/models")
-        app_start_catalog(mut ui)
-    }
     if ui.login {
         app_handle_login_key(mut ui, k, now)
         return
@@ -1836,6 +1807,12 @@ priv fn app_handle_key(mut ui: App, key: app.keys.Key, now: u64) needs { app.sys
             }
         }
         _ => {}
+    }
+    if !ui.warmed {
+        // libcurl costs 9 MB: load it and connect while the user types, not at start.
+        ui.warmed = true
+        app.sys.C.net_warm("${ui.a.cfg.base}/models")
+        app_start_catalog(mut ui)
     }
     if ui.detail_open {
         app_detail_key(mut ui, k)
@@ -2254,21 +2231,15 @@ priv fn app_close_menu_for_approval(mut ui: App) {
     app_close_menu(mut ui)
 }
 
-priv fn app_read_keys(mut ui: App, mut keys: Vec<app.keys.Key>, mut tmp: std.bytes.Bytes) needs { app.sys.C } {
-    let going = true
-    while going {
-        let dst: [u8] = tmp.slice_mut(0, IO_BUF)
-        let n = app.sys.C.stdin_read(mut dst)
-        if n > 0 {
-            let len = n.to_u64()
-            let take = if len > IO_BUF { IO_BUF } else { len }
-            ui.parser.feed(dst[0..take], mut keys)
-        } else if n < 0 {
-            ui.pending_eof = true
-            going = false
-        } else {
-            going = false
+priv fn app_read_keys(mut ui: App, mut keys: Vec<app.keys.Key>) needs { app.sys.C } {
+    let buf: [u8; 1024] = [0; 1024]
+    loop {
+        let n = app.sys.C.stdin_read(mut buf)
+        if n <= 0 {
+            if n < 0 { ui.pending_eof = true }
+            return
         }
+        ui.parser.feed(buf[0..std.num.min(n.to_u64(), 1024)], mut keys)
     }
 }
 
@@ -2289,15 +2260,14 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     }
 }
 
-priv fn app_flush_out(mut ui: App) needs { app.sys.C } {
-    if ui.out.len() == 0 { return }
-    if ui.theme != 0 && ui.truecolor {
+priv fn app_flush_out(mut ui: App, last: bool) needs { app.sys.C } {
+    let themed = ui.theme != 0 && ui.truecolor
+    if themed {
         ui.tint.clear()
         app.theme.recolor(ui.theme, ui.out.view_of(), mut ui.tint)
-        let _ = app.sys.C.stdout_write(ui.tint.view_of())
-        return
     }
-    let _ = app.sys.C.stdout_write(ui.out.view_of())
+    let text: [u8] = if themed { ui.tint.view_of() } else { ui.out.view_of() }
+    if last { app.sys.C.term_leave(text) } else { let _ = app.sys.C.stdout_write(text) }
 }
 
 fn app_term_size() -> (u64, u64) needs { app.sys.C } {
@@ -2311,7 +2281,7 @@ fn app_term_size() -> (u64, u64) needs { app.sys.C } {
 
 pub fn run(args: app.cli.Args, move cfg: app.config.Config, cwd: str) -> u8
 needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
-    if app.sys.C.is_tty(0) == 0 || app.sys.C.is_tty(1) == 0 {
+    if app.sys.C.is_tty(1) == 0 || app.sys.C.term_raw() < 0 {
         std.sys.Stdio.eprintln(HINT_TEXT)
         return 2
     }
@@ -2321,11 +2291,6 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     match args.mode {
         .Some(m) => { mut_cfg.mode = m }
         .None => {}
-    }
-    let raw = app.sys.C.term_raw()
-    if raw < 0 {
-        std.sys.Stdio.eprintln(HINT_TEXT)
-        return 2
     }
     let start_ms = app.sys.C.now_ms()
     let start_unix = app.sys.C.unix_ms()
@@ -2376,7 +2341,6 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
             app_send_prompt(mut ui, args.prompt, app.sys.C.now_ms())
         }
     }
-    let io_buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(IO_BUF)
     while !ui.quit {
         ui.out.clear()
         let now0 = app.sys.C.now_ms()
@@ -2416,7 +2380,7 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
         }
         let keys: Vec<app.keys.Key> = []
         if (ev & app.sys.EV_STDIN) != 0 {
-            app_read_keys(mut ui, mut keys, mut io_buf)
+            app_read_keys(mut ui, mut keys)
         }
         let now2 = app.sys.C.now_ms()
         if ui.parser.pending() {
@@ -2443,9 +2407,9 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
             ui.quit = true
         }
         if ui.quit { break }
-        app_poll_catalog(mut ui, mut io_buf)
-        app_poll_credits(mut ui, mut io_buf)
-        app_poll_diff(mut ui, mut io_buf)
+        app_poll_catalog(mut ui)
+        app_poll_credits(mut ui)
+        app_poll_diff(mut ui)
         if ui.a.jobs_count() > 0 {
             let notes = ui.a.poll_jobs()
             if notes.len() > 0 {
@@ -2491,8 +2455,6 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
         ui.out.push_str("\r\n")
     }
     ui.out.push_str(app.notify.FOCUS_OFF)
-    app_flush_out(mut ui)
-    app.sys.C.term_restore()
-    let code = ui.exit_code
-    code
+    app_flush_out(mut ui, true)
+    ui.exit_code
 }
