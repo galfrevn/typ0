@@ -418,6 +418,7 @@ pub struct Prep {
     proc: i32 = -1
     until: u64 = 0
     tried: bool = false
+    provider: str = ""
     body: std.bytes.Bytes = std.bytes.Bytes.new()
 }
 
@@ -430,7 +431,11 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     if eyes.model != cfg.model {
         eyes = Eyes { model: cfg.model.clone() }
         p.body.clear()
-        p.net = app.sys.C.net_open("${cfg.base}/models", app.request.headers(cfg.key), p.body)
+        let route = app.providers.route(cfg, cfg.model)
+        // A server that says nothing about the model gets the pictures; it can still refuse them.
+        eyes.vision = !route.name.is_empty()
+        p.provider = route.name.clone()
+        if route.problem.is_empty() { p.net = app.sys.C.net_open("${route.base}/models", "${app.request.headers(route.key)}${route.headers}", p.body) }
         p.until = std.u64.saturating_add(now, NET_MS)
         if p.net >= 0 { return true }
     }
@@ -490,7 +495,12 @@ pub fn Prep.poll(mut p: Prep, mut eyes: Eyes) -> bool needs { app.sys.C } {
         if n > 0 { p.body.push_bytes(buf[0..std.num.min(n.to_u64(), 8192)]) }
     }
     if n == 0 && !late && app.sys.C.net_status(p.net) >= 0 { return false }
-    if app.sys.C.net_status(p.net) == 200 { eyes = of_model(app.models.parse(p.body.view_of()), eyes.model) }
+    if app.sys.C.net_status(p.net) == 200 {
+        let list = app.models.parse(p.body.view_of(), p.provider)
+        let listed = p.provider.is_empty()
+        for m in list { if m.id == eyes.model { listed = true } }
+        if listed { eyes = of_model(list, eyes.model) }
+    }
     p.stop()
     true
 }

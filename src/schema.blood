@@ -28,6 +28,7 @@ priv fn unknown(schema: str, depth: u64) -> str {
                 if why.is_empty() { why = unknown(s, depth + 1) }
             }
         }
+        if is_limit(f.0) && micros(f.1) is .None { why = "the number in \"${f.0}\" is not supported" }
         if why.is_empty() && !CHECKED.contains(word) && !IGNORED.contains(word) { why = "\"${f.0}\" is not supported" }
         if !why.is_empty() { return why }
     }
@@ -55,134 +56,94 @@ pub fn check(schema: str, value: str) -> str { fit(schema, schema, value, "the a
 priv fn fit(root: str, schema: str, value: str, at: str, depth: u64) -> str {
     if depth > MAX_DEPTH { return "$at is nested too deeply" }
     if schema == "false" { return "$at is not allowed" }
-    let known: Vec<str> = []
-    let rest = ""
-    for f in fields(schema) {
-        let why = holds(root, f.0, f.1, value, at, depth + 1)
-        if !why.is_empty() { return why }
-        if f.0 == "additionalProperties" { rest = f.1.clone() }
-        if f.0 == "properties" {
-            for p in fields(f.1) { known.push(p.0.clone()) }
-        }
-    }
-    for f in fields(value) {
-        if rest.is_empty() || known.contains(f.0) { continue }
-        let why = fit(root, rest, f.1, "$at.${f.0}", depth + 1)
+    let rules = fields(schema)
+    for f in rules {
+        let why = broken(root, rules, f.0, f.1, value, at, depth + 1)
         if !why.is_empty() { return why }
     }
     ""
 }
 
-/// Checks one keyword of a schema.
-priv fn holds(root: str, key: str, rule: str, value: str, at: str, depth: u64) -> str {
+/// Why `value` breaks one rule, or "".
+priv fn broken(root: str, rules: Vec<(str, str)>, key: str, rule: str, value: str, at: str, depth: u64) -> str {
+    let why = ""
+    let object = value.starts_with("{")
+    let list = value.starts_with("[")
     if key == "$$ref" {
-        let name = string(rule)
-        let .Some(target) = resolve(root, name) else { return "the schema has no $name" }
-        return fit(root, target, value, at, depth)
-    }
-    if key == "type" {
+        why = if resolve(root, string(rule)) is .Some(target) { fit(root, target, value, at, depth) } else { "the schema has no $rule" }
+    } else if key == "type" {
         let types: Vec<str> = if rule.starts_with("[") { items(rule) } else { [rule.clone()] }
-        for t in types {
-            if has_type(value, string(t)) { return "" }
-        }
-        return "$at must be of type ${rule.replace("\"", "")}"
-    }
-    if key == "const" { return if same(rule, value) { "" } else { "$at must be $rule" } }
-    if key == "enum" {
-        for v in items(rule) {
-            if same(v, value) { return "" }
-        }
-        return "$at must be one of $rule"
-    }
-    if key.ends_with("Of") {
+        why = "$at must be of type ${rule.replace("\"", "")}"
+        for t in types { if has_type(value, string(t)) { why = "" } }
+    } else if key == "enum" || key == "const" {
+        let choices: Vec<str> = if key == "enum" { items(rule) } else { [rule.clone()] }
+        why = "$at must be one of $rule"
+        for v in choices { if same(v, value) { why = "" } }
+    } else if key.ends_with("Of") {
         let good: u64 = 0
-        let first = ""
-        for s in items(rule) {
+        let all = items(rule)
+        for s in all {
             let one = fit(root, s, value, at, depth)
-            if one.is_empty() { good += 1 } else if first.is_empty() { first = one }
+            if one.is_empty() { good += 1 } else { why = one }
         }
-        if key == "allOf" || good == 0 { return first }
-        return if key == "oneOf" && good > 1 { "$at fits more than one of the choices" } else { "" }
-    }
-    if value.starts_with("{") {
-        let why = ""
+        if key == "anyOf" && good > 0 || key == "oneOf" && good == 1 { why = "" }
+        else if key == "oneOf" && good > 1 { why = "$at fits more than one of the choices" }
+    } else if key == "properties" && object {
         let have = fields(value)
-        if key == "properties" {
-            for p in fields(rule) {
-                if why.is_empty() && get(have, p.0) is .Some(v) { why = fit(root, p.1, v, "$at.${p.0}", depth) }
-            }
-        } else if key == "required" {
-            for name in items(rule) {
-                if get(have, string(name)) is .None { why = "$at needs the field $name" }
-            }
+        for p in fields(rule) {
+            if get(have, p.0) is .Some(v) { if why.is_empty() { why = fit(root, p.1, v, "$at.${p.0}", depth) } }
         }
-        return why
-    }
-    if value.starts_with("[") {
+    } else if key == "required" && object {
+        let have = fields(value)
+        for name in items(rule) { if get(have, string(name)) is .None { why = "$at needs the field $name" } }
+    } else if key == "additionalProperties" && object {
+        let known = fields(get(rules, "properties") ?? "{}")
+        for f in fields(value) { if get(known, f.0) is .None && why.is_empty() { why = fit(root, rule, f.1, "$at.${f.0}", depth) } }
+    } else if key == "items" && list {
         let have = items(value)
-        if key == "items" {
-            for i in 0..have.len() {
-                let why = fit(root, rule, have[i], "$at[$i]", depth)
-                if !why.is_empty() { return why }
+        for i in 0..have.len() { if why.is_empty() { why = fit(root, rule, have[i], "$at[$i]", depth) } }
+    } else if is_limit(key) {
+        let n: Option<i64> = .None
+        if key.ends_with("Items") { if list { n = .Some(items(value).len().to_i64() * 1_000_000) } }
+        else if key.ends_with("Length") {
+            if value.starts_with("\"") {
+                let count: i64 = 0
+                for _ in string(value).chars() { count += 1 }
+                n = .Some(count * 1_000_000)
             }
+        } else if has_type(value, "number") { n = .Some(micros(value) ?? return "$at must be a plain number with at most 6 decimals") }
+        if n is .Some(have) {
+            let limit = micros(rule) ?? 0
+            let low = key.starts_with("min") || key == "exclusiveMinimum"
+            if (have == limit && key.starts_with("excl")) || (have != limit && low != (have > limit)) { why = "$at does not keep to $key $rule" }
         }
-        return if key.ends_with("Items") { bound("${have.len()}", key, rule, at, " items") } else { "" }
     }
-    if value.starts_with("\"") {
-        if !key.ends_with("Length") { return "" }
-        let n: u64 = 0
-        for _ in string(value).chars() { n += 1 }
-        return bound("$n", key, rule, at, " characters")
-    }
-    if (key.starts_with("min") || key.starts_with("max") || key.starts_with("excl")) && has_type(value, "number") { bound(value, key, rule, at, "") } else { "" }
+    why
 }
 
-priv fn bound(n: str, key: str, rule: str, at: str, unit: str) -> str {
-    let low = key.starts_with("min") || key == "exclusiveMinimum"
-    let open = key.starts_with("excl")
-    let side = compare(number(n), number(rule))
-    if (side == .Equal && !open) || (low && side == .Greater) || (!low && side == .Less) { return "" }
-    "$at must ${if unit.is_empty() { "be" } else { "have" }} ${if open { if low { "more than" } else { "less than" } } else if low { "at least" } else { "at most" }} $rule$unit"
-}
-
-/// 0.digits times ten to the power of `power`; digits start and end with something else than 0.
-priv struct Number { negative: bool = false, digits: str = "", power: i64 = 0 }
-
-/// Reads a JSON number as decimal, because reading it as f64 costs 10 KB of tables.
-priv fn number(text: str) -> Number {
-    let n = Number { negative: text.starts_with("-") }
-    let point = false
-    for i in 0..text.len() {
+/// A JSON number in millionths, because reading it as f64 costs 10 KB of tables. None when that would not be exact.
+@overflow(wrap)
+priv fn micros(text: str) -> Option<i64> {
+    let n: i64 = 0
+    let decimals: u64 = 7
+    let i: u64 = if text.starts_with("-") { 1 } else { 0 }
+    while i < text.len() {
         let c = text.byte(i)
-        if c == 'e' || c == 'E' {
-            let exponent: str = text[i + 1..].clone()
-            let digits = exponent.replace("+", "").replace("-", "")
-            let e = std.num.min(std.text.parse_u64(digits) ?? 1_000_000, 1_000_000).to_i64()
-            n.power += if exponent.contains("-") { -e } else { e }
-            break
-        }
-        if c == '.' { point = true }
-        if c < '0' || c > '9' { continue }
-        if c != '0' || !n.digits.is_empty() {
-            n.digits.push_byte(c)
-            if !point { n.power += 1 }
-        } else if point { n.power -= 1 }
+        i += 1
+        if c == '.' { decimals = 6; continue }
+        if c < '0' || c > '9' || n > 900_000_000_000 || decimals == 0 { return .None }
+        n = n * 10 + (c - '0').to_i64()
+        if decimals < 7 { decimals -= 1 }
     }
-    let end = n.digits.len()
-    while end > 0 && n.digits.byte(end - 1) == '0' { end -= 1 }
-    n.digits = n.digits[0..end].clone()
-    if n.digits.is_empty() { Number {} } else { n }
+    if decimals == 7 { decimals = 6 }
+    while decimals > 0 {
+        n = n * 10
+        decimals -= 1
+    }
+    .Some(if text.starts_with("-") { -n } else { n })
 }
 
-priv fn compare(a: Number, b: Number) -> Ordering {
-    let sign_a: i64 = if a.digits.is_empty() { 0 } else if a.negative { -1 } else { 1 }
-    let sign_b: i64 = if b.digits.is_empty() { 0 } else if b.negative { -1 } else { 1 }
-    if sign_a != sign_b { return sign_a.cmp(sign_b) }
-    if sign_a == 0 { return .Equal }
-    let size = if a.power != b.power { a.power.cmp(b.power) } else { a.digits.cmp(b.digits) }
-    if sign_a > 0 { return size }
-    match size { .Less => .Greater, .Greater => .Less, .Equal => .Equal }
-}
+priv fn is_limit(key: str) -> bool { key.starts_with("min") || key.starts_with("max") || key.starts_with("excl") }
 
 priv fn has_type(v: str, want: str) -> bool {
     if v.is_empty() { return false }

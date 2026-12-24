@@ -74,6 +74,8 @@ static void term_restore(void) {
     g_raw_on = 0;
 }
 
+void sys_term_cooked(void) { term_restore(); }
+
 void sys_term_exit(const uint8_t *text, size_t len, int32_t code) {
     term_cook(text, len);
     exit(code);

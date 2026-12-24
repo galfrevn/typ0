@@ -7,6 +7,7 @@
 // ---- term.c: terminal and the one blocking wait of the program
 int32_t sys_term_run(const uint8_t *cmd, size_t len);  // cmd ends in a zero byte
 int32_t sys_term_raw(void);      // raw mode, installs the signal handlers; 0 ok, -1 not a tty
+void sys_term_cooked(void);      // the terminal as it was, until the next sys_term_raw
 void sys_term_exit(const uint8_t *text, size_t len, int32_t code);  // cooked mode again, the last text, and the end
 void sys_watch_quit(void);       // from now on Ctrl+C and the like end a sys_wait with SYS_EV_QUIT and not the program
 uint32_t sys_term_size(void);    // cols << 16 | rows, 80x24 when unknown
@@ -35,6 +36,7 @@ int32_t sys_net_open(const uint8_t *url, size_t url_len, const uint8_t *headers,
                       const uint8_t *body, size_t body_len);
 int64_t sys_net_read(int32_t h, uint8_t *buf, size_t cap);   // >0 bytes, 0 nothing yet, -1 finished
 int32_t sys_net_status(int32_t h);                           // HTTP status, 0 before headers, -1 transport error
+int32_t sys_net_retry_after(int32_t h);                      // seconds the server asked to wait, 0 when it did not
 int64_t sys_net_error(int32_t h, uint8_t *buf, size_t cap);  // transport error text
 void sys_net_close(int32_t h);                               // cancels if still running and frees the slot
 int32_t sys_net_wake_fd(void);   // used by sys_wait; -1 until started
@@ -45,6 +47,14 @@ int sys_spare_low(int fd);  // the same file under a high number when many are o
 
 // ---- proc.c: shell commands in their own process group, stdout and stderr merged
 int32_t sys_proc_spawn(const uint8_t *cmd, size_t cmd_len, const uint8_t *cwd, size_t cwd_len);  // handle or -1
+// The same behind a fence, which src/sandbox.blood writes; "" is none. It does not start when the system cannot enforce the fence.
+int32_t sys_proc_spawn_in(const uint8_t *cmd, size_t cmd_len, const uint8_t *cwd, size_t cwd_len, const uint8_t *fence, size_t fence_len);
+// For a command that outlives this program: its output goes to the file `log`. Returns its pid, which is also its group, or -1.
+int32_t sys_proc_detach(const uint8_t *cmd, size_t cmd_len, const uint8_t *cwd, size_t cwd_len, const uint8_t *fence, size_t fence_len,
+                        const uint8_t *log, size_t log_len);
+uint64_t sys_proc_born(int32_t pid);  // when a process of this user started, 0 when it is gone: numbers are used again
+void sys_proc_log(const uint8_t *path, size_t len);  // from now on this file gets "pid born" for every command that starts
+int32_t sys_proc_stop(int32_t pid, uint64_t born);  // SIGTERM to its group, SIGKILL when asked again; 0 ok
 int64_t sys_proc_read(int32_t h, uint8_t *buf, size_t cap);  // >0 bytes, 0 nothing now, -1 end of output
 int32_t sys_proc_exit(int32_t h);   // -1 still running, else exit code (128 + signal when killed)
 void sys_proc_kill(int32_t h);      // SIGTERM to the group, SIGKILL after 300 ms, never blocks the caller
@@ -54,9 +64,17 @@ void sys_proc_tick(void);            // reaps, escalates kills, finalizes grace
 int32_t sys_proc_timeout_ms(void);   // ms until next proc timer, -1 when none
 void sys_mcp_watch(int32_t delta);   // number of MCP calls waiting on server fds
 
+// ---- fence.c: Seatbelt or Landlock around a command
+void sys_fence_warm(const uint8_t *fence, size_t len);      // prepares it in the background, once
+int32_t sys_fence_ready(const uint8_t *fence, size_t len);  // 0 the system cannot enforce it, 1 all but p, q and h, 2 all of it
+
 // ---- fleet.c: for many agents at once
 void sys_fleet_room(int32_t agents);  // enough file descriptors for that many
 int32_t sys_clone(const uint8_t *from, size_t from_len, const uint8_t *to, size_t to_len);  // copy-on-write copy of a folder, -1 when this system has none
+int32_t sys_hold(const uint8_t *path, size_t len);  // locks a file until this program ends; -1 when another one has it
+// Deletes the folder `name` in `runs`, in a process of its own that may outlive this one.
+void sys_remove_run(const uint8_t *runs, size_t runs_len, const uint8_t *name, size_t name_len);
+void sys_forget_typed(void);  // what was typed before a question is no answer to it
 
 // ---- search.c: parallel literal prefilter for the grep tool
 // rels is NUL-separated paths relative to root; hits is filled with 1 per rel. 0 ok, -1 fallback.
@@ -70,6 +88,7 @@ int32_t sys_file_look(const uint8_t *path, size_t len, uint64_t *out, size_t cap
 int64_t sys_file_read(const uint8_t *path, size_t len, uint8_t *buf, size_t cap);
 int32_t sys_file_save(const uint8_t *path, size_t len, const uint8_t *data, size_t size, uint32_t mode, uint64_t stamp);
 int32_t sys_file_remove(const uint8_t *path, size_t len, uint64_t stamp, size_t keep);
+int32_t sys_file_date(const uint8_t *path, size_t len, uint64_t ns);
 int64_t sys_run(const uint8_t *argv, size_t argv_len, const uint8_t *env, size_t env_len, const uint8_t *input, size_t input_len,
                 uint8_t *out, size_t cap, uint32_t ms);  // argv and env: parts that end in a zero byte
 #endif

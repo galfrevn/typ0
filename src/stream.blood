@@ -4,8 +4,12 @@ namespace app.stream
 /// One provider tool call tracked across chunks so CallStart is emitted once.
 priv struct CallTrack {
     index: u64
+    /// The index the server gave; some give 0 to every call.
+    sent: u64
     id: str = ""
     name: str = ""
+    /// Its arguments came at once: the next piece with this name is another call.
+    whole: bool = false
 }
 
 pub struct Decoder {
@@ -17,7 +21,18 @@ pub struct Decoder {
     priv next_auto: u64 = 0
     priv last_index: u64 = 0
     priv has_last: bool = false
+    priv finished: bool = false
+    /// The last one counts: some servers repeat it in every chunk.
+    priv used: Option<app.types.Usage> = .None
+    /// Not the gateway: thoughts and tool calls may stand inside the text.
+    pub loose: bool = false
+    priv part: Part = .Start
+    priv held: str = ""
 }
+
+@derive(Copy, Eq) priv enum Part { Start, Think, Text, Call }
+
+priv const CALL_MARKS: [str; 4] = ["<tool_call>", "<function=", "[TOOL_CALLS]", "<|python_tag|>"]
 
 @derive(Copy)
 priv struct Scan {
@@ -70,6 +85,13 @@ priv fn Decoder.flush_eof(mut d: Decoder, mut out: Vec<app.types.StreamEvent>) {
     }
     d.pending_lf = false
     d.dispatch(mut out)
+    d.end(mut out)
+}
+
+/// The end of the reply: what is still held, and the usage.
+priv fn Decoder.end(mut d: Decoder, mut out: Vec<app.types.StreamEvent>) {
+    settle(mut d, mut out)
+    if std.mem.take(mut d.used) is .Some(u) { out.push(.Used(u)) }
 }
 
 priv fn process_line(mut d: Decoder, line: [u8], mut out: Vec<app.types.StreamEvent>) {
@@ -97,7 +119,15 @@ priv fn Decoder.dispatch(mut d: Decoder, mut out: Vec<app.types.StreamEvent>) {
     if !d.has_data { return }
     let moved: std.bytes.Bytes = std.mem.replace(mut d.data, std.bytes.Bytes.new())
     let payload: [u8] = moved.view_of()
-    if payload.len() > 0 && !is_done(payload) { parse_event(mut d, payload, mut out) }
+    if is_done(payload) {
+        // The gateway always says why a reply ended, other servers may not.
+        if d.loose && !d.finished {
+            d.finished = true
+            settle(mut d, mut out)
+            out.push(.Finish("stop"))
+        }
+        d.end(mut out)
+    } else if payload.len() > 0 { parse_event(mut d, payload, mut out) }
     moved.clear()
     d.data = move moved
     d.has_data = false
@@ -156,41 +186,29 @@ priv fn key_is(src: [u8], start: u64, end: u64, want: str) -> bool {
     true
 }
 
+/// Nothing more can be read.
+priv fn Scan.give_up(mut s: Scan) {
+    s.bad = true
+    s.at = s.src.len()
+}
+
 priv fn Scan.next_key(mut s: Scan) -> Option<(u64, u64)> {
     let src: [u8] = s.src
     let n: u64 = src.len()
-    let at: u64 = ws_at(src, s.at)
-    if at >= n {
-        s.bad = true
-        s.at = n
+    let i: u64 = ws_at(src, s.at)
+    if i < n && src[i] == '}' {
+        s.at = i + 1
         return .None
     }
-    let first: u8 = src[at]
-    if first == '}' {
-        s.at = at + 1
+    if i < n && src[i] == ',' { i = ws_at(src, i + 1) }
+    let end: u64 = if i < n && src[i] == '"' { quote_end(src, i + 1, n) } else { n }
+    let colon: u64 = if end < n { ws_at(src, end + 1) } else { n }
+    if colon >= n || src[colon] != ':' {
+        s.give_up()
         return .None
     }
-    let i: u64 = if first == ',' { ws_at(src, at + 1) } else { at }
-    if i >= n || src[i] != '"' {
-        s.bad = true
-        s.at = n
-        return .None
-    }
-    let ks: u64 = i + 1
-    let ke: u64 = quote_end(src, ks, n)
-    if ke >= n {
-        s.bad = true
-        s.at = n
-        return .None
-    }
-    let v: u64 = ws_at(src, ke + 1)
-    if v >= n || src[v] != ':' {
-        s.bad = true
-        s.at = n
-        return .None
-    }
-    s.at = ws_at(src, v + 1)
-    .Some((ks, ke))
+    s.at = ws_at(src, colon + 1)
+    .Some((i + 1, end))
 }
 
 priv fn Scan.enter(mut s: Scan, open: u8) -> bool {
@@ -204,72 +222,32 @@ priv fn Scan.enter(mut s: Scan, open: u8) -> bool {
 
 priv fn Scan.skip(mut s: Scan) {
     let src: [u8] = s.src
-    let n: u64 = src.len()
-    if s.at >= n { return }
-    let c: u8 = src[s.at]
-    if c == '"' {
-        let end: u64 = quote_end(src, s.at + 1, n)
-        if end >= n { s.bad = true }
-        s.at = if end < n { end + 1 } else { n }
-        return
-    }
-    if c != '{' && c != '[' {
-        let i: u64 = s.at
-        while i < n {
-            let x: u8 = src[i]
-            if is_ws(x) || x == ',' || x == '}' || x == ']' { break }
-            i += 1
-        }
-        s.at = i
-        return
-    }
-    let i: u64 = s.at
     let depth: u64 = 0
-    while i < n {
-        let x: u8 = src[i]
-        if x == '"' {
-            let end: u64 = quote_end(src, i + 1, n)
-            if end >= n {
-                s.at = n
+    while s.at < src.len() {
+        let c: u8 = src[s.at]
+        if depth == 0 && (c == ',' || c == '}' || c == ']' || is_ws(c)) { return }
+        s.at += 1
+        if c == '"' {
+            s.at = quote_end(src, s.at, src.len()) + 1
+            if s.at > src.len() {
+                s.give_up()
                 return
             }
-            i = end + 1
+        } else if c == '{' || c == '[' {
+            depth += 1
+        } else if c == '}' || c == ']' {
+            depth -= 1
+        } else {
             continue
         }
-        if x == '{' || x == '[' {
-            depth += 1
-            i += 1
-        } else if x == '}' || x == ']' {
-            if depth <= 1 {
-                s.at = i + 1
-                return
-            }
-            depth -= 1
-            i += 1
-        } else {
-            i += 1
-        }
+        if depth == 0 { return }
     }
-    s.at = n
 }
 
 priv fn Scan.str(mut s: Scan) -> str {
-    let src: [u8] = s.src
-    let n: u64 = src.len()
-    if s.at >= n || src[s.at] != '"' {
-        s.bad = true
-        s.at = n
-        return ""
-    }
-    let start: u64 = s.at
-    let p: u64 = s.at
-    let out: str = std.json.get_str(src, mut p) catch { std.json.Bad { .. } => "" }
-    if p <= start || p > n {
-        s.bad = true
-        s.at = n
-        return ""
-    }
-    s.at = p
+    let from: u64 = s.at
+    let out: str = std.json.get_str(s.src, mut s.at) catch { std.json.Bad { .. } => "" }
+    if s.at <= from || s.at > s.src.len() { s.give_up() }
     out
 }
 
@@ -301,91 +279,40 @@ priv fn Scan.value_uint(mut s: Scan) -> u64 {
     0
 }
 
+/// A price in dollars as millionths, rounded. Small ones come as 2.4e-05.
 priv fn Scan.cost_micros(mut s: Scan) -> u64 {
-    let src: [u8] = s.src
-    let n: u64 = src.len()
     let i: u64 = s.at
-    if i >= n || (src[i] != '-' && (src[i] < '0' || src[i] > '9')) {
-        s.skip()
-        return 0
-    }
-    let neg: bool = src[i] == '-'
-    if neg { i += 1 }
-    let mant: u64 = 0
-    let scale: i64 = 0
-    while i < n && src[i] >= '0' && src[i] <= '9' {
-        let d: u64 = (src[i] - '0').to_u64()
-        if !(mant == 0 && d == 0) {
-            if mant < 1000000000000000000 {
-                mant = mant * 10 + d
-            } else if scale < 1000 {
-                scale += 1
-            }
-        }
+    s.skip()
+    let value: u64 = 0
+    let scale: i64 = 6
+    let point = false
+    while i < s.at {
+        let c: u8 = s.src[i]
         i += 1
+        if c == '.' {
+            point = true
+        } else if c == 'e' || c == 'E' {
+            let down = s.src[i] == '-'
+            if down || s.src[i] == '+' { i += 1 }
+            let e = std.num.min(app.json.number_span(s.src, i, s.at) ?? 0, 100).to_i64()
+            scale += if down { -e } else { e }
+            break
+        } else if c < '0' || c > '9' {
+            return 0
+        } else if value < 100_000_000_000_000_000 {
+            value = value * 10 + (c - '0').to_u64()
+            if point { scale -= 1 }
+        } else if !point { scale += 1 }
     }
-    if i < n && src[i] == '.' {
-        i += 1
-        while i < n && src[i] >= '0' && src[i] <= '9' {
-            let d: u64 = (src[i] - '0').to_u64()
-            if mant == 0 && d == 0 {
-                if scale > -1000 { scale -= 1 }
-            } else if mant < 1000000000000000000 {
-                mant = mant * 10 + d
-                if scale > -1000 { scale -= 1 }
-            }
-            i += 1
-        }
+    while scale > 0 {
+        value = value.saturating_mul(10)
+        scale -= 1
     }
-    if i < n && (src[i] == 'e' || src[i] == 'E') {
-        i += 1
-        let eneg: bool = i < n && src[i] == '-'
-        if i < n && (src[i] == '-' || src[i] == '+') { i += 1 }
-        let ex: u64 = 0
-        while i < n && src[i] >= '0' && src[i] <= '9' {
-            if ex < 1000 {
-                ex = ex * 10 + (src[i] - '0').to_u64()
-                if ex > 1000 { ex = 1000 }
-            }
-            i += 1
-        }
-        if eneg {
-            if scale > -2000 { scale -= ex.to_i64() }
-        } else {
-            if scale < 2000 { scale += ex.to_i64() }
-        }
+    while scale < -1 {
+        value /= 10
+        scale += 1
     }
-    s.at = i
-    if neg || mant == 0 { return 0 }
-    let p: i64 = scale + 6
-    if p >= 0 {
-        let lim: u64 = 10000000000000000000
-        let v: u64 = mant
-        let k: u64 = p.to_u64()
-        let j: u64 = 0
-        while j < k {
-            if v >= lim / 10 { return std.u64.MAX }
-            v *= 10
-            j += 1
-        }
-        v
-    } else {
-        let q: u64 = (0i64 - p).to_u64()
-        if q > 19 { return 0 }
-        let div: u64 = 1
-        let j: u64 = 0
-        while j < q {
-            if div > std.u64.MAX / 10 { return 0 }
-            div *= 10
-            j += 1
-        }
-        let quo: u64 = mant / div
-        let rem: u64 = mant % div
-        if rem >= div / 2 {
-            if quo == std.u64.MAX { return quo }
-            quo + 1
-        } else { quo }
-    }
+    if scale == 0 { value } else { value.saturating_add(5) / 10 }
 }
 
 priv fn parse_event(mut d: Decoder, src: [u8], mut out: Vec<app.types.StreamEvent>) {
@@ -398,9 +325,12 @@ priv fn parse_event(mut d: Decoder, src: [u8], mut out: Vec<app.types.StreamEven
         if key_is(src, k.0, k.1, "choices") {
             parse_choices(mut s, src, mut d, mut out)
         } else if key_is(src, k.0, k.1, "usage") {
-            parse_usage(mut s, src, mut out)
+            if parse_usage(mut s, src) is .Some(u) { d.used = .Some(u) }
         } else if key_is(src, k.0, k.1, "error") {
+            let before = out.len()
             parse_stream_error(mut s, src, mut out)
+            // [DONE] after an error ends no reply.
+            if out.len() > before { d.finished = true }
         } else {
             s.skip()
         }
@@ -446,7 +376,11 @@ priv fn parse_choice(
             parse_delta(mut s, src, mut d, mut out)
         } else if key_is(src, k.0, k.1, "finish_reason") {
             let reason: str = s.value_str()
-            if reason.len() > 0 { out.push(.Finish(reason)) }
+            if reason.len() > 0 {
+                d.finished = true
+                settle(mut d, mut out)
+                out.push(.Finish(reason))
+            }
         } else {
             s.skip()
         }
@@ -457,14 +391,21 @@ priv fn parse_delta(
     mut s: Scan, src: [u8], mut d: Decoder, mut out: Vec<app.types.StreamEvent>,
 ) {
     if !s.enter('{') { return }
+    let thought = false
     loop {
         let .Some(k) = s.next_key() else { break }
         if key_is(src, k.0, k.1, "content") {
             let text: str = s.value_str()
-            if text.len() > 0 { out.push(.Text(text)) }
+            if text.len() > 0 {
+                if d.loose { split_text(mut d, text, mut out) } else { out.push(.Text(text)) }
+            }
         } else if key_is(src, k.0, k.1, "reasoning") || key_is(src, k.0, k.1, "reasoning_content") {
             let text: str = s.value_str()
-            if text.len() > 0 { out.push(.Reasoning(text)) }
+            // Some servers send the same words under both names.
+            if text.len() > 0 && !thought {
+                thought = true
+                out.push(.Reasoning(text))
+            }
         } else if key_is(src, k.0, k.1, "reasoning_details") {
             parse_details(mut s, src, mut out)
         } else if key_is(src, k.0, k.1, "tool_calls") {
@@ -473,6 +414,78 @@ priv fn parse_delta(
             s.skip()
         }
     }
+}
+
+/// Sorts the text of a reply into thoughts, text and what may be a printed tool call.
+priv fn split_text(mut d: Decoder, text: str, mut out: Vec<app.types.StreamEvent>) {
+    d.held.push(text)
+    loop {
+        let held = std.mem.take(mut d.held)
+        if d.part == .Start {
+            let head = held.trim_start()
+            if head.starts_with("<think>") {
+                d.part = .Think
+                d.held = head[7..].clone()
+                continue
+            }
+            // Too short to tell: wait for more.
+            if "<think>".starts_with(head) || "```json".starts_with(head) {
+                d.held = held
+                return
+            }
+            d.part = if head.starts_with("{") || head.starts_with("```json") { .Call } else { .Text }
+            d.held = head
+            continue
+        }
+        if d.part == .Think {
+            let end = held.find("</think>") ?? held.len()
+            let safe = if end < held.len() { end } else { held.len() - mark_tail(held, "</think>") }
+            if safe > 0 { out.push(.Reasoning(held[0..safe].clone())) }
+            if end < held.len() {
+                d.part = .Start
+                d.held = held[end + 8..].clone()
+                continue
+            }
+            d.held = held[safe..].clone()
+            return
+        }
+        if d.part == .Text {
+            let at = held.len()
+            let tail: u64 = 0
+            for m in CALL_MARKS {
+                at = std.num.min(at, held.find(m) ?? at)
+                tail = std.num.max(tail, mark_tail(held, m))
+            }
+            if at < held.len() { d.part = .Call } else { at -= tail }
+            if at > 0 { out.push(.Text(held[0..at].clone())) }
+            d.held = held[at..].clone()
+            return
+        }
+        d.held = held
+        return
+    }
+}
+
+/// How many bytes at the end of `text` may be the start of `mark`.
+priv fn mark_tail(text: str, mark: str) -> u64 {
+    let n = std.num.min(text.len(), mark.len() - 1)
+    while n > 0 {
+        if text.is_char_boundary(text.len() - n) && mark.starts_with(text[text.len() - n..]) { return n }
+        n -= 1
+    }
+    0
+}
+
+priv fn settle(mut d: Decoder, mut out: Vec<app.types.StreamEvent>) {
+    let held = std.mem.take(mut d.held)
+    if !held.is_empty() {
+        out.push(match d.part {
+            .Think => .Reasoning(held),
+            .Call => .Printed(held),
+            _ => .Text(held),
+        })
+    }
+    d.part = .Start
 }
 
 /// Only blocks with a signature or encrypted data matter; the plain text comes in `reasoning` as well.
@@ -571,8 +584,12 @@ priv fn parse_tool_call(
                         let raw: str = s.value_str()
                         if raw.len() > 0 { name = raw }
                     } else if key_is(src, fk.0, fk.1, "arguments") {
+                        let from = s.at
                         let raw: str = s.value_str()
-                        if raw.len() > 0 { args = raw }
+                        // An object in place of its text.
+                        if raw.len() > 0 { args = raw } else if from < s.at && src[from] == '{' {
+                            args = std.text.from_utf8_lossy(src[from..s.at])
+                        }
                     } else {
                         s.skip()
                     }
@@ -584,6 +601,9 @@ priv fn parse_tool_call(
     }
     let call_index: u64 = note_call(mut d, index, move id, move name, ordinal, mut out)
     if args.len() > 0 {
+        if app.json.is_object(args) {
+            for c in mut d.calls { if c.index == call_index { c.whole = true } }
+        }
         out.push(.CallArgs { index: call_index, part: args })
     }
 }
@@ -597,20 +617,24 @@ priv fn note_call(
     let found: bool = false
     if explicit is .Some(want) {
         chosen = want
-        loop (i: u64 = 0) {
-            if i >= d.calls.len() { break }
-            if d.calls[i].index == want {
+        let i = d.calls.len()
+        while i > 0 && !found {
+            i -= 1
+            if d.calls[i].sent == want {
                 pos = i
                 found = true
-                break
             }
-            continue(i + 1)
         }
+        if found && id.len() > 0 && name.len() > 0 && d.calls[pos].id.len() > 0 && d.calls[pos].id != id {
+            // Another call under the same index.
+            found = false
+        }
+        if found { chosen = d.calls[pos].index } else if index_used(d, want) { chosen = d.next_auto }
     } else if id.len() > 0 || name.len() > 0 {
         let by_id: bool = id.len() > 0
         loop (i: u64 = 0) {
             if i >= d.calls.len() { break }
-            let same: bool = if by_id { d.calls[i].id == id } else { d.calls[i].name == name }
+            let same: bool = if by_id { d.calls[i].id == id } else { d.calls[i].name == name && !d.calls[i].whole }
             if same {
                 chosen = d.calls[i].index
                 pos = i
@@ -640,7 +664,7 @@ priv fn note_call(
         }
     }
     if !found {
-        d.calls.push(CallTrack { index: chosen, id: id.clone(), name: name.clone() })
+        d.calls.push(CallTrack { index: chosen, sent: explicit ?? chosen, id: id.clone(), name: name.clone() })
         out.push(.CallStart { index: chosen, id: id, name: name })
     } else {
         if d.calls[pos].id.len() == 0 && id.len() > 0 { d.calls[pos].id = id }
@@ -663,8 +687,8 @@ priv fn index_used(d: Decoder, idx: u64) -> bool {
     false
 }
 
-priv fn parse_usage(mut s: Scan, src: [u8], mut out: Vec<app.types.StreamEvent>) {
-    if !s.enter('{') { return }
+priv fn parse_usage(mut s: Scan, src: [u8]) -> Option<app.types.Usage> {
+    if !s.enter('{') { return .None }
     let input: u64 = 0
     let output: u64 = 0
     let cached: u64 = 0
@@ -675,6 +699,9 @@ priv fn parse_usage(mut s: Scan, src: [u8], mut out: Vec<app.types.StreamEvent>)
             input = s.value_uint()
         } else if key_is(src, k.0, k.1, "completion_tokens") {
             output = s.value_uint()
+        } else if key_is(src, k.0, k.1, "cached_tokens") || key_is(src, k.0, k.1, "prompt_cache_hit_tokens") {
+            // Moonshot and DeepSeek have it here.
+            cached = s.value_uint()
         } else if key_is(src, k.0, k.1, "cost") {
             cost = s.cost_micros()
         } else if key_is(src, k.0, k.1, "prompt_tokens_details") {
@@ -688,7 +715,7 @@ priv fn parse_usage(mut s: Scan, src: [u8], mut out: Vec<app.types.StreamEvent>)
             }
         } else { s.skip() }
     }
-    out.push(.Used(app.types.Usage { input: input, output: output, cached: cached, cost: cost }))
+    .Some(app.types.Usage { input: input, output: output, cached: cached, cost: cost })
 }
 
 priv fn parse_stream_error(mut s: Scan, src: [u8], mut out: Vec<app.types.StreamEvent>) {
@@ -711,10 +738,10 @@ priv fn parse_stream_error(mut s: Scan, src: [u8], mut out: Vec<app.types.Stream
     if msg.len() > 0 { out.push(.Failed(msg)) }
 }
 
-/// Readable text for a non-200 answer: status and the provider's message.
-pub fn error_text(status: i32, body: [u8]) -> str {
-    let lead: str = status_lead(status)
-    let detail: str = error_detail(body)
+/// Readable text for a non-200 answer of `who`: status and the provider's message.
+pub fn error_text(who: str, status: i32, body: [u8]) -> str {
+    let detail: str = plain(error_detail(body))
+    let lead: str = if status == 429 && no_credit(detail) { "Out of credits" } else { status_lead(who, status) }
     if detail.len() == 0 { return lead }
     let out: str = std.text.with_capacity(lead.len() + detail.len() + 2)
     out.push(lead)
@@ -723,15 +750,27 @@ pub fn error_text(status: i32, body: [u8]) -> str {
     out
 }
 
-pub const BAD_KEY: str = "The gateway did not accept the key"
+/// The text of a server on one line, without control characters.
+pub fn plain(text: str) -> str {
+    let out: str = std.text.with_capacity(text.len())
+    for c in text.chars() {
+        if c < 0x20 || (c >= 0x7f && c < 0xa0) { out.push(" ") } else { std.text.push_char(mut out, c) }
+    }
+    out
+}
 
-priv fn status_lead(status: i32) -> str {
-    if status == 401 { return BAD_KEY }
+/// Waiting does not help with these, unlike with a rate limit.
+pub fn no_credit(text: str) -> bool { text.contains("insufficient_quota") || text.contains("exceeded your current quota") }
+
+pub const BAD_KEY: str = " did not accept the key"
+
+priv fn status_lead(who: str, status: i32) -> str {
+    if status == 401 { return std.text.concat(who, BAD_KEY) }
     if status == 402 { return "Out of credits" }
     if status == 429 { return "Rate limited" }
-    if status >= 500 && status <= 599 { return "The gateway had a problem" }
-    let out: str = std.text.with_capacity(44)
-    out.push("The gateway returned status ")
+    if status == 503 || status == 529 { return "The model is overloaded" }
+    if status >= 500 && status <= 599 { return "$who had a problem" }
+    let out: str = "$who returned status "
     if status < 0 {
         out.push_byte('-')
         out.push_u64((0i64 - status.to_i64()).to_u64())

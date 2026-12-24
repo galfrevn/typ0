@@ -1,0 +1,144 @@
+/// Copies of a project for agents that must not meet, and the way back as a patch. Only `apply` changes the project itself.
+namespace app.clone
+
+pub struct Run {
+    /// Holds the copies, <dir>/<number>/<name of the project>, and is ours as long as we hold the lock in it.
+    pub dir: str
+    pub id: str
+    /// The folder with .git at or above the working folder, else the working folder.
+    pub root: str
+    /// From there to the working folder: "" or "/src/app".
+    pub sub: str
+    /// Outlives the run.
+    pub patches: str
+}
+
+/// Makes the folder of a run. Of runs that crashed it stops the commands and removes the folders.
+pub fn open(cwd: str, copies: bool) -> Result<Run, str> needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    let home = std.sys.Fs.resolve(std.sys.home_dir() ?? "") ?? return .Err("no home folder")
+    let real = std.sys.Fs.resolve(cwd) ?? return .Err("cannot read $cwd")
+    let state = "$home/.local/state/${app.NAME}"
+    let root = project_of(real)
+    if copies && "$state/".starts_with(if root == "/" { root.clone() } else { "$root/" }) {
+        return .Err("$root is too large to copy; start in the folder of a project")
+    }
+    let runs = "$state/runs"
+    std.sys.Fs.make_dir_all(runs) ?? ()
+    for old in std.sys.Fs.list(runs) ?? [] { clean_up(runs, old.name) }
+    let id = app.session.new_id(app.sys.C.unix_ms())
+    let dir = "$runs/$id"
+    std.sys.Fs.create_dir_mode(dir, 448) ?? ()
+    // It fails too when another one that starts now takes the new folder for a leftover.
+    if app.sys.C.hold("$dir/lock") != 0 { return .Err("cannot use $dir") }
+    app.sys.C.proc_log("$dir/commands")
+    .Ok(Run { dir: dir, id: id, sub: real[root.len()..].clone(), root: root, patches: "$state/patches" })
+}
+
+/// The folder with .git at or above `dir`, else `dir`.
+priv fn project_of(dir: str) -> str needs { std.sys.Fs } {
+    let at = dir.clone()
+    while !(std.sys.Fs.exists("$at/.git") ?? false) {
+        at = std.path.parent(at) ?? return dir.clone()
+        if at.len() < 2 { return dir.clone() }
+    }
+    at
+}
+
+/// Nobody holds the lock of a process that is gone.
+priv fn clean_up(runs: str, name: str) needs { app.sys.C, std.sys.Fs } {
+    if app.sys.C.hold("$runs/$name/lock") != 0 { return }
+    for row in (std.sys.Fs.read_text("$runs/$name/commands") ?? "").split("\n") {
+        let cells = row.split(" ")
+        if cells.len() != 2 { continue }
+        let pid = (std.text.parse_u64(cells[0]) ?? 0).to_i32()
+        let born = std.text.parse_u64(cells[1]) ?? 0
+        if app.sys.C.proc_stop(pid, born) == 0 { let _ = app.sys.C.proc_stop(pid, born) }
+    }
+    app.sys.C.remove_run(runs, name)
+}
+
+pub fn Run.close(r: Run) needs { app.sys.C } { app.sys.C.remove_run(std.path.parent(r.dir) ?? "", r.id) }
+
+/// What belongs to number `n`: its copy and what is beside it.
+pub fn Run.place(r: Run, n: u64) -> str { "${r.dir}/$n" }
+
+/// The copy for number `n`.
+pub fn Run.folder(r: Run, n: u64) -> str { "${r.dir}/$n${r.root[(r.root.rfind("/") ?? 0)..]}" }
+
+pub fn Run.patch(r: Run, n: u64) -> str { "${r.patches}/${r.id}-${n + 1}.patch" }
+
+/// `value` as one word for the shell.
+pub fn word(value: str) -> str { "'${value.replace("'", "'\\''")}'" }
+
+// R is the project and D the copy. G is a repository beside the copy whose index knows what the copy was at the start, whatever the
+// agent does with git in there. P is the patch.
+priv const START: str = """
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
+export LC_ALL=C
+g() { GIT_DIR=$$G GIT_WORK_TREE=$$D git -c core.checkStat=minimal -c core.trustctime=false -c core.fsmonitor=false -c advice.addEmbeddedRepo=false "$$@"; }
+copy() { if [ "$$(uname)" = Darwin ]; then cp -cRp "$$1" "$$2" 2>/dev/null || cp -Rp "$$1" "$$2"; else cp -a --reflink=auto "$$1" "$$2"; fi; }
+
+"""
+
+priv const PREPARE: str = """
+[ -d "$$D" ] || copy "$$R" "$$D" || exit 1
+cd "$$D" && g init -q || exit 1
+if [ -f .git ]; then
+    # In a worktree or a submodule .git leads to the repository of the user, so the copy gets one of its own.
+    own=$$(cd "$$R" && git rev-parse --absolute-git-dir) && all=$$(cd "$$R" && cd "$$(git rev-parse --git-common-dir)" && pwd) || exit 1
+    mv .git "$$G/link" && copy "$$all" .git && cp "$$own/HEAD" .git/HEAD || exit 1
+    cp "$$own/index" .git/index 2>/dev/null
+    git config --file .git/config --unset core.worktree
+    git config --file .git/config core.bare false
+fi
+[ -d .git/worktrees ] && mv .git/worktrees "$$G/worktrees-of-user"
+if [ -d .git/objects ]; then
+    echo "$$D/.git/objects" > "$$G/objects/info/alternates"
+    cp .git/index "$$G/index" 2>/dev/null
+    cat .git/info/exclude >> "$$G/info/exclude" 2>/dev/null
+fi
+printf '%s\\n' __pycache__/ node_modules/ .DS_Store >> "$$G/info/exclude"
+g add -A && g write-tree > "$$G/start"
+"""
+
+priv const COLLECT: str = """
+g add -A && end=$$(g write-tree) && start=$$(cat "$$G/start") || exit 1
+g diff-tree -r -p --binary --full-index $$start $$end > "$$G/patch" && g diff-tree -r --numstat $$start $$end > "$$G/files"
+"""
+
+priv const APPLY: str = """
+cd "$$R" && git apply --whitespace=nowarn "$$P"
+"""
+
+priv fn command(r: Run, n: u64, script: str) -> str {
+    "R=${word(r.root)} D=${word(r.folder(n))} G=${word("${r.dir}/$n/git")} P=${word(r.patch(n))}\nset -u\n$START$script"
+}
+
+/// The system makes the copy at once when it can; then the command finds it.
+pub fn Run.prepare(r: Run, n: u64) -> str needs { app.sys.C, std.sys.Fs } {
+    std.sys.Fs.create_dir_mode("${r.dir}/$n", 448) ?? ()
+    let _ = app.sys.C.clone(r.root, r.folder(n))
+    command(r, n, PREPARE)
+}
+
+/// "added removed path" for every file of the patch, once `collect` has run.
+pub fn Run.files(r: Run, n: u64) -> str { "${r.dir}/$n/git/files" }
+
+/// Moves the patch to where it outlives the copy, and says where.
+pub fn Run.keep(r: Run, n: u64) -> str needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all(r.patches) ?? ()
+    std.sys.Fs.rename("${r.dir}/$n/git/patch", r.patch(n)) ?? ()
+    r.patch(n)
+}
+
+/// Writes the patch beside the copy.
+pub fn Run.collect(r: Run, n: u64) -> str { command(r, n, COLLECT) }
+
+/// The whole patch or nothing: it fails when the same places have changed since.
+pub fn Run.apply(r: Run, n: u64) -> str { command(r, n, APPLY) }
+
+/// Out of the folder first: two that delete in the same one get into each other's way.
+pub fn Run.drop(r: Run, n: u64) needs { app.sys.C, std.sys.Fs } {
+    std.sys.Fs.rename(r.place(n), "${r.dir}x$n") ?? ()
+    app.sys.C.remove_run(std.path.parent(r.dir) ?? "", "${r.id}x$n")
+}

@@ -1,6 +1,8 @@
 /// Inline painter: finished rows go to the scrollback once, and only the live area below them is redrawn.
 namespace app.screen
 
+priv const KEEP_ROWS: u64 = 200
+
 pub struct Screen {
     pub cols: u64
     pub rows: u64
@@ -8,7 +10,10 @@ pub struct Screen {
     pub live: Vec<str> = []
     /// Cursor row inside the live area.
     pub at: u64 = 0
-    hidden: bool = false
+    /// The last rows above the live area, to show them again after a resize.
+    pub tail: Vec<str> = []
+    /// The terminal shows nothing of ours any more.
+    blank: bool = false
 }
 
 /// End of the color or hyperlink escape that starts at `at`, or `at` when it is anything else.
@@ -82,36 +87,12 @@ pub fn leave(s: Screen) -> str {
     out
 }
 
-priv fn screen_up(mut out: std.bytes.Bytes, n: u64) {
-    if n > 0 {
-        out.push_str("\x1b[")
-        out.push_u64(n)
-        out.push_str("A")
-    }
-}
-
-priv fn screen_down(mut out: std.bytes.Bytes, n: u64) {
-    if n > 0 {
-        out.push_str("\x1b[")
-        out.push_u64(n)
-        out.push_str("B")
-    }
-}
-
-priv fn screen_right(mut out: std.bytes.Bytes, n: u64) {
-    if n > 0 {
-        out.push_str("\x1b[")
-        out.push_u64(n)
-        out.push_str("C")
-    }
-}
-
-priv fn screen_goto_row(mut out: std.bytes.Bytes, from: u64, to: u64) {
-    if to > from {
-        screen_down(mut out, to - from)
-    } else if to < from {
-        screen_up(mut out, from - to)
-    }
+/// Moves the cursor `n` cells: 'A' is up, 'B' down and 'C' right.
+priv fn move_by(mut out: std.bytes.Bytes, n: u64, way: u8) {
+    if n == 0 { return }
+    out.push_str("\x1b[")
+    out.push_u64(n)
+    out.push_byte(way)
 }
 
 /// Appends the bytes that turn the current live area into `f`, inside one synchronized update.
@@ -120,7 +101,6 @@ pub fn Screen.paint(mut s: Screen, move f: Frame, mut out: std.bytes.Bytes) {
     let commit: Vec<str> = f.commit
     let frame_row: u64 = f.row
     let frame_col: u64 = f.col
-    s.hidden = f.hidden
     let h: u64 = s.rows
     let old_total: u64 = s.live.len()
     let old_n: u64 = std.num.min(old_total, h)
@@ -140,148 +120,84 @@ pub fn Screen.paint(mut s: Screen, move f: Frame, mut out: std.bytes.Bytes) {
     if new_start > 0 {
         live.drop_front(new_start)
     }
-
-    if commit.len() == 0 && new_n == old_n {
-        let any: bool = false
-        let i: u64 = 0
-        while i < new_n {
-            if live[i] != s.live[old_start + i] {
-                any = true
-            }
-            i += 1
-        }
-        if !any {
-            out.push_str("\x1b[?2026h\x1b[?25l\r")
-            screen_goto_row(mut out, old_at, target_row)
-            screen_right(mut out, target_col)
-            out.push_str(if f.hidden { "\x1b[?25l\x1b[?2026l" } else { "\x1b[?25h\x1b[?2026l" })
-            s.live = live
-            s.at = target_row
-            return
-        }
-        out.push_str("\x1b[?2026h\x1b[?25l\r")
-        screen_up(mut out, old_at)
-        let cur: u64 = 0
-        let i2: u64 = 0
-        while i2 < new_n {
-            if live[i2] != s.live[old_start + i2] {
-                screen_down(mut out, i2 - cur)
-                let before = s.live[old_start + i2]
-                let grew = before.len() > 0 && live[i2].starts_with(before)
-                if grew && live[i2].byte(before.len()) < 0x80 {
-                    out.push_byte('\r')
-                    screen_right(mut out, app.width.cells(before))
-                    put_row(mut out, live[i2][before.len()..].clone())
-                } else {
-                    out.push_str("\r\x1b[K")
-                    put_row(mut out, live[i2])
-                }
-                cur = i2
-            }
-            i2 += 1
-        }
-        out.push_str("\r")
-        screen_goto_row(mut out, cur, target_row)
-        screen_right(mut out, target_col)
-        out.push_str(if f.hidden { "\x1b[?25l\x1b[?2026l" } else { "\x1b[?25h\x1b[?2026l" })
-        s.live = live
-        s.at = target_row
-        return
+    let known = s.tail.len()
+    for row in commit { s.tail.push(row.clone()) }
+    if s.blank {
+        s.blank = false
+        commit = s.last_rows(h - new_n, known)
+    } else if known > KEEP_ROWS * 2 {
+        s.tail.drop_front(known - KEEP_ROWS)
     }
 
-    let committed: u64 = commit.len()
-    if old_total == 0 && committed + new_n <= h {
-        let top: u64 = h - committed - new_n
-        out.push_str("\x1b[?2026h\x1b[?25l\x1b[")
-        out.push_u64(top + 1)
-        out.push_str(";1H")
+    out.push_str("\x1b[?2026h\x1b[?25l\r")
+    // The row where the cursor is.
+    let cur: u64 = 0
+    if commit.len() == 0 && new_n == old_n {
+        move_by(mut out, old_at, 'A')
+        for i in 0..new_n {
+            let before = s.live[old_start + i]
+            if live[i] == before { continue }
+            move_by(mut out, i - cur, 'B')
+            cur = i
+            if before.len() > 0 && live[i].starts_with(before) && live[i].byte(before.len()) < 0x80 {
+                out.push_byte('\r')
+                move_by(mut out, app.width.cells(before), 'C')
+                put_row(mut out, live[i][before.len()..].clone())
+            } else {
+                out.push_str("\r\x1b[K")
+                put_row(mut out, live[i])
+            }
+        }
+    } else {
+        if old_total == 0 && commit.len() + new_n <= h {
+            out.push_str("\x1b[${h - commit.len() - new_n + 1};1H")
+        } else {
+            move_by(mut out, old_at, 'A')
+            out.push_str("\x1b[J")
+        }
         for row in commit {
             put_row(mut out, row)
             out.push_str("\r\n")
         }
-        let j0: u64 = 0
-        while j0 < new_n {
-            put_row(mut out, live[j0])
-            if j0 + 1 < new_n {
-                out.push_str("\r\n")
-            }
-            j0 += 1
+        for i in 0..new_n {
+            if i > 0 { out.push_str("\r\n") }
+            put_row(mut out, live[i])
         }
-        out.push_str("\r")
-        if new_n > 0 {
-            screen_up(mut out, new_n - 1 - target_row)
-        }
-        screen_right(mut out, target_col)
-        out.push_str(if f.hidden { "\x1b[?25l\x1b[?2026l" } else { "\x1b[?25h\x1b[?2026l" })
-        s.live = live
-        s.at = target_row
-        return
+        cur = new_n.saturating_sub(1)
     }
-    out.push_str("\x1b[?2026h\x1b[?25l\r")
-    screen_up(mut out, old_at)
-    out.push_str("\x1b[J")
-    for row in commit {
-        put_row(mut out, row)
-        out.push_str("\r\n")
-    }
-    if new_n > 0 {
-        let j: u64 = 0
-        while j < new_n {
-            put_row(mut out, live[j])
-            if j + 1 < new_n {
-                out.push_str("\r\n")
-            }
-            j += 1
-        }
-        out.push_str("\r")
-        screen_up(mut out, new_n - 1 - target_row)
-    } else {
-        out.push_str("\r")
-    }
-    screen_right(mut out, target_col)
-    out.push_str(if f.hidden { "\x1b[?25l\x1b[?2026l" } else { "\x1b[?25h\x1b[?2026l" })
+    out.push_byte('\r')
+    if target_row > cur { move_by(mut out, target_row - cur, 'B') } else { move_by(mut out, cur - target_row, 'A') }
+    move_by(mut out, target_col, 'C')
+    out.push_str(if f.hidden { "\x1b[?2026l" } else { "\x1b[?25h\x1b[?2026l" })
     s.live = live
     s.at = target_row
 }
 
-/// After a resize: the terminal has reflowed, so repaint the live area from scratch.
+/// The rows of `tail` that fill `room`, but at least those from `known` on, which nobody has seen.
+priv fn Screen.last_rows(s: Screen, room: u64, known: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let keep = room
+    let i = s.tail.len()
+    while i > 0 && (out.len() < room || i > known) {
+        i -= 1
+        let row = s.tail[i]
+        // Lines and tables are cut, text goes on in the next row.
+        let rows: Vec<str> = if row.contains("─") || app.width.cells(row) <= s.cols { [app.width.fit(row, s.cols)] } else { app.width.wrap(row, s.cols, "", "") }
+        rows.reverse()
+        out.append_move(move rows)
+        if i >= known { keep = std.num.max(room, out.len()) }
+    }
+    out.truncate(keep)
+    out.reverse()
+    out
+}
+
+/// After a resize the terminal has moved its rows, so the next paint starts from an empty screen.
 pub fn Screen.resize(mut s: Screen, cols: u64, rows: u64, mut out: std.bytes.Bytes) {
     s.cols = cols
     s.rows = rows
-    let old_total: u64 = s.live.len()
-    let new_n: u64 = std.num.min(old_total, rows)
-    let drop_n: u64 = old_total - new_n
-    if drop_n > 0 {
-        s.live.drop_front(drop_n)
-    }
-    let target_row: u64 = if new_n > 0 {
-        let shifted: u64 = if s.at >= drop_n { s.at - drop_n } else { 0 }
-        std.num.min(shifted, new_n - 1)
-    } else {
-        0
-    }
-    let start_row: u64 = if rows >= new_n { rows - new_n } else { 0 }
+    s.live.clear()
+    s.at = 0
+    s.blank = true
     out.push_str("\x1b[?2026h\x1b[?25l\x1b[2J\x1b[H")
-    if new_n > 0 {
-        out.push_str("\x1b[")
-        out.push_u64(start_row + 1)
-        out.push_str(";1H")
-        let i: u64 = 0
-        while i < new_n {
-            put_row(mut out, s.live[i])
-            if i + 1 < new_n {
-                out.push_str("\r\n")
-            }
-            i += 1
-        }
-    }
-    let abs_row: u64 = if new_n > 0 {
-        start_row + target_row
-    } else {
-        rows.saturating_sub(1)
-    }
-    out.push_str("\x1b[")
-    out.push_u64(abs_row + 1)
-    out.push_str(if s.hidden { ";1H\x1b[?25l\x1b[?2026l" } else { ";1H\x1b[?25h\x1b[?2026l" })
-    s.at = target_row
 }

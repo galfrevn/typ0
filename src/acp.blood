@@ -1,7 +1,6 @@
 /// `acp`: serves an editor over the Agent Client Protocol, version 1: one JSON-RPC message per line on stdin and stdout.
 namespace app.acp
 
-priv const DEFAULT_BASE: str = "https://ai-gateway.vercel.sh/v1"
 priv const READ_BUF: u64 = 65536
 priv const MAX_LINE: u64 = 32 * 1024 * 1024
 /// With this much waiting for a slow reader the agents pause.
@@ -74,9 +73,8 @@ priv struct Server {
     searched: u64 = 0
     skipping: bool = false
     buf: Vec<u8> = []
-    models_h: i32 = -1
+    catalog: app.catalog.Catalog = app.catalog.Catalog {}
     models_asked: bool = false
-    models_body: std.bytes.Bytes = std.bytes.Bytes.new()
 }
 
 @overflow(wrap)
@@ -116,6 +114,8 @@ priv fn timeout(s: Server) -> i32 needs { app.sys.C } {
         if x.more && (t < 0 || t > SHOW_MS.to_i32()) { t = SHOW_MS.to_i32() }
         if t >= 0 && (best < 0 || t < best) { best = t }
     }
+    let wait = s.catalog.timeout_ms().to_i32()
+    if wait >= 0 && (best < 0 || wait < best) { best = wait }
     best
 }
 
@@ -349,9 +349,15 @@ priv fn take_request(mut s: Server, id: str, method: str, params: str) needs { a
     } else if !params.is_empty() && params.byte(0) != '{' {
         refuse(mut s.client, id, BAD_PARAMS, "params must be an object")
     } else if method == "authenticate" {
-        s.cfg.key = app.config.load().key
-        for x in mut s.sessions { x.agent.cfg.key = s.cfg.key.clone() }
-        if has_key(s.cfg) { reply(mut s.client, id, "{}") } else { refuse(mut s.client, id, NO_KEY, KEY_HINT) }
+        let saved = app.config.load()
+        s.cfg.key = saved.key
+        s.cfg.providers = saved.providers
+        for x in mut s.sessions {
+            x.agent.cfg.key = s.cfg.key.clone()
+            x.agent.cfg.providers = s.cfg.providers.clone()
+        }
+        let why = problem(s.cfg)
+        if why.is_empty() { reply(mut s.client, id, "{}") } else { refuse(mut s.client, id, NO_KEY, why) }
     } else if method == "session/list" {
         list_sessions(mut s.client, id, params)
     } else if method == "session/new" || method == "session/load" || method == "session/resume" {
@@ -375,7 +381,11 @@ priv fn take_request(mut s: Server, id: str, method: str, params: str) needs { a
     }
 }
 
-priv fn has_key(cfg: app.config.Config) -> bool { !cfg.key.is_empty() || cfg.base != DEFAULT_BASE }
+/// Why the model in use cannot be asked, "" when it can.
+priv fn problem(cfg: app.config.Config) -> str needs { std.sys.Env } {
+    let why = app.providers.route(cfg, cfg.model).problem
+    if why.is_empty() { why } else if app.providers.name_of(cfg, cfg.model).is_empty() { KEY_HINT.clone() } else { why.replace("/login", "${app.NAME} login") }
+}
 
 priv fn initialize(mut c: Client, id: str, params: str) {
     if app.json.num_at(params, "protocolVersion") is .None {
@@ -408,8 +418,9 @@ priv fn open_session(mut s: Server, id: str, method: str, params: str) needs { a
         refuse(mut s.client, id, BAD_PARAMS, "cwd must be the absolute path of a folder")
         return
     }
-    if !has_key(s.cfg) {
-        refuse(mut s.client, id, NO_KEY, KEY_HINT)
+    let why = problem(s.cfg)
+    if !why.is_empty() {
+        refuse(mut s.client, id, NO_KEY, why)
         return
     }
     let fresh = method == "session/new"
@@ -567,8 +578,8 @@ priv fn prompt(mut c: Client, mut x: Session, id: str, params: str) needs { app.
     let compact = words.trim_view() == "/compact"
     if words.trim_view().is_empty() {
         refuse(mut c, id, BAD_PARAMS, "The prompt is empty")
-    } else if !has_key(x.agent.cfg) {
-        refuse(mut c, id, NO_KEY, KEY_HINT)
+    } else if !problem(x.agent.cfg).is_empty() {
+        refuse(mut c, id, NO_KEY, problem(x.agent.cfg))
     } else if compact && x.agent.phase != .Idle {
         refuse(mut c, id, BAD_REQUEST, "The agent is still working")
     } else {
@@ -667,6 +678,7 @@ priv fn cancel(mut c: Client, mut x: Session) needs { app.sys.C, std.sys.Fs, std
 priv fn close(mut c: Client, mut x: Session) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     cancel(mut c, mut x)
     x.agent.jobs_stop_all()
+    x.agent.undo.log.close()
     if x.agent.hub.len() > 0 { app.mcp.Hub.stop(mut x.agent.hub[0]) }
     x.agent.session = ""
     x.agent.msgs = []
@@ -797,30 +809,17 @@ priv fn put_commands(mut c: Client, x: Session) needs { std.sys.Fs, std.sys.Env 
 }
 
 /// The catalog comes with the first session: the editor shows it, and it says how large the contexts are.
-priv fn start_models(mut s: Server) needs { app.sys.C } {
+priv fn start_models(mut s: Server) needs { app.sys.C, std.sys.Env } {
     if s.models_asked { return }
     s.models_asked = true
-    let headers = "Accept: application/json\n"
-    if !s.cfg.key.is_empty() { headers.push("Authorization: Bearer ${s.cfg.key}\n") }
-    s.models_h = app.sys.C.net_open("${s.cfg.base}/models", headers, "")
+    s.catalog.start_all(s.cfg)
 }
 
 priv fn poll_models(mut s: Server) needs { app.sys.C } {
-    if s.models_h < 0 { return }
-    let status = app.sys.C.net_status(s.models_h)
-    if status == 0 { return }
-    loop {
-        let n = if status == 200 && s.models_body.len() < MAX_LINE { app.sys.C.net_read(s.models_h, mut s.buf) } else { -1 }
-        if n == 0 { return }
-        if n < 0 { break }
-        s.models_body.push_bytes(s.buf[0..n.to_u64()])
-    }
-    app.sys.C.net_close(s.models_h)
-    s.models_h = -1
-    s.client.models = app.models.parse(s.models_body.view_of())
-    s.models_body = std.bytes.Bytes.new()
+    if !s.catalog.busy() || !s.catalog.poll(s.cfg) || s.catalog.models.len() == s.client.models.len() { return }
+    s.client.models = s.catalog.models.clone()
     for i in 0..s.sessions.len() {
-        if s.sessions[i].agent.session.is_empty() || s.client.models.is_empty() { continue }
+        if s.sessions[i].agent.session.is_empty() { continue }
         sync_context(s.client, mut s.sessions[i])
         send_options(mut s.client, s.sessions[i])
     }
@@ -928,7 +927,7 @@ priv fn end_turn(mut c: Client, mut x: Session) needs { app.sys.C } {
         else if x.cancelled { reply(mut c, done[n], "{\"stopReason\":\"cancelled\"}") }
         else if failed.is_empty() { reply(mut c, done[n], "{\"stopReason\":\"end_turn\"}") }
         else if x.agent.limit == .Steps { reply(mut c, done[n], "{\"stopReason\":\"max_turn_requests\"}") }
-        else { refuse(mut c, done[n], if failed.starts_with(app.stream.BAD_KEY) { NO_KEY } else { INTERNAL }, failed) }
+        else { refuse(mut c, done[n], if failed.contains(app.stream.BAD_KEY) { NO_KEY } else { INTERNAL }, failed) }
     }
     x.cancelled = false
     x.compacting = false
@@ -1087,12 +1086,6 @@ priv fn put_diff(mut c: Client, first: bool, path: str, old: str, new: str) {
     put(mut c, "}")
 }
 
-priv fn quoted(text: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(text.len() + 2)
-    app.json.quote(mut out, text)
-    out.into_str_lossy()
-}
-
 /// Every hunk of the unified diff in `output` as one change. Returns the first changed line.
 @overflow(wrap)
 priv fn put_hunks(mut c: Client, path: str, output: str) -> u64 {
@@ -1117,7 +1110,7 @@ priv fn put_hunks(mut c: Client, path: str, output: str) -> u64 {
             if new.ends_with("\n") { new = new[0..new.len() - 1].clone() }
         } else {
             if !old.is_empty() || !new.is_empty() {
-                put_diff(mut c, first, path, if old.is_empty() { "null" } else { quoted(old) }, quoted(new))
+                put_diff(mut c, first, path, if old.is_empty() { "null" } else { app.json.quoted(old) }, app.json.quoted(new))
                 first = false
                 old = ""
                 new = ""
@@ -1135,7 +1128,7 @@ priv fn put_hunks(mut c: Client, path: str, output: str) -> u64 {
 /// The file as a JSON string, or null when there is none to show.
 priv fn saved_text(path: str) -> str needs { std.sys.Fs } {
     let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, MAX_BEHIND) ?? return "null"
-    quoted(std.text.from_utf8_lossy(bytes.view_of()))
+    app.json.quoted(std.text.from_utf8_lossy(bytes.view_of()))
 }
 
 /// The change as the call asks for it, before it is made.
