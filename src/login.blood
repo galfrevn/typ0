@@ -6,7 +6,8 @@ pub const ASKING: str = "Asking the gateway"
 /// The page is the one that makes keys, for whatever team is signed in.
 pub const WHERE: str = "Vercel AI Gateway. Create one at\nhttps://vercel.com/d?to=%2F%5Bteam%5D%2F%7E%2Fai-gateway%2Fapi-keys"
 
-pub struct Check { pub key: str = "", net: app.net.Call = app.net.none(), body: std.bytes.Bytes = std.bytes.Bytes.new(), pub since: u64 = 0 }
+/// `fresh` is a key that is saved when it works; /credits asks about the one in use.
+pub struct Check { pub key: str = "", pub fresh: bool = false, net: app.net.Call = app.net.none(), body: std.bytes.Bytes = std.bytes.Bytes.new(), pub since: u64 = 0 }
 
 /// `text` is what there is to say, "" for nothing. A key that is not `good` may still be one to `keep`.
 pub struct Verdict { pub keep: bool = true, pub good: bool = true, pub text: str = "" }
@@ -22,18 +23,43 @@ pub fn Verdict.save(mut v: Verdict, name: str, key: str) needs { std.sys.Fs, std
     }
 }
 
-/// "KEY" for the gateway or "NAME KEY" for a provider: the name, which is "" for the gateway, and the key alone, also out of
-/// `export AI_GATEWAY_API_KEY="KEY"`.
-pub fn read(cfg: app.config.Config, text: str) -> (str, str) {
+pub const NOBODY: str = "No provider has that name; the key was not used."
+
+/// "KEY" for `name`, which is "" for the gateway, or "NAME KEY": the name and the key alone, also out of
+/// `export AI_GATEWAY_API_KEY="KEY"`, where the variable may name a provider. None when the key belongs to somebody else.
+pub fn read(cfg: app.config.Config, name: str, text: str) -> Option<(str, str)> {
+    let name = name.clone()
     let text = text.trim()
-    let name: str = text[0..text.find(" ") ?? text.len()].clone()
-    if !app.providers.is_name(cfg, name) { name = "" }
-    let key = visible(text[name.len()..])
+    let word = first_word(text)
+    if app.providers.is_name(cfg, word) {
+        name = word
+        text = text[name.len()..].trim()
+        word = first_word(text)
+    }
+    // "anthropic KEY". A key that a line break has cut in two is longer, or has a "_".
+    if word.len() < text.len() && word.len() < 20 && !word.contains("_") && word != "export" { return .None }
+    let key = visible(text)
     let at = key.find("=") ?? key.len()
     // One that ends the text belongs to the key.
-    if at + 3 <= key.len() { key = key[at + 1..].clone() }
-    (name, key)
+    if at + 3 <= key.len() {
+        let variable: str = key[0..at].clone()
+        key = key[at + 1..].clone()
+        if name.is_empty() && variable.ends_with("_API_KEY") && !variable.ends_with("GATEWAY_API_KEY") {
+            name = app.providers.of_variable(variable)
+            if name.is_empty() { return .None }
+        }
+    }
+    .Some((name, key))
 }
+
+priv fn first_word(text: str) -> str {
+    let end: u64 = 0
+    while end < text.len() && text.byte(end) > ' ' { end += 1 }
+    text[0..end].clone()
+}
+
+/// A line for /login, which is no prompt and never kept.
+pub fn is_line(text: str) -> bool { text.trim_view().starts_with("/login") }
 
 /// Whether `text` may hold a key: one word does, a sentence of short ones or a command does not.
 pub fn is_secret(text: str) -> bool {
