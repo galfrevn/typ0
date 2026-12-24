@@ -15,7 +15,7 @@ r() { printf '%s|%-9s %s|%s\n' "$@"; }
 [ -t 1 ] && [ "$TERM" != dumb ] && tty=1
 [ $tty ] && [ -t 0 ] && {
 o=$(stty -g); stty -echo -icanon min 0 time 3; printf "${e}?u"; k=$(cat); stty $o
-case $COLORTERM in *true*|*24*) c=24-bit;; *) c=256;; esac
+case $COLORTERM in true*|24*) c=24-bit;; *) c=256;; esac
 case $k in *u*) k=;; *) k=', no shift+enter (use ctrl+j)';; esac
 }
 look() {
@@ -23,23 +23,26 @@ case $(printf 'v%s\n' $version "${tag#v}" | sort -V | tail -1) in
 v$version) r ok version "$version${tag:+, the newest}";;
 *) r minor version "$version, $tag is out" 'typ0 upgrade';;
 esac
+s=minor from='config.json or the environment'
 if [ "$who" = 'The gateway' ]; then
-s=fail from=config.json new='typ0 login' net='look at the network and https_proxy'
-for i in VERCEL_OIDC_TOKEN AI_GATEWAY_API_KEY; do [ "$(printenv $i)" ] && from=$i new='set it to another key, or unset it'; done
-else s=minor account= from='config.json or the environment' new="typ0 login $who" net='start it, or look at the network'; fi
+s=fail from=config.json
+[ "$VERCEL_OIDC_TOKEN" ] && from=VERCEL_OIDC_TOKEN
+[ "$AI_GATEWAY_API_KEY" ] && from=AI_GATEWAY_API_KEY
+else account=; fi
 case "$models$error|$key$problem|$account|$left" in
 -1\|*) r fail server "$problem" 'correct it';;
 *'|false'[!\|]*) r fail key "${problem%%. *}" "${problem#*. }";;
-40[13]*|*'|40'[13]*) r fail key "$who refuses the one from $from" "$new";;
+40[13]*|*'|40'[13]*) r fail key "$who refuses the one from $from" 'put a new one there; typ0 login does it for config.json';;
 *'|$0.00 '*[1-9]*) r fail key 'no credits left' 'add some at https://vercel.com/ai-gateway';;
 *'|true'*) r ok key "from $from${left:+, accepted, $left}";;
 esac
+[ $models = 0 ] && error='too slow'
 case $models$error in
 -1);;
 200*|40[13]*) r ok server "$who answers in $ms ms";;
 [1-5]*) r $s server "$who answers with HTTP $models" 'try again later';;
 *libcurl*|*SSL*) r fail server "$error" 'install libcurl4 and ca-certificates';;
-*) r fail server "$who does not answer: ${error:-too slow}" "$net";;
+*) r fail server "$who does not answer: $error" 'start it, or look at the network and https_proxy';;
 esac
 case $models$known in
 200true) r ok model "$model";;
@@ -47,15 +50,15 @@ case $models$known in
 esac
 [ $broken = true ] && r minor config '~/.typ0/config.json is not valid JSON' 'correct it or delete it'
 case $sandbox in
-not*) r minor sandbox "$sandbox" 'it needs Linux 6.2 with Landlock, or macOS outside of other sandboxes';;
+not*) r minor sandbox "$sandbox" 'it needs Linux 6.2 with Landlock, or no other sandbox around it';;
 *\ but\ *) r minor sandbox "$sandbox" 'allow user namespaces';;
 *) r ok sandbox "$sandbox";;
 esac
-[ "$git" ] && r ok git found || r minor git 'not found' 'install it: /diff, /undo and commit need it'
+[ "$git" ] && r ok git found || r minor git 'not found' 'install it'
 if mkdir -p -m 700 ~/.typ0 && cd ~/.typ0 && echo 1 > .doctor && rm .doctor; then
 set -- $(du -sh . & p=$!; (sleep .4; kill $p) >/dev/null & wait $p; kill $!)
 r ok files "~/.typ0 is writable${1:+, $1}"
-[ -e config.json ] && ! ls -lL config.json | grep -q '^-r.....-' && r minor config '~/.typ0/config.json is open to others, or closed to you' 'chmod 600 ~/.typ0/config.json'
+[ -e config.json ] && ! ls -lL config.json | grep -q '^-r.....-' && r minor config 'the rights of ~/.typ0/config.json are wrong' 'chmod 600 ~/.typ0/config.json'
 else r minor files '~/.typ0 cannot be written' 'look at its owner and the free space'; fi
 [ "$missing" ] && r minor mcp "no answer from$missing" 'run its command from mcp.json by hand'
 [ $started$waiting = 00 ] || r ok mcp "$started asked, $waiting wait for your yes in a session"
@@ -78,7 +81,7 @@ pub fn run(args: app.cli.Args, move cfg: app.config.Config, cwd: str, trusted: b
     let from = app.sys.C.now_ms()
     let r = app.providers.route(cfg, cfg.model)
     let asked = app.catalog.Catalog {}
-    app.catalog.open(mut asked, app.providers.Route {}, app.upgrade.latest(), false)
+    app.catalog.open(mut asked, app.providers.Route { headers: "User-Agent: ${app.NAME}\n" }, app.upgrade.latest(), false)
     app.catalog.open(mut asked, r, "${r.base}/models", false)
     app.catalog.open(mut asked, r, "${r.base}/credits", false)
     // One hub for each server, so that none waits for another.
@@ -88,7 +91,7 @@ pub fn run(args: app.cli.Args, move cfg: app.config.Config, cwd: str, trusted: b
         let h = app.mcp.Hub.new(cwd)
         if i >= h.servers.len() { break }
         if trusted || h.servers[i].shown.is_empty() {
-            h.ask(i, from)
+            h.start("{\"server\":${app.json.quoted(h.servers[i].name)}}", from)
             servers.push(h)
         } else { waiting += 1 }
         continue(i + 1)
@@ -109,7 +112,7 @@ pub fn run(args: app.cli.Args, move cfg: app.config.Config, cwd: str, trusted: b
         if now >= from + LONGEST_MS { open = false }
     }
     let text = "${app.sandbox.path_line(cwd)}$NAMES${args.json}|"
-    let list = asked.sources[1].text()
+    let list = std.text.from_utf8_lossy(asked.sources[1].body.view_of())
     fact(mut text, cfg.model)
     text.push("${list.contains("\"${r.model}\"") || list.contains("\"${r.model}:latest\"")}|${cfg.broken}|${!r.key.is_empty()}|")
     fact(mut text, r.who())
@@ -119,7 +122,7 @@ pub fn run(args: app.cli.Args, move cfg: app.config.Config, cwd: str, trusted: b
     let buf: [u8; 256] = [0; 256]
     let n = app.sys.C.net_error(handle, mut buf)
     fact(mut text, std.text.from_utf8_lossy(buf[0..n.to_u64()]))
-    fact(mut text, app.json.text_at(asked.sources[0].text(), "tag_name") ?? "")
+    fact(mut text, app.json.text_at(std.text.from_utf8_lossy(asked.sources[0].body.view_of()), "tag_name") ?? "")
     fact(mut text, app.sandbox.describe(cfg, cwd))
     fact(mut text, if app.images.may_draw() { "" } else { "no " })
     text.push("${servers.len()}|$waiting|")
