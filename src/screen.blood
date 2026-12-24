@@ -141,7 +141,7 @@ priv fn sure_cells(s: str) -> u64 {
 
 /// Turns the row `old`, which is on the screen, into `new`, from the first cell that differs. Says whether the row is never seen empty.
 @overflow(wrap)
-priv fn put_change(mut out: std.bytes.Bytes, old: str, new: str, cols: u64) -> bool {
+priv fn put_change(mut out: std.bytes.Bytes, old: str, new: str) -> bool {
     let a: [u8] = old
     let b: [u8] = new
     // Both rows are the same up to `i`, `w` cells; the colors there were set from `styles` on.
@@ -186,23 +186,26 @@ priv fn put_change(mut out: std.bytes.Bytes, old: str, new: str, cols: u64) -> b
     }
     let was = sure_cells(old[i..a.len + end - b.len])
     let now = sure_cells(new[i..end])
-    if end < b.len && (was >= UNSURE || was != now || new[i..end].contains("\x1b]")) {
+    if end < b.len && (was != now || new[i..end].contains("\x1b]")) {
         end = b.len
         was = sure_cells(old[i..])
         now = sure_cells(new[i..])
     }
     if was + now == 0 { return true }
+    // Cells that are only cleared still count as part of the row in tmux, which breaks rows again when it gets narrower.
+    if was > now || now >= UNSURE {
+        out.push_str("\r\x1b[K")
+        put_row(mut out, new)
+        return false
+    }
     csi(mut out, w + 1, 'G')
-    let sure = was + now < UNSURE
-    if !sure { out.push_str("\x1b[K") }
     while styles < i {
         let e = if b[styles] == 0x1b { style_end(b, styles) } else { styles }
         if e > styles && b[styles + 1] == '[' { out.push_bytes(b[styles..e]) }
         styles = std.num.max(e, styles + 1)
     }
     put_row(mut out, new[i..end].clone())
-    if sure && was > now && w + now < cols { out.push_str("\x1b[K") }
-    sure
+    true
 }
 
 /// Appends the bytes that turn the current live area into `f`. A change that is more than a few cells is one synchronized update.
@@ -304,7 +307,7 @@ pub fn Screen.paint(mut s: Screen, move f: Frame, mut out: std.bytes.Bytes) {
 priv fn Screen.change(s: Screen, new: str, was: u64, i: u64, mut cur: u64, mut calm: bool, mut out: std.bytes.Bytes) {
     if s.live[was] == new { return }
     go(mut out, mut cur, i)
-    if !put_change(mut out, s.live[was], new, s.cols) { calm = false }
+    if !put_change(mut out, s.live[was], new) { calm = false }
 }
 
 /// The rows of `tail` that fill `room`, but at least those from `known` on, which nobody has seen.
