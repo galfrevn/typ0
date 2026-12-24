@@ -110,15 +110,16 @@ priv fn go(mut out: std.bytes.Bytes, mut cur: u64, to: u64) {
 }
 
 /// Bytes and cells of the letter at `at`; UNSURE cells when terminals may not agree on them: marks that join the letter before,
-/// scripts whose letters join, halves of a flag, skin tones and control bytes.
+/// scripts whose letters join, emoji, control bytes, and the marks for the direction of text, which `put_row` drops.
 @overflow(wrap)
 priv fn letter(s: str, at: u64) -> (u64, u64) {
     let b = s.byte(at)
     if b >= 0x20 && b < 0x7f { return (1, 1) }
     let d = std.text.decode_char_bounded(s, at, s.len())
-    let joins = (d.c >= 0x590 && d.c < 0x1e00) || (d.c >= 0x1f1e6 && d.c <= 0x1f1ff) || (d.c >= 0x1f3fb && d.c <= 0x1f3ff)
-    let cells = if joins || d.c < 0xa0 || d.c == 0xad { 0 } else { app.width.char_cells(d.c) }
-    (std.num.max(1, d.len), if cells == 0 { UNSURE } else { cells })
+    let c = d.c
+    let cells = app.width.char_cells(c)
+    let sure = cells > 0 && c >= 0xa0 && c != 0xad && (c < 0x590 || c >= 0x1e00) && (c < 0x202a || c > 0x2069) && (c < 0x1f000 || c > 0x1ffff) && (cells == 1 || c >= 0x2e80)
+    (std.num.max(1, d.len), if sure { cells } else { UNSURE })
 }
 
 /// Cells of `s`, UNSURE and more when a letter in it is.
