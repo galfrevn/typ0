@@ -1,0 +1,62 @@
+/// `/export`: the conversation as a Markdown file.
+namespace app.export
+
+/// Writes the file and returns its path, or "" when that fails. Without a path the title names it; nothing is written over.
+pub fn write(path: str, cwd: str, id: str, msgs: Vec<app.types.Msg>) -> str needs { std.sys.Fs, std.sys.Env } {
+    let title = ""
+    if app.session.info(id) is .Some(i) { title = app.picker.clean(i.title) }
+    if title.is_empty() { title = "Conversation" }
+    let text = markdown(title, id, cwd, msgs)
+    let given = if path.is_empty() { "${file_name(title)}.md" } else if path.ends_with(".md") { path.clone() } else { "$path.md" }
+    let base = app.files.resolve(given, cwd)
+    let stem: str = base[0..base.len() - 3].clone()
+    for n in 1..100 {
+        let target = if n == 1 { base.clone() } else { "$stem-$n.md" }
+        if std.sys.Fs.exists(target) ?? true { continue }
+        return if app.config.write_private(target, text) { target } else { "" }
+    }
+    ""
+}
+
+priv fn markdown(title: str, id: str, cwd: str, msgs: Vec<app.types.Msg>) -> str {
+    let out = "# $title\n\n${app.NAME} session $id in $cwd\n"
+    let asked = false
+    for i in 0..msgs.len() {
+        let m = msgs[i]
+        if m.role == .User {
+            out.push("\n## User\n\n${m.text.trim()}\n")
+            asked = true
+        } else if m.role == .Assistant {
+            if asked { out.push("\n## ${app.NAME}\n") }
+            asked = false
+            if !m.text.trim().is_empty() { out.push("\n${m.text.trim()}\n") }
+            if !m.calls.is_empty() { out.push("\n") }
+            for call in m.calls {
+                let k = i + 1
+                while k < msgs.len() && msgs[k].role == .Tool && msgs[k].call_id != call.id { k += 1 }
+                if k < msgs.len() && msgs[k].role == .Tool { push_call(mut out, app.session.result_of(msgs[k], call, .Other)) }
+            }
+        }
+    }
+    out
+}
+
+priv fn push_call(mut out: str, r: app.types.ToolResult) {
+    out.push("- ${app.picker.clean(r.label)}${if r.ok { "" } else { " (failed)" }}\n")
+    if !r.ok || (r.act != .Write && r.act != .Edit) { return }
+    let from = r.output.find("\n--- ") ?? return
+    // Longer than any fence in the diff that anybody writes.
+    out.push("\n``````diff${r.output[from..].trim_end()}\n``````\n\n")
+}
+
+/// "Fix the login page!" becomes "fix-the-login-page".
+priv fn file_name(title: str) -> str {
+    let out = ""
+    for i in 0..title.len() {
+        let c = title.byte(i)
+        if out.len() >= 48 { break }
+        if std.text.is_ascii_alnum(c) { out.push_byte(std.text.ascii_lower(c)) } else if !out.is_empty() && !out.ends_with("-") { out.push("-") }
+    }
+    if out.ends_with("-") { out = out[0..out.len() - 1].clone() }
+    if out.is_empty() { "conversation" } else { out }
+}
