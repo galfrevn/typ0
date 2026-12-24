@@ -149,10 +149,8 @@ pub fn of_bytes(b: [u8], name: str) -> Result<app.types.Media, str> needs { std.
         if size.0 == 0 || size.1 == 0 { return .Err("its $kind header is broken") }
         if std.u64.saturating_mul(size.0, size.1) > MAX_PIXELS { return .Err("${size.0}x${size.1} pixels are too many") }
     }
-    let hash = std.hash.Xxh64.new(b.len)
-    hash.update(b)
     let named = std.bytes.Bytes.with_capacity(24)
-    named.push_hex(hash.finish(), 16, .Lower)
+    named.push_hex(hash(b), 16, .Lower)
     named.push_byte('.')
     named.push_str(kind)
     let file = named.into_str_lossy()
@@ -164,6 +162,48 @@ pub fn of_bytes(b: [u8], name: str) -> Result<app.types.Media, str> needs { std.
         sweep(dir, "$dir$file")
     }
     .Ok(app.types.Media { file, name: name.clone(), w: size.0, h: size.1, size: b.len })
+}
+
+priv const P1: u64 = 0x9e3779b185ebca87
+priv const P2: u64 = 0xc2b2ae3d27d4eb4f
+priv const P3: u64 = 0x165667b19e3779f9
+priv const P4: u64 = 0x85ebca77c2b2ae63
+priv const P5: u64 = 0x27d4eb2f165667c5
+
+@overflow(wrap)
+priv fn mix(acc: u64, x: u64) -> u64 { (acc + x * P2).rotate_left(31) * P1 }
+
+/// XXH64, with the size as the seed. It names the copies, so it must never change.
+@overflow(wrap)
+priv fn hash(b: [u8]) -> u64 {
+    let n = b.len
+    let i: u64 = 0
+    let h = n + P5
+    if n >= 32 {
+        let lanes: [u64; 4] = [n + P1 + P2, n + P2, n, n - P1]
+        while i + 32 <= n {
+            for k in 0..4 { lanes[k] = mix(lanes[k], std.bytes.load_u64_le(b, i + k * 8)) }
+            i += 32
+        }
+        h = lanes[0].rotate_left(1) + lanes[1].rotate_left(7) + lanes[2].rotate_left(12) + lanes[3].rotate_left(18)
+        for k in 0..4 { h = (h ^ mix(0, lanes[k])) * P1 + P4 }
+    }
+    h += n
+    while i + 8 <= n {
+        h = (h ^ mix(0, std.bytes.load_u64_le(b, i))).rotate_left(27) * P1 + P4
+        i += 8
+    }
+    if i + 4 <= n {
+        h = (h ^ std.bytes.load_u32_le(b, i).to_u64() * P1).rotate_left(23) * P2 + P3
+        i += 4
+    }
+    while i < n {
+        h = (h ^ b[i].to_u64() * P5).rotate_left(11) * P1
+        i += 1
+    }
+    h = (h ^ h >> 33) * P2
+    h = (h ^ h >> 29) * P3
+    h ^ h >> 32
 }
 
 /// Drops copies older than 30 days; a session that still names one says so to the model.

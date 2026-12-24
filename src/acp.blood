@@ -501,8 +501,39 @@ priv fn list_sessions(mut c: Client, id: str, params: str) needs { std.sys.Fs, s
 
 priv fn number(digits: str) -> Option<u64> { app.json.number_span(digits, 0, digits.len()) }
 
+/// The time in UTC as RFC 3339 has it, with a fraction only when there is one. (std's own costs 400 bytes more.)
 @overflow(wrap)
-priv fn date(ms: u64) -> str { std.time.format_rfc3339(std.time.Timestamp { ns: ms.to_i64() * 1_000_000 }) }
+priv fn date(ms: u64) -> str {
+    // Years begin in March here, so that a leap day is the last one, and days count from March of the year 0.
+    let days = ms / 86_400_000 + 719_468
+    let day = days % 146_097
+    let year = (day - day / 1460 + day / 36_524 - day / 146_096) / 365
+    day -= 365 * year + year / 4 - year / 100
+    let month = (5 * day + 2) / 153
+    day -= (153 * month + 2) / 5
+    let out = std.bytes.Bytes.with_capacity(24)
+    out.push_u64(days / 146_097 * 400 + year + month / 10)
+    two(mut out, '-', if month < 10 { month + 3 } else { month - 9 })
+    two(mut out, '-', day + 1)
+    two(mut out, 'T', ms / 3_600_000 % 24)
+    two(mut out, ':', ms / 60_000 % 60)
+    two(mut out, ':', ms / 1000 % 60)
+    let part = ms % 1000
+    if part > 0 {
+        two(mut out, '.', part / 10)
+        if part % 10 > 0 { out.push_u64(part % 10) } else if part % 100 == 0 { out.truncate(out.len() - 1) }
+    }
+    out.push_byte('Z')
+    out.into_str_lossy()
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn two(mut out: std.bytes.Bytes, lead: u8, n: u64) {
+    out.push_byte(lead)
+    out.push_byte((n / 10 + '0').to_u8())
+    out.push_byte((n % 10 + '0').to_u8())
+}
 
 priv fn prompt(mut c: Client, mut x: Session, id: str, params: str) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     let text = std.bytes.Bytes.new()
