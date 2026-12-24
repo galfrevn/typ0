@@ -22,6 +22,8 @@ pub enum Event {
     /// So many of the prompts that waited are now part of the conversation, the oldest first.
     Joined(u64)
     Compacted
+    /// The model gets the rules of this file.
+    Rules(str)
     Failed(str)
 }
 
@@ -179,6 +181,8 @@ pub struct Agent {
     fail_count: u64 = 0
     pending_fail: str = ""
     seen_paths: Vec<str> = []
+    rules: app.rules.Rules = app.rules.Rules {}
+    rules_joined: Vec<str> = []
     /// Files whose latest edit failed.
     unedited: Vec<str> = []
     last_input: u64 = 0
@@ -238,6 +242,7 @@ pub fn Agent.poll(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, std.sys.
         a.ended = a.used
         out.push(.TurnEnd)
     }
+    for path in std.mem.take(mut a.rules_joined) { out.push(.Rules(path.clone())) }
     if a.pending_fail.len() > 0 {
         let msg = a.pending_fail.clone()
         a.pending_fail = ""
@@ -369,7 +374,12 @@ pub fn Agent.cancel(mut a: Agent) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     a.cancel_pending = true
 }
 
+/// Notes join between steps and before a prompt, so that a result stays next to its call.
 priv fn agent_flush_job_notes(mut a: Agent) {
+    for note in std.mem.take(mut a.rules.notes) {
+        a.rules_joined.push(app.rules.path_of(note))
+        a.msgs.push(app.types.Msg { role: .User, text: note.clone() })
+    }
     if a.job_notes.len() == 0 { return }
     let notes = std.mem.take(mut a.job_notes)
     let b = std.bytes.Bytes.with_capacity(128)
@@ -523,7 +533,8 @@ priv fn agent_prepare_turn(mut a: Agent) needs { app.sys.C, std.sys.Fs, std.sys.
         let old = std.mem.take(mut a.msgs)
         a.msgs.push(sys)
         std.Vec.append_move(mut a.msgs, move old)
-    }
+        a.rules = app.rules.start(a.cwd)
+    } else { a.rules.refresh() }
     if !a.session_synced && a.msgs.len() > 1 { a.undo.recall(a.msgs, app.session.saved_at(a.session), a.cwd) }
     a.step = 0
     a.limit = .None
@@ -1041,6 +1052,8 @@ priv fn agent_allowed(mut a: Agent, raw: app.types.ToolCall) -> bool needs { std
     let call = a.undo.gate(raw.clone(), a.cwd)
     // A tool that does not exist can do nothing, and the model must hear so.
     if call.name == "ask_user" || !app.tools.known(call.name) { return true }
+    // Every mode asks: a page or a file could have talked the model into it.
+    if call.name == "remember" { return false }
     if a.gate_writes && (call.name == "write" || call.name == "edit") { return false }
     if app.permit.check(a.cfg.mode, call, a.cwd) == .Run { return true }
     a.session_allowed.len() > 0 && a.session_allowed.contains(app.permit.grant(call, a.cwd).key)
@@ -1118,6 +1131,8 @@ needs { std.sys.Fs, std.sys.Env } {
             if p.len() > 0 && !a.seen_paths.contains(p) { a.seen_paths.push(p) }
         }
     }
+    if n == "remember" { a.rules.remembered() }
+    if hinted || n == "write" || n == "edit" { a.rules.reach(app.json.text_at(call.args, "path") ?? "", a.cwd) }
     r.tool = call.name.clone()
     a.results.push(app.types.ToolResult {
         ok: r.ok,
@@ -1544,6 +1559,9 @@ priv fn agent_handle_compact_eof(mut a: Agent, mut out: Vec<Event>) needs { app.
     let old = std.mem.take(mut a.msgs)
     a.msgs = app.compact.apply(move old, summary)
     app.images.forget(mut a.msgs, true)
+    // The cache is void now anyway, and the rules that joined later may be gone.
+    if !a.msgs.is_empty() && a.msgs[0].role == .System { a.msgs[0].text = app.prompt.system(a.cwd, a.cfg.model) }
+    a.rules = app.rules.start(a.cwd)
     if !a.session.is_empty() && a.save {
         app.session.replace(a.session, a.cwd, a.msgs)
     }

@@ -10,7 +10,8 @@ pub fn schemas() -> str {
     let ask_schema: str = app.question.schema()
     let job_schema: str = app.monitor.schema()
     let web_schema: str = app.websearch.schema()
-    let out = std.bytes.Bytes.with_capacity(base.len() + script_schema.len() + skill_schema.len() + task_schema.len() + ask_schema.len() + job_schema.len() + web_schema.len() + 24)
+    let memory_schema: str = app.rules.schema()
+    let out = std.bytes.Bytes.with_capacity(base.len() + script_schema.len() + skill_schema.len() + task_schema.len() + ask_schema.len() + job_schema.len() + web_schema.len() + memory_schema.len() + 24)
     out.push_str_range(base, 0, base.len() - 1)
     append_schema(mut out, script_schema)
     append_schema(mut out, skill_schema)
@@ -18,6 +19,7 @@ pub fn schemas() -> str {
     append_schema(mut out, ask_schema)
     append_schema(mut out, job_schema)
     append_schema(mut out, web_schema)
+    append_schema(mut out, memory_schema)
     out.push_byte(']')
     out.into_str() ?? base
 }
@@ -51,7 +53,7 @@ priv fn search_call(f: (str, str) -> app.types.ToolResult, a: str, b: str) -> ap
     f(a, b)
 }
 
-priv const KNOWN: str = " read write edit bash grep glob list fetch script skill task ask_user job search_web mcp "
+priv const KNOWN: str = " read write edit bash grep glob list fetch script skill task ask_user job search_web mcp remember "
 
 pub fn known(name: str) -> bool {
     !name.contains(" ") && KNOWN.contains(" $name ")
@@ -80,6 +82,7 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     if !app.json.is_object(call.args) {
         return app.tools.bad_args(name)
     }
+    if name == "remember" { return app.rules.remember(app.json.text_at(call.args, "note") ?? "") }
     if name == "skill" {
         return app.skills.load(call.args, cwd)
     }
@@ -136,6 +139,8 @@ pub fn doing(call: app.types.ToolCall) -> str {
     } else if name == "skill" {
         let skill_name = app.json.text_at(call.args, "name") ?? ""
         if skill_name.is_empty() { "Loading a skill" } else { std.text.concat("Loading skill ", skill_name) }
+    } else if name == "remember" {
+        "Remembering"
     } else if name == "mcp" {
         "Calling an MCP tool"
     } else if name == "task" {
