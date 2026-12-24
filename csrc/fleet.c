@@ -74,4 +74,12 @@ void sys_remove_run(const uint8_t *runs, size_t runs_len, const uint8_t *name, s
     posix_spawnattr_destroy(&attr);
 }
 
-void sys_forget_typed(void) { (void)tcflush(STDIN_FILENO, TCIFLUSH); }
+void sys_question(int32_t open) {
+    static struct termios before;
+    static int known;
+    if (open) known = tcgetattr(STDIN_FILENO, &before) == 0;
+    if (!known) return;
+    struct termios now = before;
+    if (open) now.c_cc[VEOL] = 27;  // Esc ends the line, as Return does
+    (void)tcsetattr(STDIN_FILENO, TCSAFLUSH, &now);
+}
