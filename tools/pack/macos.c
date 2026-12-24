@@ -110,9 +110,10 @@ static void on_fault(int sig, siginfo_t *info, void *context) {
 #ifdef RECORD
     if (record_hit(at, context)) return;
 #endif
-    /* An instruction that could not be fetched, 0x20, or read, 0x24, which happens only where code gets at constants in a way that the packer cannot
-       see. The report can be about an older fault, and then the pc is another one. */
-    if (i < pack.nblocks && is_code(i) ? kind == 0x20 && cpu->__es.__far == pc : i < pack.nblocks && kind == 0x24 && atomic_load(&state[i]) != READY) {
+    /* An instruction that could not be fetched, 0x20, or read, 0x24 without the bit for writes, which happens only where code gets at constants in a
+       way that the packer cannot see. By now another thread may have made the block ready. The pc says nothing: when SIGINT comes with the fault, its
+       handler is entered first, and the pc is there. */
+    if (i < pack.nblocks && (is_code(i) ? kind == 0x20 : kind == 0x24 && !(cpu->__es.__esr & 0x40))) {
         load_on_fault(i);
     } else {
         /* A crash, or a signal that somebody sent: nothing tells which. Both are the program's own matter from now on. Its handler may be in any
