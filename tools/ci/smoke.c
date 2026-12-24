@@ -127,7 +127,7 @@ static void reply(FILE *client, const char *body, int page, int known) {
     }
     if (*body) {
         kind = "text/event-stream";
-        content = strstr(body, TOOL_RESULT) ? last_reply : first_reply;
+        content = strstr(body, TOOL_RESULT) || strstr(body, "was cut off") ? last_reply : first_reply;
     }
     fprintf(client, "HTTP/1.1 200 OK\r\ncontent-type: %s\r\ncontent-length: %zu\r\n\r\n", kind, strlen(content));
     for (const char *next; *content; content = next) {
@@ -536,7 +536,7 @@ static void key(void) {
     wanted_key = KEY;
     pid_t pid = open_session("key", "", &fd);
     type(fd, "say hello\r");
-    check(shows(fd, "/login takes another key", 10), "a key that is refused ends the turn at once", seen);
+    check(shows(fd, "goes on with this turn: /login", 10), "a key that is refused ends the turn at once", seen);
     usleep(600000); /* what somebody types in this moment is meant for the prompt */
     type(fd, "\33[200~vck_a-wrong-key-of-the-smoke-test\33[201~\r");
     check(shows(fd, "API key not saved", 10), "a wrong key is not saved", seen);
@@ -558,6 +558,39 @@ static void key(void) {
     time_t before = time(NULL);
     ask("free-credits", "exec \"$TYP0\" ask hello", ANSWER, ANSWER, 1, "a refusal that waiting does not change ends with code 1");
     check(time(NULL) - before < 5, "and at once", seen);
+}
+
+static void broken(void) {
+    ask("broken", "exec \"$TYP0\" ask hello", EVENT("{\"content\":\"The first half \"}", "}]}") FINISH("error"), ANSWER, 0,
+        "a reply that the provider breaks off goes on");
+    check(strstr(seen, "The first half **Smoke** test finished.") != NULL, "both parts are the answer", seen);
+    ask("invented", "exec \"$TYP0\" ask hello", CALL("0", "bash<|x|>", "{}") FINISH("tool_calls"), ANSWER, 0, "a tool that does not exist ends no task");
+    check(strstr(last_request, "\"name\":\"bash__x__\"") != NULL, "its name goes back in letters that every provider takes", last_request);
+}
+
+static void endless(void) {
+    int fd;
+    first_reply = CALL("0", "bash", "{\\\"command\\\":\\\"yes\\\"}") FINISH("tool_calls");
+    last_reply = ANSWER;
+    pid_t pid = open_session("endless", "", &fd);
+    type(fd, "print\r");
+    check(shows(fd, "Running yes", 10), "a command prints without a pause", seen);
+    usleep(500000);
+    type(fd, "\33");
+    check(shows(fd, "Cancelled", 5), "esc stops it", seen);
+    close_session(pid, fd);
+}
+
+static void sign_in(void) {
+    int fd;
+    pid_t pid = open_session("login", "", &fd);
+    type(fd, "/login\r");
+    check(shows(fd, "Paste your API key", 5), "/login asks for a key", seen);
+    type(fd, "sk-smoke\r");
+    check(shows(fd, "key saved", 10) && !strstr(seen, "sk-smoke"), "the key is saved and not shown", seen);
+    type(fd, "\33[A");
+    check(!shows(fd, "sk-smoke", 1), "the up arrow does not bring it back", seen);
+    close_session(pid, fd);
 }
 
 static int refused_fd;
@@ -604,7 +637,8 @@ static const struct {
 } CASES[] = {
     {"refused", start_refused}, /* it takes the longest, so the others run meanwhile */
     {"headless", headless}, {"interactive", interactive}, {"keys", keys}, {"page", page}, {"comment", comment}, {"long", long_reply}, {"undo", undo},
-    {"diff", diff}, {"resume", resume}, {"earlier", earlier}, {"upgrade", upgrade}, {"each", each}, {"secrets", secrets}, {"tricks", tricks}, {"codes", codes}, {"address", address}, {"key", key}, {"starts", starts}, {"refused", refused},
+    {"diff", diff}, {"resume", resume}, {"earlier", earlier}, {"upgrade", upgrade}, {"each", each}, {"secrets", secrets}, {"tricks", tricks},
+    {"codes", codes}, {"broken", broken}, {"endless", endless}, {"login", sign_in}, {"address", address}, {"key", key}, {"starts", starts}, {"refused", refused},
 };
 
 int main(int argc, char **argv) {

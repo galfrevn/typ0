@@ -3,8 +3,8 @@ namespace app.login
 
 const LONGEST_MS: u64 = 10000
 pub const ASKING: str = "Asking the gateway"
-/// Where the dashboard of Vercel makes keys, for whatever team is signed in.
-pub const PAGE: str = "https://vercel.com/d?to=%2F%5Bteam%5D%2F%7E%2Fai-gateway%2Fapi-keys"
+/// The page is the one that makes keys, for whatever team is signed in.
+pub const WHERE: str = "Vercel AI Gateway. Create one at\nhttps://vercel.com/d?to=%2F%5Bteam%5D%2F%7E%2Fai-gateway%2Fapi-keys"
 
 pub struct Check { pub key: str = "", handle: i32 = -1, body: std.bytes.Bytes = std.bytes.Bytes.new(), pub since: u64 = 0 }
 
@@ -13,38 +13,33 @@ pub struct Verdict { pub keep: bool = true, pub good: bool = true, pub text: str
 
 /// Saves the key unless it was refused; `text` then says all of it.
 pub fn Verdict.save(mut v: Verdict, name: str, key: str) needs { std.sys.Fs, std.sys.Env } {
-    let done = "API key not saved"
-    if v.keep {
-        if app.config.save_key(name, key) { done = "API key saved" }
-        else { v = Verdict { keep: false, good: false, text: "Could not write ~/.typ0/config.json" } }
-    }
-    v.text = "$done${if v.text.is_empty() { "" } else if v.good { " · " } else { ". " }}${v.text}"
+    v.keep = v.keep && app.config.save_key(name, key)
+    v.text = "API key ${if v.keep { "saved" } else { "not saved" }}${if v.text.is_empty() { "" } else if v.good { " · " } else { ". " }}${v.text}"
+    v.good = v.good && v.keep
     if v.keep && name.is_empty() && app.config.load().key != key {
         v.good = false
-        v.text.push("\nAI_GATEWAY_API_KEY or VERCEL_OIDC_TOKEN in the environment comes first at the next start.")
+        v.text.push("\nAI_GATEWAY_API_KEY in the environment comes first at the next start.")
     }
 }
 
-/// "KEY" for the gateway or "NAME KEY" for a provider: the name, which is "" for the gateway, and the key alone.
+/// "KEY" for the gateway or "NAME KEY" for a provider: the name, which is "" for the gateway, and the key alone, also out of
+/// `export AI_GATEWAY_API_KEY="KEY"`.
 pub fn read(cfg: app.config.Config, text: str) -> (str, str) {
     let text = text.trim()
     let name: str = text[0..text.find(" ") ?? text.len()].clone()
-    if app.providers.is_name(cfg, name) { (name.clone(), clean(text[name.len()..])) } else { ("", clean(text)) }
+    if !app.providers.is_name(cfg, name) { name = "" }
+    let key = visible(text[name.len()..])
+    let at = key.find("=") ?? key.len()
+    // One that ends the text belongs to the key.
+    if at + 3 <= key.len() { key = key[at + 1..].clone() }
+    (name, key)
 }
 
-/// The key alone, also out of `export AI_GATEWAY_API_KEY="KEY"`.
-pub fn clean(text: str) -> str {
-    let key = visible(text)
-    let at = key.find("=") ?? return key
-    // What a key itself may have at its end is no value.
-    if at + 3 > key.len() { key } else { key[at + 1..].clone() }
-}
-
-/// Whether `text` may hold a key. "hello", a sentence and a command do not.
+/// Whether `text` may hold a key: one word does, a sentence of short ones or a command does not.
 pub fn is_secret(text: str) -> bool {
     let words = text.trim().split(" ")
     for word in words { if word.len() >= 20 || word.contains("=") { return true } }
-    words.len() == 1 && text.len() >= 8 && !text.starts_with("/")
+    words.len() == 1 && !text.starts_with("/")
 }
 
 /// `text` without what no key has: spaces, line breaks, quotes, and what pages add that nobody sees.
