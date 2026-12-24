@@ -94,9 +94,15 @@ static void on_wake_signal(int sig) {
     errno = saved;
 }
 
-// Its handler is gone by now (SA_RESETHAND), so the signal ends the program.
+static void set_handler(int sig, void (*fn)(int), int flags) {
+    struct sigaction sa = {.sa_handler = fn, .sa_flags = flags};
+    (void)sigaction(sig, &sa, NULL);
+}
+
+// Without a handler the signal ends the program. SA_RESETHAND takes it away before, but not for SIGTRAP, the signal of a failed check on macOS.
 static void on_fatal_signal(int sig) {
     term_restore();
+    set_handler(sig, SIG_DFL, 0);
     (void)raise(sig);
 }
 
@@ -106,11 +112,6 @@ static void on_stop_signal(int sig) {
     term_cook(RESTORE_SEQ, sizeof(RESTORE_SEQ) - 1);
     (void)raise(SIGSTOP);
     errno = saved;
-}
-
-static void set_handler(int sig, void (*fn)(int), int flags) {
-    struct sigaction sa = {.sa_handler = fn, .sa_flags = flags};
-    (void)sigaction(sig, &sa, NULL);
 }
 
 void sys_watch_children(void) {
