@@ -201,9 +201,23 @@ priv fn is_op(c: u8) -> bool {
     c == '!' || c == '&' || c == '|' || c == '^' || c == '~' || c == '?' || c == ':'
 }
 
-priv fn eqi(a: str, ai: u64, b: str, bi: u64, n: u64) -> bool {
-    for k in 0..n {
-        if lower(a.byte(ai + k)) != lower(b.byte(bi + k)) { return false }
+priv fn at_pat(text: str, at: u64, pat: [u8]) -> bool {
+    let n = text.len()
+    let m: u64 = pat.len
+    if at > n || m > n - at { return false }
+    let j: u64 = 0
+    while j < m {
+        if text.byte(at + j) != pat[j] { return false }
+        j += 1
+    }
+    true
+}
+
+priv fn eqi(text: str, at: u64, pat: [u8]) -> bool {
+    let j: u64 = 0
+    while j < pat.len {
+        if lower(text.byte(at + j)) != lower(pat[j]) { return false }
+        j += 1
     }
     true
 }
@@ -322,28 +336,28 @@ priv fn tok(mut out: std.text.Builder, text: str, run: u64, a: u64, b: u64, pain
 }
 
 @inline(never)
-priv fn find_plain(text: str, start: u64, needle: str) -> u64 {
+priv fn find_plain(text: str, start: u64, needle: [u8]) -> u64 {
     let n = text.len()
-    let m = needle.len()
+    let m: u64 = needle.len
     if m == 0 || start >= n { return n }
     let j = start
     while j < n {
-        if m <= n - j && text.matches_at(j, needle) { return j }
+        if m <= n - j && at_pat(text, j, needle) { return j }
         j += 1
     }
     n
 }
 
 @inline(never)
-priv fn find_unescaped(text: str, start: u64, needle: str) -> u64 {
+priv fn find_unescaped(text: str, start: u64, needle: [u8]) -> u64 {
     let n = text.len()
-    let m = needle.len()
+    let m: u64 = needle.len
     if m == 0 || start >= n { return n }
     let j = start
     while j < n {
         if text.byte(j) == '\\' {
             if j + 1 < n { j += 2 } else { return n }
-        } else if m <= n - j && text.matches_at(j, needle) {
+        } else if m <= n - j && at_pat(text, j, needle) {
             return j
         } else {
             j += 1
@@ -458,6 +472,12 @@ priv fn var_end(text: str, i: u64, limit: u64) -> u64 {
     } else {
         i + 1
     }
+}
+
+priv fn shell_kw(text: str, at: u64) -> bool {
+    at_pat(text, at, b"if") || at_pat(text, at, b"then") || at_pat(text, at, b"else") || at_pat(text, at, b"elif") ||
+    at_pat(text, at, b"while") || at_pat(text, at, b"until") || at_pat(text, at, b"do") || at_pat(text, at, b"time") ||
+    at_pat(text, at, b"sudo") || at_pat(text, at, b"env") || at_pat(text, at, b"command")
 }
 
 @overflow(wrap)
@@ -652,19 +672,19 @@ priv fn md_inline(mut out: std.text.Builder, text: str, from: u64, n: u64) {
         let e: u64 = 0
         let mark: u8 = 0
         if c == '`' {
-            let close = find_plain(text, i + 1, "`")
+            let close = find_plain(text, i + 1, b"`")
             if close < n { e = close + 1; mark = 6 }
         }
         if c == '[' || (c == '!' && i + 1 < n && text.byte(i + 1) == '[') {
             let b = if c == '!' { i + 2 } else { i + 1 }
-            let rb = find_plain(text, b, "]")
+            let rb = find_plain(text, b, b"]")
             if rb < n && rb + 1 < n && text.byte(rb + 1) == '(' {
-                let rp = find_plain(text, rb + 2, ")")
+                let rp = find_plain(text, rb + 2, b")")
                 if rp < n { e = rp + 1; mark = 19 }
             }
         }
         if (c == '*' || c == '_') && i + 1 < n && text.byte(i + 1) == c {
-            let needle = if c == '*' { "**" } else { "__" }
+            let needle: [u8] = if c == '*' { b"**" } else { b"__" }
             let close = find_plain(text, i + 2, needle)
             if close < n { e = close + 2; mark = 4 }
         }
@@ -748,12 +768,12 @@ priv fn diff_line(text: str) -> str {
     let n = text.len()
     if n == 0 { return text.clone() }
     let b = text.byte(0)
-    let paint: u8 = if b == '+' && !text.starts_with("+++") { 20 }
-        else if b == '-' && !text.starts_with("---") { 21 }
+    let paint: u8 = if b == '+' && !at_pat(text, 0, b"+++") { 20 }
+        else if b == '-' && !at_pat(text, 0, b"---") { 21 }
         else if b == '@' { 1 }
         else if b == '!' || b == '?' { 22 }
-        else if text.starts_with("+++") || text.starts_with("---") { 23 }
-        else if text.starts_with("diff ") || text.starts_with("index ") || text.starts_with("new file") || text.starts_with("deleted file") || text.starts_with("similarity") || text.starts_with("rename") || text.starts_with("Binary") { 12 }
+        else if at_pat(text, 0, b"+++") || at_pat(text, 0, b"---") { 23 }
+        else if at_pat(text, 0, b"diff ") || at_pat(text, 0, b"index ") || at_pat(text, 0, b"new file") || at_pat(text, 0, b"deleted file") || at_pat(text, 0, b"similarity") || at_pat(text, 0, b"rename") || at_pat(text, 0, b"Binary") { 12 }
         else { 0 }
     if paint == 0 { return text.clone() }
     let out = std.text.Builder.with_capacity(n + 20)
@@ -765,7 +785,7 @@ priv fn diff_line(text: str) -> str {
 priv fn markup(mut out: std.text.Builder, text: str, start: u64, n: u64, jsx: bool, mut jx: u64) -> u64 {
     let j0 = start + 1
     if j0 < n && (text.byte(j0) == '!' || text.byte(j0) == '?') {
-        let close = find_plain(text, j0 + 1, ">")
+        let close = find_plain(text, j0 + 1, b">")
         let end = if close < n { close + 1 } else { n }
         push_styled(mut out, 12, text, start, end)
         return end
@@ -839,8 +859,8 @@ priv fn jsx_ok(text: str, i: u64, n: u64) -> bool {
                 if is_alpha(p) || p == '_' || is_digit(p) { j -= 1 } else { break }
             }
             let ln = e - j
-            if ln == 6 && eqi(text, j, "return", 0, 6) { return true }
-            if ln == 5 && eqi(text, j, "yield", 0, 5) { return true }
+            if ln == 6 && eqi(text, j, b"return") { return true }
+            if ln == 5 && eqi(text, j, b"yield") { return true }
             return false
         }
         return false
@@ -850,10 +870,10 @@ priv fn jsx_ok(text: str, i: u64, n: u64) -> bool {
 
 priv fn is_def_kw(text: str, s: u64, e: u64) -> bool {
     let m = e - s
-    if m == 2 { return text.matches_at(s, "fn") || text.matches_at(s, "def") }
-    if m == 3 { return text.matches_at(s, "fun") || text.matches_at(s, "sub") }
-    if m == 4 { return text.matches_at(s, "defp") || text.matches_at(s, "func") }
-    if m == 8 { return text.matches_at(s, "function") }
+    if m == 2 { return at_pat(text, s, b"fn") || at_pat(text, s, b"def") }
+    if m == 3 { return at_pat(text, s, b"fun") || at_pat(text, s, b"sub") }
+    if m == 4 { return at_pat(text, s, b"defp") || at_pat(text, s, b"func") }
+    if m == 8 { return at_pat(text, s, b"function") }
     false
 }
 
@@ -881,16 +901,17 @@ priv fn hl_clean(s: str) -> str {
 }
 
 @inline(never)
-priv fn plain_state(mut out: std.text.Builder, text: str, run: u64, i: u64, n: u64, needle: str, plen: u64, paint: u8) -> (u64, bool) {
+priv fn plain_state(mut out: std.text.Builder, text: str, run: u64, i: u64, n: u64, needle: [u8], paint: u8) -> (u64, bool) {
     let close = find_plain(text, i, needle)
-    let end = if close < n { close + plen } else { n }
+    let m: u64 = needle.len
+    let end = if close < n { close + m } else { n }
     tok(mut out, text, run, i, end, paint)
     (end, close < n)
 }
 
 @inline(never)
 priv fn triple_str(mut out: std.text.Builder, text: str, run: u64, start: u64, body: u64, n: u64, q: u8, esc: u64, im: u64) -> (u64, bool) {
-    let needle = if q == '\'' { "'''" } else { "\"\"\"" }
+    let needle: [u8] = if q == '\'' { b"'''" } else { b"\"\"\"" }
     let close = if esc == 0 { find_plain(text, body, needle) } else { find_unescaped(text, body, needle) }
     let end = if close + 3 <= n { close + 3 } else { n }
     if start > run { out.push_str_range(text, run, start - run) }
@@ -1011,12 +1032,11 @@ priv fn line_raw(text: str, lang: str, mut state: u64) -> str {
                 run = n
                 break
             } else if kind == 1 || kind == 2 || kind == 8 || kind == 9 || kind == 10 {
-                let needle = if kind == 1 { "*/" } else if kind == 2 { "-->" } else if kind == 8 { "-}" } else { "]]" }
-                let plen: u64 = if kind == 2 { 3 } else { 2 }
+                let needle: [u8] = if kind == 1 { b"*/" } else if kind == 2 { b"-->" } else if kind == 8 { b"-}" } else { b"]]" }
                 let paint: u8 = if kind == 1 || kind == 8 {
                     if (par & 1) != 0 { 11 } else { 10 }
                 } else if kind == 2 || kind == 9 { 10 } else { 6 }
-                let (end, closed) = plain_state(mut out, text, run, i, n, needle, plen, paint)
+                let (end, closed) = plain_state(mut out, text, run, i, n, needle, paint)
                 i = end
                 run = i
                 if closed { state = 0; continue }
@@ -1059,8 +1079,8 @@ priv fn line_raw(text: str, lang: str, mut state: u64) -> str {
         }
 
         if is_html {
-            if b == '<' && text.matches_at(i, "<!--") {
-                let close = find_plain(text, i + 4, "-->")
+            if b == '<' && at_pat(text, i, b"<!--") {
+                let close = find_plain(text, i + 4, b"-->")
                 if close < n {
                     tok(mut out, text, run, i, close + 3, 10)
                     i = close + 3
@@ -1110,8 +1130,8 @@ priv fn line_raw(text: str, lang: str, mut state: u64) -> str {
         let ini_c = is_ini && b == ';' && (i == 0 || is_ws(text.byte(i - 1)))
         let dash_c = (fl & F_DASH) != 0 && b == '-' && i + 1 < n && text.byte(i + 1) == '-'
         if slash_c || hash_c || ini_c || dash_c {
-            if dash_c && (fl & F_LUA) != 0 && i + 3 < n && text.matches_at(i, "--[[") {
-                let close = find_plain(text, i + 4, "]]")
+            if dash_c && (fl & F_LUA) != 0 && i + 3 < n && at_pat(text, i, b"--[[") {
+                let close = find_plain(text, i + 4, b"]]")
                 if close < n {
                     tok(mut out, text, run, i, close + 2, 10)
                     i = close + 2
@@ -1139,7 +1159,7 @@ priv fn line_raw(text: str, lang: str, mut state: u64) -> str {
             let c2 = if i + 2 < n { text.byte(i + 2) } else { 0 }
             let doc = if blk_c { c2 == '*' || c2 == '!' } else { c2 == '|' }
             let paint: u8 = if doc { 11 } else { 10 }
-            let needle = if blk_c { "*/" } else { "-}" }
+            let needle: [u8] = if blk_c { b"*/" } else { b"-}" }
             let close = find_plain(text, i + 2, needle)
             if close < n {
                 tok(mut out, text, run, i, close + 2, paint)
@@ -1155,7 +1175,7 @@ priv fn line_raw(text: str, lang: str, mut state: u64) -> str {
         }
 
         if (fl & F_LUA) != 0 && b == '[' && i + 1 < n && text.byte(i + 1) == '[' {
-            let close = find_plain(text, i + 2, "]]")
+            let close = find_plain(text, i + 2, b"]]")
             if close < n {
                 tok(mut out, text, run, i, close + 2, 6)
                 i = close + 2
@@ -1297,7 +1317,7 @@ priv fn line_raw(text: str, lang: str, mut state: u64) -> str {
 
         if (fl & F_YAML) != 0 || (fl & F_TOML) != 0 || (fl & F_INI) != 0 {
             if (is_ini || is_toml) && b == '[' && at_bol(text, i) {
-                let close = find_plain(text, i + 1, "]")
+                let close = find_plain(text, i + 1, b"]")
                 let end0 = if close < n { close + 1 } else { n }
                 let end = if is_toml { bracket_close(text, i, n) } else { end0 }
                 tok(mut out, text, run, i, end, 12)
@@ -1504,7 +1524,7 @@ priv fn line_raw(text: str, lang: str, mut state: u64) -> str {
                 if is_docker {
                     cmd = false
                 } else if is_shell {
-                    cmd = (end - i <= 6 && (text.matches_at(i, "if") || text.matches_at(i, "then") || text.matches_at(i, "else") || text.matches_at(i, "elif") || text.matches_at(i, "while") || text.matches_at(i, "until") || text.matches_at(i, "do") || text.matches_at(i, "time") || text.matches_at(i, "sudo") || text.matches_at(i, "env") || text.matches_at(i, "command")))
+                    cmd = end - i <= 6 && shell_kw(text, i)
                 }
                 i = end
                 run = i
