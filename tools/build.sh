@@ -21,8 +21,8 @@ if [ -z "$llvm" ]; then
 else
     if [ "$(uname -s)" = Darwin ]; then
         cc=cc
-        target=(--target=arm64-apple-macosx15.0 -mcpu=apple-m1)
-        link=(-Wl,-dead_strip -Wl,-x -Wl,-S -Wl,-no_data_const -Wl,-no_function_starts)
+        target=(--target=arm64-apple-macosx15.0 -mcpu=apple-m1 -mno-outline)
+        link=(-Wl,-dead_strip -Wl,-no_data_const -Wl,-no_function_starts)
         order=-Wl,-order_file,
     else
         cc="$llvm/clang"
@@ -46,23 +46,26 @@ else
     "$llvm/opt" -passes='function(simplifycfg,dce,adce,simplifycfg),mergefunc,globaldce' "$work/late.ll" -o "$work/small.bc"
     "$llvm/clang" "${target[@]}" -Oz -Wno-override-module -mllvm -disable-lsr -mllvm -enable-machine-outliner=never \
         -c "$work/small.bc" -o "$work/small.o"
-    tool order "$work/small.o" "$work/order.txt"
+    tool order "$work/small.o" "$work/similar.txt"
+    if [ "$(uname -s)" = Darwin ]; then
+        tools/pack/hot.sh order "$work/similar.txt" > "$work/order.txt"
+    else
+        mv "$work/similar.txt" "$work/order.txt"
+    fi
     wait
     "$cc" "${target[@]}" -o "$out" "$work"/{bind,term,small,net,proc,mcp,search}.o "${link[@]}" "$order$work/order.txt"
-    if [ "$(uname -s)" = Darwin ]; then strip "$out" 2>/dev/null; fi
-fi
-
-python=python3
-pack=(linux --arch "$(uname -m | sed 's/aarch64/arm64/')")
-if [ "$(uname -s)" = Darwin ]; then
-    pack=(macos)
-    if ! python3 -c 'import brotli' 2>/dev/null; then
-        python=build/venv/bin/python
-        [ -x "$python" ] || { python3 -m venv build/venv && "$python" -m pip install --quiet --require-hashes -r tools/pack/requirements.txt; } >&2
+    if [ "$(uname -s)" = Darwin ]; then
+        pages="$(tools/pack/hot.sh pages "$out")"
+        strip "$out" 2>/dev/null
     fi
 fi
-[ -x "$llvm/ld.lld" ] && export LD_LLD="$llvm/ld.lld"
-cc="$llvm/clang"
-[ -x "$cc" ] || cc=clang
-CC="$cc" "$python" tools/pack/pack.py "${pack[@]}" --in "$out" --out build/typ0 >&2
+
+if [ "$(uname -s)" = Darwin ]; then
+    tools/pack/pack.sh macos "$out" build/typ0 "${pages:-}"
+else
+    [ -x "$llvm/ld.lld" ] && export LD_LLD="$llvm/ld.lld"
+    cc="$llvm/clang"
+    [ -x "$cc" ] || cc=clang
+    CC="$cc" python3 tools/pack/pack.py --arch "$(uname -m | sed 's/aarch64/arm64/')" --in "$out" --out build/typ0 >&2
+fi
 printf '%s bytes\n' "$(wc -c < build/typ0 | tr -d '[:space:]')"
