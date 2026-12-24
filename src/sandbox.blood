@@ -1,8 +1,8 @@
 /// What commands may touch, whatever their text says. The kernel holds them to it (csrc/fence.c): Seatbelt on macOS, Landlock on Linux.
 namespace app.sandbox
 
-/// Open: as the user, with no fence. Work: for commands that the rules know. Strict: for commands that they cannot follow; nothing in it can send
-/// data out, remove a file of the workspace or read personal files.
+/// Open: as the user, with no fence. Work: for commands that the rules know. Strict: for commands that they cannot follow; it writes in temporary
+/// folders only, has no network, and reads neither personal files nor the secrets of the workspace.
 @derive(Copy, Eq) pub enum Kind { Open, Work, Strict }
 
 /// The setting. Offline is On without a network.
@@ -62,6 +62,21 @@ pub fn fence(cfg: app.config.Config, kind: Kind, cwd: str) -> str needs { std.sy
 pub fn guard(cfg: app.config.Config, kind: Kind, cwd: str) -> i32 needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     let f = fence(cfg, kind, cwd)
     if f.is_empty() { 0 } else { app.sys.C.fence_ready(f) }
+}
+
+/// Whether PATH finds every program of the line in places that no fence opens for writing, so that it is the program the user has.
+pub fn known_programs(command: str, cwd: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let ws = std.path.resolve(cwd) ?? cwd.clone()
+    for name in app.shell.programs(command) {
+        for entry in (std.sys.Env.var("PATH") ?? "").split(":") {
+            if !entry.starts_with("/") { return false }
+            if !exists(std.path.join(entry, name)) { continue }
+            let dir = std.path.resolve(entry) ?? ""
+            if dir.is_empty() || dir == ws || dir.starts_with("$ws/") || open_place(dir, ws) || dir.contains("/.cache/") || dir.contains("/Caches/") { return false }
+            break
+        }
+    }
+    true
 }
 
 /// The fences of one agent, made anew for each step, while the model thinks: the files that they are about can change.
@@ -124,12 +139,12 @@ pub fn note(kind: Kind, offline: bool, output: str, failed: bool, cwd: str) -> s
     if path.is_empty() && !hidden && !cut { return "" }
     let out = if output.ends_with("\n") { "[Sandbox: " } else { "\n[Sandbox: " }
     if !path.is_empty() { out.push("$path is closed to this command. ") }
+    else if cut { out.push("there is no network here. ") }
     else { out.push("this may have failed because of the sandbox. ") }
     if kind == .Strict {
-        out.push("It ran without a question, so with less than others: no network, nothing removed in the workspace, no .git, no personal files, few environment variables. ")
+        out.push("It ran without a question, so with less than others: it writes in temporary folders only, has no network, and sees no personal files and few environment variables. To change the workspace, use the edit tools or a script in a file. ")
     } else {
         out.push("Commands write in the workspace, temporary folders and build caches. They cannot read places with secrets, use the keychain, SSH keys or other programs, or change .git/config and .git/hooks. ")
-        if offline { out.push("They have no network. ") }
     }
     if path.ends_with("/.git") { out.push("`git init` alone in one command works. ") }
     if output.contains("sandbox_apply") { out.push("Swift packages build with --disable-sandbox. ") }
@@ -344,7 +359,7 @@ priv fn seatbelt(mut out: std.bytes.Bytes, p: Plan) {
     out.push_str(BASE)
     out.push_str(if p.strict { STRICT } else { LOCAL })
     if p.online { out.push_str(ONLINE) }
-    if p.holds_home {
+    if p.holds_home && !p.strict {
         out.push_str("(allow file-write*")
         subpath(mut out, p.ws)
         out.push_byte(')')
@@ -382,7 +397,7 @@ priv fn seatbelt(mut out: std.bytes.Bytes, p: Plan) {
         out.push_str("\"))\n")
     }
     if !p.holds_home {
-        out.push_str("(allow file-read* file-write* network-outbound network-bind")
+        out.push_str(if p.strict { "(allow file-read*" } else { "(allow file-read* file-write* network-outbound network-bind" })
         subpath(mut out, p.ws)
         out.push_str(")\n")
     }
@@ -392,21 +407,16 @@ priv fn seatbelt(mut out: std.bytes.Bytes, p: Plan) {
         out.push_str(")\n")
     }
     if p.strict {
-        out.push_str("(deny network-outbound network-bind file-write-unlink")
-        subpath(mut out, p.ws)
-        out.push_str(")(deny file-read-data")
+        out.push_str("(deny file-read-data")
         below(mut out, p.ws)
         out.push_str("(.*/)?([.]env([.][^/]*)?|[.]npmrc|[.]netrc|[^/]*[.](pem|key|p12|pfx)|id_[^/]*|[^/]*private_key[^/]*)$\"))\n")
+        return
     }
     // Only the repository of the workspace itself: another one can come in with a folder that is moved, which the kernel sees as one entry.
     out.push_str("(deny file-write*")
     below(mut out, p.ws)
     out.push_str("[.]")
     any_case(mut out, "git")
-    if p.strict {
-        out.push_str("(/|$)\"))\n")
-        return
-    }
     out.push_str("($|/")
     any_case(mut out, GIT_RUNS)
     out.push_str(")\")")
@@ -532,9 +542,9 @@ priv fn landlock(mut out: std.bytes.Bytes, p: Plan) needs { std.sys.Fs, std.sys.
     let writes: u8 = if p.strict { 'k' } else { 'w' }
     for path in "/tmp:/var/tmp".split(":") { entry(mut out, writes, path) }
     if p.strict {
-        // Nothing takes a right back below a folder, so the workspace opens entry by entry, without its repository and its secrets.
+        // Nothing takes a right back below a folder, so the workspace opens entry by entry, without its secrets.
         for name in names(p.ws) {
-            if name != ".git" && !app.permit.secret_name(name) { entry(mut out, 'k', std.path.join(p.ws, name)) }
+            if !app.permit.secret_name(name) { entry(mut out, 'r', std.path.join(p.ws, name)) }
         }
         for dir in p.git { entry(mut out, 'r', dir) }
         entry(mut out, 'n', "")

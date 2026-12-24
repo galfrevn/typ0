@@ -21,7 +21,7 @@ extern char **environ;
 extern int32_t mcp_timeout_ms_internal(void);
 extern void mcp_tick_internal(void);
 
-#define PROC_SLOTS 16
+#define PROC_SLOTS 64  // six subagents with eight commands each, the jobs and the commands of the user
 #define PROC_GRACE_MS 200
 #define PROC_KILL_MS 300
 #define PROC_RETIRED 128

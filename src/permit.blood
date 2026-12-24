@@ -15,8 +15,8 @@ pub fn check(mode: app.types.Mode, call: app.types.ToolCall, workspace: str) -> 
     }
 }
 
-/// Where a command runs, and whether the user is asked first. What the user approves because the rules stop it runs outside the sandbox.
-/// `keys`: it runs outside without a question, because the rules know all of it and it needs the user's keys.
+/// Where a command runs, and whether the user is asked first.
+/// `keys`: it runs outside, because it needs the user's keys and the rules know all of it.
 @derive(Copy) pub struct Place { pub ask: bool = true, pub kind: app.sandbox.Kind = .Open, pub keys: bool = false }
 
 /// `guard` comes from app.sandbox.guard.
@@ -28,21 +28,32 @@ pub fn place(mode: app.types.Mode, call: app.types.ToolCall, workspace: str, gua
     if asks_outside(call.args) { return Place {} }
     let cmd = targ(call.args, "command")
     let risky = cmd == "" || command_risky(cmd, workspace, 0)
-    let keys = !risky && app.shell.needs_keys(cmd, guard == 2)
-    let outside = risky || keys || has_word(cmd, OUTSIDERS)
-    if mode == .Ask {
-        if !outside && app.shell.read_only(cmd) { return Place { ask: false, kind: .Work } }
-        return Place { ask: true, kind: if outside { .Open } else { .Work } }
+    if !risky && app.shell.needs_keys(cmd, guard == 2) { return Place { ask: mode == .Ask, keys: true } }
+    let kind: app.sandbox.Kind = if has_word(cmd, OUTSIDERS) || (risky && reaches_out(cmd, workspace)) { .Open } else { .Work }
+    if kind == .Work && !risky && (mode == .Auto || app.shell.read_only(cmd)) { return Place { ask: false, kind: .Work } }
+    if mode == .Auto && risky && !has_word(cmd, NOT_ALONE) && !(has_word(cmd, " git ") && has_word(cmd, GIT_CHANGES)) && !names_secret(cmd) {
+        return Place { ask: false, kind: .Strict }
     }
-    if risky && !has_word(cmd, NOT_ALONE) && !(has_word(cmd, " git ") && has_word(cmd, GIT_CHANGES)) && !names_secret(cmd) { return Place { ask: false, kind: .Strict } }
-    if keys { return Place { ask: false, keys: true } }
-    Place { ask: outside, kind: if outside { .Open } else { .Work } }
+    Place { ask: true, kind: kind }
+}
+
+/// Whether a command that the user approves would only fail in the sandbox: it names other places, or needs the user's keys or rights.
+priv fn reaches_out(cmd: str, ws: str) -> bool {
+    if names_secret(cmd) || has_word(cmd, OUT_WORDS) || (has_word(cmd, " git ") && has_word(cmd, " push pull fetch clone config submodule remote ")) { return true }
+    for raw in cmd.split(" ") {
+        let word = raw.trim()
+        while word.starts_with("'") || word.starts_with("\"") || word.starts_with(">") { word = word[1..].clone() }
+        if word.starts_with("~") || word.contains("$$HOME") || word.contains("../") || word == ".." { return true }
+        if word.starts_with("/") && !under_workspace(word, ws) && !in_list(word, b"/tmp /private/tmp /dev/ /usr/bin /usr/lib /usr/share /usr/include /bin /opt /etc", 1) { return true }
+    }
+    false
 }
 
 pub fn asks_outside(args: str) -> bool { app.json.bool_at(args, "outside") ?? false }
 
 // Programs that only talk to others which run outside.
 priv const OUTSIDERS: str = " docker podman colima nerdctl osascript open launchctl systemctl pbcopy pbpaste security xcodebuild simctl tmux screen "
+priv const OUT_WORDS: str = " sudo doas su chown gh ssh scp rsync sftp publish crontab brew apt install mkfs shutdown reboot halt killall gpg "
 // The strict sandbox stops what these do, so the user is asked at once. That it stops them does not depend on this list.
 priv const NOT_ALONE: str = " rm rmdir unlink rmtree removedirs remove delete truncate shred dd mkfs sudo doas su chown kill pkill killall reboot shutdown halt crontab ssh scp rsync sftp ftp telnet nc ncat socat gpg curl wget http https socket requests urllib httpx aiohttp smtplib gh npm npx pnpm yarn bunx pip brew apt cargo gem publish env printenv environ export declare typeset docker podman colima nerdctl osascript launchctl systemctl pbcopy pbpaste security xcodebuild simctl tmux screen "
 priv const GIT_CHANGES: str = " push pull fetch clean reset checkout switch restore add commit stash rebase merge cherry am apply branch tag clone config alias init "
@@ -488,6 +499,9 @@ priv fn path_secret(raw: str) -> bool {
     }
     false
 }
+
+/// Whether a path in the workspace is one that the file tools ask about, such as .env or .git/config.
+pub fn guarded(rel: str) -> bool { path_secret(rel) }
 
 priv fn path_git_meta(p: str) -> bool {
     let pb: [u8] = p
