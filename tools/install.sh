@@ -14,8 +14,8 @@ esac
 
 repo=galfrevn/typ0
 proto="=https"
-if [ -n "${TYP0_BASE_URL:-}" ]; then
-  base=${TYP0_BASE_URL%/}
+if [ -n "${TYP0_RELEASE_URL:-}" ]; then
+  base=${TYP0_RELEASE_URL%/}
   proto="=http,https"
 else
   latest=$(curl -q -fsSLI --proto "$proto" --tlsv1.2 -o /dev/null -w '%{url_effective}' "https://github.com/$repo/releases/latest") || die "could not resolve latest release"
