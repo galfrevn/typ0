@@ -1,7 +1,7 @@
 /// Command line arguments.
 namespace app.cli
 
-pub enum Action { Tui, Ask, Commit, Help, Version, Login, Models, Sessions, Bad(str) }
+pub enum Action { Tui, Ask, Commit, Help, Version, Login, Models, Sessions, Acp, Bad(str) }
 
 pub struct Args {
     pub action: Action = .Tui
@@ -14,6 +14,7 @@ pub struct Args {
     /// -r without a session: the user chooses one, and `prompt` is what to look for.
     pub pick: bool = false
     pub json: bool = false
+    pub images: Vec<str> = []
     /// One JSON object per event, and the result as the last one.
     pub stream: bool = false
     pub save: bool = true
@@ -26,6 +27,8 @@ pub struct Args {
     pub wait_input: bool = false
     pub yes: bool = false
     pub hook: str = ""
+    /// Sign in and leave.
+    pub once: bool = false
 }
 
 priv const HELP: str = r#"usage:
@@ -35,6 +38,7 @@ priv const HELP: str = r#"usage:
   login [key]             save the gateway API key
   models                  list available models
   sessions                list saved sessions
+  acp                     serve an editor over the Agent Client Protocol
 
 options:
   -m, --model <id>        model to use
@@ -43,6 +47,7 @@ options:
       --full-access       same as --mode full
   -c, --continue          continue the last session
   -r, --resume [id]       continue the session with this id, or "last", or choose one
+  -i, --image <file>      attach a picture or PDF; repeat it for more
   -h, --help              show this help and exit
   -v, -V, --version       print the version and exit
       --                  end options; later words are prompt text
@@ -71,15 +76,15 @@ NO_COLOR turns colors off.
 
 pub fn help_text() -> str { HELP.clone() }
 
-priv const NAMES: [str; 26] = [
+priv const NAMES: [str; 28] = [
     "-h", "--help", "-v", "-V", "--version", "--full-access", "-c", "--continue", "--json", "--json-stream", "--no-save", "-y", "--yes",
-    "-r", "--resume", "-m", "--model", "-e", "--effort", "--mode", "--schema", "--max-steps", "--max-cost", "--max-time", "--hook", "--",
+    "-r", "--resume", "-m", "--model", "-e", "--effort", "--mode", "--schema", "--max-steps", "--max-cost", "--max-time", "-i", "--image", "--hook", "--",
 ]
 /// From here on an option takes a value; for --resume it may be missing.
 priv const RESUME: u64 = 13
 priv const VALUES: u64 = 15
 
-priv const COMMANDS: [str; 6] = ["ask", "commit", "login", "models", "sessions", "help"]
+priv const COMMANDS: [str; 7] = ["ask", "commit", "login", "models", "sessions", "acp", "help"]
 
 pub fn parse(argv: Vec<str>) -> Args {
     let a = Args {}
@@ -123,7 +128,7 @@ pub fn parse(argv: Vec<str>) -> Args {
     }
     if command == "help" { return Args { action: .Help } }
     a.action = if command == "ask" { .Ask } else if command == "commit" { .Commit } else if command == "login" { .Login }
-        else if command == "models" { .Models } else if command == "sessions" { .Sessions } else { .Tui }
+        else if command == "models" { .Models } else if command == "sessions" { .Sessions } else if command == "acp" { .Acp } else { .Tui }
     if !(a.action is .Ask) && !ask_only.is_empty() { return bad("$ask_only only works with ask") }
     if a.action is .Ask {
         if a.pick { return bad("--resume needs a session id or \"last\" here") }
@@ -132,7 +137,9 @@ pub fn parse(argv: Vec<str>) -> Args {
             words.truncate(words.len() - 1)
         }
     }
-    if (a.action is .Models || a.action is .Sessions) && !words.is_empty() { return bad("unexpected argument ${words[0]}") }
+    // An editor starts its own command line with "login" at the end.
+    if a.action is .Acp && words.len() == 1 && words[0] == "login" { return Args { action: .Login, once: true } }
+    if (a.action is .Acp || a.action is .Models || a.action is .Sessions) && !words.is_empty() { return bad("unexpected argument ${words[0]}") }
     if a.action is .Tui && options && words.len() == 1 && !a.pick {
         let near = closest(words[0], COMMANDS)
         if words[0].len() > 3 && distance(words[0], near) <= 2 {
@@ -153,6 +160,7 @@ priv fn set(mut a: Args, name: str, value: str, given: bool) -> str {
     else if name == "-y" || name == "--yes" { a.yes = true }
     else if name == "-m" || name == "--model" { a.model = value.clone() }
     else if name == "--schema" { a.schema = value.clone() }
+    else if name == "-i" || name == "--image" { a.images.push(value.clone()) }
     else if name == "--hook" { a.hook = value.clone() }
     else if name == "-r" || name == "--resume" {
         if value == "last" { a.last = true } else if given { a.resume = value.clone() } else { a.pick = true }

@@ -299,6 +299,33 @@ priv fn mcp_find_server(h: Hub, name: str) -> Option<u64> {
     .None
 }
 
+/// Adds a server as mcp.json describes it, in place of one with the same name. `project`: it needs the user's trust before it starts.
+pub fn Hub.add(mut h: Hub, name: str, st: view str, project: bool) needs { std.sys.Env } {
+    if !mcp_name_ok(name) || !app.json.is_object(st) { return }
+    let s: Server = Server { name: name.clone(), project: project }
+    if app.json.text_at(st, "url") is .Some(uv) {
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(uv.len())
+        mcp_expand_to(mut out, uv)
+        s.url = std.bytes.Bytes.into_str_lossy(move out)
+        s.http = true
+        if mcp_raw_at(st, "headers") is .Some(hr) { mcp_parse_kv(mut s.data, hr, true) }
+    } else if app.json.text_at(st, "command") is .Some(cv) {
+        mcp_expand_to(mut s.data, cv)
+        bbyt(mut s.data, 0)
+        if mcp_raw_at(st, "args") is .Some(ar) { mcp_parse_args(mut s.data, ar) }
+        s.split = s.data.len()
+        if mcp_raw_at(st, "env") is .Some(er) { mcp_parse_kv(mut s.data, er, false) }
+    }
+    let good = if s.http { s.url.len() > 0 } else { s.split > 1 }
+    if !good { return }
+    let found = mcp_find_server(h, s.name)
+    if found is .Some(pos) {
+        let _ = std.mem.replace(mut h.servers[pos], move s)
+    } else if h.servers.len() < MAX_SERVERS {
+        h.servers.push(move s)
+    }
+}
+
 priv fn mcp_load_file(mut h: Hub, path: str, project: bool) needs { std.sys.Fs, std.sys.Env } {
     let text: str = try { std.sys.Fs.read_text(path)? } catch {
         std.sys.IoError { .. } => return,
@@ -323,34 +350,7 @@ priv fn mcp_load_file(mut h: Hub, path: str, project: bool) needs { std.sys.Fs, 
         if ve == 0 || ve <= i || ve > n { break }
         if v[i] == '{' {
             let name_opt = mcp_dec(mcp_part(top_raw, ks, ke))
-            if name_opt is .Some(name) && mcp_name_ok(name) {
-                let st: view str = top_raw[i..ve]
-                if app.json.is_object(st) {
-                    let s: Server = Server { name: name, project: project }
-                    if app.json.text_at(st, "url") is .Some(uv) {
-                        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(uv.len())
-                        mcp_expand_to(mut out, uv)
-                        s.url = std.bytes.Bytes.into_str_lossy(move out)
-                        s.http = true
-                        if mcp_raw_at(st, "headers") is .Some(hr) { mcp_parse_kv(mut s.data, hr, true) }
-                    } else if app.json.text_at(st, "command") is .Some(cv) {
-                        mcp_expand_to(mut s.data, cv)
-                        bbyt(mut s.data, 0)
-                        if mcp_raw_at(st, "args") is .Some(ar) { mcp_parse_args(mut s.data, ar) }
-                        s.split = s.data.len()
-                        if mcp_raw_at(st, "env") is .Some(er) { mcp_parse_kv(mut s.data, er, false) }
-                    }
-                    let good = if s.http { s.url.len() > 0 } else { s.split > 1 }
-                    if good {
-                        let found = mcp_find_server(h, s.name)
-                        if found is .Some(pos) {
-                            let _ = std.mem.replace(mut h.servers[pos], move s)
-                        } else if h.servers.len() < MAX_SERVERS {
-                            h.servers.push(move s)
-                        }
-                    }
-                }
-            }
+            if name_opt is .Some(name) { h.add(name, top_raw[i..ve], project) }
         }
         i = mcp_ws(v, ve)
         if i < n && v[i] == ',' { i = mcp_ws(v, i + 1) } else { break }

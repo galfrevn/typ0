@@ -1,0 +1,1243 @@
+/// `acp`: serves an editor over the Agent Client Protocol, version 1: one JSON-RPC message per line on stdin and stdout.
+namespace app.acp
+
+priv const DEFAULT_BASE: str = "https://ai-gateway.vercel.sh/v1"
+priv const READ_BUF: u64 = 65536
+priv const MAX_LINE: u64 = 32 * 1024 * 1024
+/// With this much waiting for a slow reader the agents pause.
+priv const MAX_BEHIND: u64 = 1024 * 1024
+priv const PAGE: u64 = 100
+priv const PARSE_ERROR: i64 = -32700
+priv const BAD_REQUEST: i64 = -32600
+priv const NO_METHOD: i64 = -32601
+priv const BAD_PARAMS: i64 = -32602
+priv const INTERNAL: i64 = -32603
+priv const NO_KEY: i64 = -32000
+priv const KEY_HINT: str = "No API key. Set AI_GATEWAY_API_KEY for the agent, or run its login command in a terminal."
+
+/// The editor, and what waits to be written to it.
+priv struct Client {
+    out: std.bytes.Bytes = std.bytes.Bytes.new()
+    sent: u64 = 0
+    gone: bool = false
+    ready: bool = false
+    reads: bool = false
+    writes: bool = false
+    forms: bool = false
+    last_id: u64 = 0
+    models: Vec<app.types.Model> = []
+}
+
+/// What a session waits for from the editor.
+@derive(Copy, Eq) priv enum Wait { Nothing, Permission, File, Answers }
+
+/// How often the output of a running command is sent, and how much of its end.
+priv const SHOW_MS: u64 = 500
+priv const SHOW_BYTES: u64 = 4096
+
+/// A tool call the editor shows as unfinished: the agent's id for it, "" once it is done, and ours, which is unique in the session.
+/// `shown` is how much of its output has been sent.
+priv struct Open { id: str, number: u64, name: str, path: str, shown: u64 = 0 }
+
+/// A closed session keeps its place, without its name.
+priv struct Session {
+    agent: app.agent.Agent
+    /// The ids of the unanswered `session/prompt` requests, as JSON.
+    prompts: Vec<str> = []
+    /// How many of them, the newest, came during a turn and are not part of it yet.
+    late: u64 = 0
+    text: std.bytes.Bytes = std.bytes.Bytes.new()
+    thought: bool = false
+    message: u64 = 0
+    open: Vec<Open> = []
+    calls: u64 = 0
+    /// When output was last sent, and whether there is more by now.
+    shown_ms: u64 = 0
+    more: bool = false
+    wait: Wait = .Nothing
+    wait_id: u64 = 0
+    questions: Option<app.question.Ask> = .None
+    cancelled: bool = false
+    compacting: bool = false
+    failed: str = ""
+    titled: bool = false
+    /// Of the turns before this one, in millionths of a dollar.
+    cost: u64 = 0
+}
+
+priv struct Server {
+    cfg: app.config.Config
+    client: Client = Client {}
+    sessions: Vec<Session> = []
+    input: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Input before this has no line end.
+    searched: u64 = 0
+    skipping: bool = false
+    buf: Vec<u8> = []
+    models_h: i32 = -1
+    models_asked: bool = false
+    models_body: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+@overflow(wrap)
+pub fn run(args: app.cli.Args, move cfg: app.config.Config) -> u8 needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    if !args.model.is_empty() { cfg.model = args.model.clone() }
+    if !args.effort.is_empty() { cfg.effort = args.effort.clone() }
+    if args.mode is .Some(m) { cfg.mode = m }
+    app.sys.C.pipe_open()
+    let s = Server { cfg: move cfg }
+    s.buf = std.Vec.zeroed_u8(READ_BUF)
+    let open = true
+    while open && !s.client.gone {
+        let ev = app.sys.C.wait(timeout(s))
+        if (ev & app.sys.EV_QUIT) != 0 { break }
+        if (ev & app.sys.EV_STDIN) != 0 { open = read_input(mut s) }
+        poll_models(mut s)
+        if behind(s.client) < MAX_BEHIND {
+            for i in 0..s.sessions.len() { drive(mut s.client, mut s.sessions[i]) }
+        }
+        flush(mut s.client)
+    }
+    for i in 0..s.sessions.len() { close(mut s.client, mut s.sessions[i]) }
+    let until = app.sys.C.now_ms() + 1000
+    flush(mut s.client)
+    while behind(s.client) > 0 && !s.client.gone && app.sys.C.now_ms() < until {
+        let _ = app.sys.C.wait(100)
+        flush(mut s.client)
+    }
+    0
+}
+
+priv fn timeout(s: Server) -> i32 needs { app.sys.C } {
+    if behind(s.client) >= MAX_BEHIND { return -1 }
+    let best: i32 = -1
+    for x in s.sessions {
+        let t = app.agent.Agent.timeout_ms(x.agent)
+        if x.more && (t < 0 || t > SHOW_MS.to_i32()) { t = SHOW_MS.to_i32() }
+        if t >= 0 && (best < 0 || t < best) { best = t }
+    }
+    best
+}
+
+// ---- the wire
+
+@overflow(wrap)
+priv fn behind(c: Client) -> u64 { c.out.len() - c.sent }
+
+@overflow(wrap)
+priv fn flush(mut c: Client) needs { app.sys.C } {
+    while behind(c) > 0 && !c.gone {
+        let n = app.sys.C.pipe_write(c.out.view_of()[c.sent..c.out.len()])
+        if n == 0 { return }
+        if n < 0 { c.gone = true } else { c.sent += n.to_u64() }
+    }
+    c.sent = 0
+    if c.out.len() > READ_BUF { c.out = std.bytes.Bytes.new() } else { c.out.clear() }
+}
+
+/// False at the end of the input.
+priv fn read_input(mut s: Server) -> bool needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    loop {
+        let n = app.sys.C.stdin_read(mut s.buf)
+        if n == 0 { return true }
+        if n > 0 { s.input.push_bytes(s.buf[0..n.to_u64()]) }
+        take_lines(mut s, n < 0)
+        if n < 0 { return false }
+    }
+}
+
+@overflow(wrap)
+priv fn take_lines(mut s: Server, last: bool) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    let input = std.mem.take(mut s.input)
+    let n = input.len()
+    let from: u64 = 0
+    let at = s.searched
+    loop {
+        let end = std.bytes.find_byte(input.view_of(), at, n, '\n')
+        if end >= n && !(last && from < n) { break }
+        if !s.skipping { take_line(mut s, input.view_of()[from..end]) }
+        s.skipping = false
+        from = std.num.min(end + 1, n)
+        at = from
+    }
+    if n - from > MAX_LINE {
+        if !s.skipping { refuse(mut s.client, "null", BAD_REQUEST, "The message is too long") }
+        s.skipping = true
+        from = n
+    }
+    if from > 0 { input.consume(from) }
+    s.searched = input.len()
+    s.input = input
+}
+
+priv fn take_line(mut s: Server, line: [u8]) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    let text = std.text.from_utf8_slice(line) ?? {
+        refuse(mut s.client, "null", PARSE_ERROR, "The message is not UTF-8")
+        return
+    }
+    if text.trim_view().is_empty() { return }
+    if !app.json.is_object(text) {
+        let valid = app.json.validate(text) is .None
+        refuse(mut s.client, "null", if valid { BAD_REQUEST } else { PARSE_ERROR }, if valid { "Not a request" } else { "The message is not JSON" })
+        return
+    }
+    let id = raw(text, "id").to_owned()
+    let method = string(text, "method")
+    let first: u8 = if id.is_empty() { 0 } else { id.byte(0) }
+    if first == '{' || first == '[' || first == 't' || first == 'f' {
+        refuse(mut s.client, "null", BAD_REQUEST, "The id must be a number or a string")
+    } else if method.is_empty() {
+        let result: view str = raw(text, "result")
+        let error: view str = raw(text, "error")
+        if result.is_empty() && error.is_empty() {
+            refuse(mut s.client, if first == 0 { "null" } else { id }, BAD_REQUEST, "A request needs a method")
+        } else {
+            take_answer(mut s, id, result, error)
+        }
+    } else if first == 0 {
+        take_note(mut s, method, raw(text, "params"))
+    } else {
+        take_request(mut s, id, method, raw(text, "params"))
+    }
+}
+
+/// The JSON value at `key`, or "" when `text` is no object or has no such key.
+priv fn raw(text: str, key: str) -> view str from { text } {
+    let bytes: [u8] = text
+    let pos: u64 = 0
+    loop {
+        let .Some(step) = app.json.next_field(bytes, pos) else { break }
+        let .Some(f) = step.0 else { break }
+        pos = step.1
+        if app.json.key_is(bytes, f.key_start, f.key_end, key) {
+            let value: view str = text[f.val_start..f.val_end]
+            return value
+        }
+    }
+    let none: view str = text[0..0]
+    none
+}
+
+@inline(never)
+priv fn string(text: str, key: str) -> str { app.json.text_at(text, key) ?? "" }
+
+/// The elements of a JSON array, as JSON.
+priv fn elements(list: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if app.json.array_items(list, 0, list.len()) is .Some(spans) {
+        for span in spans { out.push(list[span.0..span.1].clone()) }
+    }
+    out
+}
+
+@inline(never)
+priv fn put(mut c: Client, text: str) { c.out.push_str(text) }
+
+/// `lead` as it is, and `text` as a JSON string.
+@inline(never)
+priv fn put_text(mut c: Client, lead: str, text: str) {
+    c.out.push_str(lead)
+    app.json.quote(mut c.out, text)
+}
+
+/// The same for text from the model or a tool, without what a terminal would obey.
+@inline(never)
+@overflow(wrap)
+priv fn put_plain(mut c: Client, lead: str, text: str) {
+    let bytes: [u8] = text
+    let n = bytes.len
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let b: u8 = bytes[i]
+        i += 1
+        if b == 0x1b && i < n && bytes[i] == '[' {
+            i += 1
+            while i < n && (bytes[i] < 0x40 || bytes[i] > 0x7e) { i += 1 }
+            i += 1
+        } else if (b >= ' ' && b != 0x7f) || b == '\n' || b == '\t' {
+            out.push_byte(b)
+        }
+    }
+    put_text(mut c, lead, out.into_str_lossy())
+}
+
+@inline(never)
+priv fn put_number(mut c: Client, lead: str, n: u64) {
+    c.out.push_str(lead)
+    c.out.push_u64(n)
+}
+
+@inline(never)
+priv fn head(mut c: Client, id: str, next: str) {
+    put(mut c, "{\"jsonrpc\":\"2.0\",\"id\":")
+    put(mut c, id)
+    put(mut c, next)
+}
+
+@inline(never)
+priv fn reply(mut c: Client, id: str, result: str) {
+    head(mut c, id, ",\"result\":")
+    put(mut c, result)
+    put(mut c, "}\n")
+}
+
+@inline(never)
+priv fn refuse(mut c: Client, id: str, code: i64, why: str) {
+    head(mut c, id, ",\"error\":{\"code\":")
+    c.out.push_i64(code)
+    put_plain(mut c, ",\"message\":", why)
+    put(mut c, "}}\n")
+}
+
+priv fn unknown_session(mut c: Client, id: str, session: str) {
+    head(mut c, id, ",\"error\":{\"code\":-32002,\"message\":\"No such session\",\"data\":{\"sessionId\":")
+    put_text(mut c, "", session)
+    put(mut c, "}}}\n")
+}
+
+/// Starts an update of the session; `end` closes it.
+@inline(never)
+priv fn update(mut c: Client, x: Session, kind: str) {
+    put_text(mut c, "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":", x.agent.session)
+    put_text(mut c, ",\"update\":{\"sessionUpdate\":", kind)
+}
+
+priv fn end(mut c: Client) { put(mut c, "}}}\n") }
+
+/// Starts a request to the editor about the session, which then waits for the answer; "}}" closes it.
+@overflow(wrap)
+priv fn ask(mut c: Client, mut x: Session, wait: Wait, method: str) {
+    c.last_id += 1
+    x.wait = wait
+    x.wait_id = c.last_id
+    head(mut c, "${c.last_id}", ",\"method\":")
+    put_text(mut c, "", method)
+    put_text(mut c, ",\"params\":{\"sessionId\":", x.agent.session)
+}
+
+// ---- from the editor
+
+priv fn find(s: Server, session: str) -> Option<u64> {
+    for i in 0..s.sessions.len() {
+        if s.sessions[i].agent.session == session && !session.is_empty() { return .Some(i) }
+    }
+    .None
+}
+
+priv fn take_note(mut s: Server, method: str, params: str) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    let session = string(params, "sessionId")
+    let id: view str = raw(params, "requestId")
+    for i in 0..s.sessions.len() {
+        let meant = if method == "session/cancel" { s.sessions[i].agent.session == session } else { method == "$$/cancel_request" && s.sessions[i].prompts.contains(id) }
+        if meant { cancel(mut s.client, mut s.sessions[i]) }
+    }
+}
+
+priv fn take_request(mut s: Server, id: str, method: str, params: str) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    if method == "initialize" {
+        initialize(mut s.client, id, params)
+    } else if !s.client.ready {
+        refuse(mut s.client, id, BAD_REQUEST, "Call initialize first")
+    } else if !params.is_empty() && params.byte(0) != '{' {
+        refuse(mut s.client, id, BAD_PARAMS, "params must be an object")
+    } else if method == "authenticate" {
+        s.cfg.key = app.config.load().key
+        for x in mut s.sessions { x.agent.cfg.key = s.cfg.key.clone() }
+        if has_key(s.cfg) { reply(mut s.client, id, "{}") } else { refuse(mut s.client, id, NO_KEY, KEY_HINT) }
+    } else if method == "session/list" {
+        list_sessions(mut s.client, id, params)
+    } else if method == "session/new" || method == "session/load" || method == "session/resume" {
+        open_session(mut s, id, method, params)
+    } else {
+        let session = string(params, "sessionId")
+        let i = find(s, session) ?? s.sessions.len()
+        let known = i < s.sessions.len()
+        if method == "session/close" {
+            if known { close(mut s.client, mut s.sessions[i]) }
+            reply(mut s.client, id, "{}")
+        } else if method != "session/prompt" && method != "session/set_mode" && method != "session/set_config_option" {
+            refuse(mut s.client, id, NO_METHOD, "Method not found: $method")
+        } else if !known {
+            unknown_session(mut s.client, id, session)
+        } else if method == "session/prompt" {
+            prompt(mut s.client, mut s.sessions[i], id, params)
+        } else {
+            set_option(mut s.client, mut s.sessions[i], id, method == "session/set_mode", params)
+        }
+    }
+}
+
+priv fn has_key(cfg: app.config.Config) -> bool { !cfg.key.is_empty() || cfg.base != DEFAULT_BASE }
+
+priv fn initialize(mut c: Client, id: str, params: str) {
+    if app.json.num_at(params, "protocolVersion") is .None {
+        refuse(mut c, id, BAD_PARAMS, "protocolVersion must be a number")
+        return
+    }
+    let caps: view str = raw(params, "clientCapabilities")
+    let files: view str = raw(caps, "fs")
+    c.reads = app.json.bool_at(files, "readTextFile") ?? false
+    c.writes = app.json.bool_at(files, "writeTextFile") ?? false
+    c.forms = raw(raw(caps, "elicitation"), "form").starts_with("{")
+    c.ready = true
+    head(mut c, id, ",\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":true,\"promptCapabilities\":{\"image\":false,\"audio\":false,\"embeddedContext\":true},\"mcpCapabilities\":{\"http\":true,\"sse\":false},\"sessionCapabilities\":{\"list\":{},\"resume\":{},\"close\":{}}},\"agentInfo\":")
+    put_text(mut c, "{\"name\":", app.NAME)
+    put_text(mut c, ",\"title\":", app.NAME)
+    put_text(mut c, ",\"version\":", app.VERSION)
+    put(mut c, "},\"authMethods\":[{\"name\":\"AI Gateway key\",")
+    if app.json.bool_at(raw(caps, "auth"), "terminal") ?? false {
+        put(mut c, "\"id\":\"login\",\"type\":\"terminal\",\"description\":\"Asks for the key in a terminal and saves it\",\"args\":[\"login\"]}]}}\n")
+    } else {
+        put_text(mut c, "\"id\":\"key\",\"description\":", KEY_HINT)
+        put(mut c, "}]}}\n")
+    }
+}
+
+@overflow(wrap)
+priv fn open_session(mut s: Server, id: str, method: str, params: str) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    let cwd = string(params, "cwd")
+    if !cwd.starts_with("/") || !is_folder(cwd) {
+        refuse(mut s.client, id, BAD_PARAMS, "cwd must be the absolute path of a folder")
+        return
+    }
+    if !has_key(s.cfg) {
+        refuse(mut s.client, id, NO_KEY, KEY_HINT)
+        return
+    }
+    let fresh = method == "session/new"
+    // The id comes from the clock, and two sessions can start in one millisecond.
+    let now = app.sys.C.unix_ms()
+    let name = if fresh { app.session.new_id(now) } else { string(params, "sessionId") }
+    while fresh && find(s, name) is .Some(_) {
+        now += 1
+        name = app.session.new_id(now)
+    }
+    if find(s, name) is .Some(i) { close(mut s.client, mut s.sessions[i]) }
+    let agent = app.agent.Agent.new(s.cfg.clone(), cwd, name)
+    if !fresh {
+        let .Some(saved) = app.session.load(name) else {
+            unknown_session(mut s.client, id, name)
+            return
+        }
+        agent.msgs = saved
+    }
+    agent.undo.editor.reads = s.client.reads
+    agent.undo.editor.writes = s.client.writes
+    let hub = app.mcp.Hub.new(cwd)
+    for server in elements(raw(params, "mcpServers")) { hub.add(string(server, "name"), mcp_entry(server), false) }
+    agent.hub.push(move hub)
+    s.sessions.push(Session { agent: move agent, titled: !fresh })
+    let i = s.sessions.len() - 1
+    if method == "session/load" { replay(mut s.client, mut s.sessions[i]) }
+    put_session(mut s.client, mut s.sessions[i], id, fresh)
+    put_commands(mut s.client, s.sessions[i])
+    start_models(mut s)
+}
+
+priv fn is_folder(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) ?? return false
+    st.kind is .Dir
+}
+
+priv fn put_session(mut c: Client, mut x: Session, id: str, fresh: bool) {
+    sync_context(c, mut x)
+    head(mut c, id, ",\"result\":{")
+    if fresh {
+        put_text(mut c, "\"sessionId\":", x.agent.session)
+        put(mut c, ",")
+    }
+    put_text(mut c, "\"modes\":{\"currentModeId\":", mode_id(x.agent.cfg.mode))
+    put(mut c, ",\"availableModes\":")
+    put_modes(mut c, "{\"id\":")
+    put(mut c, "},\"configOptions\":")
+    put_options(mut c, x)
+    put(mut c, "}}\n")
+}
+
+/// A server of the protocol as mcp.json has it: there `env` and `headers` are objects, here lists of names and values.
+priv fn mcp_entry(server: str) -> str {
+    let out = Client {}
+    let http = !raw(server, "url").is_empty()
+    put(mut out, if http { "{\"url\":" } else { "{\"command\":" })
+    put(mut out, raw(server, if http { "url" } else { "command" }))
+    let args: view str = raw(server, "args")
+    if !args.is_empty() {
+        put(mut out, ",\"args\":")
+        put(mut out, args)
+    }
+    let lead: str = if http { ",\"headers\":{" } else { ",\"env\":{" }
+    for pair in elements(raw(server, if http { "headers" } else { "env" })) {
+        put_text(mut out, lead, string(pair, "name"))
+        put_text(mut out, ":", string(pair, "value"))
+        lead = ","
+    }
+    put(mut out, if lead == "," { "}}" } else { "}" })
+    std.mem.take(mut out.out).into_str_lossy()
+}
+
+@overflow(wrap)
+priv fn list_sessions(mut c: Client, id: str, params: str) needs { std.sys.Fs, std.sys.Env } {
+    let cursor = string(params, "cursor")
+    let from = number(if cursor.is_empty() { "0" } else { cursor }) ?? {
+        refuse(mut c, id, BAD_PARAMS, "Unknown cursor")
+        return
+    }
+    let list = app.session.recent(string(params, "cwd"), std.u64.saturating_add(from, PAGE + 1))
+    head(mut c, id, ",\"result\":{\"sessions\":[")
+    let n = from
+    while n < list.len() && n - from < PAGE {
+        put_text(mut c, if n > from { ",{\"sessionId\":" } else { "{\"sessionId\":" }, list[n].id)
+        put_text(mut c, ",\"cwd\":", list[n].cwd)
+        put_plain(mut c, ",\"title\":", list[n].title)
+        put_text(mut c, ",\"updatedAt\":", date(list[n].used_ms))
+        put(mut c, "}")
+        n += 1
+    }
+    put(mut c, "]")
+    if list.len() > n { put_text(mut c, ",\"nextCursor\":", "$n") }
+    put(mut c, "}}\n")
+}
+
+priv fn number(digits: str) -> Option<u64> { app.json.number_span(digits, 0, digits.len()) }
+
+@overflow(wrap)
+priv fn date(ms: u64) -> str { std.time.format_rfc3339(std.time.Timestamp { ns: ms.to_i64() * 1_000_000 }) }
+
+priv fn prompt(mut c: Client, mut x: Session, id: str, params: str) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    let text = std.bytes.Bytes.new()
+    let context = std.bytes.Bytes.new()
+    for block in elements(raw(params, "prompt")) {
+        let kind = string(block, "type")
+        if kind == "text" {
+            text.push_str(string(block, "text"))
+        } else if kind == "resource_link" {
+            text.push_str(place(string(block, "uri"), x.agent.cwd))
+        } else if kind == "resource" {
+            let file: view str = raw(block, "resource")
+            let name = place(string(file, "uri"), x.agent.cwd)
+            text.push_str(name)
+            if raw(file, "text").is_empty() { continue }
+            context.push_str("\n\n<context path=\"$name\">\n${string(file, "text")}\n</context>")
+        } else {
+            refuse(mut c, id, BAD_PARAMS, "Prompts cannot have content of the type $kind")
+            return
+        }
+    }
+    text.push_bytes(context.view_of())
+    let words = text.into_str_lossy()
+    let compact = words.trim_view() == "/compact"
+    if words.trim_view().is_empty() {
+        refuse(mut c, id, BAD_PARAMS, "The prompt is empty")
+    } else if !has_key(x.agent.cfg) {
+        refuse(mut c, id, NO_KEY, KEY_HINT)
+    } else if compact && x.agent.phase != .Idle {
+        refuse(mut c, id, BAD_REQUEST, "The agent is still working")
+    } else {
+        x.prompts.push(id.clone())
+        if compact {
+            x.compacting = true
+            x.agent.compact()
+            if x.agent.phase == .Idle { compacted(mut c, mut x, "There is nothing to compact yet.") }
+            return
+        }
+        if app.commands.parse(words) is .Some(pair) && pair.0 is .Unknown(word) {
+            for skill in app.skills.items(x.agent.cwd) {
+                if skill.value == word { words = "Use the skill `$word`. ${pair.1}" }
+            }
+        }
+        if x.agent.phase != .Idle { x.late += 1 }
+        x.agent.submit(words)
+    }
+}
+
+/// A file URI as the path in it, short inside `cwd`; other URIs stay.
+@overflow(wrap)
+priv fn place(uri: str, cwd: str) -> str {
+    if !uri.starts_with("file://") { return uri.clone() }
+    let out = std.bytes.Bytes.with_capacity(uri.len())
+    let i: u64 = 7
+    while i < uri.len() {
+        let hex = byte_of_hex(uri, i)
+        out.push_byte(hex ?? uri.byte(i))
+        i += if hex is .None { 1 } else { 3 }
+    }
+    let path = out.into_str_lossy()
+    if path.starts_with("$cwd/") { path[cwd.len() + 1..].clone() } else { path }
+}
+
+/// The byte that "%2F" names.
+@overflow(wrap)
+priv fn byte_of_hex(text: str, at: u64) -> Option<u8> {
+    if text.byte(at) != '%' || at + 3 > text.len() { return .None }
+    let value: u8 = 0
+    for i in at + 1..at + 3 {
+        let b: u8 = text.byte(i) | 32
+        let digit: u8 = if b >= 'a' { b - 'a' + 10 } else { text.byte(i) - '0' }
+        if digit > 15 { return .None }
+        value = value * 16 + digit
+    }
+    .Some(value)
+}
+
+/// An answer to one of our requests. A late one, for a turn that was cancelled, finds nobody waiting.
+priv fn take_answer(mut s: Server, id: str, result: str, error: str) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    let asked = number(id) ?? return
+    for i in 0..s.sessions.len() {
+        if s.sessions[i].wait != .Nothing && s.sessions[i].wait_id == asked { answer(mut s.client, mut s.sessions[i], result, error) }
+    }
+}
+
+priv fn answer(mut c: Client, mut x: Session, result: str, error: str) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    let wait = x.wait
+    x.wait = .Nothing
+    if wait == .File {
+        let content = app.json.text_at(result, "content")
+        let ok = error.is_empty() && (x.agent.undo.editor.unsaved is .Some(_) || content is .Some(_))
+        x.agent.editor_answer(ok, if ok { content ?? "" } else { string(error, "message") })
+    } else if wait == .Answers {
+        let .Some(q) = std.mem.take(mut x.questions) else { return }
+        x.agent.question_done(answers(q, result))
+    } else {
+        let outcome: view str = raw(result, "outcome")
+        if string(outcome, "outcome") == "cancelled" {
+            cancel(mut c, mut x)
+            return
+        }
+        let option = string(outcome, "optionId")
+        let choice: u64 = if option == "once" { 0 } else if option == "always" { 1 } else { 2 }
+        x.agent.answer(choice)
+        // The question about the folder's MCP servers belongs to no call.
+        if find_open(x, "mcp") is .Some(at) { finish_call(mut c, mut x, at, choice != 2, "", "") }
+    }
+}
+
+/// Stops the turn at once; the prompt is answered before this returns.
+priv fn cancel(mut c: Client, mut x: Session) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    if x.agent.phase == .Idle { return }
+    if x.wait == .Answers {
+        put_number(mut c, "{\"jsonrpc\":\"2.0\",\"method\":\"$$/cancel_request\",\"params\":{\"requestId\":", x.wait_id)
+        put(mut c, "}}\n")
+    }
+    x.wait = .Nothing
+    x.cancelled = true
+    x.agent.cancel()
+    drive(mut c, mut x)
+}
+
+/// Ends everything the session runs, and forgets it.
+priv fn close(mut c: Client, mut x: Session) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    cancel(mut c, mut x)
+    x.agent.jobs_stop_all()
+    if x.agent.hub.len() > 0 { app.mcp.Hub.stop(mut x.agent.hub[0]) }
+    x.agent.session = ""
+    x.agent.msgs = []
+}
+
+// ---- options
+
+priv fn mode_id(m: app.types.Mode) -> str {
+    match m {
+        .Auto => "auto",
+        .Ask => "ask",
+        .Full => "full",
+    }
+}
+
+priv fn put_choice(mut c: Client, lead: str, value: str, name: str, about: str) {
+    put_text(mut c, lead, value)
+    put_text(mut c, ",\"name\":", name)
+    if !about.is_empty() { put_text(mut c, ",\"description\":", about) }
+    put(mut c, "}")
+}
+
+/// `lead` comes before the id of each.
+priv fn put_modes(mut c: Client, lead: str) {
+    put(mut c, "[")
+    put_choice(mut c, lead, "auto", "Auto", "Asks only before risky actions")
+    put(mut c, ",")
+    put_choice(mut c, lead, "ask", "Ask", "Asks before every change and command")
+    put(mut c, ",")
+    put_choice(mut c, lead, "full", "Full access", "Never asks")
+    put(mut c, "]")
+}
+
+priv fn put_options(mut c: Client, x: Session) {
+    let model = x.agent.cfg.model.clone()
+    let effort = x.agent.cfg.effort.clone()
+    if effort.is_empty() { effort = "default" }
+    put_text(mut c, "[{\"id\":\"mode\",\"name\":\"Mode\",\"category\":\"mode\",\"type\":\"select\",\"currentValue\":", mode_id(x.agent.cfg.mode))
+    put(mut c, ",\"options\":")
+    put_modes(mut c, "{\"value\":")
+    put_text(mut c, "},{\"id\":\"model\",\"name\":\"Model\",\"category\":\"model\",\"type\":\"select\",\"currentValue\":", model)
+    put(mut c, ",\"options\":[")
+    let listed = false
+    for n in 0..c.models.len() {
+        let id = c.models[n].id.clone()
+        if id == model { listed = true }
+        put_choice(mut c, if n == 0 { "{\"value\":" } else { ",{\"value\":" }, id, id, "")
+    }
+    if !listed { put_choice(mut c, if c.models.is_empty() { "{\"value\":" } else { ",{\"value\":" }, model, model, "") }
+    put_text(mut c, "]},{\"id\":\"effort\",\"name\":\"Effort\",\"category\":\"thought_level\",\"type\":\"select\",\"currentValue\":", effort)
+    let lead = ",\"options\":[{\"value\":"
+    for level in EFFORTS {
+        put_choice(mut c, lead, level, level, "")
+        lead = ",{\"value\":"
+    }
+    if !is_effort(effort) { put_choice(mut c, lead, effort, effort, "") }
+    put(mut c, "]}]")
+}
+
+priv const EFFORTS: [str; 4] = ["default", "low", "medium", "high"]
+
+priv fn is_effort(value: str) -> bool {
+    for level in EFFORTS {
+        if value == level { return true }
+    }
+    false
+}
+
+priv fn send_options(mut c: Client, x: Session) {
+    update(mut c, x, "config_option_update")
+    put(mut c, ",\"configOptions\":")
+    put_options(mut c, x)
+    end(mut c)
+}
+
+/// `legacy` is session/set_mode, from before there were options.
+priv fn set_option(mut c: Client, mut x: Session, id: str, legacy: bool, params: str) {
+    let option = if legacy { "mode" } else { string(params, "configId") }
+    let value = string(params, if legacy { "modeId" } else { "value" })
+    let ok = false
+    if option == "mode" {
+        for mode in [app.types.Mode.Auto, app.types.Mode.Ask, app.types.Mode.Full] {
+            if value == mode_id(mode) {
+                x.agent.cfg.mode = mode
+                ok = true
+            }
+        }
+    } else if option == "model" {
+        ok = !value.is_empty() && (c.models.is_empty() || value == x.agent.cfg.model)
+        for m in c.models {
+            if m.id == value { ok = true }
+        }
+        if ok { x.agent.cfg.model = value.clone() }
+        sync_context(c, mut x)
+    } else if option == "effort" && is_effort(value) {
+        x.agent.cfg.effort = if value == "default" { "" } else { value.clone() }
+        ok = true
+    }
+    if !ok {
+        refuse(mut c, id, BAD_PARAMS, "No such option or value")
+        return
+    }
+    if legacy {
+        reply(mut c, id, "{}")
+        send_options(mut c, x)
+        return
+    }
+    head(mut c, id, ",\"result\":{\"configOptions\":")
+    put_options(mut c, x)
+    put(mut c, "}}\n")
+    if option == "mode" {
+        update(mut c, x, "current_mode_update")
+        put_text(mut c, ",\"currentModeId\":", value)
+        end(mut c)
+    }
+}
+
+priv fn put_commands(mut c: Client, x: Session) needs { std.sys.Fs, std.sys.Env } {
+    update(mut c, x, "available_commands_update")
+    put(mut c, ",\"availableCommands\":[{\"name\":\"compact\",\"description\":\"Summarize the conversation to free context\"}")
+    for skill in app.skills.items(x.agent.cwd) {
+        put_text(mut c, ",{\"name\":", skill.value)
+        put_plain(mut c, ",\"description\":", skill.about)
+        put(mut c, ",\"input\":{\"hint\":\"what to do\"}}")
+    }
+    put(mut c, "]")
+    end(mut c)
+}
+
+/// The catalog comes with the first session: the editor shows it, and it says how large the contexts are.
+priv fn start_models(mut s: Server) needs { app.sys.C } {
+    if s.models_asked { return }
+    s.models_asked = true
+    let headers = "Accept: application/json\n"
+    if !s.cfg.key.is_empty() { headers.push("Authorization: Bearer ${s.cfg.key}\n") }
+    s.models_h = app.sys.C.net_open("${s.cfg.base}/models", headers, "")
+}
+
+priv fn poll_models(mut s: Server) needs { app.sys.C } {
+    if s.models_h < 0 { return }
+    let status = app.sys.C.net_status(s.models_h)
+    if status == 0 { return }
+    loop {
+        let n = if status == 200 && s.models_body.len() < MAX_LINE { app.sys.C.net_read(s.models_h, mut s.buf) } else { -1 }
+        if n == 0 { return }
+        if n < 0 { break }
+        s.models_body.push_bytes(s.buf[0..n.to_u64()])
+    }
+    app.sys.C.net_close(s.models_h)
+    s.models_h = -1
+    s.client.models = app.models.parse(s.models_body.view_of())
+    s.models_body = std.bytes.Bytes.new()
+    for i in 0..s.sessions.len() {
+        if s.sessions[i].agent.session.is_empty() || s.client.models.is_empty() { continue }
+        sync_context(s.client, mut s.sessions[i])
+        send_options(mut s.client, s.sessions[i])
+    }
+}
+
+priv fn sync_context(c: Client, mut x: Session) {
+    for m in c.models {
+        if m.id == x.agent.cfg.model { x.agent.context = m.context }
+    }
+}
+
+// ---- from the agent
+
+priv fn drive(mut c: Client, mut x: Session) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    if x.agent.jobs_count() > 0 { let _ = x.agent.poll_jobs() }
+    let events: Vec<app.agent.Event> = []
+    x.agent.poll(mut events)
+    for e in move events {
+        match e {
+            .Text(t) => say(mut c, mut x, false, t),
+            .Reasoning(t) => say(mut c, mut x, true, t),
+            .TextEnd => end_message(mut c, mut x),
+            .CallBegan(call) => {
+                end_message(mut c, mut x)
+                begin_call(mut c, mut x, call, "in_progress")
+            }
+            .CallDone(r) => {
+                if find_open(x, r.id) is .Some(at) { finish_call(mut c, mut x, at, r.ok, r.label, r.output) }
+            }
+            .StepEnd => send_usage(mut c, x),
+            .NeedApproval(call) => {
+                end_message(mut c, mut x)
+                ask_permission(mut c, mut x, call)
+            }
+            .Question(q) => ask_questions(mut c, mut x, move q),
+            .Failed(why) => { x.failed = if why.is_empty() { "The turn failed" } else { why } }
+            .Compacted => {
+                if x.compacting { compacted(mut c, mut x, "Compacted the conversation.") }
+            }
+            .Joined(n) => { x.late = std.u64.saturating_sub(x.late, n) }
+            .TurnEnd => end_turn(mut c, mut x),
+        }
+    }
+    send_text(mut c, mut x)
+    show_running(mut c, mut x)
+    if x.agent.phase == .Editor && x.wait == .Nothing { ask_file(mut c, mut x) }
+}
+
+/// Collects text, so that everything that came at once goes out as one update.
+priv fn say(mut c: Client, mut x: Session, thought: bool, text: str) {
+    if x.thought != thought {
+        end_message(mut c, mut x)
+        x.thought = thought
+    }
+    x.text.push_str(text)
+}
+
+priv fn send_text(mut c: Client, mut x: Session) {
+    if x.text.is_empty() { return }
+    let text = std.mem.take(mut x.text).into_str_lossy()
+    put_chunk(mut c, x, if x.thought { "agent_thought_chunk" } else { "agent_message_chunk" }, text)
+}
+
+priv fn put_chunk(mut c: Client, x: Session, kind: str, text: str) {
+    update(mut c, x, kind)
+    put_number(mut c, ",\"messageId\":\"m", x.message)
+    put_plain(mut c, "\",\"content\":{\"type\":\"text\",\"text\":", text)
+    put(mut c, "}")
+    end(mut c)
+}
+
+/// What comes next is another message.
+@overflow(wrap)
+priv fn end_message(mut c: Client, mut x: Session) {
+    send_text(mut c, mut x)
+    x.message += 1
+}
+
+priv fn compacted(mut c: Client, mut x: Session, text: str) needs { app.sys.C } {
+    say(mut c, mut x, false, text)
+    x.agent.ended = x.agent.used
+    end_turn(mut c, mut x)
+}
+
+@overflow(wrap)
+priv fn end_turn(mut c: Client, mut x: Session) needs { app.sys.C } {
+    end_message(mut c, mut x)
+    for at in 0..x.open.len() {
+        if !x.open[at].id.is_empty() { finish_call(mut c, mut x, at, false, "", "") }
+    }
+    x.open.clear()
+    // The next turn may have begun, and counts for itself.
+    x.cost += x.agent.ended.cost
+    if x.agent.phase == .Idle { x.agent.used.cost = 0 }
+    send_usage(mut c, x)
+    if !x.titled { send_title(mut c, mut x) }
+    let failed = std.mem.take(mut x.failed)
+    let done = std.mem.take(mut x.prompts)
+    if x.cancelled { x.late = 0 }
+    // A prompt sent during the turn ends with it, unless it came too late to join: then it begins the next one.
+    let ended = std.u64.saturating_sub(done.len(), x.late)
+    for n in 0..done.len() {
+        if n >= ended { x.prompts.push(done[n].clone()) }
+        else if x.cancelled { reply(mut c, done[n], "{\"stopReason\":\"cancelled\"}") }
+        else if failed.is_empty() { reply(mut c, done[n], "{\"stopReason\":\"end_turn\"}") }
+        else if x.agent.limit == .Steps { reply(mut c, done[n], "{\"stopReason\":\"max_turn_requests\"}") }
+        else { refuse(mut c, done[n], if failed.starts_with(app.stream.BAD_KEY) { NO_KEY } else { INTERNAL }, failed) }
+    }
+    x.cancelled = false
+    x.compacting = false
+}
+
+priv fn send_title(mut c: Client, mut x: Session) needs { app.sys.C } {
+    for m in x.agent.msgs {
+        if m.role != .User { continue }
+        update(mut c, x, "session_info_update")
+        put_plain(mut c, ",\"title\":", app.session.first_line_cut(m.text))
+        put_text(mut c, ",\"updatedAt\":", date(app.sys.C.unix_ms()))
+        end(mut c)
+        x.titled = true
+        return
+    }
+}
+
+@overflow(wrap)
+priv fn send_usage(mut c: Client, x: Session) {
+    if x.agent.context == 0 { return }
+    let cost = x.cost + x.agent.used.cost
+    update(mut c, x, "usage_update")
+    put_number(mut c, ",\"used\":", app.compact.estimate(x.agent.msgs))
+    put_number(mut c, ",\"size\":", x.agent.context)
+    put_number(mut c, ",\"cost\":{\"currency\":\"USD\",\"amount\":", cost)
+    put(mut c, "e-6}")
+    end(mut c)
+}
+
+priv fn kind_of(name: str) -> str {
+    if name == "read" || name == "skill" { return "read" }
+    if name == "write" || name == "edit" { return "edit" }
+    if name == "bash" || name == "job" { return "execute" }
+    if name == "grep" || name == "glob" || name == "list" { return "search" }
+    if name == "fetch" || name == "search_web" { return "fetch" }
+    "other"
+}
+
+/// What a call does: the fields after its id, up to its status.
+priv fn put_call(mut c: Client, call: app.types.ToolCall, path: str, status: str) {
+    let command = if call.name == "bash" || call.name == "job" { string(call.args, "command") } else { "" }
+    let kind = kind_of(call.name)
+    put_plain(mut c, "\",\"title\":", if command.is_empty() { app.tools.doing(call) } else { command })
+    put_text(mut c, ",\"name\":", call.name)
+    put_text(mut c, ",\"kind\":", kind)
+    put_text(mut c, ",\"status\":", status)
+    if !path.is_empty() { put_place(mut c, path, app.json.num_at(call.args, "offset") ?? 0) }
+    // The texts of a change are in its diff.
+    if kind != "edit" && app.json.is_object(call.args) {
+        put(mut c, ",\"rawInput\":")
+        put(mut c, call.args.replace("\n", " ").replace("\r", " "))
+    }
+}
+
+priv fn put_place(mut c: Client, path: str, line: u64) {
+    put_text(mut c, ",\"locations\":[{\"path\":", path)
+    if line > 0 { put_number(mut c, ",\"line\":", line) }
+    put(mut c, "}]")
+}
+
+priv fn path_of(x: Session, call: app.types.ToolCall) -> str needs { std.sys.Env } {
+    let path = string(call.args, "path")
+    if path.is_empty() { "" } else { app.files.resolve(path, x.agent.cwd) }
+}
+
+priv fn find_open(x: Session, id: str) -> Option<u64> {
+    for at in 0..x.open.len() {
+        if x.open[at].id == id { return .Some(at) }
+    }
+    .None
+}
+
+/// Shows the call, or that it runs now.
+@overflow(wrap)
+priv fn begin_call(mut c: Client, mut x: Session, call: app.types.ToolCall, status: str) needs { std.sys.Env } {
+    if find_open(x, call.id) is .Some(at) {
+        update(mut c, x, "tool_call_update")
+        put_number(mut c, ",\"toolCallId\":\"call_", x.open[at].number)
+        put_text(mut c, "\",\"status\":", status)
+    } else {
+        x.calls += 1
+        let path = path_of(x, call)
+        update(mut c, x, "tool_call")
+        put_number(mut c, ",\"toolCallId\":\"call_", x.calls)
+        put_call(mut c, call, path, status)
+        x.open.push(Open { id: call.id.clone(), number: x.calls, name: call.name.clone(), path: path })
+    }
+    end(mut c)
+}
+
+/// Sends what the running commands have printed so far.
+@overflow(wrap)
+priv fn show_running(mut c: Client, mut x: Session) needs { app.sys.C } {
+    x.more = false
+    if x.agent.proc_jobs.is_empty() { return }
+    let now = app.sys.C.now_ms()
+    let early = now < x.shown_ms + SHOW_MS
+    for j in 0..x.agent.proc_jobs.len() {
+        let size = x.agent.proc_jobs[j].output.head.len() + x.agent.proc_jobs[j].output.tail.len()
+        let slot = x.agent.proc_jobs[j].slot
+        let id = if slot < x.agent.calls.len() { x.agent.calls[slot].id.clone() } else { x.agent.script_call.id.clone() }
+        let at = find_open(x, id) ?? continue
+        if x.open[at].shown == size { continue }
+        if early { x.more = true; continue }
+        x.shown_ms = now
+        x.open[at].shown = size
+        let text = std.bytes.Bytes.with_capacity(size)
+        text.push_bytes(x.agent.proc_jobs[j].output.head.view_of())
+        text.push_bytes(x.agent.proc_jobs[j].output.tail.view_of())
+        text.consume(std.u64.saturating_sub(size, SHOW_BYTES))
+        update(mut c, x, "tool_call_update")
+        put_number(mut c, ",\"toolCallId\":\"call_", x.open[at].number)
+        put(mut c, "\"")
+        put_output(mut c, "bash", text.into_str_lossy())
+        end(mut c)
+    }
+}
+
+/// Without a title and an output it only says how the call ended.
+priv fn finish_call(mut c: Client, mut x: Session, at: u64, ok: bool, title: str, output: str) {
+    x.open[at].id = ""
+    let name = x.open[at].name.clone()
+    let path = x.open[at].path.clone()
+    update(mut c, x, "tool_call_update")
+    put_number(mut c, ",\"toolCallId\":\"call_", x.open[at].number)
+    put(mut c, if ok { "\",\"status\":\"completed\"" } else { "\",\"status\":\"failed\"" })
+    if name != "bash" && !title.is_empty() { put_plain(mut c, ",\"title\":", title) }
+    if output.contains("\n@@ -") && kind_of(name) == "edit" {
+        put(mut c, ",\"content\":[")
+        let line = put_hunks(mut c, path, output)
+        put(mut c, "]")
+        put_place(mut c, path, line)
+    } else if !output.is_empty() {
+        put_output(mut c, name, output)
+    }
+    end(mut c)
+}
+
+/// The output as Markdown, which is how editors show it.
+priv fn put_output(mut c: Client, name: str, output: str) {
+    let kind = kind_of(name)
+    let text = output.clone()
+    if kind == "execute" || kind == "search" || name == "read" {
+        let fence = "```"
+        while output.contains(fence) { fence.push("`") }
+        text = "$fence\n${output.trim_end_view()}\n$fence"
+    }
+    put_plain(mut c, ",\"content\":[{\"type\":\"content\",\"content\":{\"type\":\"text\",\"text\":", text)
+    put(mut c, "}}]")
+}
+
+/// `old` and `new` are JSON.
+priv fn put_diff(mut c: Client, first: bool, path: str, old: str, new: str) {
+    put_text(mut c, if first { "{\"type\":\"diff\",\"path\":" } else { ",{\"type\":\"diff\",\"path\":" }, path)
+    put(mut c, ",\"oldText\":")
+    put(mut c, old)
+    put(mut c, ",\"newText\":")
+    put(mut c, new)
+    put(mut c, "}")
+}
+
+priv fn quoted(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 2)
+    app.json.quote(mut out, text)
+    out.into_str_lossy()
+}
+
+/// Every hunk of the unified diff in `output` as one change. Returns the first changed line.
+@overflow(wrap)
+priv fn put_hunks(mut c: Client, path: str, output: str) -> u64 {
+    let old = ""
+    let new = ""
+    let first = true
+    let line: u64 = 0
+    let changed = false
+    let pos = (output.find("\n@@ -") ?? return 0) + 1
+    while pos <= output.len() {
+        let end = output.find_from("\n", pos) ?? output.len()
+        let row: view str = output[pos..end]
+        let mark: u8 = if row.is_empty() { 0 } else { row.byte(0) }
+        if mark == ' ' || mark == '+' || mark == '-' {
+            if mark != ' ' { changed = true }
+            if !changed { line += 1 }
+            if mark != '+' { old.push(row[1..]); old.push("\n") }
+            if mark != '-' { new.push(row[1..]); new.push("\n") }
+        } else if mark == '\\' {
+            // No newline at the end of the file.
+            if old.ends_with("\n") { old = old[0..old.len() - 1].clone() }
+            if new.ends_with("\n") { new = new[0..new.len() - 1].clone() }
+        } else {
+            if !old.is_empty() || !new.is_empty() {
+                put_diff(mut c, first, path, if old.is_empty() { "null" } else { quoted(old) }, quoted(new))
+                first = false
+                old = ""
+                new = ""
+            }
+            if mark != '@' { break }
+            if !changed {
+                let from = (row.find("+") ?? 0) + 1
+                line = number(row[from..row.find_from(",", from) ?? (row.find_from(" ", from) ?? from)]) ?? 1
+            }
+        }
+        pos = end + 1
+    }
+    line
+}
+
+/// The file as a JSON string, or null when there is none to show.
+priv fn saved_text(path: str) -> str needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, MAX_BEHIND) ?? return "null"
+    quoted(std.text.from_utf8_lossy(bytes.view_of()))
+}
+
+/// The change as the call asks for it, before it is made.
+priv fn put_planned(mut c: Client, call: app.types.ToolCall, path: str) needs { std.sys.Fs } {
+    let content: view str = raw(call.args, "content")
+    let edits = elements(raw(call.args, "edits"))
+    if edits.is_empty() { edits.push(call.args.clone()) }
+    let first = true
+    put(mut c, ",\"content\":[")
+    if call.name == "write" && content.starts_with("\"") { put_diff(mut c, true, path, saved_text(path), content) }
+    for e in edits {
+        let old: view str = raw(e, "old_text")
+        let new: view str = raw(e, "new_text")
+        if call.name == "write" || !old.starts_with("\"") || !new.starts_with("\"") { continue }
+        put_diff(mut c, first, path, old, new)
+        first = false
+    }
+    put(mut c, "]")
+}
+
+priv fn put_answer(mut c: Client, id: str, name: str, kind: str) {
+    put_text(mut c, "{\"optionId\":", id)
+    put_text(mut c, ",\"name\":", name)
+    put_text(mut c, ",\"kind\":", kind)
+    put(mut c, "}")
+}
+
+priv fn ask_permission(mut c: Client, mut x: Session, call: app.types.ToolCall) needs { std.sys.Fs, std.sys.Env } {
+    begin_call(mut c, mut x, call, "pending")
+    let path = path_of(x, call)
+    let change = kind_of(call.name) == "edit"
+    let servers = call.id == "mcp"
+    let always = if servers { "Start these MCP servers of the folder" } else { "Always allow ${app.permit.grant(call, x.agent.cwd).what} in this session" }
+    ask(mut c, mut x, .Permission, "session/request_permission")
+    put_number(mut c, ",\"toolCall\":{\"toolCallId\":\"call_", x.calls)
+    put_call(mut c, call, path, "pending")
+    if change { put_planned(mut c, call, path) }
+    put(mut c, "},\"options\":[")
+    if !servers {
+        put_answer(mut c, "once", "Allow once", "allow_once")
+        put(mut c, ",")
+    }
+    put_answer(mut c, "always", always, "allow_always")
+    put(mut c, ",")
+    put_answer(mut c, "reject", "Reject", "reject_once")
+    put(mut c, "]}}\n")
+}
+
+/// The agent needs a file from the editor, or has one for it to save.
+priv fn ask_file(mut c: Client, mut x: Session) {
+    let unsaved = x.agent.undo.editor.unsaved.clone()
+    ask(mut c, mut x, .File, if unsaved is .None { "fs/read_text_file" } else { "fs/write_text_file" })
+    put_text(mut c, ",\"path\":", x.agent.undo.editor.path)
+    if unsaved is .Some(text) { put_text(mut c, ",\"content\":", text) }
+    put(mut c, "}}\n")
+}
+
+/// The questions as a form. An editor without forms cannot show them; then the agent asks in its reply.
+@overflow(wrap)
+priv fn ask_questions(mut c: Client, mut x: Session, move q: app.question.Ask) {
+    if !c.forms {
+        let r = app.types.ToolResult { ok: false, output: "This editor cannot show questions. Ask in your reply and end your turn; the user answers with the next prompt.", act: .Other, label: "Asked in the reply" }
+        x.agent.question_done(move r)
+        return
+    }
+    ask(mut c, mut x, .Answers, "elicitation/create")
+    put_plain(mut c, ",\"mode\":\"form\",\"message\":", q.questions[0])
+    let lead = ",\"requestedSchema\":{\"type\":\"object\",\"properties\":{"
+    for n in 0..q.question_count {
+        put_text(mut c, lead, "q$n")
+        lead = ","
+        put_plain(mut c, ":{\"title\":", q.questions[n])
+        put(mut c, if q.multi[n] { ",\"type\":\"array\",\"items\":{\"anyOf\":[" } else { ",\"type\":\"string\",\"oneOf\":[" })
+        let base = q.option_starts[n].to_u64()
+        for k in base..base + q.option_counts[n].to_u64() {
+            put_text(mut c, if k > base { ",{\"const\":" } else { "{\"const\":" }, q.option_labels[k])
+            put_plain(mut c, ",\"title\":", q.option_labels[k])
+            put_plain(mut c, ",\"description\":", q.option_abouts[k])
+            put(mut c, "}")
+        }
+        put_text(mut c, if q.multi[n] { "]}}," } else { "]}," }, "other$n")
+        put(mut c, ":{\"type\":\"string\",\"title\":\"Other\"}")
+    }
+    put(mut c, "}}}}\n")
+    x.questions = .Some(q)
+}
+
+priv fn answers(q: app.question.Ask, result: str) -> app.types.ToolResult {
+    let out = ""
+    let some = false
+    let content: view str = if string(result, "action") == "accept" { raw(result, "content") } else { "" }
+    for n in 0..q.question_count {
+        let given = elements(raw(content, "q$n"))
+        given.push(raw(content, "q$n").to_owned())
+        given.push(raw(content, "other$n").to_owned())
+        out.push("Q: ${q.questions[n]}\nA:")
+        for item in given {
+            let text = app.json.string_span(item, 0, item.len()) ?? ""
+            if text.is_empty() { continue }
+            out.push(" $text;")
+            some = true
+        }
+        out.push("\n")
+    }
+    app.types.ToolResult { ok: some, output: if some { out } else { "The user did not answer" }, act: .Other, label: q.label.clone() }
+}
+
+/// Shows a saved conversation again.
+@overflow(wrap)
+priv fn replay(mut c: Client, mut x: Session) needs { std.sys.Env } {
+    let msgs = std.mem.take(mut x.agent.msgs)
+    for m in 0..msgs.len() {
+        let msg = msgs[m]
+        if msg.role == .User { put_chunk(mut c, x, "user_message_chunk", msg.text) }
+        end_message(mut c, mut x)
+        if msg.role != .Assistant { continue }
+        say(mut c, mut x, true, msg.reasoning)
+        say(mut c, mut x, false, msg.text)
+        end_message(mut c, mut x)
+        for call in msg.calls {
+            begin_call(mut c, mut x, call, "in_progress")
+            let at = m + 1
+            while at < msgs.len() && msgs[at].role == .Tool && msgs[at].call_id != call.id { at += 1 }
+            let output = if at < msgs.len() && msgs[at].role == .Tool { msgs[at].text.clone() } else { "" }
+            if call.name == "write" && raw(call.args, "content").starts_with("\"") {
+                // The model does not see the diff of a file it wrote, so none is saved.
+                update(mut c, x, "tool_call_update")
+                put_number(mut c, ",\"toolCallId\":\"call_", x.calls)
+                put(mut c, "\",\"content\":[")
+                put_diff(mut c, true, path_of(x, call), "null", raw(call.args, "content"))
+                put(mut c, "]")
+                end(mut c)
+                output = ""
+            }
+            finish_call(mut c, mut x, x.open.len() - 1, true, "", output)
+        }
+    }
+    x.open.clear()
+    x.agent.msgs = msgs
+}

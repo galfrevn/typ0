@@ -1,13 +1,11 @@
 /// Shrinks old tool results in place when the cache saving pays for itself.
 namespace app.prune
 
-priv const COLD_MS: u64 = 300_000
 priv const KEEP_STEPS: u64 = 6
 priv const OLD_STEPS: u64 = 10
 priv const MIN_BYTES: u64 = 2048
 priv const COLD_TOKENS: u64 = 2_500
 priv const SHARE_TOKENS: u64 = 12_000
-priv const UNKNOWN_CONTEXT: u64 = 128_000
 
 priv const K_READ: u8 = 1
 priv const K_WRITE: u8 = 2
@@ -148,8 +146,9 @@ priv fn add_action(mut plan: Vec<Action>, msg: u64, old_len: u64, move value: st
     gain
 }
 
+/// `cold`: the server has forgotten the conversation, so nothing is lost by a change in the middle.
 @overflow(wrap)
-pub fn run(mut msgs: Vec<app.types.Msg>, context: u64, idle_ms: u64) -> u64 {
+pub fn run(mut msgs: Vec<app.types.Msg>, context: u64, cold: bool) -> u64 {
     let calls: Vec<Call> = Vec.new<Call>()
     let steps: u64 = 0
     for i in 0..msgs.len() {
@@ -234,12 +233,14 @@ pub fn run(mut msgs: Vec<app.types.Msg>, context: u64, idle_ms: u64) -> u64 {
         }
     }
     if saved == 0 { return 0 }
-    let total = app.compact.estimate(msgs)
-    let window = if context == 0 { UNKNOWN_CONTEXT } else { context }
-    let cold = idle_ms > COLD_MS && saved > COLD_TOKENS
-    let share = saved > SHARE_TOKENS && saved * 4 > total
-    let full = total * 10 > window * 7
-    if !(cold || share || full) { return 0 }
+    // Everything behind the first change is read again at the full price, 10 to 50 times that of the cache.
+    let behind: u64 = 0
+    let first = plan[0].msg
+    for act in plan { first = std.num.min(first, act.msg) }
+    for i in first..msgs.len() { behind += app.compact.msg_cost(msgs[i]) }
+    let pays = saved > SHARE_TOKENS && saved * 2 > behind
+    let full = context > 0 && app.compact.estimate(msgs) * 10 > context * 7
+    if !(pays || full || (cold && saved > COLD_TOKENS)) { return 0 }
     for act in move plan {
         msgs[act.msg].text = act.value
     }

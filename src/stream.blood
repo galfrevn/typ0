@@ -465,11 +465,53 @@ priv fn parse_delta(
         } else if key_is(src, k.0, k.1, "reasoning") || key_is(src, k.0, k.1, "reasoning_content") {
             let text: str = s.value_str()
             if text.len() > 0 { out.push(.Reasoning(text)) }
+        } else if key_is(src, k.0, k.1, "reasoning_details") {
+            parse_details(mut s, src, mut out)
         } else if key_is(src, k.0, k.1, "tool_calls") {
             parse_tool_calls(mut s, src, mut d, mut out)
         } else {
             s.skip()
         }
+    }
+}
+
+/// Only blocks with a signature or encrypted data matter; the plain text comes in `reasoning` as well.
+priv fn parse_details(mut s: Scan, src: [u8], mut out: Vec<app.types.StreamEvent>) {
+    if !s.enter('[') { return }
+    loop {
+        s.ws()
+        if s.at >= src.len() { break }
+        let c: u8 = src[s.at]
+        if c == ']' {
+            s.at += 1
+            break
+        }
+        if c != '{' {
+            if c == ',' { s.at += 1 } else { s.skip() }
+            if s.bad { break }
+            continue
+        }
+        s.at += 1
+        let fields = std.bytes.Bytes.new()
+        let signed = false
+        let secret = false
+        loop {
+            let .Some(k) = s.next_key() else { break }
+            let from = s.at
+            s.skip()
+            let filled = s.at > from + 2 && src[from] == '"'
+            if key_is(src, k.0, k.1, "signature") {
+                signed = filled
+            } else if key_is(src, k.0, k.1, "data") {
+                secret = filled
+            } else if key_is(src, k.0, k.1, "text") {
+                continue
+            }
+            if fields.len() > 0 { fields.push_byte(',') }
+            fields.push_bytes(src[k.0 - 1..s.at])
+        }
+        if s.bad { break }
+        if signed || secret { out.push(.Sealed { signed: signed, fields: fields.into_str() ?? "" }) }
     }
 }
 
@@ -681,8 +723,10 @@ pub fn error_text(status: i32, body: [u8]) -> str {
     out
 }
 
+pub const BAD_KEY: str = "The gateway did not accept the key"
+
 priv fn status_lead(status: i32) -> str {
-    if status == 401 { return "The gateway did not accept the key" }
+    if status == 401 { return BAD_KEY }
     if status == 402 { return "Out of credits" }
     if status == 429 { return "Rate limited" }
     if status >= 500 && status <= 599 { return "The gateway had a problem" }
