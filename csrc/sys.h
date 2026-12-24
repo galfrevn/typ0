@@ -46,6 +46,13 @@ int sys_spare_low(int fd);  // the same file under a high number when many are o
 
 // ---- proc.c: shell commands in their own process group, stdout and stderr merged
 int32_t sys_proc_spawn(const uint8_t *cmd, size_t cmd_len, const uint8_t *cwd, size_t cwd_len);  // handle or -1
+// The same behind a fence, which src/sandbox.blood writes; "" is none. It does not start when the system cannot enforce the fence.
+int32_t sys_proc_spawn_in(const uint8_t *cmd, size_t cmd_len, const uint8_t *cwd, size_t cwd_len, const uint8_t *fence, size_t fence_len);
+// For a command that outlives this program: its output goes to the file `log`. Returns its pid, which is also its group, or -1.
+int32_t sys_proc_detach(const uint8_t *cmd, size_t cmd_len, const uint8_t *cwd, size_t cwd_len, const uint8_t *fence, size_t fence_len,
+                        const uint8_t *log, size_t log_len);
+uint64_t sys_proc_born(int32_t pid);  // when a process of this user started, 0 when it is gone: numbers are used again
+int32_t sys_proc_stop(int32_t pid, uint64_t born);  // SIGTERM to its group, SIGKILL when asked again; 0 ok
 int64_t sys_proc_read(int32_t h, uint8_t *buf, size_t cap);  // >0 bytes, 0 nothing now, -1 end of output
 int32_t sys_proc_exit(int32_t h);   // -1 still running, else exit code (128 + signal when killed)
 void sys_proc_kill(int32_t h);      // SIGTERM to the group, SIGKILL after 300 ms, never blocks the caller
@@ -54,6 +61,10 @@ int32_t sys_proc_fds(int32_t *fds, int32_t cap);  // open read ends, used by sys
 void sys_proc_tick(void);            // reaps, escalates kills, finalizes grace
 int32_t sys_proc_timeout_ms(void);   // ms until next proc timer, -1 when none
 void sys_mcp_watch(int32_t delta);   // number of MCP calls waiting on server fds
+
+// ---- fence.c: Seatbelt or Landlock around a command
+void sys_fence_warm(const uint8_t *fence, size_t len);      // prepares it in the background, once
+int32_t sys_fence_ready(const uint8_t *fence, size_t len);  // 0 the system cannot enforce it, 1 all but p, q and h, 2 all of it
 
 // ---- fleet.c: for many agents at once
 void sys_fleet_room(int32_t agents);  // enough file descriptors for that many

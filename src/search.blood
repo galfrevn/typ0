@@ -1094,9 +1094,13 @@ pub fn grep(args: str, cwd: str) -> app.types.ToolResult needs { std.sys.Fs, std
     }
     let st = std.sys.Fs.stat(root) ?? return no_search(.Search, "grep: path not found: $root")
     let files: Vec<str> = []
+    let secret: u64 = 0
     if st.kind is .Dir {
+        // Who names such a file, in the path or in the glob, has been asked about it.
+        let asked = app.permit.path_secret(filt)
         for rel in move index(root, 0) {
-            if filt.is_empty() || globs.fit(rel, shown_path(root, rel, cwd)) { files.push(rel) }
+            if !filt.is_empty() && !globs.fit(rel, shown_path(root, rel, cwd)) { continue }
+            if !asked && app.permit.path_secret(rel) { secret += 1 } else { files.push(rel) }
         }
     } else if st.kind is .File {
         // The folder of a file that was named is not searched, so a glob has nothing to choose.
@@ -1105,9 +1109,10 @@ pub fn grep(args: str, cwd: str) -> app.types.ToolResult needs { std.sys.Fs, std
         return no_search(.Search, "grep: not a regular file or folder: $root")
     }
     let label = "Searched for $pat"
+    let left = if secret == 0 { "" } else { "\n[${counted(secret, "file", "files")} that may hold secrets left out; to search one, give it as the path]\n" }
     if files.is_empty() {
         let why = if filt.is_empty() { "$root has no files" } else { "No file matches the glob $filt, so nothing was searched" }
-        return app.types.ToolResult { ok: true, output: why, act: .Search, label: label }
+        return app.types.ToolResult { ok: true, output: "$why$left", act: .Search, label: label }
     }
 
     // When no line matches, the pattern may be meant in another way.
@@ -1132,12 +1137,13 @@ pub fn grep(args: str, cwd: str) -> app.types.ToolResult needs { std.sys.Fs, std
     }
     if g.shown == 0 {
         if !odd.is_empty() {
-            return no_search(.Search, "grep: nothing was found, but this pattern has $odd, which grep does not know. It knows . [] [^] () | * + ? {2,3} ^ $$ \\b \\w \\d \\s [[:alpha:]] (?i). Search again with these.")
+            return no_search(.Search, "grep: nothing was found, but this pattern has $odd, which grep does not know. It knows . [] [^] () | * + ? {2,3} ^ $$ \\b \\w \\d \\s [[:alpha:]] (?i). Search again with these.$left")
         }
         g.out.clear()
         g.out.push_str("No matches for $pat")
     }
     if g.cut { g.out.push_str("\n... more matches omitted (limit: ${g.max} matches or 40 KB)\n") }
+    g.out.push_str(left)
     app.types.ToolResult {
         ok: true, output: g.out.into_str_lossy(), act: .Search, label: "$label · ${counted(g.shown, "match", "matches")}"
     }
