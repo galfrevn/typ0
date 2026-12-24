@@ -4,13 +4,14 @@ namespace app.providers
 
 /// Name, what people call it, address, the variable with its key, how its keys begin, and the page that makes them. All of it is from the
 /// documentation of each; Google and xAI answer a wrong key with 400, and Anthropic's address caches no prompts and shows no thoughts.
-priv const KNOWN: [str; 12] = [
+priv const KNOWN: [str; 13] = [
     "openai|OpenAI|https://api.openai.com/v1|OPENAI_API_KEY|sk-proj-|platform.openai.com/api-keys",
     "anthropic|Anthropic|https://api.anthropic.com/v1|ANTHROPIC_API_KEY|sk-ant-|platform.claude.com/keys/api-keys",
     "google|Google Gemini|https://generativelanguage.googleapis.com/v1beta/openai|GEMINI_API_KEY|AIza|aistudio.google.com/apikey",
     "xai|xAI|https://api.grok.com/v1|XAI_API_KEY|xai-|console.x.ai",
     "deepseek|DeepSeek|https://api.deepseek.com|DEEPSEEK_API_KEY||platform.deepseek.com/api_keys",
     "mistral|Mistral|https://api.mistral.ai/v1|MISTRAL_API_KEY||console.mistral.ai/api-keys",
+    "chatgpt|ChatGPT||||",
     "openrouter|OpenRouter|https://openrouter.ai/api/v1|OPENROUTER_API_KEY|sk-or-|openrouter.ai/settings/keys",
     "groq|Groq|https://api.groq.com/openai/v1|GROQ_API_KEY|gsk_|console.groq.com/keys",
     "ollama|Ollama|http://127.0.0.1:11434/v1|||",
@@ -26,8 +27,8 @@ priv const PAGE: u64 = 5
 /// The gateway has models of the names before this one, so these count only when the config file has them.
 priv const OWN_NAMES: u64 = 6
 /// From here on they run on this computer. The list of /login shows two of them.
-priv const LOCAL: u64 = 8
-priv const LISTED: u64 = 10
+priv const LOCAL: u64 = 9
+priv const LISTED: u64 = 11
 
 pub struct Route {
     /// "" is the gateway.
@@ -40,6 +41,8 @@ pub struct Route {
     pub headers: str = ""
     /// It speaks the Responses API, not Chat Completions.
     pub responses: bool = false
+    /// The account whose token `key` is.
+    pub login: app.chatgpt.Login = app.chatgpt.Login {}
     /// 0 when the config file does not say.
     pub context: u64 = 0
     /// Why no request can go out, "" when one can. With a `base` it is the key that is missing.
@@ -56,6 +59,11 @@ pub fn Route.is_openrouter(r: Route) -> bool { r.base.starts_with("https://openr
 pub fn Route.dialect(r: Route, bare: bool) -> app.request.Dialect {
     if r.name.is_empty() { .Gateway } else if bare { .Bare } else if r.is_openrouter() { .OpenRouter }
         else if r.name == "google" { .Google } else if r.name == "mistral" { .Mistral } else { .OpenAi }
+}
+
+/// Opens a request to this server. An account may have to renew its token first.
+pub fn Route.open(r: Route, url: str, headers: str, move body: std.bytes.Bytes) -> app.net.Call needs { app.sys.C } {
+    if r.name == app.chatgpt.NAME { app.chatgpt.open(r.login, url, headers, body) } else { app.net.open(url, headers, body) }
 }
 
 /// `text` without the secrets that went out with the request: a server may repeat them in an error.
@@ -117,14 +125,14 @@ pub fn names(c: app.config.Config) -> Vec<str> needs { std.sys.Env } {
     let out = own_names(c)
     for i in OWN_NAMES..KNOWN.len() {
         let name = known(i, 0)
-        if (i >= LOCAL || std.sys.Env.var_non_empty(known(i, VARIABLE)) is .Some(_)) && !out.contains(name) { out.push(name) }
+        if (i >= LOCAL || name == app.chatgpt.NAME || std.sys.Env.var_non_empty(known(i, VARIABLE)) is .Some(_)) && !out.contains(name) { out.push(name) }
     }
     out
 }
 
-/// The list of /login: the known providers and the servers of the config file.
+/// The list of /login: the known providers that take a key and the servers of the config file.
 pub fn choices(c: app.config.Config) -> Vec<str> {
-    let out = [known(i, 0) for i in 0..LISTED]
+    let out = [known(i, 0) for i in 0..LISTED if known(i, 0) != app.chatgpt.NAME]
     for name in move own_names(c) { if !out.contains(name) { out.push(name) } }
     out
 }
@@ -149,7 +157,7 @@ priv fn read_headers(raw: str) -> str needs { std.sys.Env } {
 }
 
 /// Where a request for model `id` goes.
-pub fn route(c: app.config.Config, id: str) -> Route needs { std.sys.Env } {
+pub fn route(c: app.config.Config, id: str) -> Route needs { std.sys.Fs, std.sys.Env } {
     let name = name_of(c, id)
     if name.is_empty() {
         let problem = if c.key.is_empty() && c.base == app.config.GATEWAY {
@@ -165,7 +173,8 @@ pub fn route(c: app.config.Config, id: str) -> Route needs { std.sys.Env } {
 }
 
 /// The server of a provider, whether the config file has it or not.
-pub fn server(c: app.config.Config, name: str) -> Route needs { std.sys.Env } {
+pub fn server(c: app.config.Config, name: str) -> Route needs { std.sys.Fs, std.sys.Env } {
+    if name == app.chatgpt.NAME { return app.chatgpt.server() }
     let r = Route { name: name.clone() }
     let at = known_index(name)
     let entry = app.json.raw_at(c.providers, name)
@@ -200,7 +209,8 @@ pub fn owner(variable: str, key: str) -> Option<str> {
     if variable.ends_with("GATEWAY_API_KEY") || key.starts_with("vck_") { return .Some("") }
     for i in 0..LOCAL {
         let prefix = known(i, PREFIX)
-        if (!variable.is_empty() && variable.ends_with(known(i, VARIABLE))) || (!prefix.is_empty() && key.starts_with(prefix)) { return .Some(known(i, 0)) }
+        let env = known(i, VARIABLE)
+        if (!env.is_empty() && variable.ends_with(env)) || (!prefix.is_empty() && key.starts_with(prefix)) { return .Some(known(i, 0)) }
     }
     .None
 }

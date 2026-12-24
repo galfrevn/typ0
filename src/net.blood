@@ -8,6 +8,8 @@ pub struct Call {
     /// The box with the exchange that takes its place on macOS, 0 without one. In a field it would be a burden on Linux too, where none is ever
     /// made and nothing of src/wire.blood is in the program.
     priv own: u64 = 0
+    /// The box with a request that waits for a new token of its account, 0 without one.
+    priv waits: u64 = 0
 }
 
 /// No request, for where there may be one later.
@@ -19,16 +21,32 @@ pub fn open(url: str, headers: str, move body: std.bytes.Bytes) -> Call needs { 
     Call { h: app.sys.C.net_open(url, headers, body) }
 }
 
+/// One that begins when its account has a new token.
+pub fn later(move r: app.chatgpt.Renewal) -> Call { Call { waits: std.hot.box_new(r) } }
+
+/// Whether it has begun.
+@inline(never)
+priv fn Call.begun(mut c: Call) -> bool needs { app.sys.C } {
+    let r = std.hot.box_take<app.chatgpt.Renewal>(c.waits)
+    let next = r.poll()
+    std.hot.box_put(c.waits, move r)
+    let .Some(call) = next else { return false }
+    let _ = std.hot.box_into_inner<app.chatgpt.Renewal>(c.waits)
+    c = call
+    true
+}
+
 /// Makes ready for a request to the server of `url`: connects, or with `connect` false perhaps only loads libcurl.
 pub fn warm(url: str, connect: bool) needs { app.sys.C } {
     if std.os.macos() && app.sys.C.wire_on() == 1 && app.wire.ahead(url) { return }
     app.sys.C.net_warm(if connect { url } else { "" })
 }
 
-pub fn Call.is_open(c: Call) -> bool { c.h >= 0 || c.own != 0 }
+pub fn Call.is_open(c: Call) -> bool { c.h >= 0 || c.own != 0 || c.waits != 0 }
 
 /// 0 until the head of the answer is here, -1 when something went wrong, then `error` says what.
 pub fn Call.status(mut c: Call) -> i32 needs { app.sys.C } {
+    if c.waits != 0 && !c.begun() { return if c.error().is_empty() { 0 } else { -1 } }
     if !std.os.macos() || c.own == 0 { return app.sys.C.net_status(c.h) }
     let x = std.hot.box_take<app.wire.Exchange>(c.own)
     let status = x.status()
@@ -38,6 +56,7 @@ pub fn Call.status(mut c: Call) -> i32 needs { app.sys.C } {
 
 /// Bytes of the body into `out`: 0 when there are none now, -1 at the end. Then `status` tells whether that was the whole of it.
 pub fn Call.read(mut c: Call, mut out: [u8]) -> i64 needs { app.sys.C } {
+    if c.waits != 0 && !c.begun() { return if c.error().is_empty() { 0 } else { -1 } }
     if !std.os.macos() || c.own == 0 { return app.sys.C.net_read(c.h, mut out) }
     let x = std.hot.box_take<app.wire.Exchange>(c.own)
     let n = x.read(mut out)
@@ -53,6 +72,7 @@ pub fn Call.retry_after(c: Call) -> u64 needs { app.sys.C } {
 
 /// What went wrong, or "".
 pub fn Call.error(c: Call) -> str needs { app.sys.C } {
+    if c.waits != 0 { return std.hot.with_box_mut<app.chatgpt.Renewal, str>(c.waits) { r => r.why.clone() } }
     if !std.os.macos() || c.own == 0 { return curl_error(c.h) }
     std.hot.with_box_mut<app.wire.Exchange, str>(c.own) { x => x.error() }
 }
@@ -65,6 +85,7 @@ pub fn curl_error(h: i32) -> str needs { app.sys.C } {
 
 /// Nothing more will come, not even an event: a host can refuse while the connection is still being opened.
 pub fn Call.has_failed(c: Call) -> bool {
+    if c.waits != 0 { return std.hot.with_box_mut<app.chatgpt.Renewal, bool>(c.waits) { r => !r.why.is_empty() } }
     std.os.macos() && c.own != 0 && std.hot.with_box_mut<app.wire.Exchange, bool>(c.own) { x => x.has_failed() }
 }
 
@@ -84,6 +105,12 @@ pub fn Call.way(c: Call) -> str needs { app.sys.C } {
 
 /// Ends it, wherever it is.
 pub fn Call.close(mut c: Call) needs { app.sys.C } {
+    if c.waits != 0 {
+        let r = std.hot.box_into_inner<app.chatgpt.Renewal>(c.waits)
+        r.stop()
+        c = Call {}
+        return
+    }
     if std.os.macos() && c.own != 0 {
         let x = std.hot.box_into_inner<app.wire.Exchange>(c.own)
         x.close()

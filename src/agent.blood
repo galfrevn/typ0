@@ -158,6 +158,8 @@ pub struct Agent {
     /// What the server at `route` has refused: fields that not every server knows, thoughts left out.
     bare: bool = false
     echo: bool = false
+    /// The token of an account was refused: 1 until the next request, which brings a new one, then 2.
+    refused: u8 = 0
     /// The tools of the last request, for replies that print their calls; "" for the gateway.
     offered: str = ""
     prep: app.images.Prep = app.images.Prep {}
@@ -702,6 +704,7 @@ priv fn agent_begin_job(mut a: Agent, job: Job, after: AfterCompact) needs { app
     a.tries = 0
     a.bad_replies = 0
     a.has_retry = false
+    a.refused = 0
     agent_reset_attempt(mut a)
     a.job = job
     if job == .Compact { a.phase = .Compacting } else { a.phase = .Waiting }
@@ -744,6 +747,10 @@ priv fn agent_open_net(mut a: Agent, job: Job) -> str needs { app.sys.C, std.sys
         a.bare = false
         a.echo = route.name == "deepseek"
     }
+    if a.refused == 1 {
+        a.refused = 2
+        route.login.distrust()
+    }
     a.route = route
     if a.route.problem.len() > 0 { return a.route.problem.clone() }
     if a.route.context > 0 { a.context = a.route.context }
@@ -775,6 +782,7 @@ priv fn agent_open_net(mut a: Agent, job: Job) -> str needs { app.sys.C, std.sys
         dialect: a.route.dialect(a.bare),
         responses: a.route.responses,
         bare: a.bare,
+        grouped: a.route.name == app.chatgpt.NAME,
         session: a.session.clone(),
         echo: a.echo,
         // A summary is written from the text alone.
@@ -794,7 +802,7 @@ priv fn agent_open_net(mut a: Agent, job: Job) -> str needs { app.sys.C, std.sys
     // Both send the next step to the server that has this conversation in its cache.
     if a.session.len() > 0 && (!other || a.route.is_openrouter()) { headers.push("x-session-id: ${a.session}\n") }
     let url = std.text.concat(a.route.base, if a.route.responses { "/responses" } else { "/chat/completions" })
-    a.net = app.net.open(url, headers, move body)
+    a.net = a.route.open(url, headers, move body)
     return ""
 }
 
@@ -1320,7 +1328,7 @@ priv fn agent_process_events(mut a: Agent, mut out: Vec<Event>) needs { app.sys.
                 agent_add_usage(mut a, u)
             }
             .Failed(m) => {
-                a.stream_fail = a.route.redact(app.stream.plain(m))
+                a.stream_fail = agent_redact(a, app.stream.plain(m))
             }
         }
     }
@@ -1648,8 +1656,20 @@ priv fn agent_outgrown(mut a: Agent, mut out: Vec<Event>, why: str) -> bool need
     true
 }
 
+/// `text` without the key that went out. An account can have a newer one than the route.
+priv fn agent_redact(a: Agent, move text: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let out = a.route.redact(text)
+    if a.route.name == app.chatgpt.NAME { app.chatgpt.server().redact(out) } else { out }
+}
+
 priv fn agent_handle_status_error(mut a: Agent, mut out: Vec<Event>, status: i32) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
-    let text = a.route.redact(app.stream.error_text(a.route.who(), status, a.http_body.view_of()))
+    if status == 401 && a.route.name == app.chatgpt.NAME && a.refused == 0 {
+        a.refused = 1
+        let job = a.job
+        agent_reopen_job(mut a, mut out, job)
+        return
+    }
+    let text = agent_redact(a, app.stream.error_text(a.route.who(), status, a.http_body.view_of()))
     if agent_outgrown(mut a, mut out, text) { return }
     if a.job == .Chat && agent_blames_media(status, text) && app.images.refused(mut a.msgs, text) {
         agent_reopen_job(mut a, mut out, .Chat)
@@ -2101,7 +2121,7 @@ priv fn agent_next_step(mut a: Agent) needs { app.sys.C, std.sys.Fs, std.sys.Env
 priv fn agent_ask_window(mut a: Agent) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     a.job = .Window
     a.phase = .Waiting
-    a.net = app.net.open("${a.route.base}/models", "${app.request.headers(a.route.key)}${a.route.headers}", std.bytes.Bytes.new())
+    a.net = a.route.open("${a.route.base}/models", "${app.request.headers(a.route.key)}${a.route.headers}", std.bytes.Bytes.new())
 }
 
 /// Reads the window out of the catalog in `http_body` and goes on.

@@ -19,6 +19,7 @@ pub struct Check {
     net: app.net.Call = app.net.none()
     body: std.bytes.Bytes = std.bytes.Bytes.new()
     route: app.providers.Route = app.providers.Route {}
+    sign: app.chatgpt.SignIn = app.chatgpt.SignIn {}
     /// 0 when nobody is asked.
     pub since: u64 = 0
 }
@@ -40,10 +41,11 @@ pub fn Verdict.save(mut v: Verdict, a: Account) needs { std.sys.Fs, std.sys.Env 
 }
 
 /// The rows of the list.
-pub fn items(c: app.config.Config) -> Vec<app.menu.Item> needs { std.sys.Env } {
+pub fn items(c: app.config.Config) -> Vec<app.menu.Item> needs { std.sys.Fs, std.sys.Env } {
     let on = "connected"
-    let out = [app.menu.Item { name: app.providers.title(""), about: "the models of all vendors with one key", tail: if c.key.is_empty() { "" } else { on } }]
-    // A subscription has its place here.
+    let out: Vec<app.menu.Item> = [app.menu.Item { name: app.providers.title(""), about: "the models of all vendors with one key", tail: if c.key.is_empty() { "" } else { on } }]
+    let plan = app.providers.title(app.chatgpt.NAME)
+    out.push(app.menu.Item { name: "$plan subscription", about: "sign in with your browser", tail: if app.chatgpt.server().problem.is_empty() { on } else { "" }, value: app.chatgpt.NAME })
     for name in move app.providers.choices(c) {
         let r = app.providers.server(c, name)
         let local = app.providers.is_local(name)
@@ -61,6 +63,7 @@ pub fn items(c: app.config.Config) -> Vec<app.menu.Item> needs { std.sys.Env } {
 /// What the question says.
 pub fn question(a: Account) -> str {
     if a.name == NEW { return "The address of the server, and a name for it if you like. For example:\nhttps://llm.example.com/v1 work" }
+    if a.name == app.chatgpt.NAME { return "Use the plan of your ChatGPT account. enter opens the browser" }
     let page = if a.name.is_empty() { WHERE.clone() } else { app.providers.page(a.name) }
     "Paste your API key for ${app.providers.title(a.name)}${if page.is_empty() { "" } else { ". Create one at\nhttps://$page" }}"
 }
@@ -115,7 +118,8 @@ pub fn read(cfg: app.config.Config, asked: Account, text: str) -> Result<Account
     }
     if a.name == NEW { return .Err(ADDRESS) }
     if a.base.is_empty() && !a.name.is_empty() && !app.providers.is_name(cfg, a.name) { return .Err(NOBODY) }
-    a.key = key
+    // An account has tokens of its own.
+    if a.name != app.chatgpt.NAME { a.key = key }
     .Ok(a)
 }
 
@@ -150,7 +154,8 @@ pub fn visible(text: str) -> str {
     out.into_str() ?? ""
 }
 
-pub fn start(cfg: app.config.Config, account: Account) -> Check needs { app.sys.C, std.sys.Env } {
+pub fn start(cfg: app.config.Config, account: Account) -> Check needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    if account.name == app.chatgpt.NAME { return Check { account: account.clone(), sign: app.chatgpt.sign_in(), since: app.sys.C.now_ms() } }
     let r = if account.name.is_empty() { app.providers.Route { base: cfg.base.clone(), key: cfg.key.clone() } } else { app.providers.server(cfg, account.name) }
     if !account.base.is_empty() { r = app.providers.Route { name: account.name.clone(), base: account.base.clone() } }
     if !account.key.is_empty() { r.key = app.providers.secret(account.key) }
@@ -159,8 +164,36 @@ pub fn start(cfg: app.config.Config, account: Account) -> Check needs { app.sys.
     Check { account: account.clone(), net: app.net.open(url, "${app.request.headers(r.key)}${r.headers}", std.bytes.Bytes.new()), route: r, since: app.sys.C.now_ms() }
 }
 
+/// Ends the sign-in of an account.
+pub fn leave() -> Check needs { app.sys.C, std.sys.Fs, std.sys.Env } { Check { sign: app.chatgpt.sign_out(), since: app.sys.C.now_ms() } }
+
+/// Where to sign in, "" when that is done or not needed.
+pub fn Check.where_to(c: Check) -> str {
+    let page = c.sign.page
+    if page.is_empty() { return "" }
+    let port = page.split("/")[2].split(":")[1].clone()
+    "Say yes in your browser. If it did not open, go to $page\nWhen ${app.NAME} runs on another computer than the browser, connect with: ssh -L $port:127.0.0.1:$port"
+}
+
+/// The first part of an account: the browser, or the end at OpenAI. Then it is asked for its models like any other server.
+@inline(never)
+priv fn Check.poll_sign(mut c: Check) -> Option<Verdict> needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    let why = c.sign.poll() ?? return .None
+    let leaving = c.sign.leaving
+    c.sign.stop()
+    if leaving || !why.is_empty() {
+        c.stop()
+        return .Some(Verdict { keep: false, good: why.is_empty(), text: if why.is_empty() { "Signed out of ChatGPT. The next sign-in is for the same account, unless you repeat /logout chatgpt." } else { why } })
+    }
+    c.route = app.chatgpt.server()
+    c.net = c.route.open("${c.route.base}/models", app.request.headers(c.route.key), std.bytes.Bytes.new())
+    c.since = app.sys.C.now_ms()
+    .None
+}
+
 /// None while the answer is on its way. Only a clear no throws the key away.
-pub fn Check.poll(mut c: Check) -> Option<Verdict> needs { app.sys.C } {
+pub fn Check.poll(mut c: Check) -> Option<Verdict> needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    if c.sign.is_on() { return c.poll_sign() }
     let late = app.sys.C.now_ms() >= c.since + LONGEST_MS
     let buf: [u8; 4096] = [0; 4096]
     while !late {
@@ -186,7 +219,7 @@ pub fn Check.poll(mut c: Check) -> Option<Verdict> needs { app.sys.C } {
     }
     if !r.name.is_empty() {
         let models = app.models.parse(c.body.view_of(), r.name)
-        let text = if !models.is_empty() { app.search.counted(models.len(), "model", "models") } else if r.name == "openrouter" { "" } else { "It has no list of models: /model ${r.name}/NAME chooses one" }
+        let text = if r.name == app.chatgpt.NAME { "requests now use the plan of ${r.login.get("email")}. Its limits: ${app.chatgpt.USAGE}" } else if !models.is_empty() { app.search.counted(models.len(), "model", "models") } else if r.name == "openrouter" { "" } else { "It has no list of models: /model ${r.name}/NAME chooses one" }
         return .Some(Verdict { text: text, models: models })
     }
     let left = app.credits.text(c.body.view_of())
@@ -202,5 +235,6 @@ pub fn Check.busy(c: Check) -> bool { c.since > 0 }
 
 pub fn Check.stop(mut c: Check) needs { app.sys.C } {
     if c.net.is_open() { c.net.close() }
+    if c.sign.is_on() { c.sign.stop() }
     c.since = 0
 }

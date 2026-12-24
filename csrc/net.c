@@ -18,6 +18,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/random.h>
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
@@ -554,3 +555,46 @@ void sys_net_wake_drain(void) {
     }
 }
 #endif
+
+// The door of a sign-in. Browsers open connections that they may never use, so a silent one must not keep the others waiting.
+static int g_door = -1, g_guests[8] = {-1, -1, -1, -1, -1, -1, -1, -1}, g_asking = -1;
+
+static int door_socket(int fd) {
+    if (fd >= 0) fcntl(fd, F_SETFD, FD_CLOEXEC), fcntl(fd, F_SETFL, O_NONBLOCK);
+    return fd;
+}
+
+int32_t sys_door(int32_t open) {
+    struct sockaddr_in at = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    socklen_t size = sizeof at;
+    for (int i = 0; i < 8; i++) if (g_guests[i] >= 0) close(g_guests[i]), g_guests[i] = -1;
+    if (g_door >= 0) close(g_door);
+    g_door = open ? door_socket(socket(AF_INET, SOCK_STREAM, 0)) : -1;
+    if (g_door < 0 || bind(g_door, (struct sockaddr *)&at, size) || listen(g_door, 8) || getsockname(g_door, (struct sockaddr *)&at, &size)) return -1;
+    return ntohs(at.sin_port);
+}
+
+int64_t sys_door_read(uint8_t *buf, size_t cap) {
+    static unsigned next;
+    for (int fd; g_door >= 0 && (fd = door_socket(accept(g_door, NULL, NULL))) >= 0;) {
+        int *seat = &g_guests[next++ % 8];
+        if (*seat >= 0) close(*seat);
+        *seat = fd;
+    }
+    for (g_asking = 0; g_asking < 8; g_asking++) {
+        ssize_t n = g_guests[g_asking] < 0 ? -1 : recv(g_guests[g_asking], buf, cap, 0);
+        if (n > 0) return n;
+        if (n == 0) close(g_guests[g_asking]), g_guests[g_asking] = -1;
+    }
+    return 0;
+}
+
+void sys_door_answer(const uint8_t *data, size_t len) {
+    send(g_guests[g_asking], data, len, MSG_NOSIGNAL);
+    close(g_guests[g_asking]);
+    g_guests[g_asking] = -1;
+}
+
+void sys_random(uint8_t *out, size_t len) {
+    if (getentropy(out, len) != 0) _exit(1);
+}
