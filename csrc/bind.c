@@ -4,6 +4,7 @@
 #include <stdint.h>
 
 // __error stays out: binding it late could change the errno it is asked for.
+// sigaction stays an import: the packed program puts its own there, so that term.c cannot take away the handler that unpacks code.
 __asm__(
     ".set index, 0\n"
     ".macro bind names:vararg\n"
@@ -22,12 +23,12 @@ __asm__(
     "_bind_names:\n"
     ".text\n"
     ".p2align 2\n"
-    "bind getenv, open, close, read, write, ioctl, isatty, fcntl, pipe, poll, sigaction, tcgetattr, tcsetattr, clock_gettime\n"
+    "bind getenv, open, close, read, write, ioctl, isatty, fcntl, pipe, poll, tcgetattr, tcsetattr, clock_gettime\n"
     "bind mmap, munmap, madvise, malloc, calloc, realloc, free, memcpy, memmove, memcmp, memchr, bzero, strlen\n"
     "bind access, atexit, clock_gettime_nsec_np, dlerror, fchmod, fflush, flock, fstat, fstatat, getcwd, getentropy, getpagesize\n"
     "bind getpid, inet_pton, kill, lstat, mkdir, mprotect, nanosleep, openat, posix_memalign, pread, pwrite, raise, readlink\n"
-    "bind renameat, rmdir, sched_yield, sigprocmask, snprintf, socket, stat, strchr, strcmp, strncmp, strrchr, unlink, unlinkat\n"
-    "bind waitpid, _exit, __getdirentries64, __memcpy_chk, __stack_chk_fail, __ulock_wait, __ulock_wake\n"
+    "bind renameat, rmdir, sched_yield, snprintf, socket, stat, strchr, strcmp, strncmp, strrchr, unlink, unlinkat\n"
+    "bind waitpid, __getdirentries64, __memcpy_chk, __stack_chk_fail, __ulock_wait, __ulock_wake\n"
     "bind posix_spawn, posix_spawnp, posix_spawnattr_init, posix_spawnattr_destroy, posix_spawnattr_setflags\n"
     "bind posix_spawnattr_setsigdefault, posix_spawn_file_actions_init, posix_spawn_file_actions_destroy\n"
     "bind posix_spawn_file_actions_addchdir_np, posix_spawn_file_actions_addclose, posix_spawn_file_actions_adddup2\n"
