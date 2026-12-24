@@ -8,6 +8,8 @@ pub struct Composer {
     pub history: Vec<str> = []
     pub hist_at: u64 = 0
     pub draft: str = ""
+    /// The text is a key, so stars take its place on the screen.
+    pub secret: bool = false
     /// What stands in `text` for a file, "[Image #1 a.png 640x400]", or for a long paste, "[Pasted text #1 +12 lines]"; deletion takes one as a whole.
     priv labels: Vec<str> = []
     /// The texts behind `labels`, "" for a file.
@@ -461,7 +463,8 @@ pub fn Composer.take(mut c: Composer) -> str {
     let out = c.full()
     c.set("")
     let last_repeat = c.history.len() > 0 && c.history[c.history.len() - 1] == out
-    if out.len() > 0 && !last_repeat {
+    // A key that came with /login does not come back.
+    if out.len() > 0 && !last_repeat && !out.starts_with("/login ") {
         c.history.push(out.clone())
     }
     out
@@ -503,11 +506,14 @@ pub fn Composer.view(c: Composer, cols: u64, max_rows: u64) -> View {
     let up = lay.row >= max_rows && max_rows > 1
     let cap = if up { max_rows - 1 } else { max_rows }
     let first = (lay.row + 1).saturating_sub(cap)
+    let hidden = (c.secret || c.text.starts_with("/login ")) && app.login.is_secret(c.text)
     let rows: Vec<str> = []
     if up { rows.push(app.style.paint(app.style.DIM, "↑ $first more")) }
     for i in first..std.num.min(lay.spans.len(), first + cap) {
         let sp = lay.spans[i]
-        rows.push("${app.style.paint(app.style.BLOOD, RAIL)} ${app.text.clean(c.text[sp.start..sp.end], "")}")
+        let text = app.text.clean(c.text[sp.start..sp.end], "")
+        if hidden { text = std.text.repeat("*", app.width.cells(text)) }
+        rows.push("${app.style.paint(app.style.BLOOD, RAIL)} $text")
     }
     View { rows, row: lay.row - first + (if up { 1 } else { 0 }), col: std.num.min(cols, 2 + lay.col) }
 }
