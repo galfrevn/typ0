@@ -1,39 +1,32 @@
 /// The text in the input box, kept in ~/.typ0/drafts while nobody has sent it.
 namespace app.draft
 
-/// One file per folder.
-priv fn place(cwd: str) -> Option<str> needs { std.sys.Env } {
-    let .Some(home) = std.sys.home_dir() else { return .None }
+/// Names begin with a hash of the folder, and end with the process of the window.
+@overflow(wrap)
+priv fn start_of(cwd: str) -> str {
     let h: u64 = 14695981039346656037
-    for i in 0..cwd.len() { h = (h ^ cwd.byte(i).to_u64()).wrapping_mul(1099511628211) }
-    .Some("$home/.${app.NAME}/drafts/$h.json")
+    for i in 0..cwd.len() { h = (h ^ cwd.byte(i).to_u64()) * 1099511628211 }
+    "$h-"
 }
 
-/// Saves `text`; "" removes what this program saved.
-pub fn save(cwd: str, text: str) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
-    let .Some(path) = place(cwd) else { return }
-    if text.trim().is_empty() {
-        if owner(path) == std.os.current_pid().to_u64() { std.sys.Fs.remove(path) ?? () }
-        return
-    }
-    std.sys.Fs.make_dir_all(std.path.parent(path) ?? return) ?? return
-    let out = std.bytes.Bytes.with_capacity(text.len() + 64)
-    out.push_str("{\"pid\":${std.os.current_pid()},\"text\":")
-    app.json.quote(mut out, text)
-    out.push_str("}\n")
-    let _ = app.config.write_private(path, out.view_of())
-}
-
-priv fn owner(path: str) -> u64 needs { std.sys.Fs } {
-    app.json.num_at(std.sys.Fs.read_text(path) ?? "", "pid") ?? 0
+/// Saves `text`, or removes what was saved when it is "".
+pub fn save(cwd: str, text: str) needs { std.sys.Fs, std.sys.Env } {
+    let path = app.home.path("drafts/${start_of(cwd)}${std.os.current_pid()}")
+    if text.trim_view().is_empty() { std.sys.Fs.remove(path) ?? () }
+    else if !app.home.folder("drafts").is_empty() { let _ = app.config.write_private(path, text) }
 }
 
 /// The draft that a window of this folder left behind, or "". One that is still open keeps its own.
 pub fn take(cwd: str) -> str needs { app.sys.C, std.sys.Fs, std.sys.Env } {
-    let .Some(path) = place(cwd) else { return "" }
-    let saved = std.sys.Fs.read_text(path) ?? return ""
-    // SOON: proc_born
-    let text = app.json.text_at(saved, "text") ?? ""
-    save(cwd, text)
-    text
+    let start = start_of(cwd)
+    let dir = app.home.path("drafts")
+    for e in std.sys.Fs.list(dir) ?? [] {
+        if !e.name.starts_with(start) || app.sys.C.proc_born((std.text.parse_u64(e.name[start.len()..]) ?? 0).to_i32()) != 0 { continue }
+        let text = std.sys.Fs.read_text("$dir/${e.name}") ?? ""
+        std.sys.Fs.remove("$dir/${e.name}") ?? ()
+        if text.trim_view().is_empty() { continue }
+        save(cwd, text)
+        return text
+    }
+    ""
 }

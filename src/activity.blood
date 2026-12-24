@@ -14,6 +14,8 @@ priv fn activity_act_index(a: app.types.Act) -> u64 {
     }
 }
 
+priv const LIVE_ROWS: u64 = 3
+
 priv const WORK_HEAD: [str; 14] = [
     "wrote", "ran", "read", "searched", "listed", "fetched", "used",
     "Wrote", "Ran", "Read", "Searched", "Listed", "Fetched", "Used",
@@ -140,10 +142,12 @@ pub fn tool_group(results: Vec<app.types.ToolResult>, running: bool, cols: u64) 
     }
     let counts: [u64; 7] = [0; 7]
     let present: u64 = 0
-    let failed = false
+    let bad: u64 = 0
     let has_edit = false
     for r in results {
-        if !r.ok { failed = true }
+        if !r.ok { bad += 1 }
+        // A command that failed did run; a failed edit changed nothing.
+        if !r.ok && (r.act != .Run || r.label.starts_with("Declined ")) { continue }
         if r.act == .Edit { has_edit = true }
         let k = activity_act_index(r.act)
         counts[k] = std.u64.saturating_add(counts[k], 1)
@@ -194,8 +198,10 @@ pub fn tool_group(results: Vec<app.types.ToolResult>, running: bool, cols: u64) 
         idx += 1
     }
     if mask != present { sb.push_str(", and more") }
+    if mask == 0 { sb.push_str(app.search.counted(bad, "call", "calls")) }
     if !running {
-        sb.push_str(if failed { " ✗" } else { " ✓" })
+        if bad > 0 && n > 1 && mask != 0 { sb.push_str(", $bad failed") }
+        sb.push_str(if bad > 0 { " ✗" } else { " ✓" })
     }
     sb.push_str(app.style.RESET)
     rows.push(app.width.fit(sb.into_str_lossy(), cols))
@@ -226,12 +232,13 @@ pub fn tool_group(results: Vec<app.types.ToolResult>, running: bool, cols: u64) 
     rows
 }
 
-/// Running, pending and finished calls of the current step, one row per call.
-pub fn live_group(calls: Vec<app.types.ToolCall>, begun: Vec<app.types.ToolCall>, results: Vec<app.types.ToolResult>, skip_id: str, cols: u64) -> Vec<str> {
+/// Running, pending and finished calls of the current step, one row per call. `output` is the end of what the first running command has printed.
+pub fn live_group(calls: Vec<app.types.ToolCall>, begun: Vec<app.types.ToolCall>, results: Vec<app.types.ToolResult>, output: str, skip_id: str, cols: u64) -> Vec<str> {
     let rows: Vec<str> = []
     if cols == 0 || calls.len() == 0 { return rows }
     let shown = if calls.len() > 6 { 5u64 } else { calls.len() }
     let idx: u64 = 0
+    let told = false
     for c in calls.clone() {
         if !skip_id.is_empty() && c.id == skip_id { continue }
         if idx >= shown { break }
@@ -251,6 +258,10 @@ pub fn live_group(calls: Vec<app.types.ToolCall>, begun: Vec<app.types.ToolCall>
             b.push_str(app.style.DIM); b.push_str(glyph)
             b.push_str(what); b.push_str(if live { "" } else { " · waiting" }); b.push_str(app.style.RESET)
             rows.push(app.width.fit(b.into_str_lossy(), cols))
+            if live && !told && app.tools.canonical(c.name) == "bash" {
+                told = true
+                output_rows(output, cols, LIVE_ROWS, mut rows)
+            }
         }
         idx += 1
     }
@@ -281,15 +292,20 @@ pub fn live_group(calls: Vec<app.types.ToolCall>, begun: Vec<app.types.ToolCall>
     res
 }
 
+/// " (↑12k ↓176)", tokens in and out.
+priv fn token_text(u: app.types.Usage) -> str {
+    let up = if u.input > 0 { "↑${activity_count_text(u.input)}" } else { "" }
+    let down = if u.output > 0 { "↓${activity_count_text(u.output)}" } else { "" }
+    if up.is_empty() && down.is_empty() { return "" }
+    " ($up${if up.is_empty() || down.is_empty() { "" } else { " " }}$down)"
+}
+
 /// "• Generating (3s) (↑5 ↓176)"; the bullet blinks with `now_ms`.
 pub fn spinner(word: str, elapsed_ms: u64, u: app.types.Usage, now_ms: u64) -> str {
     let mark = if (now_ms / 500) % 2 == 0 { "•" } else { " " }
     let out = app.style.paint(app.style.BLOOD, mark)
     out.push(app.style.paint(app.style.SOFT, " $word (${activity_time_text(elapsed_ms)})"))
-    if u.input > 0 || u.output > 0 {
-        let token_text = " (↑${activity_count_text(u.input)} ↓${activity_count_text(u.output)})"
-        out.push(app.style.paint(app.style.DIM, token_text))
-    }
+    out.push(app.style.paint(app.style.DIM, token_text(u)))
     out
 }
 
@@ -336,9 +352,7 @@ pub fn turn_summary(results: Vec<app.types.ToolResult>, elapsed_ms: u64, u: app.
     }
     if any { line.push(" · ") }
     line.push(activity_time_text(elapsed_ms))
-    if u.input > 0 || u.output > 0 {
-        line.push(" (↑${activity_count_text(u.input)} ↓${activity_count_text(u.output)})")
-    }
+    line.push(token_text(u))
     app.style.paint(app.style.DIM, line)
 }
 
@@ -382,21 +396,27 @@ pub fn status(mode: app.types.Mode, model: str, effort: str, note: str, cols: u6
     out
 }
 
+/// The last `limit` rows of an output, all of it in full width when `limit` is 0.
+priv fn output_rows(output: str, cols: u64, limit: u64, mut out: Vec<str>) {
+    if cols < 6 { return }
+    let lines = output.trim_end().split("\n")
+    for i in (if limit > 0 { lines.len().saturating_sub(limit) } else { 0 })..lines.len() {
+        let clean = lines[i].trim_end().replace("\t", "  ")
+        if clean.is_empty() { continue }
+        let rows: Vec<str> = if limit > 0 { [app.width.fit(clean, cols - 4)] } else { app.width.wrap(clean, cols - 4, "", "") }
+        for row in rows { out.push(app.style.paint(app.style.DIM, "    $row")) }
+    }
+}
+
 priv fn activity_extra(r: app.types.ToolResult, cols: u64, limit: u64) -> Vec<str> {
     let out: Vec<str> = []
     if cols < 5 { return out }
-    if r.act == .Run {
-        if r.ok || r.label.starts_with("Declined ") { return out }
-        let lines = r.output.split("\n")
-        let first = if limit > 0 && lines.len() > 6 { lines.len() - 6 } else { 0 }
-        for i in first..lines.len() {
-            let clean = lines[i].trim_end().replace("\t", "  ")
-            if clean.is_empty() { continue }
-            let b = std.bytes.Bytes.with_capacity(clean.len() + 24)
-            b.push_str(app.style.DIM); b.push_str("    "); b.push_str(app.width.fit(clean, cols - 4)); b.push_str(app.style.RESET)
-            out.push(app.width.fit(b.into_str_lossy(), cols))
-        }
-    } else if r.ok && (r.act == .Write || r.act == .Edit) {
+    if r.label.starts_with("Declined ") { return out }
+    if !r.ok || (limit == 0 && r.act is .Run | .Fetch | .Other) {
+        // Of a command the end says what is wrong, of other calls the first line.
+        let first = limit > 0 && r.act != .Run
+        output_rows(if first { r.output[..r.output.find("\n") ?? r.output.len()].clone() } else { r.output }, cols, if limit > 0 { 6 } else { 0 }, mut out)
+    } else if r.act == .Write || r.act == .Edit {
         let nl = r.output.find("\n") ?? r.output.len()
         if nl >= r.output.len() { return out }
         let diff = r.output[nl + 1..]
@@ -407,27 +427,20 @@ priv fn activity_extra(r: app.types.ToolResult, cols: u64, limit: u64) -> Vec<st
     out
 }
 
-priv fn activity_head(label: str, prefix: str, cols: u64) -> str {
-    let b = std.bytes.Bytes.with_capacity(label.len() + 32)
-    b.push_str(app.style.BRIGHT); b.push_str(prefix); b.push_str(label); b.push_str(app.style.RESET)
-    app.width.fit(b.into_str_lossy(), cols)
-}
-
-/// All commands with output and all diffs of a turn, for the details panel.
+/// Every call of a turn, its commands in full and with their output, and its diffs, for the details panel.
 pub fn turn_details(results: Vec<app.types.ToolResult>, cols: u64) -> Vec<str> {
     let out: Vec<str> = []
-    if cols == 0 || results.len() == 0 { return out }
-    out.push(activity_head("Last turn", "  ", cols))
     for r in results {
-        if r.act == .Run {
-            out.push("")
-            out.push(activity_head(r.label, "  $ ", cols))
-        } else if r.ok && (r.act == .Write || r.act == .Edit) {
-            out.push("")
-            out.push(activity_head(r.label, "  ", cols))
-        } else { continue }
-        let rows = activity_extra(r, cols, 0)
-        std.Vec.append_move(mut out, move rows)
+        out.push("")
+        if r.command.is_empty() {
+            out.push(app.width.fit("  ${r.label}", cols))
+        } else {
+            for line in r.command.split("\n") {
+                let mark = if out[out.len() - 1].is_empty() { "  $$ " } else { "    " }
+                out.append_move(app.width.wrap(app.style.paint(app.style.BRIGHT, line), std.num.max(cols, 5), mark, "    "))
+            }
+        }
+        out.append_move(activity_extra(r, cols, 0))
     }
     out
 }

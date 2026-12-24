@@ -153,12 +153,17 @@ priv fn trim_end(msgs: Vec<app.types.Msg>, base: u64, body_len: u64) -> u64 {
     }
 }
 
-priv fn tail_start(msgs: Vec<app.types.Msg>, base: u64, end: u64) -> u64 {
+/// A small window needs room for more than the latest messages.
+priv fn keep_tokens(context: u64) -> u64 {
+    if context == 0 { KEEP_TOKENS } else { std.num.min(KEEP_TOKENS, context / 4) }
+}
+
+priv fn tail_start(msgs: Vec<app.types.Msg>, base: u64, end: u64, keep: u64) -> u64 {
     let total: u64 = 0
     let start = end
     while start > 0 {
         let cost = msg_cost(msgs[base + start - 1])
-        if total + cost > KEEP_TOKENS {
+        if total + cost > keep {
             break
         }
         total += cost
@@ -213,7 +218,7 @@ priv fn tail_start(msgs: Vec<app.types.Msg>, base: u64, end: u64) -> u64 {
 
 /// The conversation after a summary: system message, summary, and the latest messages that still fit.
 /// Never separates a tool result from its call.
-pub fn apply(move msgs: Vec<app.types.Msg>, summary: str) -> Vec<app.types.Msg> {
+pub fn apply(move msgs: Vec<app.types.Msg>, summary: str, context: u64) -> Vec<app.types.Msg> {
     let total = msgs.len()
     let base: u64 = 0
     while base < total && msgs[base].role == .System {
@@ -221,7 +226,7 @@ pub fn apply(move msgs: Vec<app.types.Msg>, summary: str) -> Vec<app.types.Msg> 
     }
     let body_len = total - base
     let end = trim_end(msgs, base, body_len)
-    let start = tail_start(msgs, base, end)
+    let start = tail_start(msgs, base, end, keep_tokens(context))
 
     let from = base + start
     let to = base + end
