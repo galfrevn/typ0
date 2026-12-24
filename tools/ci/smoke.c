@@ -624,6 +624,7 @@ static void codes(void) {
     ask("steps", "exec \"$TYP0\" ask --mode full --max-steps 2 'go on'", CALLS, CALLS, 3, "too many steps end with code 3");
     ask("schema", "echo '{\"type\":\"object\"}' > s.json; exec \"$TYP0\" ask --schema s.json 'an object'", ANSWER, ANSWER, 6,
         "an answer that does not fit the schema ends with code 6");
+    ask("wrong-option", "\"$TYP0\" commit --base main; code=$?; [ -e main ] || exit $code", ANSWER, ANSWER, 2, "an option of pr is wrong with commit, and makes no file");
 }
 
 /* One answer for the release, the models and the credits. */
@@ -661,9 +662,10 @@ static void key(void) {
     pid_t pid = open_session("key", "", &fd);
     type(fd, "say hello\r");
     check(shows(fd, "goes on with this turn: /login", 10), "a key that is refused ends the turn at once", seen);
-    usleep(600000); /* what somebody types in this moment is meant for the prompt */
-    type(fd, "\33[200~vck_a-wrong-key-of-the-smoke-test\33[201~\r");
+    /* What somebody types in this moment is meant for the prompt, but not what comes after /login. */
+    type(fd, "/login\r\33[200~vck_a-wrong-key-of-the-smoke-test\33[201~\r");
     check(shows(fd, "API key not saved", 10), "a wrong key is not saved", seen);
+    check(!strstr(seen, "vck_") && !strstr(last_request, "a-wrong-key"), "a key pasted right after /login is neither shown nor sent as a prompt", seen);
     type(fd, "\33[200~ export AI_GATEWAY_API_KEY=\"vck_the-right-key-of-the-smoke-test\"\n\33[201~\r");
     check(shows(fd, "finished.", 10), "the line that sets the right key is enough, and the turn goes on", seen);
     check(!strstr(seen, KEY) && strstr(file("key-home/.typ0/config.json"), KEY), "the key is in the settings and never on the screen", seen);
@@ -682,6 +684,53 @@ static void key(void) {
     time_t before = time(NULL);
     ask("free-credits", "exec \"$TYP0\" ask hello", ANSWER, ANSWER, 1, "a refusal that waiting does not change ends with code 1");
     check(time(NULL) - before < 5, "and at once", seen);
+}
+
+/* The answer about a key takes a second, and other things happen meanwhile. */
+static void late_key(void) {
+    static const char SETUP[] = "mkdir ~/.typ0; echo '{\"model\":\"corp/m\",\"providers\":{\"corp\":{\"base_url\":\"'$TYP0_BASE_URL'\",\"api_key\":\"$NONE\"}}}' > ~/.typ0/config.json; ";
+    int fd;
+    models = "{\"balance\":\"5\",\n\n\"total_used\":\"1\"}";
+    pause_ms = 1000;
+    pid_t pid = open_session("late-credits", SETUP, &fd);
+    type(fd, "/credits\r");
+    usleep(200000);
+    type(fd, "hello\r");
+    check(shows(fd, "API key for corp", 5) && shows(fd, "$5.00 left", 10), "/credits answers while the program asks for the key of a provider", seen);
+    check(!strstr(file("late-credits-home/.typ0/config.json"), "smoke"), "the provider does not get the key of the gateway", file("late-credits-home/.typ0/config.json"));
+    type(fd, "\33\25");
+    close_session(pid, fd);
+    first_reply = CALL("0", "bash", "{\\\"command\\\":\\\"touch made\\\"}") FINISH("tool_calls");
+    last_reply = ANSWER;
+    pid = open_session("late-yes", "", &fd);
+    type(fd, "/mode ask\r");
+    usleep(300000);
+    type(fd, "go\r/login\r");
+    check(shows(fd, "Paste your API key", 5), "/login asks while a turn runs", seen);
+    usleep(1500000);
+    type(fd, "\33[200~vck_another-key\33[201~\r");
+    for (int i = 0; i < 40; i++) {
+        char fresh[4096];
+        struct pollfd ready = {.fd = fd, .events = POLLIN};
+        type(fd, "1");
+        usleep(50000);
+        while (poll(&ready, 1, 0) > 0 && read(fd, fresh, sizeof fresh) > 0) {}
+    }
+    check(access(in_root("late-yes/made"), F_OK) != 0, "what is typed while the key is looked at says yes to no command", seen);
+    usleep(1200000);
+    type(fd, "1");
+    check(shows(fd, "finished.", 15) && !access(in_root("late-yes/made"), F_OK), "after a pause it does", seen);
+    struct winsize small = {.ws_row = 6, .ws_col = 20};
+    ioctl(fd, TIOCSWINSZ, &small);
+    usleep(500000);
+    type(fd, "\25/login\r");
+    usleep(300000);
+    type(fd, "abc");
+    check(shows(fd, "***", 5), "a window of 20 by 6 shows that something is typed", seen);
+    type(fd, "\33");
+    usleep(200000);
+    type(fd, "\25");
+    close_session(pid, fd);
 }
 
 static void broken(void) {
@@ -763,7 +812,7 @@ static const struct {
     {"headless", headless}, {"interactive", interactive}, {"keys", keys}, {"page", page}, {"comment", comment}, {"long", long_reply}, {"undo", undo}, {"many", undo_many},
     {"diff", diff}, {"resume", resume}, {"theme", theme}, {"earlier", earlier}, {"upgrade", upgrade}, {"each", each}, {"secrets", secrets}, {"pr", pull_request},
     {"tricks", tricks}, {"git-settings", git_settings}, {"other-git", other_git}, {"strict", strict},
-    {"codes", codes}, {"doctor", doctor}, {"broken", broken}, {"endless", endless}, {"login", sign_in}, {"address", address}, {"key", key}, {"starts", starts}, {"refused", refused},
+    {"codes", codes}, {"doctor", doctor}, {"broken", broken}, {"endless", endless}, {"login", sign_in}, {"address", address}, {"key", key}, {"late-key", late_key}, {"starts", starts}, {"refused", refused},
 };
 
 int main(int argc, char **argv) {
