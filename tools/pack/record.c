@@ -5,6 +5,7 @@
 #define main smoke_main /* only its gateway is of use here */
 #include "../ci/smoke.c"
 #undef main
+#undef USED
 #include <sys/mman.h>
 
 enum { OPTION = 1, SCREEN, KEYS, PROMPT, MAX_FUNCTIONS = 16384 };
@@ -128,7 +129,7 @@ int main(int argc, char **argv) {
     if (!symbols || !(binary = realpath(argv[1], NULL)) || !mkdtemp(root)) return fprintf(stderr, "usage: record RECORDER SYMBOLS\n"), 2;
     atexit(clean_up);
     signal(SIGPIPE, SIG_IGN);
-    start_gateway();
+    port = listen_with(accept_clients);
     last_reply = events_of(ANSWER_TO_USER);
 
     snprintf(record, sizeof record, "%s/record", root);
