@@ -36,7 +36,7 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
                 if (try std.sys.Fs.write_atomic(args.hook, "$text\n$before")).is_err() { std.sys.Stdio.eprintln("${app.NAME}: could not write the message") }
                 return 0
             }
-            finish(text, args.yes)
+            finish(text, args.yes, cwd)
         },
         .Err(why) => {
             std.sys.Stdio.eprintln("${app.NAME}: $why")
@@ -53,11 +53,12 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     let problem = app.providers.route(cfg, cfg.model).problem
     if !problem.is_empty() { return .Err(problem.replace("/login", "login").replace("/model", "--model")) }
     app.sys.C.net_warm("")
-    let diff = app.command.run("git rev-parse --git-dir >/dev/null && git -c core.quotePath=false diff --cached --no-color --no-ext-diff --no-textconv --src-prefix=a/ --dst-prefix=b/ -M -U2", cwd)
+    let path = app.sandbox.path_line(cwd)
+    let diff = app.command.run("${path}git rev-parse --git-dir >/dev/null && git -c core.quotePath=false diff --cached --no-color --no-ext-diff --no-textconv --src-prefix=a/ --dst-prefix=b/ -M -U2", cwd)
     if diff.0 != 0 { return .Err(app.command.first_line(diff.1)) }
     if diff.1.is_empty() { return .Err("nothing is staged; git add what belongs into the commit") }
     // Empty before the first commit.
-    let history = app.command.run("git log -15 --no-merges --format=%x1e%B 2>/dev/null; echo; printf 'Branch: '; git branch --show-current", cwd).1
+    let history = app.command.run("${path}git log -15 --no-merges --format=%x1e%B 2>/dev/null; echo; printf 'Branch: '; git branch --show-current", cwd).1
     let request = "Recent messages, newest first:\n${plain_history(history)}\n\nThe staged diff:\n${shorten(diff.1)}"
     for line in request.split("\n") {
         if line.starts_with("### ") && line.ends_with(SECRET) { std.sys.Stdio.eprintln("careful, this may hold secrets: ${line[4..]}") }
@@ -198,7 +199,7 @@ priv fn has_message(file: str) -> bool {
     false
 }
 
-priv fn finish(text: str, yes: bool) -> u8 needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+priv fn finish(text: str, yes: bool, cwd: str) -> u8 needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     std.sys.Stdio.write_out("$text\n") ?? ()
     let edit = false
     if !yes {
@@ -221,8 +222,8 @@ priv fn finish(text: str, yes: bool) -> u8 needs { app.sys.C, std.sys.Fs, std.sy
         std.sys.Stdio.eprintln("${app.NAME}: could not write the message to a file")
         return 1
     }
-    // git keeps the terminal: signing, hooks and the editor may need it.
-    let status = app.sys.C.term_run("git commit ${if edit { "-e " } else { "" }}-F ${app.command.word(path)}\0")
+    // git keeps the terminal: signing, hooks and the editor may need it. Hooks may also need the user's own PATH, so only git has its full name.
+    let status = app.sys.C.term_run("${app.command.word(app.sandbox.program("git", cwd))} commit ${if edit { "-e " } else { "" }}-F ${app.command.word(path)}\0")
     std.sys.Fs.remove(path) ?? ()
     let code: u8 = if status == 0 { 0 } else { 1 }
     app.sys.C.term_exit("", code.to_i32())

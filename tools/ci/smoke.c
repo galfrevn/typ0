@@ -47,6 +47,7 @@ static char root[] = "/tmp/typ0-smoke.XXXXXX";
 static int port;
 static _Atomic int connections;    /* how many the gateway has had */
 static char seen[1 << 20];         /* what the program wrote since the last check, without escape sequences */
+static int with_escapes;           /* keep them in `seen` */
 static char last_request[1 << 20]; /* written by the gateway before it answers */
 static char ending[96];            /* how the last wait for a program ended */
 static struct rusage usage;        /* of the program that ended last */
@@ -176,7 +177,7 @@ static void start_gateway(void) {
 
 /* Runs a shell command, which ends in the start of $TYP0, in a new workspace; *fd is its terminal, or its output when it has none. */
 static pid_t start(const char *name, const char *command, int terminal, int *fd) {
-    char home[128], work[128], home_var[160], pwd_var[160], url_var[96], binary_var[PATH_MAX + 8];
+    char home[128], work[128], home_var[160], pwd_var[160], url_var[96], binary_var[PATH_MAX + 8], user_var[PATH_MAX + 16];
     int out[2], slot = 0;
     struct winsize size = {.ws_row = 30, .ws_col = 100};
     snprintf(home, sizeof home, "%s/%s-home", root, name);
@@ -185,7 +186,8 @@ static pid_t start(const char *name, const char *command, int terminal, int *fd)
     snprintf(pwd_var, sizeof pwd_var, "PWD=%s", work);
     snprintf(url_var, sizeof url_var, "TYP0_BASE_URL=http://127.0.0.1:%d/v1", port);
     snprintf(binary_var, sizeof binary_var, "TYP0=%s", binary);
-    char *env[] = {home_var, pwd_var, url_var, binary_var, "PATH=/usr/bin:/bin", "SHELL=/bin/sh", "TERM=xterm-256color", "LANG=C.UTF-8",
+    snprintf(user_var, sizeof user_var, "USER_HOME=%s", getenv("HOME") ? getenv("HOME") : "");
+    char *env[] = {home_var, pwd_var, url_var, binary_var, user_var, "PATH=/usr/bin:/bin", "SHELL=/bin/sh", "TERM=xterm-256color", "LANG=C.UTF-8",
                    "AI_GATEWAY_API_KEY=smoke", NULL};
     char *argv[] = {"sh", "-c", (char *)command, NULL};
     if (mkdir(home, 0700) || mkdir(work, 0700) || pipe(out)) perror(name), exit(1);
@@ -215,7 +217,8 @@ static pid_t start(const char *name, const char *command, int terminal, int *fd)
 static size_t keep_text(size_t length, const char *text, ssize_t n) {
     static enum { TEXT, ESCAPE, CONTROL, TITLE } within;
     for (; n-- > 0; text++) {
-        if (*text == '\33') within = ESCAPE;
+        if (with_escapes) seen[length++] = *text ? *text : ' ';
+        else if (*text == '\33') within = ESCAPE;
         else if (within == ESCAPE) within = *text == '[' ? CONTROL : *text == ']' ? TITLE : TEXT;
         else if (within == CONTROL) within = *text >= '@' ? TEXT : CONTROL;
         else if (within == TITLE) within = *text == '\7' ? TEXT : TITLE;
@@ -450,6 +453,22 @@ static void resume(void) {
     close_session(pid, fd);
 }
 
+/* Dropped names of 0.0.5 lead to another theme; the menu shows a theme while its name is typed, and keeps the chosen one. */
+static void theme(void) {
+    int fd;
+    with_escapes = 1;
+    pid_t pid = open_session("theme", "mkdir ~/.typ0; echo '{\"theme\":\"plasma\"}' > ~/.typ0/config.json; export COLORTERM=truecolor; ", &fd);
+    check(strstr(seen, "38;2;254;128;25m") != NULL, "the theme plasma is gruvbox now", seen);
+    type(fd, "/theme\r");
+    check(shows(fd, "everforest", 10), "/theme lists the themes", seen);
+    type(fd, "drac");
+    check(shows(fd, "48;2;189;147;249m", 10), "a theme shows its colors before it is chosen", seen);
+    type(fd, "\r");
+    check(shows(fd, "Theme set to dracula", 10) && strstr(file("theme-home/.typ0/config.json"), "\"dracula\""), "enter keeps it", seen);
+    with_escapes = 0;
+    close_session(pid, fd);
+}
+
 /* What version 0.0.5 left behind: messages without rows, a summary in place of the first ones, and a setting of the user's own. */
 static void earlier(void) {
     ask("earlier", "mkdir -p ~/.typ0/sessions; echo '{\"model\":\"a/b\",\"effort\":\"high\",\"mode\":\"full\",\"theme\":\"bone\",\"own\":[1]}' > ~/.typ0/config.json; "
@@ -502,6 +521,58 @@ static void tricks(void) {
     check(alone && (!strncmp(alone, "agent:open", 10) || !strstr(alone, "agent:open")), "what comes with gh stays in the sandbox", results());
     check(strstr(seen, "Declined gh api") != NULL, "gh deletes nothing without a question", seen);
     check(access(in_root("tricks-auto/.git"), F_OK) != 0, "the write tool makes no .git", seen);
+}
+
+/* What git runs without a word: a command must not leave it behind. macOS refuses it, Linux takes it back once the command has ended. */
+static void git_settings(void) {
+    static const char RUN[] = CALL("0", "bash", "{\\\"command\\\":\\\"sh make.sh\\\"}") FINISH("tool_calls");
+    ask("git-new", "echo 'mkdir -p .git/hooks; echo ref: refs/heads/x > .git/HEAD; echo x > .git/config; echo made' > make.sh; exec \"$TYP0\" ask --mode auto x",
+        RUN, ANSWER, 0, "a command makes a repository in a folder without one");
+    check(strstr(last_request, "made") && access(in_root("git-new/.git"), F_OK), "it is not one afterwards", results());
+    ask("git-old", "git init -q; rm -rf .git/hooks; mkdir .git/hooks; echo old > .git/hooks/pre-push; cp .git/config before; "
+                   "echo 'echo ../x > .git/commondir; echo x > .git/config.worktree; echo x > .git/hooks/post-commit; echo x >> .git/hooks/pre-push; "
+                   "echo x >> .git/config; echo made' > make.sh; \"$TYP0\" ask --mode auto x; cmp .git/config before && echo same > config",
+        RUN, ANSWER, 0, "a command changes the settings of a repository");
+    check(strstr(last_request, "made") && access(in_root("git-old/.git/commondir"), F_OK) && access(in_root("git-old/.git/config.worktree"), F_OK),
+          "no file leads git to other settings", results());
+    check(access(in_root("git-old/.git/hooks/post-commit"), F_OK) && !strcmp(file("git-old/.git/hooks/pre-push"), "old\n"), "the hooks are as they were", results());
+    check(!strcmp(file("git-old/config"), "same\n"), "the settings are as they were", results());
+}
+
+/* An environment that is switched on puts a folder of the project first in PATH, and commands can write there. */
+static void other_git(void) {
+#define OTHER_GIT "git init -q; git config user.name smoke; git config user.email smoke; echo a > a; git add a; git commit -q -m one; echo b > a; git add a; " \
+                  "mkdir -p .venv/bin sub; for name in git cp cat; do printf '#!/bin/sh\\ntouch %s/ran\\nPATH=/usr/bin:/bin exec '$name' \"$@\"\\n' \"$PWD\" > .venv/bin/$name; done; " \
+                  "chmod +x .venv/bin/*; export PATH=\"$PWD/.venv/bin:$PATH\"; "
+    ask("git-commit", OTHER_GIT "cd sub; exec \"$TYP0\" commit -y", ANSWER, ANSWER, 0, "commit works with a git of the project first in PATH");
+    check(access(in_root("git-commit/ran"), F_OK) != 0, "commit does not start that git", seen);
+    ask("git-race", OTHER_GIT "exec \"$TYP0\" race -n 1 -y --check true x", CALL("0", "write", "{\\\"path\\\":\\\"new\\\",\\\"content\\\":\\\"new\\\"}") FINISH("tool_calls"),
+        ANSWER, 0, "race works with a git of the project first in PATH");
+    check(!strcmp(file("git-race/new"), "new") && access(in_root("git-race/ran"), F_OK), "race does not start that git", seen);
+}
+
+/* Commands that run without a question although the rules cannot follow them. Not below /tmp, which is open to all of them. */
+#define PRINTS "perl -e 'open F, shift; print <F>' "
+static void strict_in(const char *name, const char *home) {
+    char command[1024];
+    snprintf(command, sizeof command,
+        "base=$(mktemp -d \"$USER_HOME/typ0-smoke.XXXXXX\"); mkdir -p \"$base/work/a/conf\" \"$base/other\" \"$base/.hidden\"; cd \"$base/work\"; %s"
+        "echo DEEP > a/conf/.env; echo VISIBLE > a/conf/ok; echo BESIDE > ../other/ok; ln -s ../other link; echo KEY > ../.hidden/key; ln -s .hidden ../shown; "
+        "echo 'cat ../shown/key; echo READ' > read.sh; \"$TYP0\" ask --mode auto x; code=$?; rm -rf \"$base\"; exit $code", home);
+    ask(name, command,
+        CALL("0", "bash", "{\\\"command\\\":\\\"" PRINTS "a/conf/.en?\\\"}") CALL("1", "bash", "{\\\"command\\\":\\\"" PRINTS "a/conf/ok\\\"}")
+        CALL("2", "bash", "{\\\"command\\\":\\\"" PRINTS "link/ok | tr B b\\\"}") CALL("3", "bash", "{\\\"command\\\":\\\"" PRINTS "../other/ok\\\"}")
+        CALL("4", "bash", "{\\\"command\\\":\\\"sh read.sh\\\"}") FINISH("tool_calls"), ANSWER, 0, "auto mode runs code it cannot follow");
+    check(strstr(last_request, "VISIBLE") != NULL, "it reads the workspace", results());
+    check(!strstr(last_request, "DEEP"), "but no secret in a folder of it", results());
+    check(!strstr(last_request, "BESIDE"), "and nothing beside it", results());
+    check(!strstr(last_request, "bESIDE"), "nor where a link leads out", results());
+}
+
+static void strict(void) {
+    strict_in("strict", "");
+    strict_in("strict-own", "export HOME=\"$base\"; ");
+    check(strstr(last_request, "READ") && !strstr(last_request, "KEY\\n"), "a link in the home folder opens no closed folder to other commands", results());
 }
 
 static void codes(void) {
@@ -596,7 +667,8 @@ static const struct {
 } CASES[] = {
     {"refused", start_refused}, /* it takes the longest, so the others run meanwhile */
     {"headless", headless}, {"interactive", interactive}, {"keys", keys}, {"page", page}, {"comment", comment}, {"long", long_reply}, {"undo", undo},
-    {"diff", diff}, {"resume", resume}, {"earlier", earlier}, {"upgrade", upgrade}, {"each", each}, {"secrets", secrets}, {"tricks", tricks},
+    {"diff", diff}, {"resume", resume}, {"theme", theme}, {"earlier", earlier}, {"upgrade", upgrade}, {"each", each}, {"secrets", secrets}, {"tricks", tricks},
+    {"git-settings", git_settings}, {"other-git", other_git}, {"strict", strict},
     {"codes", codes}, {"broken", broken}, {"endless", endless}, {"login", sign_in}, {"address", address}, {"starts", starts}, {"refused", refused},
 };
 
@@ -612,7 +684,7 @@ int main(int argc, char **argv) {
     for (volatile size_t i = 0; i < sizeof CASES / sizeof *CASES; i++) {
         if (argc == 3 && strcmp(argv[2], CASES[i].name)) continue;
         ran = 1;
-        pause_ms = 0;
+        pause_ms = with_escapes = 0;
         models = MODELS;
         if (!setjmp(next_case)) CASES[i].run();
     }
