@@ -83,10 +83,10 @@ static void answer(int fd, const char *text) {
     for (size_t i = 0; i < sizeof QUERIES / sizeof *QUERIES; i++) if (strstr(text, QUERIES[i][0])) write(fd, QUERIES[i][1], strlen(QUERIES[i][1]));
 }
 
-static void run(const struct scenario *s, const char *home, const char *work, const char *record) {
+static void run(const struct scenario *s, int wire, const char *home, const char *work, const char *record) {
     char arguments[128], keys[512], variables[5][PATH_MAX], *argv[8] = {(char *)binary}, *key[64];
     char *env[16] = {variables[0], variables[1], variables[2], variables[3], "PATH=/usr/bin:/bin", "SHELL=/bin/zsh", "TERM=xterm-256color",
-                     "LANG=en_US.UTF-8", "AI_GATEWAY_API_KEY=x", "TYP0_WIRE=1"};
+                     "LANG=en_US.UTF-8", "AI_GATEWAY_API_KEY=x", wire ? "TYP0_WIRE=1" : NULL};
     int fd = -1, status, nkeys = 0;
     struct winsize size = {.ws_row = (unsigned short)s->rows, .ws_col = (unsigned short)s->columns};
     snprintf(variables[0], sizeof *variables, "HOME=%s", home);
@@ -150,17 +150,18 @@ int main(int argc, char **argv) {
     write_text(work, ".git/HEAD", "ref: refs/heads/main\n");
     write_text(work, ".agents/skills/demo/SKILL.md", "---\nname: demo\ndescription: A demo\n---\nText\n");
     write_text(below, "main.c", "int main(void) { return 0; }\n");
-    run(&(struct scenario){PROMPT, USED, "ask|--mode|full|hello there", 0, 0, 0, 0}, used, work, record); /* leaves a session */
+    run(&(struct scenario){PROMPT, USED, "ask|--mode|full|hello there", 0, 0, 0, 0}, 0, used, work, record); /* leaves a session */
 
-    for (size_t i = 0; i < sizeof SCENARIOS / sizeof *SCENARIOS; i++) {
-        const struct scenario *s = &SCENARIOS[i];
+    /* Each through libcurl, and then without it. */
+    for (size_t i = 0; i < 2 * sizeof SCENARIOS / sizeof *SCENARIOS; i++) {
+        const struct scenario *s = &SCENARIOS[i / 2];
         char new_home[PATH_MAX], new_work[PATH_MAX];
         for (int k = 0; k < count; k++) functions[k].ran = 0;
         snprintf(new_home, sizeof new_home, "%s/%zu/home", root, i);
         snprintf(new_work, sizeof new_work, "%s/%zu/work", root, i);
         write_text(new_home, ".profile", "");
         write_text(new_work, "a.txt", "a\n");
-        run(s, s->home == NEW ? new_home : used, s->home == NEW ? new_work : s->home == USED ? work : below, record);
+        run(s, i % 2, s->home == NEW ? new_home : used, s->home == NEW ? new_work : s->home == USED ? work : below, record);
         for (int k = 0; k < count; k++) if (functions[k].ran && !groups[k]) groups[k] = s->group;
     }
     for (int k = 0; k < count; k++) printf("%d %s\n", groups[k], names[k]);
