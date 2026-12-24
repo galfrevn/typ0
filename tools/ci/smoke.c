@@ -36,14 +36,19 @@ static const char CALLS[] = CALL("0", "write", "{\\\"path\\\":\\\"hello.txt\\\",
                             CALL("1", "bash", "{\\\"command\\\":\\\"echo from-the-shell\\\"}") FINISH("tool_calls");
 static const char ANSWER[] = EVENT("{\"content\":\"**Smoke** test \"}", "}]}") EVENT("{\"content\":\"finished.\"}", "}]}") FINISH("stop");
 
+static const char *models = MODELS, *first_reply = CALLS, *last_reply = ANSWER;
+static int pause_ms; /* between the events of an answer */
 static const char *binary;
 static char root[] = "/tmp/typ0-smoke.XXXXXX";
 static int port;
 static char seen[1 << 20];         /* what the program wrote since the last check */
 static char last_request[1 << 20]; /* written by the gateway before it answers */
 
+static pid_t running;
+
 static void clean_up(void) {
     char command[64];
+    if (running > 0) kill(running, SIGKILL); /* one that hangs */
     snprintf(command, sizeof command, "rm -rf %s", root);
     if (system(command)) perror(command);
 }
@@ -59,12 +64,18 @@ static void check(int ok, const char *what, const char *detail) {
 
 /* The model calls two tools, and answers once their results are back. */
 static void reply(FILE *client, const char *body) {
-    const char *kind = "application/json", *content = MODELS;
+    const char *kind = "application/json", *content = models;
     if (*body) {
         kind = "text/event-stream";
-        content = strstr(body, TOOL_RESULT) ? ANSWER : CALLS;
+        content = strstr(body, TOOL_RESULT) ? last_reply : first_reply;
     }
-    fprintf(client, "HTTP/1.1 200 OK\r\ncontent-type: %s\r\ncontent-length: %zu\r\n\r\n%s", kind, strlen(content), content);
+    fprintf(client, "HTTP/1.1 200 OK\r\ncontent-type: %s\r\ncontent-length: %zu\r\n\r\n", kind, strlen(content));
+    for (const char *next; *content; content = next) {
+        const char *end = strstr(content, "\n\n");
+        next = end ? end + 2 : content + strlen(content);
+        fwrite(content, 1, (size_t)(next - content), client);
+        if (pause_ms) fflush(client), usleep((useconds_t)pause_ms * 1000);
+    }
     fflush(client);
 }
 
@@ -135,7 +146,7 @@ static pid_t start(const char *name, char *const argv[], int terminal, int *fd) 
     }
     close(out[1]);
     if (terminal) close(out[0]); else *fd = out[0];
-    return pid;
+    return running = pid;
 }
 
 /* Reads until the text shows, the program closes its side or the time is over. */
@@ -159,6 +170,7 @@ static int leaves_with_zero(pid_t pid, int fd) {
     shows(fd, "\1 never", 5); /* until it closes its side */
     for (int tries = 0; tries < 100 && !waitpid(pid, &status, WNOHANG); tries++) usleep(50000);
     if (status == -1) kill(pid, SIGKILL);
+    running = 0;
     return status == 0;
 }
 

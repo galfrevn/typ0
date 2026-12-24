@@ -1,6 +1,8 @@
 /* The compression of the packed program: LZ77 with fixed tables for rANS, one kind for bytes and one for ARM64 instructions.
    A block of bytes brings its tables. Blocks of instructions share theirs, the model. Other than that a block needs only room for its output, so
    blocks unpack on any thread, in any order. encode.h writes the format. */
+#ifndef CODEC_H
+#define CODEC_H
 #include <stddef.h>
 #include <stdint.h>
 
@@ -331,10 +333,11 @@ static int unpack_instructions(const struct unpack_model *m, const uint8_t *src,
     return p == src + n;
 }
 
-static const struct unpack_model *unpack_with;
+static const struct unpack_model *unpack_with __attribute__((unused));
 
 /* 1 if all of it came out. The first byte is the size of the units. */
 static __attribute__((noinline, unused)) int unpack_block(const uint8_t *src, size_t n, uint8_t *dst, size_t raw) {
     if (*src == 1) return unpack_bytes(src + 1, n - 1, dst, raw);
     return unpack_instructions(unpack_with, src + 1, n - 1, dst, raw);
 }
+#endif

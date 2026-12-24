@@ -1,13 +1,14 @@
 /* Starts typ0 in the ways that people do and prints which functions each kind of start needs, for hot.sh.
    usage: record RECORDER SYMBOLS    RECORDER is typ0 packed with -DRECORD, SYMBOLS has a line "name address" for each function
-   Prints a line "group name" for each function: 1 options, 2 the first screen, 3 the first keys and leaving, 4 a first prompt, 0 none of them. */
+   Prints a line "group name" for each function: 1 options, 2 the first screen, 3 the first keys and leaving, 4 a first prompt and what
+   its answer looks like, 5 the common tools, 0 none of them. */
 #pragma clang diagnostic ignored "-Wreturn-type"
 #define main smoke_main /* only its gateway is of use here */
 #include "../ci/smoke.c"
 #undef main
 #include <sys/mman.h>
 
-enum { OPTION = 1, SCREEN, KEYS, PROMPT, MAX_FUNCTIONS = 16384 };
+enum { OPTION = 1, SCREEN, KEYS, PROMPT, TOOLS, MAX_FUNCTIONS = 16384 };
 
 /* `arguments` and `keys` are split at '|'; an empty key only waits. `home` is new, or used at the root of a repository or below it. */
 enum { NEW, USED, BELOW };
@@ -20,7 +21,7 @@ struct scenario {
 static const char TYPING[] = "f|i|x| |t|h|e| |b|u|g|\x7f|\x7f|\x1b[D|\x1b[C|\x1b[A|\x1b[A|\x1b[B|\x1b[3~|\1|\5|\27|\25|\33|/|h|\x7f|\x7f|\4";
 static const char EDITING[] = "a long line of words that goes on and on until it wraps at the end of the screen and then on|\n|more|\33\x7f|\33b|\33f|\13|"
                               "\33[200~pasted text\nof two lines\33[201~|\25|\25|resize|\33[I|\33[O|\3|\3|\3";
-static const char ASKING[] = "say hello|\r|||||||||||||\4";
+static const char ASKING[] = "say hello|\r||||||||||||||||\4";
 
 static const struct scenario SCENARIOS[] = {
     {OPTION, NEW, "--version", 0, 0, 0, 0}, {OPTION, NEW, "-v", 0, 0, 0, 0}, {OPTION, NEW, "--help", 0, 0, 0, 0}, {OPTION, NEW, "-h", 0, 0, 0, 0},
@@ -33,9 +34,41 @@ static const struct scenario SCENARIOS[] = {
     {SCREEN, BELOW, "--full-access", "VERCEL_OIDC_TOKEN=t", "", 30, 100},
     {KEYS, NEW, "", 0, "\4", 30, 100}, {KEYS, NEW, "", 0, TYPING, 30, 100}, {KEYS, NEW, "", 0, EDITING, 30, 100},
     {KEYS, USED, "", 0, "\4", 30, 100}, {KEYS, USED, "", 0, TYPING, 30, 100}, {KEYS, USED, "", 0, EDITING, 30, 100},
-    {PROMPT, NEW, "", 0, ASKING, 30, 100}, {PROMPT, USED, "", 0, ASKING, 30, 100}, {PROMPT, USED, "-c", 0, "", 30, 100},
+    {PROMPT, NEW, "", 0, ASKING, 30, 100}, {PROMPT, USED, "", 0, ASKING, 30, 100},
+    {PROMPT, NEW, "", "TYP0_MODEL=bench-model", ASKING, 40, 120}, {PROMPT, USED, "", 0, ASKING, 24, 50}, {PROMPT, USED, "-c", 0, "", 30, 100},
     {PROMPT, NEW, "ask|--mode|full|say hello", 0, 0, 0, 0}, {PROMPT, USED, "ask|--mode|full|say hello", 0, 0, 0, 0},
+    {TOOLS, NEW, "--mode|full", 0, ASKING, 30, 100}, {TOOLS, USED, "", 0, ASKING, 40, 120}, {TOOLS, USED, "-c", 0, ASKING, 30, 100},
+    {TOOLS, NEW, "ask|--mode|full|look around", 0, 0, 0, 0},
 };
+
+/* What the gateway says: at first an answer, for TOOLS the calls before it. */
+static const char MORE_CALLS[] =
+    CALL("0", "list", "{}") CALL("1", "glob", "{\\\"pattern\\\":\\\"**/*.c\\\"}") CALL("2", "grep", "{\\\"pattern\\\":\\\"main|return\\\",\\\"context\\\":1}")
+    CALL("3", "read", "{\\\"path\\\":\\\"code.c\\\"}") CALL("4", "read", "{\\\"path\\\":\\\"a.txt\\\"}")
+    CALL("5", "edit", "{\\\"path\\\":\\\"a.txt\\\",\\\"old_text\\\":\\\"a\\\",\\\"new_text\\\":\\\"b\\\"}") CALL("6", "bash", "{\\\"command\\\":\\\"false\\\"}")
+    CALL("8", "bash", "{\\\"command\\\":\\\"echo hello\\\"}") CALL("7", "write", "{\\\"path\\\":\\\"code.c\\\",\\\"content\\\":\\\"int main(void) {\\\\n    return 1;\\\\n}\\\\n\\\"}") FINISH("tool_calls");
+static const char SOME_MODELS[] =
+    "{\"object\":\"list\",\"data\":[{\"id\":\"bench-model\",\"object\":\"model\",\"name\":\"Bench\",\"context_window\":200000,\"max_tokens\":64000,\"type\":\"language\","
+    "\"tags\":[\"reasoning\",\"tool-use\",\"vision\"],\"pricing\":{\"input\":\"0.000001\",\"output\":\"0.00001\",\"input_cache_read\":\"0.0000001\"}},"
+    "{\"id\":\"a/b\",\"object\":\"model\",\"context_length\":1000}]}";
+static const char LONG_ANSWER[] =
+    "Some *text* that goes on for so long that it has to be wrapped at the end of the line, even where the terminal is a wide one with many columns, "
+    "and **bold words** with `code` and a [link](https://a.b).\\n\\n# Title\\n\\n- one\\n- two\\n  1. three\\n\\n```c\\nint x = 1; /* a */\\n```\\n\\n"
+    "| a | b |\\n|---|---|\\n| 1 | 2 |\\n\\n> quoted\\n\\nTitle line\\n===\\n\\n## Done\\n\\nEnd *it*.\\n";
+
+/* The events of a text that comes word by word, after some reasoning. */
+static const char *streamed(const char *text) {
+    static char events[1 << 16];
+    char *out = events + sprintf(events, "%s", EVENT("{\"reasoning_content\":\"Let me think.\"}", "}]}"));
+    while (*text) {
+        size_t n = strcspn(text, " ") + 1;
+        if (n > strlen(text)) n = strlen(text);
+        out += sprintf(out, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"%.*s\"}}]}\n\n", (int)n, text);
+        text += n;
+    }
+    strcpy(out, FINISH("stop"));
+    return events;
+}
 
 struct function { uint32_t at, ran, first; }; /* as in record.h */
 
@@ -147,6 +180,14 @@ int main(int argc, char **argv) {
     write_text(below, "main.c", "int main(void) { return 0; }\n");
     run(&(struct scenario){PROMPT, USED, "ask|--mode|full|hello there", 0, 0, 0, 0}, used, work, record); /* leaves a session */
 
+    char code[4096] = "#include <stdio.h>\n";
+    for (int i = 0; i < 40; i++) snprintf(code + strlen(code), 80, "\nstatic int f%d(int x) {\n    return x + %d;\n}\n", i, i);
+    write_text(work, "a.txt", "a\n");
+    write_text(work, "code.c", code);
+    const char *answer_events = streamed(LONG_ANSWER);
+    last_reply = answer_events;
+    pause_ms = 3;
+    models = SOME_MODELS;
     for (size_t i = 0; i < sizeof SCENARIOS / sizeof *SCENARIOS; i++) {
         const struct scenario *s = &SCENARIOS[i];
         char new_home[PATH_MAX], new_work[PATH_MAX];
@@ -155,6 +196,8 @@ int main(int argc, char **argv) {
         snprintf(new_work, sizeof new_work, "%s/%zu/work", root, i);
         write_text(new_home, ".profile", "");
         write_text(new_work, "a.txt", "a\n");
+        write_text(new_work, "code.c", code);
+        first_reply = s->group == TOOLS ? MORE_CALLS : answer_events;
         run(s, s->home == NEW ? new_home : used, s->home == NEW ? new_work : s->home == USED ? work : below, record);
         for (int k = 0; k < count; k++) if (functions[k].ran && !groups[k]) groups[k] = s->group;
     }
