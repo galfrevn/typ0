@@ -32,11 +32,14 @@ const FETCH_TEXT_MAX: u64 = 40 * 1024
 const FETCH_RAW_MAX: u64 = 512 * 1024
 const FETCH_TIMEOUT_MS: u64 = 20_000
 const DEFAULT_BASH_TIMEOUT_MS: u64 = 120_000
+const CATALOG_MAX: u64 = 8 * 1024 * 1024
+/// Taken for the window of a model that the catalog does not know.
+const SMALL_WINDOW: u64 = 128_000
 const MAX_PARALLEL: u64 = 8
 const POLL_SOON_MS: u64 = 50
 const SCRIPT_SLOT: u64 = std.u64.MAX
 
-@derive(Copy, Eq) priv enum Job { None, Chat, Compact }
+@derive(Copy, Eq) priv enum Job { None, Chat, Compact, Window }
 
 @derive(Copy, Eq) priv enum AfterCompact { Idle, NextStep, RetryStep, EndTurn }
 
@@ -100,6 +103,8 @@ pub struct Agent {
     pub started_ms: u64 = 0
     /// Context window of the current model, 0 when unknown.
     pub context: u64 = 0
+    /// No other turn follows, so nothing is tidied up at the end of this one.
+    pub single: bool = false
 
     net_h: i32 = -1
     job: Job = .None
@@ -1232,6 +1237,10 @@ priv fn agent_poll_net(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, std
     let status = app.sys.C.net_status(h)
     if status == 0 { return }
     agent_need_buf(mut a)
+    if job == .Window {
+        if status < 0 || agent_drain(mut a.buf, h, mut a.http_body, CATALOG_MAX) { agent_take_window(mut a) }
+        return
+    }
     if status < 0 {
         let msg = agent_error_msg(mut a, h, "Network error")
         agent_handle_transport_error(mut a, mut out, msg)
@@ -1319,7 +1328,7 @@ priv fn agent_handle_chat_eof(mut a: Agent, mut out: Vec<Event>) needs { app.sys
             agent_save_new(mut a)
         }
         agent_reset_attempt(mut a)
-        if app.compact.needed(a.msgs, a.context) {
+        if a.context > 0 && !a.single && app.compact.needed(a.msgs, a.context) {
             agent_begin_job(mut a, .Compact, .EndTurn)
         } else {
             agent_finish_turn(mut a, mut out)
@@ -1851,11 +1860,36 @@ priv fn agent_finish_tool_step(mut a: Agent, mut out: Vec<Event>) needs { app.sy
     agent_reset_attempt(mut a)
     agent_append_queued(mut a, mut out)
     agent_save_new(mut a)
-    if app.compact.needed(a.msgs, a.context) {
-        agent_begin_job(mut a, .Compact, .NextStep)
-    } else {
+    agent_next_step(mut a)
+}
+
+priv fn agent_next_step(mut a: Agent) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    if !app.compact.needed(a.msgs, a.context) {
         agent_begin_job(mut a, .Chat, .Idle)
+    } else if a.context == 0 {
+        agent_ask_window(mut a)
+    } else {
+        agent_begin_job(mut a, .Compact, .NextStep)
     }
+}
+
+/// Only a long conversation needs to know the model's window, so nobody waits for the catalog before.
+priv fn agent_ask_window(mut a: Agent) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    a.job = .Window
+    a.phase = .Waiting
+    a.net_h = app.sys.C.net_open(std.text.concat(a.cfg.base, "/models"), app.request.headers(a.cfg.key), "")
+    if a.net_h < 0 { agent_take_window(mut a) }
+}
+
+/// Reads the window out of the catalog in `http_body` and goes on.
+priv fn agent_take_window(mut a: Agent) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    agent_close_net(mut a)
+    a.context = SMALL_WINDOW
+    for m in app.models.parse(a.http_body.view_of()) {
+        if m.id == a.cfg.model && m.context > 0 { a.context = m.context }
+    }
+    a.http_body = std.bytes.Bytes.new()
+    agent_next_step(mut a)
 }
 
 priv fn agent_mcp_trust_call(call: app.types.ToolCall, servers: Vec<str>) -> app.types.ToolCall {
