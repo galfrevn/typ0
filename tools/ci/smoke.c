@@ -50,14 +50,14 @@ static char seen[1 << 20];         /* what the program wrote since the last chec
 static char last_request[1 << 20]; /* written by the gateway before it answers */
 static char ending[96];            /* how the last wait for a program ended */
 static struct rusage usage;        /* of the program that ended last */
-static pid_t running[8];
+static struct { pid_t pid; int fd; } running[8];
 static pid_t refused_pid;           /* runs beside the other cases */
 static jmp_buf next_case;
 static int failures;
 
 static void clean_up(void) {
     char command[64];
-    for (int i = 0; i < 8; i++) if (running[i]) kill(running[i], SIGKILL);
+    for (int i = 0; i < 8; i++) if (running[i].pid) kill(running[i].pid, SIGKILL);
     snprintf(command, sizeof command, "rm -rf %s", root);
     if (system(command)) perror(command);
 }
@@ -65,6 +65,14 @@ static void clean_up(void) {
 static void describe(int status) {
     if (WIFSIGNALED(status)) snprintf(ending, sizeof ending, "it ended with signal %d", WTERMSIG(status));
     else snprintf(ending, sizeof ending, "it ended with code %d", WEXITSTATUS(status));
+}
+
+/* On macOS a killed program does not end while somebody could still read its terminal, so that is closed first. */
+static void stop(int slot, int *status) {
+    kill(running[slot].pid, SIGKILL);
+    close(running[slot].fd);
+    waitpid(running[slot].pid, status, 0);
+    running[slot].pid = 0;
 }
 
 /* A failure ends its case and what that has started; the other cases still run. */
@@ -76,11 +84,14 @@ static void check(int ok, const char *what, const char *detail) {
     }
     size_t length = strlen(detail);
     usleep(200000); /* one that crashed may need a moment */
-    for (int i = 0; i < 8; i++) if (running[i] && running[i] != refused_pid) {
+    for (int i = 0; i < 8; i++) if (running[i].pid && running[i].pid != refused_pid) {
         int status;
-        if (waitpid(running[i], &status, WNOHANG) > 0) describe(status);
-        else kill(running[i], SIGKILL), waitpid(running[i], &status, 0);
-        running[i] = 0;
+        if (waitpid(running[i].pid, &status, WNOHANG) <= 0) stop(i, &status);
+        else {
+            if (status) describe(status);
+            close(running[i].fd);
+            running[i].pid = 0;
+        }
     }
     fprintf(stderr, "FAIL: %s\n%s; the end of what there was:\n%s\n", what, ending, detail + (length > 2000 ? length - 2000 : 0));
     failures++;
@@ -195,8 +206,9 @@ static pid_t start(const char *name, const char *command, int terminal, int *fd)
     close(out[1]);
     if (terminal) close(out[0]); else *fd = out[0];
     fcntl(*fd, F_SETFD, FD_CLOEXEC);
-    while (running[slot]) slot++;
-    return running[slot] = pid;
+    while (running[slot].pid) slot++;
+    running[slot].fd = *fd;
+    return running[slot].pid = pid;
 }
 
 /* Adds to `seen` what is not part of an escape sequence. */
@@ -240,16 +252,17 @@ static int leaves_with(int code, pid_t pid, int fd, int seconds) {
     int status = -1, slot = 0;
     int closed = shows(fd, NULL, seconds);
     pid_t left = 0;
+    while (running[slot].pid != pid) slot++;
     for (int tries = closed ? 500 : 0; !(left = wait4(pid, &status, WNOHANG, &usage)) && tries; tries--) usleep(10000);
     if (!left) {
-        kill(pid, SIGKILL);
-        waitpid(pid, &status, 0);
+        stop(slot, &status);
         snprintf(ending, sizeof ending, "it did not end within %d s and was killed", seconds);
-    } else describe(status);
-    while (running[slot] != pid) slot++;
-    running[slot] = 0;
+        return 0;
+    }
+    describe(status);
+    running[slot].pid = 0;
     close(fd);
-    return left && WIFEXITED(status) && WEXITSTATUS(status) == code;
+    return WIFEXITED(status) && WEXITSTATUS(status) == code;
 }
 
 static const char *file(const char *path) {
