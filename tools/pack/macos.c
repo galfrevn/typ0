@@ -123,16 +123,36 @@ static void work(uint32_t group) {
     }
 }
 
+static __attribute__((noinline)) void load_all(void) {
+    for (uint32_t i = 0; i < pack.nblocks; i++) load(i);
+}
+
+/* Unmaps the whole pages between two places. */
+static __attribute__((noinline)) void drop(const void *from, const void *to) {
+    uintptr_t start = ((uintptr_t)from + PAGE - 1) & -(uintptr_t)PAGE;
+    CALL(int (*)(void *, size_t), "munmap")((void *)start, ((uintptr_t)to & -(uintptr_t)PAGE) - start);
+}
+
+/* A session with a prompt runs most of the code. When the rest is unpacked too, the model and the packed program can go, which take far more memory. */
+static void finish(void) {
+    load_all();
+    drop(&model, &model + 1);
+    drop(&pack.blocks[pack.nblocks + 1], (const uint8_t *)&pack + pack.blocks[pack.nblocks].src);
+}
+
 /* No signal may land on a helper: its handler could be in the very block that the helper is unpacking. */
 static void *help(void *group) {
     sigset_t all = ~0u;
     CALL(int (*)(int, const sigset_t *, sigset_t *), "pthread_sigmask")(SIG_SETMASK, &all, NULL);
     CALL(int (*)(pthread_t), "pthread_detach")(CALL(pthread_t (*)(void), "pthread_self")());
     work((uint32_t)(uintptr_t)group);
-    if ((uintptr_t)group != KEYS || atomic_exchange(&wake, CALL(int (*)(uint32_t, void *, uint64_t), "__ulock_wake"))) return NULL;
-    int (*sleep_on)(uint32_t, void *, uint64_t, uint32_t) = CALL(int (*)(uint32_t, void *, uint64_t, uint32_t), "__ulock_wait");
-    while (!atomic_load(&wanted)) sleep_on(1, &wanted, 0, 0); /* 1: while it has this value, 0 */
-    work(PROMPT);
+    if ((uintptr_t)group == OPTION || atomic_exchange(&wake, CALL(int (*)(uint32_t, void *, uint64_t), "__ulock_wake"))) return NULL;
+    if ((uintptr_t)group == KEYS) {
+        int (*sleep_on)(uint32_t, void *, uint64_t, uint32_t) = CALL(int (*)(uint32_t, void *, uint64_t, uint32_t), "__ulock_wait");
+        while (!atomic_load(&wanted)) sleep_on(1, &wanted, 0, 0); /* 1: while it has this value, 0 */
+        work(PROMPT);
+    }
+    finish();
     return NULL;
 }
 
@@ -159,7 +179,7 @@ static void on_fault(int sig, siginfo_t *info, void *context) {
     } else {
         /* A crash, or a signal that somebody sent: nothing tells which. Both are the program's own matter from now on. Its handler may be in any
            block, and gets the signal as soon as this one returns. */
-        for (uint32_t i = CODE; i < pack.nblocks; i++) load(i);
+        load_all();
         atomic_store(&given_back, 1);
         set_action(SIGBUS, &theirs, NULL);
         send(sig);
