@@ -23,7 +23,7 @@ typedef struct { u8 *at; u64 cap; } Block;
 
 #define STD(result, id, name, ...) result id(__VA_ARGS__) __asm__("blood$std." name); result id(__VA_ARGS__)
 // What the replaced functions looked like when this file was written; tools/shrink2.c stops the build when one of them has changed.
-const char digest[] __asm__("blood$digest") = "04294d687a07a62f";
+const char digest[] __asm__("blood$digest") = "c34c918f2806ca35";
 
 #define LENT __attribute__((noescape))  // a pointer the function does not keep
 #define TRAP() __builtin_trap()

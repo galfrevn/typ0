@@ -118,13 +118,13 @@ priv fn grant(kind: str, client: str) -> str {
 pub struct Renewal {
     login: Login
     lock: i32
-    net: app.net.Call = app.net.none()
     answer: std.bytes.Bytes = std.bytes.Bytes.new()
-    url: str
+    pub url: str
     /// With the token `old`.
-    headers: str
+    pub headers: str
     old: str
-    body: std.bytes.Bytes
+    pub body: std.bytes.Bytes
+    /// Why there will be none.
     pub why: str = ""
 }
 
@@ -136,61 +136,47 @@ pub fn open(old: str, refused: bool, url: str, headers: str, move body: std.byte
     if left > EARLY_MS && !refused { return app.net.open(url, headers, body) }
     let lock = login.lock()
     if lock < 0 && left > 0 && !refused { return app.net.open(url, headers, body) }
+    if lock >= 0 && login.left() > EARLY_MS && login.get("access") != old {
+        app.sys.C.let_go(lock)
+        return app.net.open(url, headers.replace(old, login.get("access")), body)
+    }
     let r = Renewal { login, lock, url: url.clone(), headers: headers.clone(), old: old.clone(), body: body }
     if lock < 0 || r.login.get("refresh").is_empty() {
         r.why = if lock < 0 { "another window is renewing the ChatGPT sign-in" } else { "signed out of ChatGPT" }
         r.stop()
-        return app.net.later(r)
+        return app.net.after(app.net.none(), r)
     }
-    if r.login.left() > EARLY_MS && r.login.get("access") != r.old { return r.go_on() }
     let form = grant("refresh_token", r.login.get("client"))
     pair(mut form, "refresh_token", r.login.get("refresh"))
-    r.net = post("${r.login.auth}/api/accounts/oauth/token", form)
-    app.net.later(r)
+    app.net.after(post("${r.login.auth}/api/accounts/oauth/token", form), r)
 }
 
-/// The request itself, now with the new token.
-priv fn Renewal.go_on(mut r: Renewal) -> app.net.Call needs { app.sys.C } {
-    r.stop()
-    app.net.open(r.url, r.headers.replace(r.old, r.login.get("access")), std.mem.replace(mut r.body, std.bytes.Bytes.new()))
-}
-
-/// Nobody needs the request any more. But a new token that is on its way is waited for, 2 seconds at most: the old one may be used up by now.
-pub fn Renewal.abandon(mut r: Renewal) needs { app.sys.C } {
-    let until = app.sys.C.now_ms() + 2000
-    while r.net.is_open() && app.sys.C.now_ms() < until {
-        if finish(mut r.net, mut r.answer) is .Some(status) {
-            if status == 200 && r.login.take(std.text.from_utf8_lossy(r.answer.view_of())) { let _ = r.login.save() }
-            break
-        }
-        let _ = app.sys.C.wait(50)
-    }
-    r.stop()
-}
-
-priv fn Renewal.stop(mut r: Renewal) needs { app.sys.C } {
-    if r.net.is_open() { r.net.close() }
+pub fn Renewal.stop(mut r: Renewal) needs { app.sys.C } {
     if r.lock >= 0 { app.sys.C.let_go(r.lock) }
     r.lock = -1
 }
 
-/// None while the token is on its way, or for good when `why` says so.
-pub fn Renewal.poll(mut r: Renewal) -> Option<app.net.Call> needs { app.sys.C } {
-    if !r.why.is_empty() { return .None }
-    let status = finish(mut r.net, mut r.answer) ?? return .None
+/// The status once `net` has brought the answer about the token.
+pub fn Renewal.read(mut r: Renewal, mut net: app.net.Call) -> Option<i32> needs { app.sys.C } { finish(mut net, mut r.answer) }
+
+/// Keeps the new token. False when there is none, and `why` says so.
+pub fn Renewal.done(mut r: Renewal, status: i32, why: str) -> bool needs { app.sys.C } {
     let text = std.text.from_utf8_lossy(r.answer.view_of())
-    if status == 200 && r.login.take(text) {
+    let good = status == 200 && r.login.take(text)
+    if good {
         let _ = r.login.save()
-        return .Some(r.go_on())
-    }
-    r.why = if status < 0 { r.net.error() } else { r.login.hide(app.stream.error_text("OpenAI", status, r.answer.view_of())) }
-    // These say that the sign-in is over; anything else may be better in a moment.
-    if (status == 400 || status == 401) && (text.contains("invalid_grant") || text.contains("refresh_token") || text.contains("token_expired")) {
+        r.headers = r.headers.replace(r.old, r.login.get("access"))
+        r.why = "renewed"
+    } else if (status == 400 || status == 401) && (text.contains("invalid_grant") || text.contains("refresh_token") || text.contains("token_expired")) {
+        // These say that the sign-in is over; anything else may be better in a moment.
         let _ = r.login.clear()
         r.why = "The ChatGPT sign-in has ended"
+    } else {
+        r.why = if status < 0 { why.clone() } else { r.login.hide(app.stream.error_text("OpenAI", status, r.answer.view_of())) }
+        if r.why.is_empty() { r.why = "no answer from OpenAI" }
     }
     r.stop()
-    .None
+    good
 }
 
 /// The status once the whole answer is there.
