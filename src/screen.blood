@@ -2,6 +2,9 @@
 namespace app.screen
 
 priv const KEEP_ROWS: u64 = 200
+/// A change this small reaches the terminal in one piece, so it needs no marks around it.
+priv const SMALL: u64 = 100
+priv const UNSURE: u64 = 1_000_000
 
 pub struct Screen {
     pub cols: u64
@@ -10,6 +13,9 @@ pub struct Screen {
     pub live: Vec<str> = []
     /// Cursor row inside the live area.
     pub at: u64 = 0
+    /// Cursor column, and whether the cursor shows.
+    col: u64 = 0
+    shown: bool = false
     /// The last rows above the live area, to show them again after a resize.
     pub tail: Vec<str> = []
     /// The terminal shows nothing of ours any more.
@@ -90,90 +96,219 @@ pub fn leave(s: Screen) -> str {
     out
 }
 
-/// Moves the cursor `n` cells: 'A' is up, 'B' down and 'C' right.
-priv fn move_by(mut out: std.bytes.Bytes, n: u64, way: u8) {
-    if n == 0 { return }
+/// One escape with the number `n`: 'A' is up, 'B' down, 'G' to a column, 'L' and 'M' put in and take out rows.
+priv fn csi(mut out: std.bytes.Bytes, n: u64, way: u8) {
     out.push_str("\x1b[")
-    out.push_u64(n)
+    if n != 1 { out.push_u64(n) }
     out.push_byte(way)
 }
 
-/// Appends the bytes that turn the current live area into `f`, inside one synchronized update.
+/// Moves the cursor from row `cur` to row `to`.
+priv fn go(mut out: std.bytes.Bytes, mut cur: u64, to: u64) {
+    if to > cur { csi(mut out, to - cur, 'B') } else if to < cur { csi(mut out, cur - to, 'A') }
+    cur = to
+}
+
+/// Bytes and cells of the letter at `at`; UNSURE cells when terminals may not agree on them: marks that join the letter before,
+/// scripts whose letters join, emoji, control bytes, and the marks for the direction of text, which `put_row` drops.
+@overflow(wrap)
+priv fn letter(s: str, at: u64) -> (u64, u64) {
+    let b = s.byte(at)
+    if b >= 0x20 && b < 0x7f { return (1, 1) }
+    let d = std.text.decode_char_bounded(s, at, s.len())
+    let c = d.c
+    let cells = app.width.char_cells(c)
+    let sure = cells > 0 && c >= 0xa0 && c != 0xad && (c < 0x590 || c >= 0x1e00) && (c < 0x202a || c > 0x2069) && (c < 0x1f000 || c > 0x1ffff) && (cells == 1 || c >= 0x2e80)
+    (std.num.max(1, d.len), if sure { cells } else { UNSURE })
+}
+
+/// Cells of `s`, UNSURE and more when a letter in it is.
+@overflow(wrap)
+priv fn sure_cells(s: str) -> u64 {
+    let b: [u8] = s
+    let cells: u64 = 0
+    let at: u64 = 0
+    while at < b.len {
+        let end = if b[at] == 0x1b { style_end(b, at) } else { at }
+        if end == at {
+            let (len, w) = letter(s, at)
+            cells += w
+            end = at + len
+        }
+        at = end
+    }
+    cells
+}
+
+/// Turns the row `old`, which is on the screen, into `new`, from the first cell that differs. Says whether the row is never seen empty.
+@overflow(wrap)
+priv fn put_change(mut out: std.bytes.Bytes, old: str, new: str) -> bool {
+    let a: [u8] = old
+    let b: [u8] = new
+    // Both rows are the same up to `i`, `w` cells; the colors there were set from `styles` on.
+    let i: u64 = 0
+    let w: u64 = 0
+    let styles: u64 = 0
+    // The same before the last letter, or before the link that is open.
+    let back = (0u64, 0u64, 0u64)
+    let link = false
+    while i < a.len && i < b.len && a[i] == b[i] {
+        let end = i + 1
+        if b[i] == 0x1b {
+            end = style_end(b, i)
+            if end == i || end > a.len || a[i..end] != b[i..end] { break }
+            if b[i + 1] == ']' {
+                if !link { back = (i, w, styles) }
+                link = end - i > 7
+            } else if b[i + 2] == '0' {
+                styles = end
+            }
+        } else {
+            let (len, cells) = letter(new, i)
+            end = i + len
+            if cells == UNSURE || end > a.len || a[i..end] != b[i..end] { break }
+            if !link { back = (i, w, styles) }
+            w += cells
+        }
+        i = end
+    }
+    // What follows here may still join the letter before.
+    if link || (i < a.len && (a[i] < 0x20 || a[i] >= 0x7f)) || (i < b.len && (b[i] < 0x20 || b[i] >= 0x7f)) {
+        i = back.0
+        w = back.1
+        styles = back.2
+    }
+    // Where the rows end the same after a reset, as when a mark blinks, only what is before it is written.
+    let end = b.len
+    let k: u64 = 0
+    while i + k < a.len && i + k < b.len && a[a.len - 1 - k] == b[b.len - 1 - k] {
+        k += 1
+        if k > 4 && std.bytes.starts_with(b[b.len - k..], b"\x1b[0m") { end = b.len - k + 4 }
+    }
+    let was = sure_cells(old[i..a.len + end - b.len])
+    let now = sure_cells(new[i..end])
+    if end < b.len && (was != now || new[i..end].contains("\x1b]")) {
+        end = b.len
+        was = sure_cells(old[i..])
+        now = sure_cells(new[i..])
+    }
+    if was + now == 0 { return true }
+    // Cells that are only cleared still count as part of the row in tmux, which breaks rows again when it gets narrower.
+    if was > now || now >= UNSURE {
+        out.push_str("\r\x1b[K")
+        put_row(mut out, new)
+        return false
+    }
+    csi(mut out, w + 1, 'G')
+    while styles < i {
+        let e = if b[styles] == 0x1b { style_end(b, styles) } else { styles }
+        if e > styles && b[styles + 1] == '[' { out.push_bytes(b[styles..e]) }
+        styles = std.num.max(e, styles + 1)
+    }
+    put_row(mut out, new[i..end].clone())
+    true
+}
+
+/// Appends the bytes that turn the current live area into `f`. A change that is more than a few cells is one synchronized update.
 pub fn Screen.paint(mut s: Screen, move f: Frame, mut out: std.bytes.Bytes) {
     let live: Vec<str> = f.live
-    let commit: Vec<str> = f.commit
-    let frame_row: u64 = f.row
-    let frame_col: u64 = f.col
+    let rows: Vec<str> = f.commit
     let h: u64 = s.rows
-    let old_total: u64 = s.live.len()
-    let old_n: u64 = std.num.min(old_total, h)
-    let old_start: u64 = old_total - old_n
-    let old_at: u64 = if old_n > 0 { std.num.min(s.at, old_n - 1) } else { 0 }
-    let total_live: u64 = live.len()
-    let new_n: u64 = std.num.min(total_live, h)
-    let new_start: u64 = total_live - new_n
-    let target_row: u64 = if new_n > 0 {
-        let rel: u64 = if frame_row >= new_start { frame_row - new_start } else { 0 }
-        std.num.min(rel, new_n - 1)
-    } else {
-        0
-    }
-    let max_col: u64 = if s.cols > 0 { s.cols - 1 } else { 0 }
-    let target_col: u64 = std.num.min(frame_col, max_col)
-    if new_start > 0 {
-        live.drop_front(new_start)
-    }
+    let old_n = s.live.len()
+    let new_n: u64 = std.num.min(live.len(), h)
+    let new_start: u64 = live.len() - new_n
+    let row = std.num.min(f.row.saturating_sub(new_start), new_n.saturating_sub(1))
+    let col = std.num.min(f.col, s.cols.saturating_sub(1))
+    live.drop_front(new_start)
     let known = s.tail.len()
-    for row in commit { s.tail.push(row.clone()) }
+    for r in rows { s.tail.push(r.clone()) }
     if s.blank {
         s.blank = false
-        commit = s.last_rows(h - new_n, known)
+        rows = s.last_rows(h - new_n, known)
     } else if known > KEEP_ROWS * 2 {
         s.tail.drop_front(known - KEEP_ROWS)
     }
+    let done = rows.len()
+    rows.append_move(live)
+    let n = rows.len()
 
-    out.push_str("\x1b[?2026h\x1b[?25l\r")
+    // Rows at the bottom that stay as they are, but for one here and there.
+    let kept: u64 = 0
+    let j: u64 = 1
+    while j <= old_n && j <= n && j < kept + 3 {
+        if s.live[old_n - j] == rows[n - j] { kept = j }
+        j += 1
+    }
+    let body = std.bytes.Bytes.new()
+    // Whether what is seen while the bytes arrive is right as well.
+    let calm = n == old_n && s.shown != f.hidden
     // The row where the cursor is.
-    let cur: u64 = 0
-    if commit.len() == 0 && new_n == old_n {
-        move_by(mut out, old_at, 'A')
-        for i in 0..new_n {
-            let before = s.live[old_start + i]
-            if live[i] == before { continue }
-            move_by(mut out, i - cur, 'B')
-            cur = i
-            if before.len() > 0 && live[i].starts_with(before) && live[i].byte(before.len()) < 0x80 {
-                out.push_byte('\r')
-                move_by(mut out, app.width.cells(before), 'C')
-                put_row(mut out, live[i][before.len()..].clone())
-            } else {
-                out.push_str("\r\x1b[K")
-                put_row(mut out, live[i])
+    let cur = s.at
+    if old_n > 0 && old_n <= h && (n == old_n || (kept > 0 && n <= h)) {
+        if n == old_n { kept = 0 }
+        for i in 0..std.num.min(n, old_n) - kept { s.change(rows[i], i, i, mut cur, mut calm, mut body) }
+        let from = n - kept
+        if n > old_n {
+            // Room below, then the rows that stay move down into it.
+            go(mut body, mut cur, old_n - 1)
+            body.push_str(std.text.repeat("\n", n - old_n))
+            cur = n - 1
+            from = old_n - kept
+            go(mut body, mut cur, from)
+            body.push_byte('\r')
+            csi(mut body, n - old_n, 'L')
+            for i in from..n - kept {
+                if i > from { body.push_str("\r\n") }
+                put_row(mut body, rows[i])
             }
+            cur = n - kept - 1
+        } else if n < old_n {
+            go(mut body, mut cur, from)
+            body.push_byte('\r')
+            csi(mut body, old_n - n, 'M')
+        }
+        for i in n - kept..n { s.change(rows[i], i + old_n - n, i, mut cur, mut calm, mut body) }
+    } else {
+        if old_n == 0 && n <= h {
+            body.push_str("\x1b[${h - n + 1};1H")
+        } else {
+            body.push_byte('\r')
+            go(mut body, mut cur, 0)
+            body.push_str("\x1b[J")
+        }
+        for i in 0..n {
+            if i > 0 { body.push_str("\r\n") }
+            put_row(mut body, rows[i])
+        }
+        cur = n.saturating_sub(1)
+    }
+    calm = calm && body.len() <= SMALL
+    if calm && s.at == done + row && s.col == col {
+        // The cursor comes back by itself.
+        if !body.is_empty() {
+            out.push_str("\x1b7")
+            out.push_bytes(body.view_of())
+            out.push_str("\x1b8")
         }
     } else {
-        if old_total == 0 && commit.len() + new_n <= h {
-            out.push_str("\x1b[${h - commit.len() - new_n + 1};1H")
-        } else {
-            move_by(mut out, old_at, 'A')
-            out.push_str("\x1b[J")
-        }
-        for row in commit {
-            put_row(mut out, row)
-            out.push_str("\r\n")
-        }
-        for i in 0..new_n {
-            if i > 0 { out.push_str("\r\n") }
-            put_row(mut out, live[i])
-        }
-        cur = new_n.saturating_sub(1)
+        go(mut body, mut cur, done + row)
+        csi(mut body, col + 1, 'G')
+        if !calm { out.push_str("\x1b[?2026h\x1b[?25l") }
+        out.push_bytes(body.view_of())
+        if !calm { out.push_str(if f.hidden { "\x1b[?2026l" } else { "\x1b[?25h\x1b[?2026l" }) }
     }
-    out.push_byte('\r')
-    if target_row > cur { move_by(mut out, target_row - cur, 'B') } else { move_by(mut out, cur - target_row, 'A') }
-    move_by(mut out, target_col, 'C')
-    out.push_str(if f.hidden { "\x1b[?2026l" } else { "\x1b[?25h\x1b[?2026l" })
-    s.live = live
-    s.at = target_row
+    rows.drop_front(done)
+    s.live = rows
+    s.at = row
+    s.col = col
+    s.shown = !f.hidden
+}
+
+/// Turns row `i` of the screen into `new`; it shows what was row `was` of the live area.
+priv fn Screen.change(s: Screen, new: str, was: u64, i: u64, mut cur: u64, mut calm: bool, mut out: std.bytes.Bytes) {
+    if s.live[was] == new { return }
+    go(mut out, mut cur, i)
+    if !put_change(mut out, s.live[was], new) { calm = false }
 }
 
 /// The rows of `tail` that fill `room`, but at least those from `known` on, which nobody has seen.

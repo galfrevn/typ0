@@ -335,21 +335,6 @@ priv fn block_end(md: view str, kind: Kind, from: u64, live: bool) -> (u64, bool
 
 // ---- rows
 
-/// Moves the last word of the row before down when the last row holds one word.
-@overflow(wrap)
-priv fn fix_orphan(mut rows: Vec<str>, first: u64, rest: str) {
-    let n = rows.len()
-    if n < 2 || last_space(rows[n - 1], rest.len(), true) > 0 { return }
-    let cut = last_space(rows[n - 2], if n == 2 { first } else { rest.len() }, false)
-    if cut == 0 { return }
-    let row = rest.clone()
-    row.push(rows[n - 2][cut..])
-    row.push(" ")
-    row.push(rows[n - 1][rest.len()..])
-    rows[n - 1] = row
-    rows[n - 2] = rows[n - 2][0..cut - 1].clone()
-}
-
 /// The end of the last space at `from` or later, 0 when there is none; `any` also counts one before the first word.
 @inline(never)
 @overflow(wrap)
@@ -381,12 +366,19 @@ priv fn skip_escape(s: view str, at: u64) -> u64 {
     i
 }
 
-/// Wraps a styled text; `first` starts its first row and `rest` the others.
+/// Wraps a styled text; `first` starts its first row and `rest` the others. The last row does not hold a single word if the row before has one to give.
 @inline(never)
 @overflow(wrap)
 priv fn wrap_rows(text: str, cols: u64, first: str, rest: str, mut out: Vec<str>) {
     let rows = app.width.wrap(text, cols, first, rest)
-    fix_orphan(mut rows, first.len(), rest)
+    let n = rows.len()
+    if n > 1 && last_space(rows[n - 1], rest.len(), true) == 0 && last_space(rows[n - 2], if n == 2 { first.len() } else { rest.len() }, false) > 0 {
+        let cut = last_space(text[0..last_space(text, 0, true)].trim_end(), 0, true)
+        if cut > 0 {
+            let even = app.width.wrap("${text[0..cut - 1]}\n${text[cut..]}", cols, first, rest)
+            if even.len() == n { rows = even }
+        }
+    }
     std.Vec.append_move(mut out, move rows)
 }
 
@@ -966,6 +958,8 @@ pub struct Live {
     have: bool = false
     ready: Vec<str> = []
     cols: u64 = 0
+    /// No more text comes: what is open now stays as it was written.
+    pub ended: bool = false
 }
 
 pub fn Live.new() -> Live { Live {} }
@@ -1085,7 +1079,8 @@ pub fn Live.tail(l: Live, cols: u64) -> Vec<str> {
         let _ = code_rows(md, l.pos, mut at, mut state, cols, true, mut out)
     } else {
         let have = l.have
-        append_block(mut out, mut have, move block_rows(heal(md[l.pos..]), cols))
+        let open: str = if l.ended { md[l.pos..].clone() } else { heal(md[l.pos..]) }
+        append_block(mut out, mut have, move block_rows(open, cols))
     }
     out
 }

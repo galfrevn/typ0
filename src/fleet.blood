@@ -675,12 +675,13 @@ priv fn Worker.ended(mut w: Worker, mut buf: Vec<u8>) -> bool needs { app.sys.C 
     let code: i32 = 127
     if w.shell >= 0 {
         let n: i64 = 1
-        while n > 0 {
+        for _ in 0..64 {
             n = app.sys.C.proc_read(w.shell, mut buf)
-            if n > 0 { w.out.push(buf[0..n.to_u64()]) }
+            if n <= 0 { break }
+            w.out.push(buf[0..n.to_u64()])
         }
         code = app.sys.C.proc_exit(w.shell)
-        if n == 0 || code < 0 { return false }
+        if n >= 0 || code < 0 { return false }
         app.sys.C.proc_close(w.shell)
         w.shell = -1
     }
@@ -782,7 +783,7 @@ priv fn dismiss(mut f: Fleet, mut w: Worker) needs { app.sys.C, std.sys.Fs, std.
     bank(mut f, mut w)
     if w.agent.phase == .Waiting || w.agent.phase == .Streaming { f.cut_off = true }
     w.agent.cancel()
-    w.agent.jobs_stop_all()
+    w.agent.stop_all()
     if w.shell >= 0 { app.sys.C.proc_close(w.shell) }
     let item = w.item
     for h in mut f.files {
