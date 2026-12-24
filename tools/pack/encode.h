@@ -6,7 +6,7 @@
 #include "codec.h"
 
 enum {
-    ROUNDS = 6,
+    ROUNDS = 9,
     WHOLE = 40, /* classes for whole instructions */
     SEEDS = 400, /* the contexts that tables start from */
     /* How many tables to share. More of them pack better, up to what one symbol can name. */
@@ -15,8 +15,6 @@ enum {
 
 /* What a table costs in the model, in bits: each symbol, each gap between symbols, each change of table from one context to the next. */
 static const double SYMBOL_BITS = 3.2, GAP_BITS = 4, CHANGE_BITS = 7;
-/* A copy of instructions has to save as many bits to be worth the time that it takes to unpack. */
-static const double COPY_BITS = 1;
 
 static const int part_bit[PARTS] = {16, 10, 5, 0}, part_symbols[PARTS] = {32, 64, 32, 32};
 
@@ -592,7 +590,9 @@ static int own_class(const coder *q, int i) {
 }
 static int group_of(int g) { return g < GROUPS - 1 ? g : GROUPS - 1; }
 static int next_context(int c, int g) { return c * GROUPS + group_of(g); }
-static uint32_t hint(const coder *q, int f, int c, int i) { return q->w[i - 1] >> q->shift[f][c] & 31; }
+/* What is known when part f comes, and the five bits of it that choose a table. */
+static uint64_t seen(const coder *q, int f, int i) { return f ? q->w[i - 1] | (uint64_t)(q->w[i] & 0x1f0000) << 32 : q->w[i - 1] >> 16; }
+static uint32_t hint(const coder *q, int f, int c, int i) { return seen(q, f, i) >> q->shift[f][c] & 31; }
 static int part_context(const coder *q, int f, int c, int i) { return c * 32 + (int)hint(q, f, c, i); }
 static uint32_t part_at(const coder *q, int f, int i) { return q->w[i] >> part_bit[f] & (uint32_t)(part_symbols[f] - 1); }
 static uint32_t part_value(const coder *q, int f, int c, int i) { return c < q->plain ? part_at(q, f, i) : 0; }
@@ -603,13 +603,13 @@ static uint32_t class_symbol(const coder *q, const step *t) {
     return (uint32_t)(c < q->count ? c : q->count + ESCAPE);
 }
 
-/* The five bits of the instruction before that tell most about part f of the instructions at these places. */
+/* The five bits of what is known that tell most about part f of the instructions at these places. */
 static int best_shift(const coder *q, const int *at, int n, int f) {
     int best = 0;
     double least = 0;
-    for (int shift = 0; shift < 28; shift++) {
+    for (int shift = 0; shift <= (!f ? 11 : TIGHT ? OWN_PART : 27); shift = shift == 27 ? OWN_PART : shift + 1) {
         double h[32][64] = {{0}}, cost = 0;
-        for (int i = 0; i < n; i++) h[q->w[at[i] - 1] >> shift & 31][part_at(q, f, at[i])]++;
+        for (int i = 0; i < n; i++) h[seen(q, f, at[i]) >> shift & 31][part_at(q, f, at[i])]++;
         for (int k = 0; k < 32; k++) {
             double total = 0, b = 0, used = 0;
             for (int s = 0; s < part_symbols[f]; s++) if (h[k][s] > 0) total += h[k][s], b -= h[k][s] * lg(h[k][s]), used++;
@@ -679,7 +679,7 @@ static void parse(const coder *q, block *b) {
                 for (int l = 1; l <= len; l++) {
                     if (kind == REPEATS) { while (found[m][0] < l) m++; off = found[m][1]; }
                     if (l > 20 && l < len - 20) continue;
-                    to.cost = from.cost + COPY_BITS + price(&q->next, context, copy_symbol(q, (uint32_t)l, kind));
+                    to.cost = from.cost + price(&q->next, context, copy_symbol(q, (uint32_t)l, kind));
                     if (kind == REPEATS) to.cost += number_price(l > 1 ? &q->far : &q->near, (uint32_t)off - 1);
                     if (l >= LENGTHS) to.cost += number_price(&q->length, (uint32_t)l - LENGTHS);
                     to.rank = to.cost;

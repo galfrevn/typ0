@@ -29,7 +29,7 @@ pub fn place(mode: app.types.Mode, call: app.types.ToolCall, workspace: str, gua
     let risky = cmd == "" || command_risky(in_workspace(cmd, workspace), "$workspace/", 0)
     if !risky && app.shell.needs_keys(cmd, guard == 2) { return Place { ask: mode == .Ask, keys: true } }
     let kind: app.sandbox.Kind = if has_word(cmd, OUTSIDERS) || (risky && reaches_out(cmd, workspace)) { .Open } else { .Work }
-    if kind == .Work && !risky && (mode == .Auto || app.shell.read_only(cmd)) { return Place { ask: false, kind: .Work } }
+    if kind == .Work && !risky && (mode == .Auto || only_reads(cmd, workspace)) { return Place { ask: false, kind: .Work } }
     // Tidying up its own test files is no reason to ask.
     let dumps = cmd.trim() == "env" || cmd.contains("env |")
     let tidies = (cmd.contains("/tmp") || cmd.contains("mktemp")) && !has_word(cmd, " git ")
@@ -38,6 +38,9 @@ pub fn place(mode: app.types.Mode, call: app.types.ToolCall, workspace: str, gua
     }
     Place { ask: true, kind: kind }
 }
+
+/// Whether it reads in the workspace and does nothing else: then ask mode lets it run.
+priv fn only_reads(cmd: str, ws: str) -> bool { app.shell.read_only(cmd) && !leaves(cmd, ws) }
 
 /// The command as if the temporary folder were one in the workspace, which it is as good as: commands may write in both.
 priv fn in_workspace(cmd: str, ws: str) -> str {
@@ -66,10 +69,16 @@ priv fn in_name(c: u8) -> bool { std.text.is_ascii_alnum(c) || c == '_' || c == 
 /// Whether a command that the user approves would only fail in the sandbox: it names other places, or needs the user's keys or rights.
 priv fn reaches_out(cmd: str, ws: str) -> bool {
     if names_secret(cmd) || has_word(cmd, OUT_WORDS) || (has_word(cmd, " git ") && has_word(cmd, " push pull fetch clone config submodule remote ")) { return true }
-    for raw in cmd.split(" ") {
-        let word = raw.trim()
-        while word.starts_with("'") || word.starts_with("\"") || word.starts_with(">") { word = word[1..].clone() }
-        if word.starts_with("~") || word.contains("$$HOME") || word.contains("../") || word == ".." { return true }
+    leaves(cmd, ws)
+}
+
+/// Whether a word of the command is a path to other places.
+priv fn leaves(cmd: str, ws: str) -> bool {
+    let bare = cmd.clone()
+    for mark in ["\\", "\"", "'"] { bare = bare.replace(mark, "") }
+    for mark in ["\t", "\n", "=", "<", ">", ";", "|"] { bare = bare.replace(mark, " ") }
+    for word in bare.split(" ") {
+        if word.starts_with("~") || word.contains("$$HOME") || word.contains("$${HOME") || word.contains("../") || word == ".." { return true }
         if word.starts_with("/") && !under_workspace(word, ws) && !in_list(word, b"/tmp /private/tmp /dev/ /usr/bin /usr/lib /usr/share /usr/include /bin /opt /etc", 1) { return true }
     }
     false
@@ -148,7 +157,7 @@ priv fn decide(call: app.types.ToolCall, ws: str, ask: bool) -> Verdict needs { 
     if job || b_eq(nb, b"bash") {
         let cmd = targ(call.args, "command")
         if asks_outside(call.args) { return .Ask }
-        if cmd != "" && !command_risky(cmd, ws, 0) && (!ask || app.shell.read_only(cmd)) {
+        if cmd != "" && !command_risky(cmd, ws, 0) && (!ask || only_reads(cmd, ws)) {
             return .Run
         }
         return .Ask
@@ -158,7 +167,8 @@ priv fn decide(call: app.types.ToolCall, ws: str, ask: bool) -> Verdict needs { 
             return .Ask
         }
         let raw = targ(call.args, "path")
-        if raw != "" && !path_secret(raw) && under_workspace(raw, ws) {
+        // Many files of .git lead to programs that git runs.
+        if raw != "" && !path_secret(raw) && !path_git_meta(raw) && under_workspace(raw, ws) {
             return .Run
         }
         return .Ask
@@ -332,11 +342,11 @@ priv fn b_ci_has(a: [u8], b: [u8]) -> bool {
     false
 }
 
-// mode: 0 exact, 1 prefix, 3 ci prefix, 4 ci suffix
+// mode: 0 exact, 1 prefix, 3 ci prefix, 4 ci suffix, 5 ci exact
 priv fn in_list(w: [u8], list: [u8], mode: u64) -> bool {
     let nw = w.len()
     let m = list.len()
-    let ci = mode == 3 || mode == 4
+    let ci = mode >= 3
     let i: u64 = 0
     while i < m {
         let start = i
@@ -344,7 +354,7 @@ priv fn in_list(w: [u8], list: [u8], mode: u64) -> bool {
             i += 1
         }
         let nt = i - start
-        if nw >= nt && (mode != 0 || nw == nt) {
+        if nw >= nt && (nw == nt || (mode != 0 && mode != 5)) {
             let off = if mode == 4 {
                 nw - nt
             } else {
@@ -481,7 +491,7 @@ priv fn component_secret(c: [u8]) -> bool {
     if in_list(c, b".example .sample .template .dist", 4) {
         return false
     }
-    if in_list(c, SECRET_NAMES, 0) {
+    if in_list(c, SECRET_NAMES, 5) {
         return true
     }
     if in_list(c, SECRET_SUFFIXES, 4) {
@@ -606,8 +616,8 @@ pub fn grant(call: app.types.ToolCall, ws: str) -> Grant needs { std.sys.Fs, std
     let name = call.name
     let command = targ(call.args, "command")
     if (name == "bash" || name == "job") && !command.is_empty() {
-        if asks_outside(call.args) { return Grant { key: "outside\0$command", what: "this exact command outside the sandbox" } }
         let staying = app.json.bool_at(call.args, "detach") ?? false
+        if asks_outside(call.args) { return Grant { key: "outside\0$staying\0$command", what: "this exact command outside the sandbox" } }
         return Grant { key: "$name\0$staying\0$command", what: "this exact command" }
     }
     let path = targ(call.args, "path")
@@ -763,7 +773,7 @@ pub fn Panel.view(p: Panel, at: u64, cols: u64, room: u64) -> Vec<str> {
     }
     if airy { rows.push("") }
     for i in 0..p.options.len() {
-        let row = if i == at { "  ❯ ${app.style.paint(app.style.BOLD, p.options[i])}" } else { "    ${p.options[i]}" }
+        let row = if i == at { "  ${app.style.paint(app.style.BLOOD, "❯")} ${app.style.paint(app.style.BOLD, p.options[i])}" } else { "    ${p.options[i]}" }
         rows.push(app.width.fit(row, cols))
     }
     rows
@@ -1224,6 +1234,11 @@ priv fn scan_word(cmd: str, mut pos: u64, mut b: std.bytes.Bytes) -> str {
             }
             continue
         }
+        // Its escapes are not followed here, and no rule lets this word pass.
+        if ch == '$' && i + 1 < n && cb[i + 1] == '\'' {
+            pos = i
+            return "$$IFS"
+        }
         if ch == '\\' {
             if i + 1 < n {
                 b.push_byte(cb[i + 1])
@@ -1440,7 +1455,8 @@ priv fn command_risky(cmd: str, workspace: str, depth: u64) -> bool {
         return true
     }
     let cb: [u8] = cmd
-    if b_contains(cb, b"(){") || b_contains(cb, b"() {") {
+    // The shell reads up to a zero byte only.
+    if b_contains(cb, b"(){") || b_contains(cb, b"() {") || b_has(cb, 0) {
         return true
     }
     if nested_risky(cmd, workspace, depth) {
@@ -2460,7 +2476,7 @@ priv fn gh_api_risky(argv: [str], from: u64) -> bool {
             k += 1
             continue
         }
-        if short_any(wb, b"fF") || in_list(wb, b"--field --raw-field --input", 1) {
+        if short_any(wb, b"fFX") || in_list(wb, b"--field --raw-field --input --hostname", 1) {
             return true
         }
         k += 1

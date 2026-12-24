@@ -14,6 +14,8 @@ pub struct Run {
     pub sub: str = ""
     /// Outlives the run.
     pub patches: str = ""
+    /// The start of every script.
+    path: str = ""
 }
 
 /// Makes the folder of a run, and says why when it cannot. Of runs that crashed it stops the commands and removes the folders.
@@ -25,6 +27,7 @@ pub fn open(mut r: Run, cwd: str, copies: bool) -> str needs { app.sys.C, std.sy
     let sub: view str = real[end..]
     r.root = root.to_owned()
     r.sub = sub.to_owned()
+    r.path = app.sandbox.path_line(real)
     home.push("/.local/state/${app.NAME}/")
     if copies && app.files.inside(home, r.root) { return "${r.root} is too large to copy; start in the folder of a project" }
     r.patches = "${home}patches"
@@ -42,7 +45,7 @@ pub fn open(mut r: Run, cwd: str, copies: bool) -> str needs { app.sys.C, std.sy
 }
 
 /// Where in `dir` the folder with .git at or above it ends, else where `dir` ends.
-priv fn project_end(dir: str) -> u64 needs { std.sys.Fs } {
+pub fn project_end(dir: str) -> u64 needs { std.sys.Fs } {
     let end = dir.len()
     while end > 1 {
         let at: view str = dir[..end]
@@ -107,6 +110,10 @@ if [ -d .git/objects ]; then
     cp .git/index "$$G/index" 2>/dev/null
     cat .git/info/exclude >> "$$G/info/exclude" 2>/dev/null
 fi
+"""
+
+priv const INDEX: str = """
+cd "$$D" || exit 1
 printf '%s\\n' __pycache__/ node_modules/ .DS_Store >> "$$G/info/exclude"
 g add -A && g write-tree > "$$G/start" && g diff --submodule=diff --ignore-submodules=untracked > "$$G/inner"
 """
@@ -122,7 +129,7 @@ cd "$$R" && git apply --whitespace=nowarn "$$P"
 """
 
 priv fn command(r: Run, n: u64, script: str) -> str {
-    "R=${word(r.root)} D=${word(r.folder(n))} G=${word("${r.dir}/$n/git")} P=${word(r.patch(n))}\nset -u\n$START$script"
+    "${r.path}R=${word(r.root)} D=${word(r.folder(n))} G=${word("${r.dir}/$n/git")} P=${word(r.patch(n))}\nset -u\n$START$script"
 }
 
 /// The system makes the copy at once when it can; then the command finds it.
@@ -131,6 +138,9 @@ pub fn Run.prepare(r: Run, n: u64) -> str needs { app.sys.C, std.sys.Fs } {
     let _ = app.sys.C.clone(r.root, r.folder(n))
     command(r, n, PREPARE)
 }
+
+/// Notes how the copy was at the start.
+pub fn Run.index(r: Run, n: u64) -> str { command(r, n, INDEX) }
 
 /// "added removed path" for every file of the patch, once `collect` has run.
 pub fn Run.files(r: Run, n: u64) -> str { "${r.dir}/$n/git/files" }

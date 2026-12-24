@@ -30,9 +30,10 @@ printf '\nBranch: '
 git branch --show-current
 range=--cached
 "#
-priv const DIFF: str = "printf '\\035'; git -c core.quotePath=false diff --no-color --no-ext-diff --no-textconv -M -U2 $$range"
+priv const DIFF: str = "printf '\\035\n'; git -c core.quotePath=false diff --no-color --no-ext-diff --no-textconv --src-prefix=a/ --dst-prefix=b/ -M -U2 $$range"
 /// The text is in the file $f, and $e is -e when the user wants to edit it first.
-priv const ASK: str = r#"
+priv const ASK: str = r#"git=$(command -v git)
+git() { PATH=$own "$git" "$@"; }
 ask() {
     e=
     [ "$yes" ] && return
@@ -66,8 +67,8 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
                 std.sys.Stdio.eprintln("${app.NAME}: could not write the message to a file")
                 return 1
             }
-            // The commands keep the terminal: signing, hooks, passwords and the editor may need it.
-            let status = app.sys.C.term_run("yes=${if args.yes { "1" } else { "" }} f=${app.command.word(path)}$ASK$plan; code=$$?; rm -f \"$$f\"*; exit $$code\0")
+            // The commands keep the terminal: signing, hooks, passwords and the editor may need it. Hooks may also need the user's own PATH.
+            let status = app.sys.C.term_run("yes=${if args.yes { "1" } else { "" }} f=${app.command.word(path)} own=$$PATH\n${app.sandbox.path_line(cwd)}$ASK$plan; code=$$?; rm -f \"$$f\"*; exit $$code\0")
             let code: u8 = if status == 0 { 0 } else { 1 }
             app.sys.C.term_exit("", code.to_i32())
             code
@@ -91,9 +92,9 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     let script = FACTS.clone()
     if args.action is .Pr { script = "base=${app.command.word(args.into)} draft=${if args.draft { "draft" } else { "" }}\n${app.pr.FACTS}" }
     // A shell may complain about its locale before anything else.
-    let parts = app.command.run("printf '\\035'\n$script$DIFF", cwd).1.split("\x1d")
+    let parts = app.command.run("printf '\\035'\n${app.sandbox.path_line(cwd)}$script$DIFF", cwd).1.splitn("\x1d", 4)
     if parts.len() < 4 { return .Err(app.text.clean(app.command.first_line(parts[parts.len() - 1]), "")) }
-    if parts[3].is_empty() { return .Err("nothing is staged; git add what belongs into the commit") }
+    if parts[3].len() < 2 { return .Err("nothing is staged; git add what belongs into the commit") }
     plan = app.text.clean(parts[1], "")
     let short = shorten(parts[3])
     for line in short.split("\n") {
@@ -169,7 +170,7 @@ priv fn shorten(diff: str) -> str {
     for part in parts {
         if part.is_empty() { continue }
         let title = app.command.first_line(part).replace("\"", "")
-        let cut = title.rfind(" b/") ?? 0
+        let cut = title.rfind(" b/") ?? continue
         let name: str = title[cut + 3..].clone()
         out.push("### $name")
         let body = ""
