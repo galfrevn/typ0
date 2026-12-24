@@ -36,6 +36,7 @@ typedef struct {
     size_t nlen;
     size_t rare_pos;
     uint8_t rare;
+    int flags;
     size_t count;
     size_t tid;
     size_t nth;
@@ -57,6 +58,27 @@ static int search_match(const uint8_t *buf, size_t rlen, const ScanArg *a) {
         const uint8_t *s = hit - a->rare_pos;
         if (memcmp(s, a->needle, n) == 0) return 1;
         cur = s + 1;
+    }
+    return 0;
+}
+
+static int search_same(const uint8_t *s, const uint8_t *lower, size_t n) {
+    for (size_t i = 0; i < n; i++)
+        if ((s[i] >= 'A' && s[i] <= 'Z' ? s[i] | 32 : s[i]) != lower[i]) return 0;
+    return 1;
+}
+
+// The rarest letter is looked for in both cases, and the nearer hit is tried first.
+static int search_match_any_case(const uint8_t *buf, size_t rlen, const ScanArg *a) {
+    if (rlen < a->nlen) return 0;
+    const uint8_t *end = buf + rlen - a->nlen + a->rare_pos + 1;
+    uint8_t cases[2] = {a->rare, a->rare >= 'a' && a->rare <= 'z' ? a->rare ^ 32 : a->rare};
+    const uint8_t *hit[2];
+    for (int k = 0; k < 2; k++) hit[k] = memchr(buf + a->rare_pos, cases[k], (size_t)(end - buf) - a->rare_pos);
+    while (hit[0] || hit[1]) {
+        int k = !hit[0] || (hit[1] && hit[1] < hit[0]);
+        if (search_same(hit[k] - a->rare_pos, a->needle, a->nlen)) return 1;
+        hit[k] = hit[k] + 1 < end ? memchr(hit[k] + 1, cases[k], (size_t)(end - hit[k]) - 1) : NULL;
     }
     return 0;
 }
@@ -95,12 +117,12 @@ static int search_one(ScanArg *a, const char *rel) {
             if (memchr(buf + carry, 0, lim)) break;
         }
         total += (size_t)n;
-        if (total > SEARCH_FILE_MAX) {
+        if (total > SEARCH_FILE_MAX && !(a->flags & 2)) {
             found = 0;
             break;
         }
         size_t rlen = carry + (size_t)n;
-        if (search_match(buf, rlen, a)) {
+        if (a->flags & 1 ? search_match_any_case(buf, rlen, a) : search_match(buf, rlen, a)) {
             found = 1;
             break;
         }
@@ -124,11 +146,11 @@ static void *search_worker(void *vp) {
 }
 
 int32_t sys_grep_scan(const uint8_t *root, size_t root_len, const uint8_t *rels, size_t rels_len,
-                      const uint8_t *needle, size_t needle_len, int32_t icase,
+                      const uint8_t *needle, size_t needle_len, int32_t flags,
                       uint8_t *hits, size_t hits_len) {
     size_t count = hits_len;
     if (count == 0u) return 0;
-    if (!root || !rels || !needle || !hits || icase != 0) return -1;
+    if (!root || !rels || !needle || !hits) return -1;
     if (needle_len == 0u || needle_len > SEARCH_BLOCK / 2u) return -1;
     if (root_len == 0u || root_len >= SEARCH_PATH_MAX) return -1;
     if (memchr(root, 0, root_len)) return -1;
@@ -163,7 +185,9 @@ int32_t sys_grep_scan(const uint8_t *root, size_t root_len, const uint8_t *rels,
     uint8_t rare = needle[0];
     size_t best = (size_t)-1;
     for (size_t i = 0; i < needle_len; i++) {
-        size_t c = freq[needle[i]];
+        static const char common[] = " etaoinsrhldcumfpgwybvkxjqz";
+        const char *at = strchr(common, needle[i]);
+        size_t c = !(flags & 1) ? freq[needle[i]] : at ? (size_t)(common + sizeof common - at) : 8;
         if (c < best) {
             best = c;
             rare = needle[i];
@@ -189,6 +213,7 @@ int32_t sys_grep_scan(const uint8_t *root, size_t root_len, const uint8_t *rels,
         a->nlen = needle_len;
         a->rare_pos = rare_pos;
         a->rare = rare;
+        a->flags = flags;
         a->count = count;
         a->tid = t;
         a->nth = nth;
