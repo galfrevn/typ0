@@ -7,6 +7,7 @@
 #include <limits.h>
 #include <poll.h>
 #include <pthread.h>
+#include <setjmp.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -50,6 +51,9 @@ static char last_request[1 << 20]; /* written by the gateway before it answers *
 static char ending[96];            /* how the last wait for a program ended */
 static struct rusage usage;        /* of the program that ended last */
 static pid_t running[8];
+static pid_t refused_pid;           /* runs beside the other cases */
+static jmp_buf next_case;
+static int failures;
 
 static void clean_up(void) {
     char command[64];
@@ -63,17 +67,24 @@ static void describe(int status) {
     else snprintf(ending, sizeof ending, "it ended with code %d", WEXITSTATUS(status));
 }
 
+/* A failure ends its case and what that has started; the other cases still run. */
 static void check(int ok, const char *what, const char *detail) {
-    if (!ok) {
-        size_t length = strlen(detail);
-        int status;
-        usleep(200000);
-        for (int i = 0; i < 8; i++) if (running[i] && waitpid(running[i], &status, WNOHANG) > 0) describe(status), running[i] = 0;
-        fprintf(stderr, "FAIL: %s\n%s; the end of what there was:\n%s\n", what, ending, detail + (length > 2000 ? length - 2000 : 0));
-        exit(1);
+    if (ok) {
+        printf("ok: %s\n", what);
+        fflush(stdout);
+        return;
     }
-    printf("ok: %s\n", what);
-    fflush(stdout);
+    size_t length = strlen(detail);
+    usleep(200000); /* one that crashed may need a moment */
+    for (int i = 0; i < 8; i++) if (running[i] && running[i] != refused_pid) {
+        int status;
+        if (waitpid(running[i], &status, WNOHANG) > 0) describe(status);
+        else kill(running[i], SIGKILL), waitpid(running[i], &status, 0);
+        running[i] = 0;
+    }
+    fprintf(stderr, "FAIL: %s\n%s; the end of what there was:\n%s\n", what, ending, detail + (length > 2000 ? length - 2000 : 0));
+    failures++;
+    longjmp(next_case, 1);
 }
 
 /* The events of a text that comes some words at a time. */
@@ -339,6 +350,8 @@ static void comment(void) {
     check(shows(fd, "finished.", 20), "the session goes on after an edit that comments out a line", seen);
     check(strstr(seen, "// foo()") != NULL, "the edit is drawn", seen);
     check(!strcmp(file("comment/a.js"), "// foo()\n"), "the line is a comment", file("comment/a.js"));
+    type(fd, "/undo\r");
+    check(shows(fd, "a.js", 10) && !strcmp(file("comment/a.js"), "foo()\n"), "/undo takes the edit back", seen);
     close_session(pid, fd);
 }
 
@@ -397,6 +410,33 @@ static void undo(void) {
     close_session(pid, fd);
 }
 
+static void diff(void) {
+    int fd;
+    pid_t pid = open_session("diff", "git init -q; echo 'foo()' > a.js; git add a.js; git -c user.name=smoke -c user.email=smoke commit -q -m one; "
+                                     "echo '// foo()' > a.js; ", &fd);
+    type(fd, "/diff\r");
+    check(shows(fd, "// foo()", 10), "/diff shows what changed", seen);
+    close_session(pid, fd);
+}
+
+static void resume(void) {
+    int fd;
+    first_reply = CALLS;
+    last_reply = ANSWER;
+    pid_t pid = open_session("resume", "\"$TYP0\" ask --mode full 'say hello' > /dev/null 2>&1; ", &fd);
+    type(fd, "/resume\r");
+    check(shows(fd, "say hello", 10), "/resume lists the session", seen);
+    type(fd, "\r");
+    check(shows(fd, "finished.", 10) && strstr(seen, "hello.txt"), "the session shows its tool calls and its answer again", seen);
+    close_session(pid, fd);
+}
+
+static void each(void) {
+    ask("each", "seq 10 > lines; exec \"$TYP0\" each -j 4 --mode full 'do {}' < lines",
+        CALL("0", "bash", "{\\\"command\\\":\\\"echo x >> done\\\"}") FINISH("tool_calls"), ANSWER, 0, "each ends with code 0");
+    check(!strcmp(file("each/done"), "x\nx\nx\nx\nx\nx\nx\nx\nx\nx\n"), "each of 10 lines had its agent", seen);
+}
+
 static void secrets(void) {
     ask("secrets", "echo 'PASSWORD=from-env' > .env; echo 'PASSWORD=from-code' > code.txt; exec \"$TYP0\" ask --mode full 'search'",
         CALL("0", "grep", "{\\\"pattern\\\":\\\"PASSWORD\\\"}") FINISH("tool_calls"), ANSWER, 0, "a task searches a folder with a .env file");
@@ -418,7 +458,6 @@ static void address(void) {
     check(strstr(seen, "TYP0_BASE_URL") != NULL, "the error names TYP0_BASE_URL", seen);
 }
 
-static pid_t refused_pid;
 static int refused_fd;
 static time_t refused_at;
 
@@ -463,11 +502,11 @@ static const struct {
 } CASES[] = {
     {"refused", start_refused}, /* it takes the longest, so the others run meanwhile */
     {"headless", headless}, {"interactive", interactive}, {"keys", keys}, {"page", page}, {"comment", comment}, {"long", long_reply}, {"undo", undo},
-    {"secrets", secrets}, {"codes", codes}, {"address", address}, {"starts", starts}, {"refused", refused},
+    {"diff", diff}, {"resume", resume}, {"each", each}, {"secrets", secrets}, {"codes", codes}, {"address", address}, {"starts", starts}, {"refused", refused},
 };
 
 int main(int argc, char **argv) {
-    int ran = 0;
+    static int ran;
     if (argc < 2 || argc > 3 || !(binary = realpath(argv[1], NULL)) || !mkdtemp(root)) {
         fprintf(stderr, "usage: smoke PATH_TO_TYP0 [CASE]\n");
         return 2;
@@ -475,11 +514,12 @@ int main(int argc, char **argv) {
     atexit(clean_up);
     signal(SIGPIPE, SIG_IGN); /* a client may leave before its answer */
     start_gateway();
-    for (size_t i = 0; i < sizeof CASES / sizeof *CASES; i++) {
+    for (volatile size_t i = 0; i < sizeof CASES / sizeof *CASES; i++) {
         if (argc == 3 && strcmp(argv[2], CASES[i].name)) continue;
-        CASES[i].run();
         ran = 1;
+        pause_ms = 0;
+        if (!setjmp(next_case)) CASES[i].run();
     }
     if (!ran) fprintf(stderr, "smoke: no case %s\n", argv[2]);
-    return !ran;
+    return !ran || failures;
 }
