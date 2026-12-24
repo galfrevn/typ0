@@ -792,6 +792,9 @@ priv fn agent_open_net(mut a: Agent, job: Job) -> str needs { app.sys.C, std.sys
         effort: a.cfg.effort.clone(),
         tools: tools,
         dialect: if !other { .Gateway } else if a.bare { .Bare } else if a.route.is_openrouter() { .OpenRouter } else { .OpenAi },
+        responses: a.route.responses,
+        bare: a.bare,
+        session: a.session.clone(),
         echo: a.echo,
         // A summary is written from the text alone.
         eyes: if job == .Compact { app.images.Eyes { vision: false } } else { a.eyes.clone() },
@@ -803,12 +806,13 @@ priv fn agent_open_net(mut a: Agent, job: Job) -> str needs { app.sys.C, std.sys
     let body = std.bytes.Bytes.new()
     app.request.body(mut body, a.msgs, opts)
     a.msgs.truncate(n)
-    a.sd.loose = other
+    a.sd.loose = other && !a.route.responses
+    a.sd.responses = a.route.responses
     a.offered = if other { opts.tools.clone() } else { "" }
     let headers = "${app.request.headers(a.route.key)}${a.route.headers}"
     // Both send the next step to the server that has this conversation in its cache.
     if a.session.len() > 0 && (!other || a.route.is_openrouter()) { headers.push("x-session-id: ${a.session}\n") }
-    let url = std.text.concat(a.route.base, "/chat/completions")
+    let url = std.text.concat(a.route.base, if a.route.responses { "/responses" } else { "/chat/completions" })
     a.net = app.net.open(url, headers, move body)
     return ""
 }
@@ -1378,13 +1382,14 @@ priv fn agent_seal(mut a: Agent, signed: bool, fields: str) {
     a.stream_sealed.push_byte('}')
 }
 
-/// No model can open what another one has sealed.
+/// No model can open what another one has sealed, and no server what another one has written down.
 priv fn agent_unseal(mut a: Agent) {
-    if a.sealer == a.cfg.model { return }
+    let by = "${a.route.base} ${a.route.model}"
+    if a.sealer == by { return }
     if !a.sealer.is_empty() {
         for i in 0..a.msgs.len() { a.msgs[i].sealed = "" }
     }
-    a.sealer = a.cfg.model.clone()
+    a.sealer = by
 }
 
 priv fn agent_add_usage(mut a: Agent, u: app.types.Usage) {
