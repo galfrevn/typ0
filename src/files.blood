@@ -413,37 +413,44 @@ priv fn text_of(file: app.checkpoint.File) -> Option<str> {
 priv fn is_utf16(raw: [u8]) -> bool { raw.len() > 1 && raw[0] == 0xff && raw[1] == 0xfe }
 
 /// Text that is not UTF-8 is UTF-16 when it says so, else Latin-1. "\0" when it is no text.
+@overflow(wrap)
 priv fn other_text(raw: [u8]) -> str {
-    if is_utf16(raw) {
-        let units: Vec<u16> = []
-        for i in 0..raw.len() / 2 { units.push(raw[i * 2].to_u16() | (raw[i * 2 + 1].to_u16() << 8)) }
-        return std.sys.utf16_to_utf8(units) ?? "\u{0}"
-    }
     let out = std.bytes.Bytes.with_capacity(raw.len() + 64)
-    for b in raw {
-        if b < 9 || (b > 13 && b < 27) { return "\u{0}" }
-        if b >= 0x80 { out.push_byte(0xc0 | (b >> 6)) }
-        out.push_byte(if b >= 0x80 { 0x80 | (b & 0x3f) } else { b })
+    let wide = is_utf16(raw)
+    // The first half of a pair of UTF-16 units.
+    let high: u32 = 0
+    for i in 0..(if wide { raw.len() / 2 } else { raw.len() }) {
+        let c = raw[i].to_u32()
+        if wide {
+            c = raw[i * 2].to_u32() | (raw[i * 2 + 1].to_u32() << 8)
+            if c == 0 { break }
+            if (c >> 10 == 0x37) != (high != 0) { return "\u{0}" }
+            if c >> 10 == 0x36 { high = c; continue }
+            if high != 0 { c = 0x10000 + ((high & 0x3ff) << 10) + (c & 0x3ff); high = 0 }
+        } else if c < 9 || (c > 13 && c < 27) { return "\u{0}" }
+        out.push_str(std.text.from_scalar(c))
     }
-    out.into_str_lossy()
+    if high != 0 { "\u{0}" } else { out.into_str_lossy() }
 }
 
 /// `text` in the encoding of `before`, None when that has no place for a character.
+@overflow(wrap)
 priv fn encoded(before: [u8], text: str) -> Option<Vec<u8>> {
     if before.is_valid_utf8() { return .Some(std.bytes.of_str(text)) }
+    let wide = is_utf16(before)
     let out: Vec<u8> = []
-    if is_utf16(before) {
-        for unit in std.sys.utf8_to_utf16_nul(text) {
-            if unit != 0 {
-                out.push(unit.to_u8())
-                out.push((unit >> 8).to_u8())
-            }
-        }
-        return .Some(out)
-    }
     for c in text.chars() {
-        if c > 0xff { return .None }
-        out.push(c.to_u8())
+        let unit: u32 = c
+        if wide && unit > 0xffff {
+            unit = 0xd800 + ((unit - 0x10000) >> 10)
+            out.push(unit.to_u8())
+            out.push((unit >> 8).to_u8())
+            unit = 0xdc00 + (c & 0x3ff)
+        }
+        if wide && unit == 0 { continue }
+        if !wide && unit > 0xff { return .None }
+        out.push(unit.to_u8())
+        if wide { out.push((unit >> 8).to_u8()) }
     }
     .Some(out)
 }
