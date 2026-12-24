@@ -370,7 +370,6 @@ priv fn push_shared_slot(mut out: str, slot: u64, runtime: str, sizes: str) {
 // ---- after the optimizer
 
 priv fn late(ir: str) -> str {
-    let drops = drop_blocks(ir)
     let out = std.text.with_capacity(ir.len() + 65536)
     let views: u64 = 0
     let at: u64 = 0
@@ -380,7 +379,7 @@ priv fn late(ir: str) -> str {
             end = function_end(ir, at)
             let body: view str = ir[at..end]
             let edits: Vec<Edit> = []
-            skip_tests(body, drops, mut edits)
+            skip_tests(body, mut edits)
             if !ir[at..line_end(ir, at)].contains(" @typ0_") { share_views(body, mut views, mut edits) }
             share_boundaries(body, mut edits)
             push_edited(mut out, body, mut edits)
@@ -394,36 +393,31 @@ priv fn late(ir: str) -> str {
     out
 }
 
-/// The labels of the blocks that start by freeing a str or bytes. Functions repeat labels, so one of them can stand for a block that frees
-/// something else; what runs behind these tests is always a drop function that tests for itself, so that is as good.
-priv fn drop_blocks(ir: str) -> Set<str> {
-    let blocks: Set<str> = Set.new()
-    let previous: u64 = 0
-    let at: u64 = 0
-    while at < ir.len() {
-        let end = line_end(ir, at)
-        if move capture(ir[at..end], "  *call fastcc void @__blood_drop_t_*(") is .Some(drop) {
-            if drop[1].starts_with("Str_") || drop[1].starts_with("Buf_u8_") {
-                let label = capture(ir[previous..at], "*:") ?? []
-                if label.len() == 1 && !label[0].contains(" ") { let _ = blocks.insert(label[0].clone()) }
-            }
+/// Whether the block does nothing before it frees a str or bytes, which is a function that tests by itself whether there is something to free.
+priv fn starts_with_drop(body: str, label: str) -> bool {
+    let (from, to) = block(body, 0, label)
+    let at = line_end(body, from + 1) + 1
+    while at < to {
+        let end = line_end(body, at)
+        let line: view str = body[at..end]
+        if !line.contains(" = phi ") && !line.contains(" = getelementptr ") {
+            return line.contains("call fastcc void @__blood_drop_t_Str_") || line.contains("call fastcc void @__blood_drop_t_Buf_u8_")
         }
-        previous = at
         at = end + 1
     }
-    blocks
+    false
 }
 
 /// Blood tests whether there is something to free before it calls the drop function, which tests it again. The first test lets LLVM remove
 /// calls that do nothing, so it goes only after the optimizer has run.
-priv fn skip_tests(body: str, drops: Set<str>, mut edits: Vec<Edit>) {
+priv fn skip_tests(body: str, mut edits: Vec<Edit>) {
     let at: u64 = 0
     while move next_match(body, at, body.len(), "  br i1 *, label %*, label %*") is .Some(branch) {
         at = branch.to + 1
         let condition = branch.parts[0]
         let answer = if condition.starts_with("%srdeep_") {
             "true"
-        } else if condition.starts_with("%sdst_") && drops.contains(branch.parts[2]) {
+        } else if condition.starts_with("%sdst_") && starts_with_drop(body, branch.parts[2]) {
             "false"
         } else {
             continue
@@ -474,6 +468,33 @@ const SHARED_BOUNDARY: str = """
 
     """
 
+/// The label of the block that `at` is in.
+priv fn label_before(body: str, at: u64) -> str {
+    let from = std.text.rfind(body[0..at], "\n\n") ?? return ""
+    let line: view str = body[from + 2..line_end(body, from + 2)]
+    line[0..find(line, ":", 0)].clone()
+}
+
+/// Whether a block gets the same values from both of these blocks. The optimizer may have put into them what the test between the two has
+/// found out.
+priv fn same_values(body: str, label: str, first: str, second: str) -> bool {
+    let (from, to) = block(body, 0, label)
+    let at = from
+    while move next_match(body, at, to, "  * = phi *") is .Some(phi) {
+        at = phi.to + 1
+        let value = value_from(phi.parts[1], first)
+        if value.is_empty() || value != value_from(phi.parts[1], second) { return false }
+    }
+    true
+}
+
+priv fn value_from(phi: str, label: str) -> str {
+    let end = find(phi, ", %$label ]", 0)
+    if end == phi.len() { return "" }
+    let start = std.text.rfind(phi[0..end], "[ ") ?? return ""
+    phi[start..end].clone()
+}
+
 /// Replaces the tests that a cut in a text is not inside a character by one call. The block that looked at the byte stays, unreachable.
 priv fn share_boundaries(body: str, mut edits: Vec<Edit>) {
     let at: u64 = 0
@@ -481,8 +502,8 @@ priv fn share_boundaries(body: str, mut edits: Vec<Edit>) {
         at = branch.to + 1
         let good = branch.parts[1]
         let (from, to) = block(body, 0, "uchk_${branch.parts[2]}")
-        // Others get there too, with values of their own.
-        if body[from..to].contains(" = phi ") { continue }
+        // Only the test itself: an address, the byte, the comparison and the branch, for nobody who comes with values of their own.
+        if from == to || std.text.count(body[from + 1..to], "\n") > 4 || body[from..to].contains(" = phi ") { continue }
         let .Some(leave) = next_match(body, from, to, "  br i1 %uc_*, label %ubad_*, label %*") else { continue }
         let .Some(compare) = definition(body, "%uc_${leave.parts[0]}", "icmp slt i8 *, -64") else { continue }
         let .Some(byte) = definition(body, compare.parts[0], "load i8, ptr *, align 1") else { continue }
@@ -492,6 +513,8 @@ priv fn share_boundaries(body: str, mut edits: Vec<Edit>) {
         let (text, place) = if step is .Some(s) { (s.parts[1].clone(), s.parts[2].clone()) } else { (byte.parts[0].clone(), "0") }
         let len = if end.parts[0] == place { end.parts[1] } else if end.parts[1] == place { end.parts[0] } else { continue }
         if leave.parts[2] != good || byte.from < from || byte.from > to { continue }
+        let here = label_before(body, branch.from)
+        if here.is_empty() || !same_values(body, good, here, "uchk_${branch.parts[2]}") { continue }
         replace_line(mut edits, branch, "  call preserve_mostcc void @typ0_boundary(ptr $text, i64 $place, i64 $len)\n  br label %$good\n")
     }
 }
