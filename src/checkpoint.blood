@@ -194,13 +194,22 @@ pub fn keep(paths: Vec<str>, room: u64) -> Vec<Named> needs { app.sys.C, std.sys
     out
 }
 
+/// Whether the file is still what it was.
+pub fn Named.same(f: Named) -> bool needs { app.sys.C } {
+    if load(f.path, std.u64.MAX / 4) is .Ok(now) { now.mode == f.file.mode && name_of(now.data) == name_of(f.file.data) } else { false }
+}
+
+/// Puts it back when it has changed or is gone.
+pub fn Named.back(f: Named) -> bool needs { app.sys.C } {
+    let stamp = if load(f.path, std.u64.MAX / 4) is .Ok(now) { now.stamp } else { 0 }
+    stamp == f.file.stamp || app.sys.C.file_save(f.path, f.file.data, f.file.mode.to_u32(), stamp) == 0
+}
+
 /// Puts back what has changed or is gone since `keep`, and names what could not be.
 pub fn put_back(files: Vec<Named>) -> str needs { app.sys.C } {
     let out = ""
     for f in files {
-        if f.file.stamp == 0 { continue }
-        let stamp = if load(f.path, std.u64.MAX / 4) is .Ok(now) { now.stamp } else { 0 }
-        if stamp != f.file.stamp && app.sys.C.file_save(f.path, f.file.data, f.file.mode.to_u32(), stamp) != 0 { out.push(" ${f.path}") }
+        if f.file.stamp != 0 && !f.back() { out.push(" ${f.path}") }
     }
     out
 }
