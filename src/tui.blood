@@ -752,10 +752,13 @@ priv fn app_close_menu(mut ui: App) {
 @inline(never)
 priv fn app_sync_menu(mut ui: App) needs { std.sys.Fs, std.sys.Env } {
     let text = ui.comp.text
+    // The line gets the key, and no question that opened just now.
     if app.login.is_line(text) {
-        // This line gets the key, and neither a question that opened just now nor a list of models.
         ui.login = false
         ui.held = false
+    }
+    // Whoever types on does not wait for the list of models.
+    if ui.want_models && !text.is_empty() {
         ui.want_models = false
         app_clear_note(mut ui)
     }
@@ -1047,14 +1050,10 @@ priv fn app_poll_catalog(mut ui: App) needs { app.sys.C, std.sys.Fs, std.sys.Env
     ui.paint_dirty = true
     if ui.menu_kind == MENU_MODELS {
         ui.menu.refill(app_models_items(ui), ui.a.cfg.model)
-    } else if ui.want_models && !ui.catalog.models.is_empty() {
-        ui.want_models = false
-        app_clear_note(mut ui)
-        app_open_models_menu(mut ui)
     }
     if ui.catalog.busy() { return }
     let failed = std.mem.take(mut ui.catalog.failed)
-    if ui.want_models {
+    if ui.want_models && ui.catalog.models.is_empty() {
         ui.want_models = false
         app_clear_note(mut ui)
         app_notice_block(mut ui, "Could not load models", true)
@@ -1955,12 +1954,12 @@ priv fn app_take_back(mut ui: App) {
     ui.bang_notes = notes
 }
 
-/// Text for the box. While a command is written there it waits, because the command would end as a prompt, with the key of a /login.
+/// Text for the box. It waits while somebody types there: a command that is being written, a /login with its key even, would end as a prompt.
 @inline(never)
 priv fn app_put_back(mut ui: App, text: str) {
     if !ui.back.is_empty() && !text.is_empty() { ui.back.push("\n") }
     ui.back.push(text)
-    if ui.held || ui.comp.text.trim_view().starts_with("/") { return }
+    if ui.held || ui.quiet_until > 0 || ui.comp.text.trim_view().starts_with("/") { return }
     ui.comp.put_before(std.mem.take(mut ui.back))
     ui.paint_dirty = true
 }
@@ -2692,6 +2691,7 @@ priv fn app_turn_end(mut ui: App, now: u64) needs { app.sys.C, std.sys.Env } {
     let summing = std.mem.replace(mut ui.summing, false)
     if !ui.fail_text.is_empty() {
         let waiting = !ui.queued.is_empty()
+        if waiting { ui.quiet_until = std.u64.saturating_add(now, QUIET_MS) }
         app_take_back(mut ui)
         let msg = std.mem.take(mut ui.fail_text)
         ui.stuck = !summing && ui.queued.is_empty() && ui.a.phase == .Idle
@@ -2707,7 +2707,10 @@ priv fn app_turn_end(mut ui: App, now: u64) needs { app.sys.C, std.sys.Env } {
             if key {
                 app_ask_key(mut ui, name)
                 ui.quiet_until = std.u64.saturating_add(now, QUIET_MS)
-            } else if ui.stuck && waiting { app_ask_models(mut ui) }
+            } else if ui.stuck && waiting {
+                ui.catalog.start_all(ui.a.cfg)
+                ui.want_models = true
+            }
         }
     } else if ui.cancel_requested {
         let rows: Vec<str> = [app.width.fit(app.activity.cancelled(), cols)]
@@ -2877,6 +2880,13 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
             ui.quiet_until = 0
             ui.paint_dirty = true
         }
+        if !ui.back.is_empty() { app_put_back(mut ui, "") }
+        if ui.want_models && ui.quiet_until == 0 && !ui.catalog.models.is_empty() {
+            ui.want_models = false
+            app_clear_note(mut ui)
+            app_open_models_menu(mut ui)
+            ui.paint_dirty = true
+        }
         if ui.draft_due > 0 && now0 >= ui.draft_due { app_save_draft(mut ui) }
         if app_should_paint(ui, now0) {
             app_draw(mut ui, now0)
@@ -2946,7 +2956,6 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
         ui.a.poll(mut events)
         if ui.a.looking { ui.paint_dirty = true }
         if !events.is_empty() { app_handle_events(mut ui, move events, now2) }
-        if !ui.back.is_empty() { app_put_back(mut ui, "") }
         if app_should_paint(ui, now2) || ui.out.len() > 0 {
             app_draw(mut ui, now2)
         }
