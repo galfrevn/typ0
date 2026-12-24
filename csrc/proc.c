@@ -36,7 +36,6 @@ typedef struct {
 
 static Slot g_slots[PROC_SLOTS];
 static Retired g_retired[PROC_RETIRED];
-static int g_wake_r = -1, g_wake_w = -1;
 
 static void proc_slot_reset(Slot *s) { memset(s, 0, sizeof(*s)); s->fd = -1; s->pid = -1; }
 
@@ -46,50 +45,9 @@ static int proc_status(int st) {
 
 static int proc_group_alive(pid_t pid) { return pid > 0 && (kill(-pid, 0) == 0 || errno == EPERM); }
 
-static void proc_sigchld(int sig) {
-    int saved = errno;
-    char b = 0;
-    (void)sig;
-    if (g_wake_w >= 0) (void)write(g_wake_w, &b, 1);
-    errno = saved;
-}
-
 static void proc_shutdown(void) {
     for (int i = 0; i < PROC_SLOTS; i++) if (g_slots[i].used && g_slots[i].pid > 0) kill(-g_slots[i].pid, SIGKILL);
     for (int i = 0; i < PROC_RETIRED; i++) if (g_retired[i].pid > 0) kill(-g_retired[i].pid, SIGKILL);
-}
-
-static int proc_wake_init(void) {
-    if (g_wake_r >= 0) return 0;
-    int p[2];
-    if (pipe(p) != 0) return -1;
-    struct sigaction sa;
-    memset(&sa, 0, sizeof(sa));
-    sa.sa_handler = proc_sigchld;
-    sa.sa_flags = SA_NOCLDSTOP;
-    sigemptyset(&sa.sa_mask);
-    if (sys_fd_flags(p[0]) != 0 || sys_fd_flags(p[1]) != 0 ||
-        sigaction(SIGCHLD, &sa, NULL) != 0) {
-        close(p[0]);
-        close(p[1]);
-        return -1;
-    }
-    g_wake_r = p[0];
-    g_wake_w = p[1];
-    (void)atexit(proc_shutdown);
-    return 0;
-}
-
-int32_t sys_proc_wake_fd(void) { return g_wake_r; }
-
-void sys_proc_wake_drain(void) {
-    if (g_wake_r < 0) return;
-    char buf[64];
-    for (;;) {
-        ssize_t n = read(g_wake_r, buf, sizeof(buf));
-        if (n > 0 || (n < 0 && errno == EINTR)) continue;
-        break;
-    }
 }
 
 static void proc_retire(pid_t pid, uint64_t due) {
@@ -380,7 +338,11 @@ static int proc_spawn_child(const char *path, char **argv, char *cwd, char **env
 }
 
 int32_t sys_proc_spawn(const uint8_t *cmd, size_t cmd_len, const uint8_t *cwd, size_t cwd_len) {
-    if (!cmd || proc_wake_init() != 0) return -1;
+    static int started;
+    if (!cmd) return -1;
+    if (!started) (void)atexit(proc_shutdown);
+    started = 1;
+    sys_watch_children();
     proc_advance();
     int32_t slot = -1;
     for (int i = 0; i < PROC_SLOTS; i++)
@@ -492,7 +454,6 @@ void sys_proc_close(int32_t h) {
 
 int32_t sys_proc_fds(int32_t *fds, int32_t cap) {
     proc_advance();
-    if (!fds || cap <= 0) return 0;
     int32_t n = 0;
     for (int i = 0; i < PROC_SLOTS && n < cap; i++) {
         Slot *s = &g_slots[i];
