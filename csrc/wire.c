@@ -116,8 +116,9 @@ static const char ssl_names[] =
     "X509_STORE_CTX_get1_issuer\0X509_STORE_add_cert\0X509_get_issuer_name\0i2d_X509_NAME\0d2i_X509\0i2d_X509\0X509_free\0"
     "X509_verify_cert_error_string\0sk_num\0sk_value\0ERR_clear_error\0ERR_get_error\0"
     "ERR_reason_error_string\0SSL_get_rbio\0BIO_set_callback\0";
-enum { WANT_READ = 2, WANT_WRITE = 3, GOODBYE = 6, NEW_VERSION = 0x0303, PEER = 1, MODE = 33, HOST_NAME = 55 };
+enum { WANT_READ = 2, WANT_WRITE = 3, GOODBYE = 6, NEW_VERSION = 0x0303, PEER = 1, MODE = 33, HOST_NAME = 55, WITHOUT = 77 };
 enum { STRICT = 4 | 32 };  // no star for a part of a word, and no name from the subject when the list of names has none
+enum { UNSAFE = 4 };  // servers that let somebody else begin a connection and hand it over (RFC 5746), which newer versions refuse as well
 enum { MODES = 1 | 2 | 16 };  // a write may take a part, go on from elsewhere, and an idle connection keeps no buffers
 static const char ROOTS[] = "/etc/ssl/cert.pem";
 static Any *g_tls;
@@ -292,6 +293,7 @@ static int tls_ready(void) {
     // An older server is libcurl's: these are the ciphers of TLS 1.2 without known weakness, those of 1.3 are always there.
     if (!g_tls || !ssl.lowest(g_tls, NEW_VERSION) || !ssl.ciphers(g_tls, "TLSv1.2+AEAD+ECDHE")) return 0;
     ssl.context_ctrl(g_tls, MODE, MODES, NULL);
+    ssl.context_ctrl(g_tls, WITHOUT, UNSAFE, NULL);
     ssl.check(g_tls, PEER, NULL);
     ssl.check_with(g_tls, check_chain, NULL);
     state = 1;
