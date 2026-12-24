@@ -183,10 +183,7 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env } {
         let facts = words[2 * i].split(" ")
         if facts.len() < 5 { continue }
         for k in 0..changes.len() {
-            if sizes[k] == 0 || changes[k].path != words[2 * i + 1] { continue }
-            if facts[0] == ":120000" { changes[k].why = "it was a symbolic link" }
-            if facts[0] != ":100644" && facts[0] != ":100755" { continue }
-            changes[k].old_mode = if facts[0] == ":100755" { 1 } else { 2 }
+            if sizes[k] == 0 || changes[k].path != words[2 * i + 1] || !indexed(mut changes[k], facts[0]) { continue }
             if sizes[k] > MAX_FILE || room > MAX_BYTES { continue }
             ask.push(facts[2])
             ask.push("\n")
@@ -208,16 +205,27 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env } {
         if head.len() != 3 { continue }
         let size = std.text.parse_u64(head[2]) ?? return
         if (at + size).to_i64() > got { return }
-        let want = sizes[k] - 1
-        if size == want {
-            changes[k].old = l.put(changes[k].path, out[at..at + size])
-        } else {
-            // git keeps line ends as LF where the file has CRLF. Any other difference is a filter, as for large files.
-            let text = (std.text.from_utf8_slice(out[at..at + size]) ?? "").replace("\n", "\r\n")
-            if text.len() == want { changes[k].old = l.put(changes[k].path, text) } else { changes[k].why = "git stores it in another form (LFS?): git checkout brings it back" }
-        }
+        blob(mut l, mut changes[k], out[at..at + size], sizes[k] - 1)
         at += size + 1
     }
+}
+
+/// Takes the contents that git has, when they are what the file had: `want` bytes.
+priv fn blob(mut l: app.checkpoint.Log, mut c: app.checkpoint.Change, data: [u8], want: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    if data.len() == want {
+        c.old = l.put(c.path, data)
+        return
+    }
+    // git keeps line ends as LF where the file has CRLF. Any other difference is a filter, as for large files.
+    let text = (std.text.from_utf8_slice(data) ?? "").replace("\n", "\r\n")
+    if text.len() == want { c.old = l.put(c.path, text) } else { c.why = "git stores it in another form (LFS?): git checkout brings it back" }
+}
+
+/// Notes whether the index has the file as a program. False when it has something else.
+priv fn indexed(mut c: app.checkpoint.Change, mode: str) -> bool {
+    if mode == ":120000" { c.why = "it was a symbolic link" }
+    c.old_mode = if mode == ":100755" { 1 } else { 2 }
+    mode == ":100644" || mode == ":100755"
 }
 
 /// How HEAD came to another commit during the command, other than by committing; "" when it did not.
