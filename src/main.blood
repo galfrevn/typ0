@@ -14,8 +14,11 @@ pub fn main() -> u8 {
             .Ask => app.ask.run(args, app.config.load(), cwd())
             .Fleet => app.fleet.run(std.os.args(), app.config.load(), cwd())
             .Acp => app.acp.run(args, app.config.load())
-            .Login if args.prompt.len() > 0 => {
-                if app.config.save_key(args.prompt) { say("Key saved.\n"); 0 } else { std.sys.Stdio.eprintln("$NAME: could not save the key"); 1 }
+            .Login => {
+                let cfg = app.config.load()
+                if args.prompt.is_empty() || app.providers.is_name(cfg, args.prompt) {
+                    app.tui.run(args, cfg, cwd())
+                } else if app.providers.save_key(cfg, args.prompt) is .Some(_) { say("Key saved.\n"); 0 } else { std.sys.Stdio.eprintln("$NAME: could not save the key"); 1 }
             }
             .Models => app_list_models(app.config.load()),
             .Sessions => app_list_sessions(),
@@ -26,55 +29,34 @@ pub fn main() -> u8 {
     }
 }
 
+priv const ID_WIDTH: u64 = 44
+
 priv fn say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out(text) ?? () }
 
 priv fn cwd() -> str needs { std.sys.Env } { std.sys.Env.var("PWD") ?? "." }
 
 @inline(never)
-priv fn app_list_models(cfg: app.config.Config) -> u8 needs { app.sys.C, std.sys.Stdio } {
-    let url = std.text.concat(cfg.base.clone(), "/models")
-    let hdrs = "Accept: application/json\n"
-    if !cfg.key.is_empty() {
-        hdrs.push("Authorization: Bearer ")
-        hdrs.push(cfg.key)
-        hdrs.push("\n")
+priv fn app_list_models(cfg: app.config.Config) -> u8 needs { app.sys.C, std.sys.Stdio, std.sys.Env } {
+    let catalog = app.catalog.Catalog {}
+    catalog.start_all(cfg)
+    while catalog.busy() {
+        let _ = app.sys.C.wait(catalog.timeout_ms().to_i32())
+        let _ = catalog.poll(cfg)
     }
-    let body = std.bytes.Bytes.new()
-    let h = app.sys.C.net_open(url, hdrs, body)
-    if h < 0 { std.sys.Stdio.eprintln("$NAME: could not load models"); return 1 }
-    let status: i32 = 0
-    while status == 0 {
-        let _ = app.sys.C.wait(-1)
-        status = app.sys.C.net_status(h)
+    for name in catalog.failed {
+        let who = if name.is_empty() { "the gateway" } else { name.clone() }
+        std.sys.Stdio.eprintln("$NAME: could not load the models of $who")
     }
-    if status != 200 {
-        app.sys.C.net_close(h)
-        std.sys.Stdio.eprintln("$NAME: could not load models")
-        return 1
-    }
-    let buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(4096u64)
-    let dst: [u8] = buf.slice_mut(0, 4096u64)
-    let data = std.bytes.Bytes.with_capacity(4096u64)
-    let going = true
-    while going {
-        let n = app.sys.C.net_read(h, mut dst)
-        if n > 0 {
-            data.push_bytes(dst[0..n.to_u64()])
-        } else if n < 0 {
-            going = false
-        } else {
-            let _ = app.sys.C.wait(20)
-        }
-    }
-    app.sys.C.net_close(h)
-    let models = app.models.parse(data.view_of())
     let out = std.text.with_capacity(4096u64)
-    for m in models {
+    // Other programs get the names alone.
+    let person = app.sys.C.is_tty(1) == 1
+    for m in catalog.models {
         out.push(m.id)
+        if person { out.push("${std.text.repeat(" ", ID_WIDTH.saturating_sub(m.id.len()))}  ${app.models.tokens_text(m.context)}  ${app.models.prices(m)}") }
         out.push_byte('\n')
     }
     let _ = app.sys.C.stdout_write(out)
-    0
+    if catalog.models.is_empty() { 1 } else { 0 }
 }
 
 @inline(never)
