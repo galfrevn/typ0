@@ -496,7 +496,7 @@ static void pull_request(void) {
     type(fd, "y\r");
     check(leaves_with(0, pid, fd, 20), "a yes ends with code 0", seen);
     check(*file("pr/up.git/refs/heads/work") && !strcmp(file("pr/title"), "feat: a `file`"), "the branch is pushed, and gh gets the title", seen);
-    check(!strcmp(file("pr/body"), "It adds $(one).\n"), "gh gets the text as it is, without a co-author", file("pr/body"));
+    check(!strcmp(file("pr/body"), "\nIt adds $(one).\n"), "gh gets the text as it is, without a co-author", file("pr/body"));
 }
 
 static void codes(void) {

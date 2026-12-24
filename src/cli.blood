@@ -26,9 +26,8 @@ pub struct Args {
     /// A "-" after the prompt: standard input counts, however long it takes to come.
     pub wait_input: bool = false
     pub yes: bool = false
-    pub hook: str = ""
-    /// Of `pr`: the branch it goes into, "" for the default one.
-    pub base: str = ""
+    /// The file that gets the message of `commit --hook`, or the branch that gets the pull request.
+    pub into: str = ""
     pub draft: bool = false
     /// Sign in and leave.
     pub once: bool = false
@@ -50,7 +49,7 @@ priv const HELP: str = r#"usage:
   each <prompt>           run one agent for every line of piped text; each --help says more
   race <prompt>           several tries at once in copies, the first that passes a check wins
   commit                  commit what is staged with a message in the style of the history
-  pr [context]            push this branch and create its pull request, after a yes to the text
+  pr [context]            push this branch and create its pull request after a yes
   login [key]             save the gateway API key
   models                  list available models
   sessions                list saved sessions
@@ -79,11 +78,11 @@ options of ask:
       --no-save           do not keep the conversation
 
 options of commit and pr:
-  -y, --yes               do it without asking
+  -y, --yes               go on without asking
       --hook <file>       write the message into file; for .git/hooks/prepare-commit-msg:
                           exec typ0 commit --hook "$@"
-      --base <branch>     where the pull request goes; usually the default branch
-      --draft             create a draft
+      --base <branch>     where the pull request goes
+      --draft             create it as a draft
 
 exit codes: 0 done, 1 failed, 2 wrong usage, 3 --max-steps, 4 --max-cost, 5 --max-time,
 6 the answer does not fit --schema, 130 interrupted.
@@ -103,8 +102,8 @@ priv const NAMES: [str; 38] = [
 /// From here on an option takes a value; for --resume it may be missing.
 priv const RESUME: u64 = 16
 priv const VALUES: u64 = 18
-/// Which commands know the option: 'k' ask, 'f' each and race, 'b' both, 'p' pr, ' ' the others too.
-priv const KNOWN_BY: str = "          kkbffp          pkkbbffffff "
+/// Which commands know the option: 'k' ask, 'f' each and race, 'b' both, ' ' the others too.
+priv const KNOWN_BY: str = "          kkbff            kkbbffffff "
 
 priv const COMMANDS: [str; 12] = ["ask", "each", "race", "commit", "pr", "login", "models", "sessions", "acp", "upgrade", "help", "version"]
 
@@ -160,7 +159,6 @@ pub fn parse(argv: Vec<str>) -> Args {
     a.action = if command == "ask" { .Ask } else if command == "each" || a.race { .Fleet } else if command == "commit" { .Commit } else if command == "pr" { .Pr } else if command == "login" { .Login }
         else if command == "models" { .Models } else if command == "sessions" { .Sessions } else if command == "acp" { .Acp } else if command == "upgrade" { .Upgrade } else { .Tui }
     if by == 'k' && !(a.action is .Ask) { return bad("$only only works with ask") }
-    if by == 'p' && !(a.action is .Pr) { return bad("$only only works with pr") }
     if by == 'f' && !(a.action is .Fleet) { return bad("$only only works with each and race") }
     if by == 'b' && !(a.action is .Ask) && !(a.action is .Fleet) { return bad("$only only works with ask, each and race") }
     if a.action is .Fleet && (a.pick || !a.resume.is_empty() || !a.images.is_empty()) { return bad("$command knows neither --resume nor --image; -c goes on with a run") }
@@ -198,8 +196,8 @@ priv fn set(mut a: Args, name: str, value: str, given: bool) -> str {
     else if name == "-m" || name == "--model" { a.model = value.clone() }
     else if name == "--schema" { a.schema = value.clone() }
     else if name == "-i" || name == "--image" { a.images.push(value.clone()) }
-    else if name == "--hook" { a.hook = value.clone() }
-    else if name == "--base" { a.base = value.clone() }
+    else if name == "--hook" { a.into = value.clone() }
+    else if name == "--base" { a.into = value.clone() }
     else if name == "--draft" { a.draft = true }
     else if name == "-r" || name == "--resume" {
         if value == "last" { a.last = true } else if given { a.resume = value.clone() } else { a.pick = true }
