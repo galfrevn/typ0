@@ -1,0 +1,607 @@
+/// What commands may touch, whatever their text says. The kernel holds them to it (csrc/fence.c): Seatbelt on macOS, Landlock on Linux.
+namespace app.sandbox
+
+/// Open: as the user, with no fence. Work: for commands that the rules know. Strict: for commands that they cannot follow; it writes in temporary
+/// folders only, has no network, and reads neither personal files nor the secrets of the workspace.
+@derive(Copy, Eq) pub enum Kind { Open, Work, Strict }
+
+/// The setting. Offline is On without a network.
+@derive(Copy, Eq) pub enum Level { On, Offline, Off }
+
+pub fn level_name(l: Level) -> str {
+    match l {
+        .On => "on",
+        .Offline => "offline",
+        .Off => "off",
+    }
+}
+
+pub fn parse_level(s: str) -> Option<Level> {
+    if s == "on" { .Some(.On) }
+    else if s == "offline" { .Some(.Offline) }
+    else if s == "off" { .Some(.Off) }
+    else { .None }
+}
+
+// Folders and files below the home folder. Its entries that start with a dot, and Library, are closed: that is where programs keep keys, sessions
+// and history. Open for reading are the ones that builds need:
+priv const TOOLS: str = ".cargo:.rustup:.npm:.nvm:.bun:.cache:.local/bin:.local/lib:.local/include:.local/share/uv:.local/share/pnpm:.local/share/mise:.local/share/virtualenvs:.local/share/pypoetry:.local/share/pipx:.local/share/fnm:.local/share/cargo:.local/share/gem:.local/share/man:.pyenv:.rbenv:.rvm:.asdf:.mise:.sdkman:.jenv:.volta:.fnm:.deno:.gradle:.m2:.ivy2:.sbt:.nuget:.dotnet:.pub-cache:.gem:.bundle:.cocoapods:.swiftpm:.android:.stack:.cabal:.ghcup:.opam:.elan:.julia:.conda:.conan2:.vcpkg:.moon:.proto:.blood:.yarn:.yarnrc:.node-gyp:.nix-profile:.nix-defexpr:.hex:.mix:.matplotlib:.composer:.gitconfig:.gitignore:.gitignore_global:.gitattributes:.CFUserTextEncoding:.tool-versions:.agents/skills:.claude/skills:.typ0/skills:.typ0/tmp:.config/git:.config/go:.config/pip:.config/pnpm:.config/uv:.config/yarn:.config/mise:.config/nix:Library/Caches:Library/Developer:Library/pnpm:Library/Python:Library/Java:Library/Android:Library/Fonts:Library/org.swift.swiftpm:Library/Application Support/go:Library/Application Support/fnm"
+// Closed inside them:
+priv const SECRETS: str = ".m2/settings-security.xml:.android/adbkey:.cache/huggingface/token:.cache/huggingface/stored_tokens"
+// Closed too, but as if they were not there: tools give up when they may not read them, and do without them when they are missing.
+priv const ABSENT: str = ".npmrc:.yarnrc.yml:.netrc:.pypirc:.git-credentials"
+// Files with these beginnings, one or two folders below a dot, are closed too: .cargo/credentials.toml, .config/pnpm/auth.ini.
+priv const SECRET_FILES: str = "auth:credential:token:secret"
+// Open for writing, because builds fill them. None of them holds programs that a shell finds, nor settings that a build tool runs.
+priv const CACHES: str = ".npm:.cache:.cargo/registry:.cargo/git:.cargo/.package-cache:.cargo/.package-cache-mutate:.cargo/.global-cache:.bun/install/cache:.gradle/caches:.gradle/wrapper:.gradle/daemon:.gradle/native:.m2/repository:go/pkg:.local/share/pnpm/store:.local/share/virtualenvs:.yarn/berry:.nuget/packages:.pub-cache/hosted:.pub-cache/_temp:.ivy2/cache:.cabal/packages:.composer/cache:.bundle/cache:.cocoapods/repos:.swiftpm/cache:.node-gyp:.electron-gyp:.hex/packages:.conda/pkgs:Library/Caches:Library/pnpm/store:Library/org.swift.swiftpm"
+// What shells load from .cache when they start.
+priv const SHELL_CACHES: str = "zsh:p10k:gitstatus:starship:oh-my:antidote:zinit:fish:bash"
+// git runs what these name, on commands as harmless as `git status`.
+priv const GIT_RUNS: str = "config:hooks:commondir:gitdir"
+
+/// The fence for a command of this kind, "" for none.
+pub fn fence(cfg: app.config.Config, kind: Kind, cwd: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    if kind == .Open || cfg.sandbox == .Off || cfg.mode == .Full { return "" }
+    let ws = std.path.resolve(cwd) ?? cwd.clone()
+    let home = std.sys.home_dir() ?? "/nowhere"
+    home = std.path.resolve(home) ?? home.clone()
+    let p = Plan {
+        strict: kind == .Strict,
+        online: kind == .Work && cfg.sandbox == .On,
+        holds_home: ws == "/" || home == ws || home.starts_with("$ws/"),
+        git: git_folders(ws),
+        reads: path_folders(home),
+        ws: ws,
+        home: home,
+    }
+    let out = std.bytes.Bytes.with_capacity(6144)
+    out.push_byte(if p.strict { 's' } else { 'w' })
+    if std.os.target() is .MacOs { seatbelt(mut out, p) } else { landlock(mut out, p) }
+    out.into_str_lossy()
+}
+
+/// What the system keeps for these settings: 0 nothing, 1 the fence, 2 also the parts of .git that run programs.
+pub fn guard(cfg: app.config.Config, kind: Kind, cwd: str) -> i32 needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    let f = fence(cfg, kind, cwd)
+    if f.is_empty() { 0 } else { app.sys.C.fence_ready(f) }
+}
+
+/// Whether PATH finds every program of the line in places that no fence opens for writing, so that it is the program the user has.
+pub fn known_programs(command: str, cwd: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let ws = std.path.resolve(cwd) ?? cwd.clone()
+    for name in app.shell.programs(command) {
+        for entry in (std.sys.Env.var("PATH") ?? "").split(":") {
+            if !entry.starts_with("/") { return false }
+            if !exists(std.path.join(entry, name)) { continue }
+            let dir = std.path.resolve(entry) ?? ""
+            if dir.is_empty() || dir == ws || dir.starts_with("$ws/") || open_place(dir, ws) || dir.contains("/.cache/") || dir.contains("/Caches/") { return false }
+            break
+        }
+    }
+    true
+}
+
+/// The fences of one agent, made anew for each step, while the model thinks: the files that they are about can change.
+pub struct Box {
+    pub work: str = ""
+    pub strict: str = ""
+    mode: app.types.Mode = .Full
+    level: Level = .Off
+}
+
+pub fn Box.new(cfg: app.config.Config, cwd: str) -> Box needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    let b = Box {
+        work: fence(cfg, .Work, cwd),
+        strict: if cfg.mode == .Auto { fence(cfg, .Strict, cwd) } else { "" },
+        mode: cfg.mode,
+        level: cfg.sandbox,
+    }
+    if !b.work.is_empty() { app.sys.C.fence_warm(b.work) }
+    if !b.strict.is_empty() { app.sys.C.fence_warm(b.strict) }
+    b
+}
+
+pub fn Box.fits(b: Box, cfg: app.config.Config) -> bool { b.mode == cfg.mode && b.level == cfg.sandbox }
+
+pub fn Box.fence(b: Box, kind: Kind) -> str {
+    match kind {
+        .Open => "",
+        .Work => b.work.clone(),
+        .Strict => b.strict.clone(),
+    }
+}
+
+/// What to tell the user once, when a command runs: "" unless the sandbox is wanted and does not work.
+pub fn warning(cfg: app.config.Config, cwd: str) -> str needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    if cfg.mode == .Full || cfg.sandbox == .Off || guard(cfg, .Work, cwd) > 0 { return "" }
+    "The sandbox does not work on this system. Commands run as you, and the usual questions stay."
+}
+
+/// For /status and /sandbox.
+pub fn describe(cfg: app.config.Config, cwd: str) -> str needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    if cfg.sandbox == .Off { return "off" }
+    if cfg.mode == .Full { return "off with full access" }
+    let kept = guard(cfg, .Work, cwd)
+    if kept == 0 { return "not available on this system: commands run as you" }
+    let out = level_name(cfg.sandbox)
+    out.push(if cfg.sandbox == .Offline { ", no network" } else { ", with network" })
+    if kept == 1 { out.push(", but this system leaves .git/config, Docker and the services of the session open") }
+    out
+}
+
+// ---- what the model hears when the fence was in the way
+
+priv fn refusals() -> str {
+    if std.os.target() is .MacOs { "peration not permitted:EPERM" } else { "ermission denied:EACCES:ead-only file system:resource busy" }
+}
+/// Signs of a closed door that come without a path.
+priv const DOORS: str = "sandbox_apply|Docker daemon|docker API|publickey|could not read Username|terminal prompts disabled|onnection invalid|onnection became invalid|ecKeychain|code E401|code E403|code E404|ENEEDAUTH|authenticat"
+priv const NO_NETWORK: str = "resolve host|ENOTFOUND|EAI_AGAIN|getaddrinfo|nodename nor servname|name resolution|etwork is unreachable|FailedToOpenSocket|dns error"
+
+/// A text for the end of a command's output, "" when the fence had no part in it.
+pub fn note(kind: Kind, offline: bool, output: str, failed: bool, cwd: str) -> str {
+    if kind == .Open { return "" }
+    let path = refused_path(output, cwd, kind)
+    let hidden = failed && path.is_empty() && (has_any(output, refusals(), ":") || has_any(output, DOORS, "|"))
+    let cut = failed && (kind == .Strict || offline) && has_any(output, NO_NETWORK, "|")
+    if path.is_empty() && !hidden && !cut { return "" }
+    let out = if output.ends_with("\n") { "[Sandbox: " } else { "\n[Sandbox: " }
+    if !path.is_empty() { out.push("$path is closed to this command. ") }
+    else if cut { out.push("there is no network here. ") }
+    else { out.push("this may have failed because of the sandbox. ") }
+    if kind == .Strict {
+        out.push("It ran without a question, so with less than others: it writes in temporary folders only, has no network, and sees no personal files and few environment variables. To change the workspace, use the edit tools or a script in a file. ")
+    } else {
+        out.push("Commands write in the workspace, temporary folders and build caches. They cannot read places with secrets, use the keychain, SSH keys or other programs, stop what an earlier command started, or change .git/config and .git/hooks. ")
+    }
+    if path.ends_with("/.git") { out.push("`git init` alone in one command works. ") }
+    if output.contains("sandbox_apply") { out.push("Swift packages build with --disable-sandbox. ") }
+    out.push("If the task needs more, repeat the call with \"outside\": true, and the user is asked.]")
+    out
+}
+
+priv fn has_any(text: str, list: str, mark: str) -> bool {
+    for part in list.split(mark) {
+        if text.contains(part) { return true }
+    }
+    false
+}
+
+priv fn refused_path(output: str, cwd: str, kind: Kind) -> str {
+    let signs = refusals().split(":")
+    for line in output.split("\n") {
+        for sign in signs {
+            let at = line.find(sign) ?? line.len()
+            if at == line.len() { continue }
+            let path = named_path(line[0..at].clone(), line[at + sign.len()..].clone())
+            if path.is_empty() { break }
+            let full = if path.starts_with("~") { path } else { std.path.normalize(join(cwd, path)) }
+            if kind == .Strict || !open_place(full, cwd) { return full }
+            break
+        }
+    }
+    ""
+}
+
+/// "touch: /x: Operation not permitted", "[Errno 1] Operation not permitted: '/x'", "EPERM: operation not permitted, open '/x'"
+priv fn named_path(before: str, after: str) -> str {
+    for part in [after.clone(), before.clone()] {
+        for quote in ["'", "\"", "`"] {
+            let from = part.find(quote) ?? part.len()
+            if from == part.len() { continue }
+            let rest: str = part[from + 1..].clone()
+            let word: str = rest[0..rest.find(quote) ?? 0].clone()
+            if word.contains("/") { return word }
+        }
+    }
+    // The first word is the program that complains.
+    let words = before.trim().split(" ")
+    let i = words.len()
+    while i > 1 {
+        i -= 1
+        let word = words[i].clone()
+        while word.ends_with(":") || word.ends_with(",") || word.ends_with("(") { word = word[0..word.len() - 1].clone() }
+        if word.contains("/") && !word.contains("://") { return word }
+    }
+    ""
+}
+
+/// Where a refusal has another reason than the fence.
+priv fn open_place(path: str, cwd: str) -> bool {
+    if path.starts_with("/tmp/") || path.starts_with("/private/tmp/") || path.contains("/var/folders/") || path.starts_with("/dev/") { return true }
+    path.starts_with("$cwd/") && !path.contains("/.git/") && !path.ends_with("/.git")
+}
+
+priv struct Plan {
+    strict: bool
+    online: bool
+    /// The home folder is in the workspace, so the workspace cannot open what is closed in it.
+    holds_home: bool
+    ws: str
+    home: str
+    /// The folders with the repository of the workspace, wherever they are.
+    git: Vec<str>
+    /// Folders of the home folder with programs that PATH finds.
+    reads: Vec<str>
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) ?? false
+}
+
+/// A worktree has its own folder and shares another, and both can be far from the workspace.
+priv fn git_folders(ws: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let dir = ws.clone()
+    loop {
+        let dot = std.path.join(dir, ".git")
+        if exists(std.path.join(dot, "HEAD")) {
+            out.push(std.path.resolve(dot) ?? dot)
+            return out
+        }
+        let text = std.sys.Fs.read_text(dot) ?? ""
+        if text.starts_with("gitdir: ") {
+            let own = std.path.resolve(std.path.normalize(join(dir, text[8..].trim()))) ?? ""
+            if !exists(std.path.join(own, "HEAD")) { return out }
+            let shared = (std.sys.Fs.read_text(std.path.join(own, "commondir")) ?? "").trim()
+            if !shared.is_empty() { shared = std.path.resolve(std.path.normalize(join(own, shared))) ?? "" }
+            out.push(own.clone())
+            if exists(std.path.join(shared, "HEAD")) { out.push(shared) }
+            return out
+        }
+        let up = std.path.normalize(std.path.join(dir, ".."))
+        if up == dir { return out }
+        dir = up
+    }
+}
+
+priv fn join(base: str, path: str) -> str {
+    if path.starts_with("/") { path.clone() } else { std.path.join(base, path) }
+}
+
+priv fn path_folders(home: str) -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    let inside = "$home/"
+    for entry in (std.sys.Env.var("PATH") ?? "").split(":") {
+        let dir = std.path.normalize(entry)
+        if !dir.starts_with(inside) { continue }
+        // bin/tool finds its files in bin/.., unless that is the home folder itself.
+        if dir.ends_with("/bin") || dir.ends_with("/shims") {
+            let up = std.path.normalize(std.path.join(dir, ".."))
+            if up != home && up != "$home/.local" { dir = up }
+        }
+        if !out.contains(dir) { out.push(dir) }
+    }
+    out
+}
+
+priv fn is_secret_file(name: str) -> bool {
+    let bare: view str = if name.starts_with(".") { name[1..] } else { name[0..] }
+    for start in SECRET_FILES.split(":") {
+        if bare.starts_with(start) { return true }
+    }
+    false
+}
+
+// ---- Seatbelt: the last rule that fits decides, but one for file-read-data goes before all for file-read*
+
+priv const BASE: str = r#"(version 1)
+(deny default)
+(allow signal (target same-sandbox))
+(allow process* sysctl* ipc-posix* pseudo-tty system-socket system-fsctl file-ioctl file-read*)
+(allow user-preference-read (preference-domain "kCFPreferencesAnyApplication" "com.apple.dt.Xcode"))
+(allow mach-lookup (global-name "com.apple.system.opendirectoryd.libinfo" "com.apple.system.opendirectoryd.membership" "com.apple.system.notification_center" "com.apple.system.logger" "com.apple.logd" "com.apple.diagnosticd" "com.apple.trustd" "com.apple.trustd.agent" "com.apple.cfprefsd.daemon" "com.apple.cfprefsd.agent" "com.apple.SystemConfiguration.configd" "com.apple.SystemConfiguration.DNSConfiguration" "com.apple.bsd.dirhelper" "com.apple.FSEvents" "com.apple.sysmond") (xpc-service-name "com.apple.MTLCompilerService"))
+(allow iokit-open-user-client (iokit-user-client-class "AGXDeviceUserClient" "IOSurfaceRootUserClient"))
+(deny file-read-data (regex "^/dev/ttys"))
+(allow file-read-data file-write-data file-write-times (literal "/dev/null") (literal "/dev/zero") (literal "/dev/tty") (literal "/dev/ptmx") (subpath "/dev/fd") (require-all (regex "^/dev/ttys[0-9]+$") (extension "com.apple.sandbox.pty")))
+(allow file-write* (regex "^/private/var/folders/[^/]+/[^/]+/[TC](/|$)") (subpath "/private/tmp") (subpath "/private/var/tmp"))
+(deny file-write* (regex "^/private/var/folders/[^/]+/[^/]+/T/typ0-"))
+"#
+// Sockets with a path are doors to programs outside. Only databases for tests stay reachable, which listen on ports as well.
+priv const LOCAL: str = r#"(allow network-inbound network-bind (local ip))
+(allow network-outbound (remote ip "localhost:*"))
+(allow network-outbound network-bind (regex "^/private/var/folders/[^/]+/[^/]+/T/typ0/"))
+(allow network-outbound (regex "^/private/tmp/([.]s[.]PGSQL[.]|mysql)"))
+(allow process-exec* (literal "/bin/ps") (with no-sandbox))
+"#
+priv const ONLINE: str = r#"(allow network-outbound (remote ip) (literal "/private/var/run/mDNSResponder"))
+"#
+
+/// `text` in a quoted string; `pattern` when it is part of a regular expression.
+priv fn put(mut out: std.bytes.Bytes, text: str, pattern: bool) {
+    let b: [u8] = text
+    for i in 0..b.len {
+        let c = b[i]
+        if c == '"' { out.push_byte('\\') }
+        else if c == '\\' { out.push_str(if pattern { "\\\\\\" } else { "\\" }) }
+        else if pattern && std.bytes.find(".[]{}()*+?^$|", 0, 13, b[i..i + 1]) < 13 { out.push_str("\\\\") }
+        out.push_byte(c)
+    }
+}
+
+/// "a:b" as (a|b)
+priv fn any_of(mut out: std.bytes.Bytes, list: str) {
+    let first = true
+    out.push_byte('(')
+    for name in list.split(":") {
+        if !first { out.push_byte('|') }
+        put(mut out, name, true)
+        first = false
+    }
+    out.push_byte(')')
+}
+
+/// (regex "^path/(a|b)tail"), more than one when the list is long: a string of a profile ends at 1023 bytes.
+priv fn any_below(mut out: std.bytes.Bytes, path: str, list: str, tail: str) {
+    let start = out.len()
+    for name in list.split(":") {
+        if out.len() == start || out.len() - start > 600 {
+            if out.len() > start { out.push_str("$tail\")") }
+            start = out.len()
+            below(mut out, path)
+            out.push_byte('(')
+        } else { out.push_byte('|') }
+        put(mut out, name, true)
+    }
+    out.push_str("$tail\")")
+}
+
+/// The same for capitals and small letters, which are one to the file system.
+priv fn any_case(mut out: std.bytes.Bytes, list: str) {
+    let b: [u8] = list
+    out.push_byte('(')
+    for i in 0..b.len {
+        let c = b[i]
+        if c == ':' {
+            out.push_byte('|')
+        } else {
+            out.push_byte('[')
+            out.push_byte(c)
+            if c >= 'a' && c <= 'z' { out.push_byte(c - 32) }
+            out.push_byte(']')
+        }
+    }
+    out.push_byte(')')
+}
+
+priv fn subpath(mut out: std.bytes.Bytes, path: str) {
+    out.push_str(" (subpath \"")
+    put(mut out, path, false)
+    out.push_str("\")")
+}
+
+/// Opens (regex "^path/ and leaves it open.
+priv fn below(mut out: std.bytes.Bytes, path: str) {
+    out.push_str(" (regex \"^")
+    put(mut out, path, true)
+    if path != "/" { out.push_byte('/') }
+}
+
+priv fn seatbelt(mut out: std.bytes.Bytes, p: Plan) {
+    out.push_str(BASE)
+    if !p.strict { out.push_str(LOCAL) }
+    if p.online { out.push_str(ONLINE) }
+    if p.holds_home && !p.strict {
+        out.push_str("(allow file-write*")
+        subpath(mut out, p.ws)
+        out.push_byte(')')
+    }
+    out.push_str("(deny file-read-data")
+    if p.holds_home { out.push_str(" file-write*") }
+    if p.strict {
+        out.push_str(" (subpath \"/Users\") (subpath \"/Volumes\")")
+        subpath(mut out, p.home)
+    }
+    below(mut out, p.home)
+    out.push_str("([.]|Library(/|$))\"))\n(allow file-read-data")
+    any_below(mut out, p.home, TOOLS, ")(/|$$)")
+    for dir in p.reads { subpath(mut out, dir) }
+    out.push_str(")\n(deny file-read-data")
+    any_below(mut out, p.home, SECRETS, ")(/|$$)")
+    below(mut out, p.home)
+    out.push_str("[.][^/]+/([^/]+/)?[.]?")
+    any_of(mut out, SECRET_FILES)
+    out.push_str("[^/]*$\")")
+    below(mut out, p.home)
+    out.push_str("(.*/)?[.]env([.][^/]*)?$\"))\n")
+    out.push_str("(deny file-test-existence file-read-metadata file-read-data (with errno ENOENT)")
+    any_below(mut out, p.home, ABSENT, ")$$")
+    out.push_str(")\n")
+    if !p.strict {
+        out.push_str("(allow file-write*")
+        any_below(mut out, p.home, CACHES, ")(/|$$|-|[.]lock$$)")
+        out.push_str(")\n(deny file-write*")
+        below(mut out, p.home)
+        out.push_str("[.]cache/[^/]*")
+        any_of(mut out, SHELL_CACHES)
+        out.push_str("\"))\n")
+    }
+    if !p.holds_home {
+        out.push_str(if p.strict { "(allow file-read-data" } else { "(allow file-read-data file-write* network-outbound network-bind" })
+        subpath(mut out, p.ws)
+        out.push_str(")\n")
+    }
+    for dir in p.git {
+        out.push_str(if p.strict { "(allow file-read-data" } else { "(allow file-read-data file-write*" })
+        subpath(mut out, dir)
+        out.push_str(")\n")
+    }
+    if p.strict {
+        out.push_str("(deny file-read-data")
+        below(mut out, p.ws)
+        out.push_str("(.*/)?([.]env([.][^/]*)?|[.]npmrc|[.]netrc|[^/]*[.](pem|key|p12|pfx)|id_[^/]*|[^/]*private_key[^/]*)$\"))\n(allow file-read-data")
+        below(mut out, p.ws)
+        out.push_str("(.*/)?[.]env[.](example|sample|template|dist)$\"))\n")
+        return
+    }
+    // Only the repository of the workspace itself: another one can come in with a folder that is moved, which the kernel sees as one entry.
+    out.push_str("(deny file-write*")
+    below(mut out, p.ws)
+    out.push_str("[.]")
+    any_case(mut out, "git")
+    out.push_str("($|/")
+    any_case(mut out, GIT_RUNS)
+    out.push_str(")\")")
+    for dir in p.git {
+        below(mut out, dir)
+        out.push_str("((modules|worktrees)/.*/)?")
+        any_case(mut out, GIT_RUNS)
+        out.push_str("\") (require-all")
+        below(mut out, dir)
+        out.push_str("(modules|worktrees)\") (vnode-type DIRECTORY) (require-not (regex \"/(objects|refs|logs|info|lfs|rr-cache|sequencer|rebase-[a-z]+)(/|$)\")))")
+    }
+    out.push_str(")\n")
+}
+
+// ---- Landlock: only what a rule names is open, so what is closed is left out, one folder at a time
+
+priv fn entry(mut out: std.bytes.Bytes, kind: u8, path: str) {
+    out.push_byte(kind)
+    out.push_str(path)
+    out.push_byte(0)
+}
+
+priv fn names(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let found: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir) ?? []
+    for e in found { out.push(e.name.clone()) }
+    out
+}
+
+/// Everything outside of the home folder, except other home folders and other disks in a strict fence.
+priv fn read_around(mut out: std.bytes.Bytes, dir: str, p: Plan) needs { std.sys.Fs } {
+    for name in names(dir) {
+        let path = std.path.join(dir, name)
+        if path == p.home || (p.strict && path == p.ws) { continue }
+        if p.home.starts_with("$path/") || (p.strict && p.ws.starts_with("$path/")) {
+            read_around(mut out, path, p)
+        } else if path == "/run" {
+            read_around(mut out, path, p)
+        } else if path == "/dev" || path == "/run/user" {
+            // Terminals and the services of the session. The devices that commands need are named below.
+            continue
+        } else if !p.strict || !(path == "/root" || path == "/home" || path == "/mnt" || path == "/media" || dir == "/home") {
+            entry(mut out, 'r', path)
+        }
+    }
+}
+
+priv fn read_tool(mut out: std.bytes.Bytes, home: str, rel: str) needs { std.sys.Fs } {
+    let path = std.path.join(home, rel)
+    if !exists(path) { return }
+    let closed: Vec<str> = []
+    if rel.split("/").len() <= 2 {
+        for name in names(path) {
+            if is_secret_file(name) { closed.push("$rel/$name") }
+        }
+    }
+    let inside = "$rel/"
+    let deep = false
+    for s in SECRETS.split(":") {
+        if s.starts_with(inside) && exists(std.path.join(home, s)) {
+            closed.push(s.clone())
+            deep = true
+        }
+    }
+    if closed.is_empty() {
+        entry(mut out, 'r', path)
+        return
+    }
+    for name in names(path) {
+        let child = "$rel/$name"
+        if closed.contains(child) { continue }
+        if deep { read_tool(mut out, home, child) } else { entry(mut out, 'r', std.path.join(home, child)) }
+    }
+}
+
+priv fn installed(name: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    for dir in (std.sys.Env.var("PATH") ?? "").split(":") {
+        if dir.starts_with("/") && exists(std.path.join(dir, name)) { return true }
+    }
+    false
+}
+
+/// A cache that is not there yet cannot be made from inside, because its place is in a closed folder; so it is made here for the tools that are used.
+priv fn cache(mut out: std.bytes.Bytes, home: str, rel: str) needs { std.sys.Fs, std.sys.Env } {
+    let path = std.path.join(home, rel)
+    if !exists(path) {
+        let owner = rel.split("/")[0].clone()
+        let used = if rel == ".cache" { true }
+            else if rel == ".npm" { installed("npm") }
+            else if rel == "go/pkg" { installed("go") }
+            else { rel.contains("/") && owner != ".local" && exists(std.path.join(home, owner)) }
+        if !used { return }
+        if rel.contains(".cargo/.") {
+            let _ = app.config.write_private(path, "")
+        } else {
+            std.sys.Fs.make_dir_all(path) ?? ()
+        }
+    }
+    if rel != ".cache" {
+        entry(mut out, 'w', path)
+        return
+    }
+    let shells = false
+    let found = names(path)
+    for name in found {
+        if is_shell_cache(name) { shells = true }
+    }
+    if !shells {
+        entry(mut out, 'w', path)
+        return
+    }
+    for name in found {
+        if !is_shell_cache(name) { entry(mut out, 'w', std.path.join(path, name)) }
+    }
+}
+
+priv fn is_shell_cache(name: str) -> bool {
+    for part in SHELL_CACHES.split(":") {
+        if name.contains(part) { return true }
+    }
+    false
+}
+
+priv fn landlock(mut out: std.bytes.Bytes, p: Plan) needs { std.sys.Fs, std.sys.Env } {
+    let uid = std.os.current_euid() ?? 0
+    entry(mut out, 'l', "/")
+    read_around(mut out, "/", p)
+    if !p.strict {
+        for name in names(p.home) {
+            if !name.starts_with(".") && name != "snap" { entry(mut out, if p.holds_home { 'w' } else { 'r' }, std.path.join(p.home, name)) }
+        }
+        for rel in CACHES.split(":") { cache(mut out, p.home, rel) }
+    }
+    for rel in TOOLS.split(":") { read_tool(mut out, p.home, rel) }
+    for dir in p.reads { read_tool(mut out, p.home, dir[p.home.len() + 1..].clone()) }
+    for path in "/dev/null:/dev/zero:/dev/full:/dev/tty:/dev/ptmx:/dev/random:/dev/urandom:/dev/shm".split(":") { entry(mut out, 'w', path) }
+    for name in names("/dev") {
+        if name.starts_with("nvidia") || name == "dri" || name == "kfd" { entry(mut out, 'w', "/dev/$name") }
+    }
+    entry(mut out, 'w', "/tmp/typ0box-$uid")
+    for path in "/tmp:/var/tmp".split(":") { entry(mut out, 'w', path) }
+    if p.strict {
+        // Nothing takes a right back below a folder, so the workspace opens entry by entry, without its secrets.
+        for name in names(p.ws) {
+            if !app.permit.secret_name(name) { entry(mut out, 'r', std.path.join(p.ws, name)) }
+        }
+        for dir in p.git { entry(mut out, 'r', dir) }
+        entry(mut out, 'n', "")
+        return
+    }
+    if !p.holds_home { entry(mut out, 'w', p.ws) }
+    entry(mut out, 's', p.ws)
+    for path in "/tmp/typ0box-$uid:/run/systemd/resolve:/run/nscd:/run/postgresql:/run/mysqld".split(":") { entry(mut out, 's', path) }
+    for dir in p.git {
+        entry(mut out, 'w', dir)
+        entry(mut out, 'q', dir)
+        for name in GIT_RUNS.split(":") { entry(mut out, 'p', std.path.join(dir, name)) }
+    }
+    if p.git.len() > 0 && !p.git.contains(std.path.join(p.ws, ".git")) { entry(mut out, 'p', std.path.join(p.ws, ".git")) }
+    for rel in ABSENT.split(":") { entry(mut out, 'h', std.path.join(p.home, rel)) }
+    entry(mut out, 'h', "/run/user/$uid")
+    entry(mut out, 'h', "/tmp/tmux-$uid")
+    for path in "/run/docker.sock:/run/podman:/run/containerd:/run/dbus/system_bus_socket:/run/snapd.socket:/run/screen:/tmp/.X11-unix".split(":") { entry(mut out, 'h', path) }
+    if std.sys.Env.var_non_empty("SSH_AUTH_SOCK") is .Some(agent) { entry(mut out, 'h', agent) }
+    if !p.online { entry(mut out, 'o', "") }
+}
