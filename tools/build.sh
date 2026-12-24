@@ -26,7 +26,8 @@ else
     if [ "$(uname -s)" = Darwin ]; then
         cc=cc
         target=(--target=arm64-apple-macosx15.0 -mcpu=apple-m1 -mno-outline)
-        link=(-Wl,-dead_strip -Wl,-no_data_const -Wl,-no_function_starts -Wl,-sectalign,__TEXT,__const,4000)
+        link=(-Wl,-dead_strip -Wl,-no_data_const -Wl,-no_function_starts)
+        order=-Wl,-order_file,
         # Two words for a text instead of its address are more code. On Linux they save the relocation of a constant text, which is as much.
         passes="$("$llvm/opt" -passes="$passes" -print-pipeline-passes -disable-output /dev/null | sed 's/,argpromotion//g; s/argpromotion,//g')"
     else
@@ -34,6 +35,7 @@ else
         target=(-ffunction-sections -fdata-sections -fPIE -fno-ident)
         link=(-pie "--ld-path=$llvm/ld.lld" -Wl,--gc-sections -Wl,--icf=all -Wl,-O2 -Wl,-s -Wl,-z,norelro -Wl,--build-id=none
             -Wl,--no-warn-symbol-ordering -lm -ldl -pthread)
+        order=-Wl,--symbol-ordering-file,
         # ARM64 addresses in one instruction and a nop pack worse than all of them in two.
         [ "$(uname -m)" = x86_64 ] || link+=(-Wl,--no-relax)
     fi
@@ -64,47 +66,33 @@ else
         "$work/shrink2" calls "$work/small.ll" "$work/calls.ll"
         mv "$work/calls.ll" "$work/small.ll"
     fi
-    generate() { # IN.ll OUT.o
-        "$llvm/clang" "${target[@]}" -Oz -Wno-override-module "${codegen[@]}" -S "$1" -o "$work/code.s"
-        if [ "$(uname -m)" = x86_64 ]; then
-            # LLVM makes small constants with a push and a pop, which are shorter than a mov. As two instructions they pack worse.
-            # Two such pushes in a row are arguments of a call, and a lost one would shift the stack: so none may disappear.
-            awk '
-                /^\tpushq\t\$-?[0-9]+$/ { if (push) { print push; kept++ } push = $0; n = substr($2, 2); seen++; next }
-                push && $1 == "popq" && $2 ~ /^%r/ {
-                    name = substr($2, 3)
-                    half = name ~ /^[0-9]+$/ ? "r" name "d" : "e" name
-                    print (n < 0 ? "\tmovq\t$" n ", " $2 : "\tmovl\t$" n ", %" half)
-                    push = ""
-                    turned++
-                    next
-                }
-                push { print push; push = ""; kept++ }
-                { print }
-                END { if (push || seen != kept + turned) exit 1 }' "$work/code.s" > "$work/movs.s"
-            mv "$work/movs.s" "$work/code.s"
-        fi
-        # The constants that LLVM makes for a function go with the first ones, where every function may use them.
-        sed -E 's/^(\t\.section\t__TEXT,__)literal[0-9]+,.*/\1const/' "$work/code.s" > "$work/final.s"
-        "$llvm/clang" "${target[@]}" -c "$work/final.s" -o "$2"
-    }
-    generate "$work/small.ll" "$work/small.o"
-    tool order "$work/small.o" "$work/similar.txt"
-    parts=("$work/bind.o")
-    if [ "$(uname -s)" = Darwin ]; then
-        link+=("-Wl,-map,$work/map")
-        # The launcher finds a part of itself in the program.
-        tools/pack/hot.sh order "$work/similar.txt" > "$work/groups.txt"
-        "$work/shrink2" order "$work/small.ll" "$work/ordered.ll" "$work/groups.txt"
-        for name in mix_unpack $(sed -nE 's/^_(typ0_(part|page|later)_[0-9]+)$/\1/p' "$work/groups.txt"); do link+=("-Wl,-u,_$name"); done
-        generate "$work/ordered.ll" "$work/small.o"
-        "$llvm/clang" "${target[@]}" -std=gnu11 -O2 -fwrapv -fno-builtin -fno-stack-protector -fno-asynchronous-unwind-tables -fno-vectorize \
-            -fno-slp-vectorize -fno-unroll-loops -Wno-unused-function -c tools/pack/mix.c -o "$work/mix.o"
-        parts+=("$work/mix.o") # before the others, or its constants would be among those that it unpacks
-    else
-        link+=("-Wl,--symbol-ordering-file,$work/similar.txt")
+    "$llvm/clang" "${target[@]}" -Oz -Wno-override-module "${codegen[@]}" -S "$work/small.ll" -o "$work/small.s"
+    if [ "$(uname -m)" = x86_64 ]; then
+        # LLVM makes small constants with a push and a pop, which are shorter than a mov. As two instructions they pack worse.
+        # Two such pushes in a row are arguments of a call, and a lost one would shift the stack: so none may disappear.
+        awk '
+            /^\tpushq\t\$-?[0-9]+$/ { if (push) { print push; kept++ } push = $0; n = substr($2, 2); seen++; next }
+            push && $1 == "popq" && $2 ~ /^%r/ {
+                name = substr($2, 3)
+                half = name ~ /^[0-9]+$/ ? "r" name "d" : "e" name
+                print (n < 0 ? "\tmovq\t$" n ", " $2 : "\tmovl\t$" n ", %" half)
+                push = ""
+                turned++
+                next
+            }
+            push { print push; push = ""; kept++ }
+            { print }
+            END { if (push || seen != kept + turned) exit 1 }' "$work/small.s" > "$work/movs.s"
+        mv "$work/movs.s" "$work/small.s"
     fi
-    "$cc" "${target[@]}" -o "$out" "${parts[@]}" "$work/small.o" "${link[@]}"
+    "$llvm/clang" "${target[@]}" -c "$work/small.s" -o "$work/small.o"
+    tool order "$work/small.o" "$work/similar.txt"
+    if [ "$(uname -s)" = Darwin ]; then
+        tools/pack/hot.sh order "$work/similar.txt" > "$work/order.txt"
+    else
+        mv "$work/similar.txt" "$work/order.txt"
+    fi
+    "$cc" "${target[@]}" -o "$out" "$work"/{bind,small}.o "${link[@]}" "$order$work/order.txt"
     if [ "$(uname -s)" = Darwin ]; then
         if [ -n "${RECORD:-}" ]; then
             tools/pack/hot.sh list "$out" > "$work/hot.txt"
@@ -112,13 +100,12 @@ else
             exit
         fi
         pages="$(tools/pack/hot.sh pages "$out")"
-        tools/pack/hot.sh uses "$work/map" "$work/final.s" > "$work/uses"
         strip "$out" 2>/dev/null
     fi
 fi
 
 if [ "$(uname -s)" = Darwin ]; then
-    tools/pack/pack.sh macos "$out" build/typ0 "${pages:-}" "${work:+$work/uses}"
+    tools/pack/pack.sh macos "$out" build/typ0 "${pages:-}"
 else
     cc="$llvm/clang" lld="$llvm/ld.lld"
     [ -x "$cc" ] || cc=clang

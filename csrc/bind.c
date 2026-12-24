@@ -71,10 +71,9 @@ extern void *bind_slots[];
 
 __attribute__((used)) void *bind_find(uint32_t index) {
     static void *system;
-    static const char library[] = "/usr/lib/libSystem.B.dylib"; // an array, as the packer keeps those that the start needs together
     const char *name = bind_names;
     for (uint32_t i = index; i > 0; name++) i -= !*name;
-    if (!system) system = dlopen(library, RTLD_LAZY | RTLD_NOLOAD);
+    if (!system) system = dlopen("/usr/lib/libSystem.B.dylib", RTLD_LAZY | RTLD_NOLOAD);
     return bind_slots[index] = dlsym(system, name);
 }
 #endif
