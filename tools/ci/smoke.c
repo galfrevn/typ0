@@ -347,7 +347,7 @@ static void type(int fd, const char *keys) {
 #define WIRE "export TYP0_WIRE=1; "
 /* Starts a session in which everything is allowed. */
 static pid_t open_session(const char *name, const char *before, int *fd) {
-    char command[512];
+    char command[2048];
     snprintf(command, sizeof command, "%sexec \"$TYP0\" --mode full", before);
     pid_t pid = start(name, command, 1, fd);
     check(shows(*fd, "/help", 20), "the first frame shows", seen);
@@ -680,6 +680,29 @@ static void earlier(void) {
     check(strstr(last_request, "old summary") && strstr(last_request, "old prompt") && strstr(last_request, "old result") && strstr(last_request, "a/b"),
           "the model gets all of it, and the model and effort of the settings count", last_request);
     check(strstr(file("earlier-home/.typ0/config.json"), "\"own\":[1]") != NULL, "the settings stay as they were", file("earlier-home/.typ0/config.json"));
+}
+
+/* Up to 0.1.0 there was a tool `script`: its calls stay in the sessions, and a model that has seen one may call it again. */
+static void script(void) {
+    int fd;
+    ask("script-call", "exec \"$TYP0\" ask --mode full 'say hello'", CALL("0", "script", "{\\\"steps\\\":[]}") FINISH("tool_calls"), ANSWER, 0,
+        "a task goes on after a call of the old tool script");
+    check(strstr(last_request, "unknown tool") && !strstr(last_request, "\"name\":\"script\",\"description\""), "the model hears that there is none", last_request);
+    pid_t pid = open_session("script", "mkdir -p ~/.typ0/sessions; "
+        "{ echo \"{\\\"id\\\":\\\"11pEYb4wS6XR\\\",\\\"cwd\\\":\\\"$PWD\\\",\\\"at_ms\\\":1,\\\"title\\\":\\\"old\\\"}\"; cat <<'END'\n"
+        "{\"role\":\"user\",\"text\":\"old prompt\",\"reasoning\":\"\",\"calls\":[],\"call_id\":\"\"}\n"
+        "{\"role\":\"assistant\",\"text\":\"\",\"reasoning\":\"\",\"calls\":[{\"id\":\"c1\",\"name\":\"script\",\"args\":\"{\\\"steps\\\":[{\\\"tool\\\":\\\"bash\\\",\\\"args\\\":{\\\"command\\\":\\\"echo two\\\"}}]}\"}],\"call_id\":\"\"}\n"
+        "{\"role\":\"tool\",\"text\":\"## bash\\ntwo\\n\",\"reasoning\":\"\",\"calls\":[],\"call_id\":\"c1\",\"row\":{\"at\":2,\"ok\":true,\"act\":7,\"added\":0,\"removed\":0,\"label\":\"Ran 2 steps\"}}\n"
+        "{\"role\":\"assistant\",\"text\":\"old answer\",\"reasoning\":\"\",\"calls\":[],\"call_id\":\"\"}\n"
+        "END\n} > ~/.typ0/sessions/11pEYb4wS6XR.jsonl; ", &fd);
+    type(fd, "/resume\r");
+    check(shows(fd, "old", 10), "/resume lists a session with a script call", seen);
+    type(fd, "\r");
+    check(shows(fd, "old answer", 10) && strstr(seen, "Ran 2 steps"), "it opens and shows the call", seen);
+    type(fd, "go on\r");
+    check(shows(fd, "finished.", 20), "it goes on", seen);
+    check(strstr(last_request, "echo two") && strstr(last_request, "## bash"), "the model gets the old call and its result", last_request);
+    close_session(pid, fd);
 }
 
 /* The release server answers everything with the same JSON, so the installer that it sends is none. */
@@ -1148,7 +1171,7 @@ static const struct {
     {"hostile", hostile},
 #endif
     {"headless", headless}, {"interactive", interactive}, {"keys", keys}, {"page", page}, {"moved", moved}, {"comment", comment}, {"long", long_reply}, {"undo", undo}, {"many", undo_many},
-    {"diff", diff}, {"resume", resume}, {"bang", bang}, {"theme", theme}, {"earlier", earlier}, {"upgrade", upgrade}, {"each", each}, {"secrets", secrets}, {"pr", pull_request},
+    {"diff", diff}, {"resume", resume}, {"bang", bang}, {"theme", theme}, {"earlier", earlier}, {"script", script}, {"upgrade", upgrade}, {"each", each}, {"secrets", secrets}, {"pr", pull_request},
     {"tricks", tricks}, {"git-settings", git_settings}, {"other-git", other_git}, {"strict", strict},
     {"codes", codes}, {"doctor", doctor}, {"broken", broken}, {"responses", responses}, {"endless", endless}, {"login", sign_in}, {"connect", connect_server}, {"address", address}, {"key", key}, {"late-key", late_key}, {"whose-key", whose_key}, {"starts", starts}, {"refused", refused},
 };
