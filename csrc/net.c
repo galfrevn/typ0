@@ -73,6 +73,8 @@ typedef struct Worker {
     struct Job *job;  // NULL while it is free
     int sock;  // of its connection, -1 when there is none
     char origin[128];  // where that leads
+    char *body;  // of its last POST, kept for the next one
+    size_t body_cap;
     pthread_cond_t wake;
 } Worker;
 typedef struct Job {
@@ -82,7 +84,7 @@ typedef struct Job {
     int fd;  // where the response goes, -1 to only open a connection
     int shown, redirected, blocked;
     size_t body_len;
-    char *url, *hdr, *body;
+    char *url, *hdr;
     CURL *easy;
 } Job;
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER, g_load_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -235,7 +237,7 @@ static void run_job(Job *j, CURL **kept) {
             OPT(FOLLOWLOCATION, 1L); OPT(MAXREDIRS, 5L); OPT(ACCEPT_ENCODING, "gzip"); OPT(HEADERFUNCTION, header_cb); OPT(HEADERDATA, j);
             rc = OPT(FORBID_REUSE, 1L);
         } else if (j->fd >= 0) {
-            OPT(POST, 1L); OPT(POSTFIELDS, j->body); OPT(POSTFIELDSIZE_LARGE, (curl_off_t)j->body_len);
+            OPT(POST, 1L); OPT(POSTFIELDS, j->worker->body); OPT(POSTFIELDSIZE_LARGE, (curl_off_t)j->body_len);
         } else { OPT(NOBODY, 1L); OPT(TIMEOUT, 15L); }
         if (j->fd >= 0) { OPT(NOPROGRESS, 0L); OPT(XFERINFOFUNCTION, progress_cb); OPT(XFERINFODATA, j); }
         if (!rc) rc = OPT(OPENSOCKETDATA, j);
@@ -256,7 +258,7 @@ static void run_job(Job *j, CURL **kept) {
     }
     if (list) p_slist_free_all(list);
     if (get && e) p_easy_cleanup(e);
-    free(j->url); free(j->hdr); free(j->body); free(j);
+    free(j->url); free(j->hdr); free(j);
 }
 static void *lib_thread(void *arg) {
     Worker *w = arg;
@@ -311,13 +313,21 @@ static Worker *worker_locked(const char *url, int get) {
 static int lib_start(Conn *c, int fd, const void *u, size_t un, const void *h, size_t hn, const void *b, size_t bn) {
     Job *j = calloc(1, sizeof(*j));
     if (!j) return 0;
-    j->conn = c; j->fd = fd; j->url = copy_of(u, un); j->hdr = copy_of(h, hn); j->body = copy_of(b, bn); j->body_len = bn;
-    if (j->url && j->hdr && j->body && valid_url(j->url)) {
+    j->conn = c; j->fd = fd; j->url = copy_of(u, un); j->hdr = copy_of(h, hn); j->body_len = bn;
+    if (j->url && j->hdr && valid_url(j->url)) {
         int get = fd >= 0 && !bn;
         pthread_mutex_lock(&g_mu);
         Worker *w = j->worker = worker_locked(j->url, get);
+        if (w && bn > w->body_cap) {
+            size_t cap = 16384;
+            while (cap < bn) cap *= 2;
+            free(w->body);
+            w->body = malloc(cap); w->body_cap = w->body ? cap : 0;
+            if (!w->body) w = NULL;
+        }
         if (w) {
             if (!get) snprintf(w->origin, sizeof(w->origin), "%.*s", (int)origin_len(j->url), j->url);
+            if (bn) memcpy(w->body, b, bn);
             if (c) c->job = j;
             w->job = j;
             pthread_cond_signal(&w->wake);
@@ -325,7 +335,7 @@ static int lib_start(Conn *c, int fd, const void *u, size_t un, const void *h, s
         pthread_mutex_unlock(&g_mu);
         if (w) return 1;
     }
-    free(j->url); free(j->hdr); free(j->body); free(j);
+    free(j->url); free(j->hdr); free(j);
     return 0;
 }
 
