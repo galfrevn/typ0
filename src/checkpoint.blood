@@ -299,13 +299,14 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     push_head(mut out, now_ms, how, over)
     let any = false
     let base = std.sys.Fs.resolve(cwd) ?? cwd.clone()
-    // Those that made a folder as well: it goes when all its files are gone.
-    let makers: Vec<Change> = [c.clone() for c in changes if (c.path.find_from("/", std.num.min(c.keep + 1, c.path.len())) ?? c.path.len()) < c.path.len()]
-    for chain in by_path(changes) {
-        let path = chain[0].path.clone()
+    for path in paths_of(changes) {
+        let chain: Vec<Change> = []
         let keep = path.len()
-        for c in chain { keep = std.num.min(keep, c.keep) }
-        for c in makers { if c.keep < keep && in_new_folder(path, c) { keep = c.keep } }
+        for c in changes {
+            if c.path == path { chain.push(c.clone()) }
+            // A folder made for another file goes as well, when both files are gone.
+            if c.keep < keep && in_new_folder(path, c) { keep = c.keep }
+        }
         let row = match undo_file(mut l, path, chain, keep, now_ms, mut out) {
             .Ok(text) => {
                 any = true
@@ -436,29 +437,16 @@ priv fn standing(groups: Vec<Group>) -> (Vec<u64>, Vec<u64>) {
     (done, undone)
 }
 
-/// The changes of each file, the file changed last first. There may be ten thousands, so a table finds the group of a path.
-priv fn by_path(changes: Vec<Change>) -> Vec<Vec<Change>> {
-    let out: Vec<Vec<Change>> = []
-    let size: u64 = 16
-    while size < changes.len() * 2 { size *= 2 }
-    let table: Vec<u64> = Vec.filled<u64>(size, 0)
+/// The files, the last one changed first.
+priv fn paths_of(changes: Vec<Change>) -> Vec<str> {
+    let out: Vec<str> = []
     let i = changes.len()
     while i > 0 {
         i -= 1
-        let c = changes[i]
-        let at = std.hash.wyhash(c.path, 0) % size
-        while table[at] > 0 && out[table[at] - 1][0].path != c.path { at = (at + 1) % size }
-        if table[at] == 0 {
-            out.push([])
-            table[at] = out.len()
-        }
-        out[table[at] - 1].push(c.clone())
+        if !out.contains(changes[i].path) { out.push(changes[i].path.clone()) }
     }
-    for chain in mut out { chain.reverse() }
     out
 }
-
-priv fn paths_of(changes: Vec<Change>) -> Vec<str> { [chain[0].path.clone() for chain in by_path(changes)] }
 
 priv fn read_log(mut l: Log) -> Vec<Group> needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     let out: Vec<Group> = []
