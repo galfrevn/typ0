@@ -63,6 +63,7 @@ __asm__(
     "bind pthread_attr_setstacksize, pthread_cond_signal, pthread_cond_wait, pthread_mutex_lock, pthread_mutex_unlock\n"
     "bind kqueue, kevent, connect, send, recv, getsockopt, setsockopt, inet_pton, strerror, posix_spawn_file_actions_addinherit_np\n"
     "bind DNSServiceGetAddrInfo, DNSServiceProcessResult, DNSServiceRefDeallocate, DNSServiceRefSockFD\n"
+    "bind bind, listen, accept, getsockname\n"
     "bind fork, _exit, confstr, getpgid, getuid, proc_pidinfo, strcpy\n"
     ".zerofill __DATA,__bss,_bind_slots,index*8,3\n"
 );

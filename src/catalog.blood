@@ -29,13 +29,13 @@ pub struct Catalog {
 pub fn Catalog.busy(c: Catalog) -> bool { c.sources.len() > 0 }
 
 /// Asks for the list of the server behind the model in use.
-pub fn Catalog.start(mut c: Catalog, cfg: app.config.Config) needs { app.sys.C, std.sys.Env } {
+pub fn Catalog.start(mut c: Catalog, cfg: app.config.Config) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     let r = app.providers.route(cfg, cfg.model)
     ask(mut c, r)
 }
 
 /// Asks every server: again when it is local, because its models come and go.
-pub fn Catalog.start_all(mut c: Catalog, cfg: app.config.Config) needs { app.sys.C, std.sys.Env } {
+pub fn Catalog.start_all(mut c: Catalog, cfg: app.config.Config) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     c.failed.clear()
     for name in app.providers.names(cfg) {
         let r = app.providers.route(cfg, "$name/")
@@ -45,12 +45,12 @@ pub fn Catalog.start_all(mut c: Catalog, cfg: app.config.Config) needs { app.sys
 }
 
 /// Asks Ollama how much context the running model has: it cuts what does not fit without a word.
-pub fn Catalog.ask_context(mut c: Catalog, r: app.providers.Route) needs { app.sys.C } {
+pub fn Catalog.ask_context(mut c: Catalog, r: app.providers.Route) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     if r.name != "ollama" || !r.base.ends_with("/v1") { return }
     open(mut c, r, "${r.base[0..r.base.len() - 3]}/api/ps", true)
 }
 
-priv fn ask(mut c: Catalog, r: app.providers.Route) needs { app.sys.C } {
+priv fn ask(mut c: Catalog, r: app.providers.Route) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     if c.loaded.contains(r.name) || (!r.problem.is_empty() && !r.name.is_empty()) { return }
     for s in c.sources { if s.name == r.name { return } }
     open(mut c, r, list_url(r), false)
@@ -63,12 +63,12 @@ pub fn list_url(r: app.providers.Route) -> str {
     "${r.base}/models${if r.name == "anthropic" { "?limit=1000" } else { "" }}"
 }
 
-pub fn open(mut c: Catalog, r: app.providers.Route, url: str, running: bool) needs { app.sys.C } {
+pub fn open(mut c: Catalog, r: app.providers.Route, url: str, running: bool) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     let headers = "Accept: application/json\n${r.headers}"
     if !r.key.is_empty() { headers.push("Authorization: Bearer ${app.login.visible(r.key)}\n") }
     let wait = if is_local(r.base) { LOCAL_MS } else { SLOW_MS }
     c.sources.push(Source {
-        name: r.name.clone(), base: r.base.clone(), net: app.net.open(url, headers, std.bytes.Bytes.new()), running: running,
+        name: r.name.clone(), base: r.base.clone(), net: r.open(url, headers, std.bytes.Bytes.new()), running: running,
         deadline: std.u64.saturating_add(app.sys.C.now_ms(), wait),
     })
 }

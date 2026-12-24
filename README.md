@@ -20,7 +20,7 @@ typ0       # start
 typ0 -c    # or pick up where you left off
 ```
 
-The first start shows whose models you can use: the [Vercel AI Gateway](https://vercel.com/ai-gateway), OpenAI, Anthropic, Google, xAI, DeepSeek, Mistral, OpenRouter, Groq, Ollama or LM Studio on your own machine, or any other server that speaks OpenAI's API. `/connect` brings that list back, and one line does the same: `typ0 login openai KEY`, or `typ0 login --url https://llm.example.com/v1 --name work KEY`.
+The first start shows whose models you can use: the [Vercel AI Gateway](https://vercel.com/ai-gateway), OpenAI, Anthropic, Google, xAI, DeepSeek, Mistral, OpenRouter, Groq, Ollama or LM Studio on your own machine, or any other server that speaks OpenAI's API. `/connect` brings that list back, and one line does the same: `typ0 login openai KEY`, or `typ0 login --url https://llm.example.com/v1 --name work KEY`. With a ChatGPT subscription you need no key: `typ0 login chatgpt` signs you in with your browser, and requests count against your plan.
 
 Then say what you want done. `@` adds a file, `!` runs a command, `/` lists the rest, and `ctrl+d` leaves.
 

@@ -54,6 +54,12 @@ struct sockaddr;
 int sys_net_local(const struct sockaddr *a, uint32_t len);  // whether it is an address of this machine or its network
 int sys_net_proxy(void);    // whether the environment names a proxy
 
+void sys_random(uint8_t *out, size_t len);  // bytes that nobody can guess, 256 at most; without them the program ends
+// ---- net.c too: a door on 127.0.0.1 through which the browser comes back from a sign-in
+int32_t sys_door(int32_t open);  // 1 opens it at a free port and returns that, 0 closes it; -1 when it cannot
+int64_t sys_door_read(uint8_t *buf, size_t cap);  // the start of the next request, 0 when nobody asks
+void sys_door_answer(const uint8_t *data, size_t len);  // answers what was read last, and hangs up
+
 // ---- wire.c: connections of our own on macOS, without libcurl and without a thread; src/wire.blood speaks HTTP over them
 int32_t sys_wire_on(void);  // whether TYP0_WIRE and the proxy settings leave requests to it
 #define SYS_WIRE_TLS 1    // with TLS, and the certificate must be good for the host
@@ -98,7 +104,8 @@ int32_t sys_fence_ready(const uint8_t *fence, size_t len);  // 0 the system cann
 // ---- fleet.c: for many agents at once
 void sys_fleet_room(int32_t agents);  // enough file descriptors for that many
 int32_t sys_clone(const uint8_t *from, size_t from_len, const uint8_t *to, size_t to_len);  // copy-on-write copy of a folder, -1 when this system has none
-int32_t sys_hold(const uint8_t *path, size_t len);  // locks a file until this program ends; -1 when another one has it
+int32_t sys_hold(const uint8_t *path, size_t len);  // locks a file until this program ends or lets go; -1 when somebody else has it
+void sys_let_go(int32_t lock);
 // Deletes the folder `name` in `runs`, in a process of its own that may outlive this one.
 void sys_remove_run(const uint8_t *runs, size_t runs_len, const uint8_t *name, size_t name_len);
 void sys_question(int32_t open);  // 1 before a question on the terminal, 0 after it; what was typed before is no answer to it

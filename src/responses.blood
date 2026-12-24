@@ -15,12 +15,12 @@ pub fn body(mut out: std.bytes.Bytes, msgs: [app.types.Msg], o: app.request.Opti
         out.push_byte('}')
         field(mut out, "prompt_cache_key", o.session)
     }
-    push_tools(mut out, o.tools)
+    push_tools(mut out, o.tools, o.grouped)
     // The text of the system comes first here: as `instructions` it stays out of the cache.
     out.push_str(",\"input\":[")
     for i in 0..msgs.len() {
         if i > 0 { out.push_byte(',') }
-        push_msg(mut out, msgs[i], o.eyes)
+        push_msg(mut out, msgs[i], o.eyes, o.grouped)
     }
     out.push_str("]}")
 }
@@ -32,9 +32,11 @@ priv fn field(mut out: std.bytes.Bytes, name: str, value: str) {
     app.json.quote(mut out, value)
 }
 
-/// The same tools as for a chat completion, each one level flatter.
-priv fn push_tools(mut out: std.bytes.Bytes, tools: str) {
+/// The same tools as for a chat completion, each one level flatter. A ChatGPT plan takes them only in a group with a name.
+priv fn push_tools(mut out: std.bytes.Bytes, tools: str, grouped: bool) {
+    if tools.is_empty() { return }
     out.push_str(",\"tools\":[")
+    if grouped { out.push_str("{\"type\":\"namespace\",\"name\":\"${app.NAME}\",\"description\":\"Work in the user's folder\",\"tools\":[") }
     let bytes: [u8] = tools
     for item in app.json.array_items(bytes, 0, bytes.len) ?? [] {
         if item.0 > 1 { out.push_byte(',') }
@@ -42,10 +44,10 @@ priv fn push_tools(mut out: std.bytes.Bytes, tools: str) {
         out.push_str("{\"type\":\"function\",\"strict\":false,")
         out.push_str(app.json.raw_at(tools[item.0..item.1].clone(), "function")[1..])
     }
-    out.push_byte(']')
+    out.push_str(if grouped { "]}]" } else { "]" })
 }
 
-priv fn push_msg(mut out: std.bytes.Bytes, m: app.types.Msg, eyes: app.images.Eyes) needs { std.sys.Fs, std.sys.Env } {
+priv fn push_msg(mut out: std.bytes.Bytes, m: app.types.Msg, eyes: app.images.Eyes, grouped: bool) needs { std.sys.Fs, std.sys.Env } {
     if m.role != .Assistant {
         out.push_str(match m.role {
             .System => "{\"role\":\"developer\",\"content\":",
@@ -85,6 +87,7 @@ priv fn push_msg(mut out: std.bytes.Bytes, m: app.types.Msg, eyes: app.images.Ey
         out.push_str("$sep{\"type\":\"function_call\"")
         field(mut out, "call_id", c.id)
         field(mut out, "name", app.repair.plain_name(c.name))
+        if grouped { field(mut out, "namespace", app.NAME) }
         field(mut out, "arguments", if app.json.is_object(c.args) { c.args } else { "{}" })
         out.push_byte('}')
         sep = ","
@@ -134,6 +137,7 @@ priv fn end(kind: str, reply: str, mut out: Vec<app.types.StreamEvent>) {
     } else if kind == "error" || kind == "response.failed" {
         let e = app.json.raw_at(reply, "error")
         if !app.json.is_object(e) { e = reply.clone() }
-        out.push(.Failed(app.json.text_at(e, "message") ?? app.json.text_at(e, "code") ?? "The model's server failed"))
+        let limit = (app.json.text_at(e, "code") ?? "").contains(app.stream.PLAN_LIMIT)
+        out.push(.Failed(if limit { app.chatgpt.LIMIT.clone() } else { app.json.text_at(e, "message") ?? app.json.text_at(e, "code") ?? "The model's server failed" }))
     }
 }

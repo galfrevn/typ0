@@ -11,13 +11,14 @@ pub fn parse(body: [u8], provider: str) -> Vec<app.types.Model> {
         let .Some(step) = step_opt else { break }
         let .Some(f) = step.0 else { break }
         pos = step.1
-        if app.json.key_is(body, f.key_start, f.key_end, "data") && f.val_start < f.val_end && body[f.val_start] == '[' {
+        let account = provider == app.chatgpt.NAME
+        if app.json.key_is(body, f.key_start, f.key_end, if account { "models" } else { "data" }) && f.val_start < f.val_end && body[f.val_start] == '[' {
             let items_opt = app.json.array_items(body, f.val_start, f.val_end)
             let .Some(items) = items_opt else { return out }
             for item in items {
                 if item.0 < item.1 && body[item.0] == '{' {
                     let raw: str = std.text.from_utf8_slice(body[item.0..item.1]) ?? return out
-                    if provider.is_empty() { parse_entry(raw, mut out) } else { parse_other(raw, provider, mut out) }
+                    if account { parse_account(raw, mut out) } else if provider.is_empty() { parse_entry(raw, mut out) } else { parse_other(raw, provider, mut out) }
                 }
             }
         }
@@ -133,6 +134,16 @@ priv fn parse_entry(raw: str, mut out: Vec<app.types.Model>) {
         reasoning: raw.contains("\"reasoning\""),
         vision: raw.contains("\"vision\""),
         files: raw.contains("\"file-input\""),
+    })
+}
+
+/// What a ChatGPT account may use.
+priv fn parse_account(raw: str, mut out: Vec<app.types.Model>) {
+    let id = app.json.text_at(raw, "slug") ?? ""
+    if id.is_empty() || id != app.stream.plain(id) || app.json.text_at(raw, "visibility") != .Some("list") { return }
+    out.push(app.types.Model {
+        id: "${app.chatgpt.NAME}/$id", context: app.json.num_at(raw, "context_window") ?? 0, max_output: 0, price_in: 0, price_out: 0, reasoning: true,
+        vision: app.json.raw_at(raw, "input_modalities").contains("\"image\""), files: false,
     })
 }
 

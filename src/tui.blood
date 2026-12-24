@@ -201,7 +201,7 @@ priv fn app_prev_cut(s: str, end: u64) -> u64 {
 
 /// Whether the model in use can be asked. When not, says why, or asks for the key that is missing.
 @inline(never)
-priv fn app_ready(mut ui: App) -> bool needs { std.sys.Env } {
+priv fn app_ready(mut ui: App) -> bool needs { std.sys.Fs, std.sys.Env } {
     let r = app.providers.route(ui.a.cfg, ui.a.cfg.model)
     if r.problem.is_empty() { return true }
     // A question that is open already is answered first.
@@ -212,7 +212,7 @@ priv fn app_ready(mut ui: App) -> bool needs { std.sys.Env } {
 }
 
 @inline(never)
-priv fn app_open_providers(mut ui: App) needs { std.sys.Env } {
+priv fn app_open_providers(mut ui: App) needs { std.sys.Fs, std.sys.Env } {
     ui.login = false
     app_show_menu(mut ui, "connect a provider", app.login.items(ui.a.cfg), "↑↓ navigate    enter choose    esc not now", 14, MENU_LOGIN)
     ui.paint_dirty = true
@@ -363,7 +363,9 @@ priv fn app_composer_view(ui: App, cols: u64) -> app.composer.View {
 @inline(never)
 priv fn app_key_rows(ui: App, cols: u64, now: u64) -> Vec<str> {
     let ask = "${app.login.question(ui.whose)}\n"
-    if ui.check.busy() { ask.push("${app.login.asking(ui.check.account.name)} (${app.activity.time_text(app_now_sub(now, ui.check.since))})    esc stops") }
+    let place = ui.check.where_to()
+    if !place.is_empty() { ask = "$place\nesc stops" }
+    else if ui.check.busy() { ask.push("${app.login.asking(ui.check.account.name)} (${app.activity.time_text(app_now_sub(now, ui.check.since))})    esc stops") }
     else {
         ask.push("enter save    esc not now")
         if !ui.whose.base.is_empty() { ask.push("    enter alone: it needs no key") } else if ui.has_key { ask.push("    enter alone keeps the key in use") }
@@ -539,6 +541,7 @@ priv fn app_frame_status(ui: App, cols: u64, now: u64) -> Vec<str> {
         app_push_row(mut out, app.width.fit(hint, cols))
     } else {
         let model = app.models.short_name(ui.a.cfg.model)
+        if ui.a.cfg.model.starts_with("chatgpt/") { model.push(" on your ChatGPT plan") }
         if ui.a.msgs.len() == 0 && ui.turn_started_ms == 0 && ui.help_hint {
             app_push_row(mut out, app.width.fit(app.style.paint(app.style.DIM, "  @ files · / commands · ! shell"), cols))
             app_push_row(mut out, app.width.fit(app.style.paint(app.style.DIM, "  enter send · tab complete · ctrl+o last turn · /help"), cols))
@@ -814,7 +817,7 @@ priv fn app_sync_menu(mut ui: App) needs { std.sys.Fs, std.sys.Env } {
     }
 }
 
-priv fn app_sync_context(mut ui: App) needs { std.sys.Env } {
+priv fn app_sync_context(mut ui: App) needs { std.sys.Fs, std.sys.Env } {
     let set = app.providers.route(ui.a.cfg, ui.a.cfg.model).context
     ui.a.context = if set > 0 { set } else { ui.catalog.context_of(ui.a.cfg.model) }
 }
@@ -842,7 +845,7 @@ priv fn app_open_models_menu(mut ui: App) {
     ui.menu.select(ui.a.cfg.model)
 }
 
-priv fn app_ask_models(mut ui: App) needs { app.sys.C, std.sys.Env } {
+priv fn app_ask_models(mut ui: App) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     ui.catalog.start_all(ui.a.cfg)
     if ui.catalog.models.is_empty() {
         ui.want_models = true
@@ -1084,7 +1087,7 @@ priv fn app_poll_catalog(mut ui: App) needs { app.sys.C, std.sys.Fs, std.sys.Env
 }
 
 /// Ollama tells the context of a model only while it runs, so this waits for the first words of a reply.
-priv fn app_ask_context(mut ui: App) needs { app.sys.C } {
+priv fn app_ask_context(mut ui: App) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     if ui.a.route.name != "ollama" || ui.a.route.context > 0 || ui.asked_context == ui.a.cfg.model { return }
     ui.asked_context = ui.a.cfg.model.clone()
     ui.catalog.ask_context(ui.a.route)
@@ -1636,7 +1639,7 @@ priv fn app_cycle_mode(mut ui: App) needs { std.sys.Fs, std.sys.Env } {
 }
 
 /// The server has to accept the key before that is saved. Without one it is asked with the key it has.
-priv fn app_take_key(mut ui: App, whose: app.login.Account) needs { app.sys.C, std.sys.Env } {
+priv fn app_take_key(mut ui: App, whose: app.login.Account) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     ui.check.stop()
     ui.check = app.login.start(ui.a.cfg, whose)
     ui.check.fresh = true
@@ -1822,7 +1825,7 @@ priv fn app_cmd_login(mut ui: App, asked: app.login.Account, rest: str, now: u64
     ui.has_key = !key.is_empty() && whose.base.is_empty()
     // A key in the environment stays there; the settings get its name.
     if whose.key.is_empty() && whose.base.is_empty() && app.providers.name_of(ui.a.cfg, "$name/").is_empty() { whose.key = app.providers.variable(name) }
-    if !whose.key.is_empty() || app.providers.is_local(name) { app_take_key(mut ui, whose) }
+    if !whose.key.is_empty() || app.providers.is_local(name) || name == app.chatgpt.NAME { app_take_key(mut ui, whose) }
 }
 
 @inline(never)
@@ -1890,6 +1893,10 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
         .Logout => {
             // The answer about a key would sign in again.
             ui.check.stop()
+            if rest == app.chatgpt.NAME {
+                ui.check = app.login.leave()
+                return
+            }
             if rest.is_empty() { ui.a.cfg.key = "" }
             let done = (rest.is_empty() || app.providers.is_name(ui.a.cfg, rest)) && app.config.save_key(rest, "")
             app_notice_block(mut ui, if done { "Signed out" } else { "Could not clear the API key" }, !done)
@@ -2035,7 +2042,7 @@ priv fn app_login_key(mut ui: App, k: app.keys.Key, now: u64) needs { app.sys.C,
         app_leave_key(mut ui, now)
         return
     }
-    if k is .Enter && ui.secret.text.trim_view().is_empty() && !ui.check.busy() && (ui.has_key || !ui.whose.base.is_empty()) { app_take_key(mut ui, ui.whose.clone()) }
+    if k is .Enter && ui.secret.text.trim_view().is_empty() && !ui.check.busy() && (ui.has_key || !ui.whose.base.is_empty() || ui.whose.name == app.chatgpt.NAME) { app_take_key(mut ui, ui.whose.clone()) }
     if ui.secret.key(k) != .Submit { return }
     let line = ui.secret.full().trim()
     let asked = ui.whose.clone()
@@ -2759,7 +2766,7 @@ priv fn app_tell(mut ui: App) {
 }
 
 @inline(never)
-priv fn app_turn_end(mut ui: App, now: u64) needs { app.sys.C, std.sys.Env } {
+priv fn app_turn_end(mut ui: App, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     let cols = ui.scr.cols
     app_take_reply(mut ui)
     app_set_approval_none(mut ui)
