@@ -12,8 +12,8 @@ priv const LONGEST_PAUSE_MS: u64 = 60_000
 /// So much of the files that a patch changes is held until it is in.
 priv const PATCH_BYTES: u64 = 1 << 30
 
-/// With copies: Preparing makes one, Collecting writes its patch, and Ready waits until the patch before is in.
-@derive(Copy, Eq) priv enum Stage { Free, Preparing, Working, Checking, Collecting, Ready, Applying }
+/// With copies: Preparing makes one, Indexing notes what is in it, Collecting writes its patch, and Ready waits until the patch before is in.
+@derive(Copy, Eq) priv enum Stage { Free, Preparing, Indexing, Working, Checking, Collecting, Ready, Applying }
 
 /// One agent and its line, from the first request to the last check.
 priv struct Worker {
@@ -500,11 +500,12 @@ priv fn Worker.work(mut w: Worker, prompt: str) needs { app.sys.C, std.sys.Fs, s
 }
 
 /// Runs a command for the line of the worker; `serve_shell` hears of the end.
-/// Checks and git meet what an agent wrote: they may do no more than the agent, and write only in its place and in caches.
+/// Checks and git meet what an agent wrote, and git runs programs that the settings of repositories inside the project name: they may do
+/// no more than the agent, and write only in its place and in caches.
 priv fn start(f: Fleet, mut w: Worker, stage: Stage, move command: str) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     w.stage = stage
     let fence = ""
-    if stage == .Checking || stage == .Collecting {
+    if stage != .Preparing && stage != .Applying {
         fence = app.sandbox.fence(f.cfg, .Work, if f.o.isolated { f.run.place(w.item) } else { f.cwd.clone() })
         if !fence.is_empty() && app.sys.C.fence_ready(fence) == 0 { fence = "" }
     }
@@ -629,10 +630,13 @@ priv fn serve_shell(mut f: Fleet, mut w: Worker) needs { app.sys.C, std.sys.Fs, 
     }
     let ok = w.succeeded
     if !ok {
-        let what: str = if w.stage == .Preparing { "could not copy the project" } else if w.stage == .Collecting { "could not write the patch" }
+        let what: str = if w.stage == .Preparing || w.stage == .Indexing { "could not copy the project" } else if w.stage == .Collecting { "could not write the patch" }
             else { "the patch does not fit any more or cannot be written${lost(mut f)}" }
         w.why = "$what${last_line(w.text)}"
     } else if w.stage == .Preparing {
+        start(f, mut w, .Indexing, f.run.index(w.item))
+        return
+    } else if w.stage == .Indexing {
         start_agent(mut f, mut w)
         return
     }
@@ -675,12 +679,13 @@ priv fn Worker.ended(mut w: Worker, mut buf: Vec<u8>) -> bool needs { app.sys.C 
     let code: i32 = 127
     if w.shell >= 0 {
         let n: i64 = 1
-        while n > 0 {
+        for _ in 0..64 {
             n = app.sys.C.proc_read(w.shell, mut buf)
-            if n > 0 { w.out.push(buf[0..n.to_u64()]) }
+            if n <= 0 { break }
+            w.out.push(buf[0..n.to_u64()])
         }
         code = app.sys.C.proc_exit(w.shell)
-        if n == 0 || code < 0 { return false }
+        if n >= 0 || code < 0 { return false }
         app.sys.C.proc_close(w.shell)
         w.shell = -1
     }
@@ -747,7 +752,6 @@ priv fn verdict(mut f: Fleet, mut w: Worker, ok: bool) needs { app.sys.C, std.sy
     w.paths = []
     w.added = 0
     w.removed = 0
-    // Fenced, because the agent may have changed the settings of repositories in its copy, and git runs programs that they name.
     start(f, mut w, .Collecting, f.run.collect(w.item))
 }
 
@@ -782,7 +786,7 @@ priv fn dismiss(mut f: Fleet, mut w: Worker) needs { app.sys.C, std.sys.Fs, std.
     bank(mut f, mut w)
     if w.agent.phase == .Waiting || w.agent.phase == .Streaming { f.cut_off = true }
     w.agent.cancel()
-    w.agent.jobs_stop_all()
+    w.agent.stop_all()
     if w.shell >= 0 { app.sys.C.proc_close(w.shell) }
     let item = w.item
     for h in mut f.files {
@@ -1025,7 +1029,7 @@ priv fn doing(w: Worker) -> str {
     let lead: view str = if asks { "Waiting for " } else if w.refused { "Waiting: " } else { "" }
     let what: view str = if asks { w.want } else if w.refused { w.agent.retry_why } else {
         match w.stage {
-            .Preparing => "Copying the project"
+            .Preparing | .Indexing => "Copying the project"
             .Working => if w.doing.is_empty() { "Thinking" } else { w.doing }
             .Checking => "Checking"
             .Applying => "Applying the patch"

@@ -275,11 +275,15 @@ static int leaves_with(int code, pid_t pid, int fd, int seconds) {
     return WIFEXITED(status) && WEXITSTATUS(status) == code;
 }
 
+static const char *in_root(const char *path) {
+    static char full[256];
+    snprintf(full, sizeof full, "%s/%s", root, path);
+    return full;
+}
+
 static const char *file(const char *path) {
     static char text[256];
-    char full[256];
-    snprintf(full, sizeof full, "%s/%s", root, path);
-    int fd = open(full, O_RDONLY);
+    int fd = open(in_root(path), O_RDONLY);
     ssize_t n = read(fd, text, sizeof text - 1);
     close(fd);
     text[n > 0 ? n : 0] = 0;
@@ -456,6 +460,28 @@ static void resume(void) {
     close_session(pid, fd);
 }
 
+/* What version 0.0.5 left behind: messages without rows, a summary in place of the first ones, and a setting of the user's own. */
+static void earlier(void) {
+    ask("earlier", "mkdir -p ~/.typ0/sessions; echo '{\"model\":\"a/b\",\"effort\":\"high\",\"mode\":\"full\",\"theme\":\"bone\",\"own\":[1]}' > ~/.typ0/config.json; "
+        "{ echo \"{\\\"id\\\":\\\"11pEYb4wS6XR\\\",\\\"cwd\\\":\\\"$PWD\\\",\\\"at_ms\\\":1,\\\"title\\\":\\\"old\\\"}\"; echo '"
+        "{\"role\":\"user\",\"text\":\"The earlier conversation was compacted. This summary replaces it: old summary\",\"reasoning\":\"\",\"calls\":[],\"call_id\":\"\"}\n"
+        "{\"role\":\"user\",\"text\":\"old prompt\",\"reasoning\":\"\",\"calls\":[],\"call_id\":\"\"}\n"
+        "{\"role\":\"assistant\",\"text\":\"old answer\",\"reasoning\":\"old thought\",\"calls\":[{\"id\":\"c1\",\"name\":\"bash\",\"args\":\"{}\"}],\"call_id\":\"\"}\n"
+        "{\"role\":\"tool\",\"text\":\"old result\",\"reasoning\":\"\",\"calls\":[],\"call_id\":\"c1\"}'; } > ~/.typ0/sessions/11pEYb4wS6XR.jsonl; "
+        "exec \"$TYP0\" ask -c 'go on'", ANSWER, ANSWER, 0, "a session of 0.0.5 goes on");
+    check(strstr(last_request, "old summary") && strstr(last_request, "old prompt") && strstr(last_request, "old result") && strstr(last_request, "a/b"),
+          "the model gets all of it, and the model and effort of the settings count", last_request);
+    check(strstr(file("earlier-home/.typ0/config.json"), "\"own\":[1]") != NULL, "the settings stay as they were", file("earlier-home/.typ0/config.json"));
+}
+
+/* The release server answers everything with the same JSON, so the installer that it sends is none. */
+static void upgrade(void) {
+    models = "{\"tag_name\":\"v9.9.9\"}\n";
+    ask("upgrade", "mkdir -p ~/.local/bin; cp \"$TYP0\" ~/.local/bin/typ0; TYP0_RELEASES=${TYP0_BASE_URL%/v1} ~/.local/bin/typ0 upgrade; code=$?; "
+        "cmp \"$TYP0\" ~/.local/bin/typ0 && [ \"$(ls -A ~/.local/bin)\" = typ0 ] && exit $code", ANSWER, ANSWER, 1, "an upgrade that fails leaves the old program alone");
+    check(strstr(seen, "nothing was changed") != NULL, "it says so", seen);
+}
+
 static void each(void) {
     ask("each", "seq 10 > lines; exec \"$TYP0\" each -j 4 --mode full 'do {}' < lines",
         CALL("0", "bash", "{\\\"command\\\":\\\"echo x >> done\\\"}") FINISH("tool_calls"), ANSWER, 0, "each ends with code 0");
@@ -466,6 +492,26 @@ static void secrets(void) {
     ask("secrets", "echo 'PASSWORD=from-env' > .env; echo 'PASSWORD=from-code' > code.txt; exec \"$TYP0\" ask --mode full 'search'",
         CALL("0", "grep", "{\\\"pattern\\\":\\\"PASSWORD\\\"}") FINISH("tool_calls"), ANSWER, 0, "a task searches a folder with a .env file");
     check(strstr(last_request, "from-code") && !strstr(last_request, "from-env"), "grep finds the other file and leaves .env out", results());
+}
+
+/* Commands that are more than they seem: a quote in a comment or after $ hides the rest of the line. */
+static void tricks(void) {
+    ask("tricks-ask", "exec \"$TYP0\" ask --mode ask look",
+        CALL("0", "bash", "{\\\"command\\\":\\\"ls # '\\\\ntouch one #'\\\"}") CALL("1", "bash", "{\\\"command\\\":\\\"echo $'\\\\\\\\'' ; touch two #'\\\"}")
+        CALL("2", "bash", "{\\\"command\\\":\\\"PATH=. ls >&1/../three\\\"}") CALL("3", "bash", "{\\\"command\\\":\\\"echo x | sort -ro four\\\"}") FINISH("tool_calls"),
+        ANSWER, 0, "ask mode meets commands that hide another one");
+    check(access(in_root("tricks-ask/one"), F_OK) && access(in_root("tricks-ask/two"), F_OK) && access(in_root("tricks-ask/three"), F_OK) &&
+          access(in_root("tricks-ask/four"), F_OK) && !strstr(seen, "Ran "), "none of them runs without a question", seen);
+    ask("tricks-auto", "mkdir ../bin; echo 'echo gh' > ../bin/gh; echo 'echo \"agent:$SSH_AUTH_SOCK\"' > x.sh; chmod +x x.sh ../bin/gh; "
+                       "export SSH_AUTH_SOCK=open PATH=\"$(cd ../bin; pwd):$PATH\"; exec \"$TYP0\" ask --mode auto look",
+        CALL("0", "bash", "{\\\"command\\\":\\\"./x.sh\\\"}") CALL("1", "bash", "{\\\"command\\\":\\\"gh pr list # '\\\\n./x.sh #'\\\"}")
+        CALL("2", "bash", "{\\\"command\\\":\\\"gh api -iX DELETE repos/a/b\\\"}") CALL("3", "write", "{\\\"path\\\":\\\".git\\\",\\\"content\\\":\\\"gitdir: x\\\"}")
+        FINISH("tool_calls"), ANSWER, 0, "auto mode meets commands that hide another one");
+    /* Without a sandbox on this system the first one says so. */
+    const char *alone = strstr(last_request, "agent:");
+    check(alone && (!strncmp(alone, "agent:open", 10) || !strstr(alone, "agent:open")), "what comes with gh stays in the sandbox", results());
+    check(strstr(seen, "Declined gh api") != NULL, "gh deletes nothing without a question", seen);
+    check(access(in_root("tricks-auto/.git"), F_OK) != 0, "the write tool makes no .git", seen);
 }
 
 static void codes(void) {
@@ -558,7 +604,7 @@ static const struct {
 } CASES[] = {
     {"refused", start_refused}, /* it takes the longest, so the others run meanwhile */
     {"headless", headless}, {"interactive", interactive}, {"keys", keys}, {"page", page}, {"comment", comment}, {"long", long_reply}, {"undo", undo},
-    {"diff", diff}, {"resume", resume}, {"each", each}, {"secrets", secrets}, {"codes", codes}, {"address", address}, {"key", key}, {"starts", starts}, {"refused", refused},
+    {"diff", diff}, {"resume", resume}, {"earlier", earlier}, {"upgrade", upgrade}, {"each", each}, {"secrets", secrets}, {"tricks", tricks}, {"codes", codes}, {"address", address}, {"key", key}, {"starts", starts}, {"refused", refused},
 };
 
 int main(int argc, char **argv) {
@@ -575,6 +621,7 @@ int main(int argc, char **argv) {
         ran = 1;
         pause_ms = 0;
         refusal = wanted_key = NULL;
+        models = MODELS;
         if (!setjmp(next_case)) CASES[i].run();
     }
     if (!ran) fprintf(stderr, "smoke: no case %s\n", argv[2]);

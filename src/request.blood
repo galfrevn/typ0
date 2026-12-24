@@ -114,7 +114,7 @@ priv fn write_msg(mut out: std.bytes.Bytes, m: app.types.Msg, marks: bool, mark_
     })
     if m.role != .Assistant {
         if m.role == .Tool {
-            app.json.quote(mut out, m.call_id)
+            app.json.quote(mut out, id_for(m.call_id, marks))
             out.push_str(",\"content\":")
         }
         write_content(mut out, m, marks, marks && (mark_last || m.role == .System), eyes)
@@ -140,18 +140,22 @@ priv fn write_msg(mut out: std.bytes.Bytes, m: app.types.Msg, marks: bool, mark_
             if j > 0 {
                 out.push_byte(',')
             }
-            write_call(mut out, m.calls[j])
+            write_call(mut out, m.calls[j], marks)
         }
         out.push_byte(']')
     }
     out.push_byte('}')
 }
 
-priv fn write_call(mut out: std.bytes.Bytes, c: app.types.ToolCall) {
+/// Claude refuses ids like "functions.bash:0", which other models give.
+priv fn id_for(id: str, strict: bool) -> str { if strict { app.repair.plain_name(id) } else { id.clone() } }
+
+priv fn write_call(mut out: std.bytes.Bytes, c: app.types.ToolCall, strict: bool) {
     out.push_str("{\"id\":")
-    app.json.quote(mut out, c.id)
+    app.json.quote(mut out, id_for(c.id, strict))
     out.push_str(",\"type\":\"function\",\"function\":{\"name\":")
-    app.json.quote(mut out, c.name)
+    // A model can make up any name, and a server would refuse the whole conversation for it.
+    app.json.quote(mut out, app.repair.plain_name(c.name))
     out.push_str(",\"arguments\":")
     app.json.quote(mut out, if app.json.is_object(c.args) { c.args } else { "{}" })
     out.push_str("}}")

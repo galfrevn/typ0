@@ -45,6 +45,7 @@ const SAME_FAILURES: u64 = 3
 const SMALLER: str = "Your last reply reached the output limit inside a tool call, so nothing of it ran. Send the call again in smaller parts: write a file in several steps."
 const NOT_EMPTY: str = "Your last reply was empty. Go on with the task, or answer if it is done."
 const READ_BUF: u64 = 8192
+const READ_BATCHES: u64 = 64
 const FETCH_TEXT_MAX: u64 = 512 * 1024
 const FETCH_RAW_MAX: u64 = 1024 * 1024
 const FETCH_TIMEOUT_MS: u64 = 20_000
@@ -496,8 +497,10 @@ pub fn Agent.jobs_stop(mut a: Agent, id: u64) -> bool needs { app.sys.C, std.sys
     app.monitor.Jobs.call(mut a.jobs, "{\"action\":\"stop\",\"id\":$id}").ok
 }
 
-pub fn Agent.jobs_stop_all(mut a: Agent) needs { app.sys.C } {
+/// Ends its jobs and its MCP servers.
+pub fn Agent.stop_all(mut a: Agent) needs { app.sys.C } {
     app.monitor.Jobs.stop_all(mut a.jobs)
+    if a.hub.len() > 0 { app.mcp.Hub.stop(mut a.hub[0]) }
 }
 
 pub fn Agent.move_jobs_to(mut a: Agent, mut dst: Agent) {
@@ -1298,6 +1301,8 @@ priv fn agent_process_events(mut a: Agent, mut out: Vec<Event>) needs { app.sys.
                 }
             }
             .Finish(reason) => {
+                // The provider broke off: what came is only a part.
+                if reason == "error" { continue }
                 let cut = chat && reason == "length" && agent_cut_open(a)
                 if chat && !cut && reason != "content_filter" { agent_complete_open_calls(mut a, mut out) }
                 a.stream_finish = if cut { "cut call" } else { reason.clone() }
@@ -2121,18 +2126,12 @@ priv fn agent_poll_procs(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, s
         let h = j.handle
         let slot = j.slot
         let eof = false
-        let going = true
-        while going {
+        // Some commands print faster than this reads: keys must get their turn.
+        for _ in 0..READ_BATCHES {
             let n = app.sys.C.proc_read(h, mut a.buf)
-            if n > 0 {
-                let len = agent_clamp_len(n, READ_BUF)
-                j.output.push(a.buf[0..len])
-            } else if n < 0 {
-                eof = true
-                going = false
-            } else {
-                going = false
-            }
+            eof = n < 0
+            if n <= 0 { break }
+            j.output.push(a.buf[0..agent_clamp_len(n, READ_BUF)])
         }
         let code = app.sys.C.proc_exit(h)
         if code == -1 && !j.timed_out && j.deadline_ms > 0 && now >= j.deadline_ms {

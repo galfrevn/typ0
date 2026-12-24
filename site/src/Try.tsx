@@ -101,6 +101,12 @@ export function Try() {
       })
       size.observe(screen.current!)
       focus.current = () => term.focus()
+      // /copy
+      term.parser.registerOscHandler(52, data => {
+        const text = new TextDecoder().decode(Uint8Array.from(atob(data.slice(data.indexOf(";") + 1)), c => c.charCodeAt(0)))
+        void navigator.clipboard?.writeText(text).catch(() => {})
+        return true
+      })
       let ended: (() => void) | null = null
       term.onData(data => {
         if (ended) { ended(); return }
@@ -113,10 +119,13 @@ export function Try() {
       }
       setState("live")
       while (!gone) {
-        const next = new Host(term)
+        const next: Host = new Host(term, host.current?.left)
         next.onWake = events => { wakes.current.push({ at: performance.now(), events }) }
         host.current = next
-        await next.start(module)
+        await next.start(module).catch(e => {
+          console.error(e)
+          term.write("\n\x1b[31mthe program stopped, and that is our fault\x1b[0m\n")
+        })
         if (gone) return
         term.write("\n\x1b[90mpress any key to start again\x1b[0m\n")
         await new Promise<void>(done => { ended = done })
