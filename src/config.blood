@@ -38,23 +38,22 @@ pub fn load() -> Config needs { std.sys.Fs, std.sys.Env } {
     cfg
 }
 
-/// Writes model, effort and mode, keeping every other field.
-@overflow(wrap)
-pub fn save(c: Config) -> bool needs { std.sys.Fs, std.sys.Env } {
-    write_fields(["model", "effort", "mode"], [app.json.quoted(c.model), app.json.quoted(c.effort), app.json.quoted(mode_file(c.mode))])
+/// Writes one setting, the one that the user changed, and keeps every other field: a session can have a model of its own.
+pub fn save(key: str, value: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    write_field(key, app.json.quoted(value))
 }
 
 /// Stores the gateway key, or the key of a provider; "" removes it. The file has mode 0600.
 pub fn save_key(provider: str, key: str) -> bool needs { std.sys.Fs, std.sys.Env } {
     let value = if key.is_empty() { "" } else { app.json.quoted(key) }
-    if provider.is_empty() { return write_fields(["api_key"], [value]) }
+    if provider.is_empty() { return write_field("api_key", value) }
     let all = file_config().providers
     if all.is_empty() { all = "{}" }
     let one = app.json.raw_at(all, provider)
     if !app.json.is_object(one) { one = "{}" }
     let .Some(entry) = app.json.with_field(one, "api_key", value) else { return false }
     let .Some(text) = app.json.with_field(all, provider, entry) else { return false }
-    write_fields(["providers"], [text])
+    write_field("providers", text)
 }
 
 /// The saved theme name; TYP0_THEME overrides it.
@@ -63,28 +62,16 @@ pub fn theme() -> str needs { std.sys.Fs, std.sys.Env } {
     load().theme
 }
 
-/// Writes only the theme field, keeping every other field.
-pub fn save_theme(name: str) -> bool needs { std.sys.Fs, std.sys.Env } {
-    write_fields(["theme"], [app.json.quoted(name)])
-}
-
-pub fn save_sandbox(l: app.sandbox.Level) -> bool needs { std.sys.Fs, std.sys.Env } {
-    write_fields(["sandbox"], [app.json.quoted(app.sandbox.level_name(l))])
-}
-
-/// Sets each key to its JSON text; "" removes it.
+/// Sets the key to its JSON text; "" removes it.
 @inline(never)
-priv fn write_fields(keys: [str], values: [str]) -> bool needs { std.sys.Fs, std.sys.Env } {
+priv fn write_field(key: str, value: str) -> bool needs { std.sys.Fs, std.sys.Env } {
     let .Some(path) = config_path() else { return false }
     if !make_parent(path) { return false }
     let text: str = read_file(path) ?? "{}"
     if text.trim().is_empty() { text = "{}" }
-    for i in 0..keys.len() {
-        let .Some(next) = app.json.with_field(text, keys[i], values[i]) else { return false }
-        text = next
-    }
-    text.push("\n")
-    write_private(path, text)
+    let .Some(next) = app.json.with_field(text, key, value) else { return false }
+    next.push("\n")
+    write_private(path, next)
 }
 
 @overflow(wrap)
@@ -97,7 +84,7 @@ pub fn mode_name(m: app.types.Mode) -> str {
 }
 
 @overflow(wrap)
-priv fn mode_file(m: app.types.Mode) -> str {
+pub fn mode_file(m: app.types.Mode) -> str {
     match m {
         .Auto => "auto",
         .Ask => "ask",
@@ -183,7 +170,7 @@ priv fn parse_text(text: str) -> Option<Config> {
             }
         } else if app.json.key_is(bytes, f.key_start, f.key_end, "base_url") {
             if app.json.string_span(bytes, f.val_start, f.val_end) is .Some(v) {
-                if normalize_base(v) is .Some(b) { cfg.base = b }
+                if !v.is_empty() { cfg.base = normalize_base(v) ?? "" }
             }
         } else if app.json.key_is(bytes, f.key_start, f.key_end, "api_key") {
             if app.json.string_span(bytes, f.val_start, f.val_end) is .Some(v) { cfg.key = v }
@@ -218,14 +205,14 @@ priv fn apply_env(mut c: Config) needs { std.sys.Env } {
         c.model = v
     }
     if std.sys.Env.var_non_empty("TYP0_BASE_URL") is .Some(v) {
-        if normalize_base(v) is .Some(b) { c.base = b }
+        c.base = normalize_base(v) ?? ""
     }
     if std.sys.Env.var_non_empty("TYP0_THEME") is .Some(v) {
         c.theme = v
     }
 }
 
-/// `s` without slashes at the end, or None when a request may not go there.
+/// `s` without slashes at the end, or None when a request may not go there. The gateway never takes the place of such an address.
 @overflow(wrap)
 pub fn normalize_base(s: str) -> Option<str> {
     if !valid_base(s) { return .None }

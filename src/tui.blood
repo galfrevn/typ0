@@ -815,7 +815,7 @@ priv fn app_set_sandbox(mut ui: App, value: str) needs { app.sys.C, std.sys.Fs, 
         return
     }
     ui.a.cfg.sandbox = level
-    let saved = app.config.save_sandbox(level)
+    let saved = app.config.save("sandbox", app.sandbox.level_name(level))
     app_notice_block(mut ui, if saved { "Sandbox ${app.sandbox.describe(ui.a.cfg, ui.cwd)}" } else { "Could not save the sandbox setting" }, !saved)
 }
 
@@ -1117,6 +1117,12 @@ priv fn app_bang_rows(output: str, cols: u64) -> Vec<str> {
     rows
 }
 
+/// For the next prompt: what the user did here. Names of files and output of commands cannot end the block and speak as the user.
+@inline(never)
+priv fn app_note_command(mut ui: App, text: str) {
+    ui.bang_notes.push("<user-command>\n${text.replace("</user-command", "<\\/user-command").trim_end()}\n</user-command>\n")
+}
+
 @inline(never)
 priv fn app_finish_bang(mut ui: App, code: i32) needs { std.sys.Fs, std.sys.Env } {
     let o = app.shell.Output.new()
@@ -1126,7 +1132,7 @@ priv fn app_finish_bang(mut ui: App, code: i32) needs { std.sys.Fs, std.sys.Env 
     let r = app.shell.finish(move o, command, code, "")
     app.shell.shorten(mut r, command, ui.a.session, "user")
     app_commit_block(mut ui, app_bang_rows(r.output, ui.scr.cols))
-    ui.bang_notes.push("<user-command>\n$$ $command\n${r.output}\n</user-command>\n")
+    app_note_command(mut ui, "$$ $command\n${r.output}")
     ui.paint_dirty = true
 }
 
@@ -1464,7 +1470,7 @@ priv fn app_show_approval(mut ui: App) needs { app.sys.C, std.sys.Fs, std.sys.En
 priv fn app_set_model(mut ui: App, id: str, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     ui.a.cfg.model = id.clone()
     app_sync_context(mut ui)
-    if app.config.save(ui.a.cfg) {
+    if app.config.save("model", id) {
         let shown = app.models.short_name(id)
         app_flash_note(mut ui, "Model set to $shown", now)
     } else {
@@ -1486,7 +1492,7 @@ priv fn app_set_model(mut ui: App, id: str, now: u64) needs { app.sys.C, std.sys
 
 priv fn app_set_effort(mut ui: App, effort: str, now: u64) needs { std.sys.Fs, std.sys.Env } {
     ui.a.cfg.effort = effort.clone()
-    if app.config.save(ui.a.cfg) {
+    if app.config.save("effort", effort) {
         let shown = if effort.is_empty() { "default".clone() } else { effort.clone() }
         app_flash_note(mut ui, "Effort set to $shown", now)
     } else {
@@ -1496,7 +1502,7 @@ priv fn app_set_effort(mut ui: App, effort: str, now: u64) needs { std.sys.Fs, s
 
 priv fn app_set_mode(mut ui: App, m: app.types.Mode) needs { std.sys.Fs, std.sys.Env } {
     ui.a.cfg.mode = m
-    if app.config.save(ui.a.cfg) {
+    if app.config.save("mode", app.config.mode_file(m)) {
         app_clear_note(mut ui)
     } else {
         app_notice_block(mut ui, "Could not save the mode", true)
@@ -1556,7 +1562,7 @@ priv fn app_menu_accept(mut ui: App, now: u64) needs { app.sys.C, std.sys.Fs, st
                 ui.theme = i
                 ui.theme_chosen = true
                 ui.force_live = true
-                if !app.config.save_theme(app.theme.name(i)) {
+                if !app.config.save("theme", app.theme.name(i)) {
                     app_notice_block(mut ui, "Could not save the theme", true)
                 } else {
                     app_flash_note(mut ui, "Theme set to ${app.theme.name(i)}", now)
@@ -1664,7 +1670,7 @@ priv fn app_recall_files(mut ui: App) needs { app.sys.C, std.sys.Fs, std.sys.Env
     let saved = app.session.saved_at(ui.a.session)
     ui.a.undo.recall(ui.a.msgs, saved, ui.cwd)
     let untold = ui.a.undo.log.untold(saved / 1_000_000)
-    if !untold.is_empty() { ui.bang_notes = "<user-command>\n$untold</user-command>\n" }
+    if !untold.is_empty() { app_note_command(mut ui, untold) }
 }
 
 /// Takes back the last turns' file changes, or brings them back, and lets the model know with the next prompt.
@@ -1685,7 +1691,7 @@ priv fn app_cmd_undo(mut ui: App, rest: str, redo: bool) needs { app.sys.C, std.
             let text = std.text.join(lines, "\n")
             app_notice_block(mut ui, if redo { text } else { "$text\n/redo brings it back" }, false)
             let now_as = if redo { "/redo\nThese files are again as you left them:" } else { "/undo\nThese files are no longer as you left them:" }
-            ui.bang_notes.push("<user-command>\n$now_as\n$text\n</user-command>\n")
+            app_note_command(mut ui, "$now_as\n$text")
         },
         .Err(why) => app_notice_block(mut ui, why, true),
     }
@@ -2141,12 +2147,7 @@ priv fn app_handle_composer_key(mut ui: App, k: app.keys.Key, now: u64) needs { 
 }
 
 @inline(never)
-priv fn app_handle_key(mut ui: App, key: app.keys.Key, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
-    let k: app.keys.Key = match key {
-        .CtrlO => .Ctrl('o'),
-        .CtrlG => .Ctrl('g'),
-        _ => key.clone(),
-    }
+priv fn app_handle_key(mut ui: App, k: app.keys.Key, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     match k {
         .FocusIn => { ui.focused = true; return }
         .FocusOut => { ui.focused = false; return }
@@ -2808,7 +2809,7 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
         let left = app.draft.take(ui.cwd)
         if !left.is_empty() {
             let _ = ui.comp.key(.Paste(app.images.mentions(left, ui.cwd, mut ui.a.pics)))
-            for p in ui.a.pics { ui.comp.labels.push(p.label.clone()) }
+            for p in ui.a.pics { ui.comp.know(p.label) }
             ui.draft = left
             app_flash_note(mut ui, "Your unsent text is back", app.sys.C.now_ms())
             ui.paint_dirty = true
