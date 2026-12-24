@@ -458,6 +458,25 @@ static void secrets(void) {
     check(strstr(last_request, "from-code") && !strstr(last_request, "from-env"), "grep finds the other file and leaves .env out", results());
 }
 
+/* The remote is a folder, and gh a script that keeps the title and the text it gets. */
+static void pull_request(void) {
+    static const char SETUP[] =
+        "exec 3>&2 2>/dev/null; mkdir bin; export PATH=\"$PWD/bin:$PATH\"; "
+        "echo 'case \"$*\" in *title=@*) cat > title; for last; do :; done; cp \"${last#body=@}\" body; esac' > bin/gh; chmod +x bin/gh; "
+        "git init -q --bare up.git; git --git-dir=up.git symbolic-ref HEAD refs/heads/main; git init -q; git symbolic-ref HEAD refs/heads/main; "
+        "git config user.name smoke; git config user.email smoke; git remote add origin ./up.git; git commit -q --allow-empty -m one; "
+        "git push -q origin main; git checkout -q -b work; echo x > a; git add a; git commit -q -m two; exec 2>&3 \"$TYP0\" pr";
+    int fd;
+    first_reply = EVENT("{\"content\":\"feat: a `file`\\n\\nIt adds $(one).\\n\\nCo-Authored-By: a model\"}", "}]}") FINISH("stop");
+    pid_t pid = start("pr", SETUP, 1, &fd);
+    check(shows(fd, "push work to origin and create a pull request into origin/main?", 20), "pr asks before it sends anything", seen);
+    check(!*file("pr/up.git/refs/heads/work") && !*file("pr/title"), "nothing is sent before the answer", seen);
+    type(fd, "y\r");
+    check(leaves_with(0, pid, fd, 20), "a yes ends with code 0", seen);
+    check(*file("pr/up.git/refs/heads/work") && !strcmp(file("pr/title"), "feat: a `file`"), "the branch is pushed, and gh gets the title", seen);
+    check(!strcmp(file("pr/body"), "It adds $(one).\n"), "gh gets the text as it is, without a co-author", file("pr/body"));
+}
+
 static void codes(void) {
     ask("steps", "exec \"$TYP0\" ask --mode full --max-steps 2 'go on'", CALLS, CALLS, 3, "too many steps end with code 3");
     ask("schema", "echo '{\"type\":\"object\"}' > s.json; exec \"$TYP0\" ask --schema s.json 'an object'", ANSWER, ANSWER, 6,
@@ -517,7 +536,7 @@ static const struct {
 } CASES[] = {
     {"refused", start_refused}, /* it takes the longest, so the others run meanwhile */
     {"headless", headless}, {"interactive", interactive}, {"keys", keys}, {"page", page}, {"comment", comment}, {"long", long_reply}, {"undo", undo},
-    {"diff", diff}, {"resume", resume}, {"each", each}, {"secrets", secrets}, {"codes", codes}, {"address", address}, {"starts", starts}, {"refused", refused},
+    {"diff", diff}, {"resume", resume}, {"each", each}, {"secrets", secrets}, {"pr", pull_request}, {"codes", codes}, {"address", address}, {"starts", starts}, {"refused", refused},
 };
 
 int main(int argc, char **argv) {
