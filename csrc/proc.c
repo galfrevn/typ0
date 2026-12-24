@@ -1,9 +1,11 @@
 #define _GNU_SOURCE
+#include "fence.h"
 #include "sys.h"
 
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -11,6 +13,8 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #if defined(__APPLE__)
+#include <dlfcn.h>
+#include <libproc.h>
 #include <spawn.h>
 #endif
 
@@ -239,40 +243,69 @@ static char *proc_dup_bytes(const uint8_t *p, size_t n) {
     return out;
 }
 
-static int proc_env_overridden(const char *e) {
-    static const char *names[] = {"AI_AGENT", "PAGER", "GIT_PAGER", "GIT_TERMINAL_PROMPT", "TERM", "BASH_ENV", "ENV"};
-    for (int i = 0; i < 7; i++) {
+static int proc_env_overridden(const char *e, int fenced) {
+    static const char *names[] = {"AI_AGENT", "PAGER", "GIT_PAGER", "GIT_TERMINAL_PROMPT", "TERM", "BASH_ENV", "ENV", "TMPDIR", "SSH_AUTH_SOCK"};
+    for (int i = 0; i < 7 + 2 * fenced; i++) {
         size_t n = strlen(names[i]);
         if (strncmp(e, names[i], n) == 0 && e[n] == '=') return 1;
     }
     return 0;
 }
 
-static char **proc_env_build(void) {
+// Commands behind a strict fence run without a question, so they see no variable that may be a secret.
+static int proc_env_open(const char *e) {
+    static const char names[] =
+        " PATH HOME USER LOGNAME SHELL LANG TZ PWD COLUMNS LINES VIRTUAL_ENV CONDA_PREFIX PYTHONPATH PYTHONHOME NODE_PATH NVM_DIR"
+        " JAVA_HOME GOPATH GOROOT CARGO_HOME RUSTUP_HOME DEVELOPER_DIR SDKROOT ";
+    const char *end = strchr(e, '=');
+    size_t n = end ? (size_t)(end - e) : 0;
+    if (strncmp(e, "LC_", 3) == 0) return 1;
+    for (const char *p = names; n && (p = memmem(p, strlen(p), e, n)); p++)
+        if (p[-1] == ' ' && p[n] == ' ') return 1;
+    return 0;
+}
+
+static char **proc_env_build(const char *temp, int strict) {
     static const char *add[] = {
         "AI_AGENT=1", "PAGER=cat", "GIT_PAGER=cat", "GIT_TERMINAL_PROMPT=0", "TERM=dumb"
     };
     size_t keep = 0;
     if (environ)
         for (char **e = environ; *e; e++)
-            if (!proc_env_overridden(*e)) keep++;
-    char **out = (char **)malloc((keep + 6) * sizeof(char *));
+            if (!proc_env_overridden(*e, temp != NULL) && (!strict || proc_env_open(*e))) keep++;
+    char **out = (char **)malloc((keep + 7) * sizeof(char *));
     if (!out) return NULL;
     size_t k = 0;
     if (environ)
         for (char **e = environ; *e; e++)
-            if (!proc_env_overridden(*e)) out[k++] = *e;
+            if (!proc_env_overridden(*e, temp != NULL) && (!strict || proc_env_open(*e))) out[k++] = *e;
     for (int i = 0; i < 5; i++) out[k++] = (char *)add[i];
+    if (temp) out[k++] = (char *)temp;
     out[k] = NULL;
     return out;
 }
 
 static int g_devnull = -1;
 
-static int proc_spawn_child(const char *path, char **argv, char *cwd, char **envp,
-                            int rfd, int wfd, pid_t *pid_out) {
+struct start {
+    const char *path;  // NULL when only the shell can run it
+    char **argv, **shell, **envp;
+    const char *cwd;
+    const struct fence *fence;
+    int out;
+};
+
 #if defined(__APPLE__)
-    (void)rfd;
+typedef int (*spawn_fn)(pid_t *, const char *, const posix_spawn_file_actions_t *, const posix_spawnattr_t *, char *const *, char *const *);
+#endif
+
+static pid_t proc_start_child(const struct start *s) {
+#if defined(__APPLE__)
+    // The child of a fork must not wait for a lock that another thread had, so it calls nothing that is still to be bound.
+    static spawn_fn spawn;
+    static void (*leave)(int);
+    if (!spawn) spawn = (spawn_fn)dlsym(RTLD_DEFAULT, "posix_spawn");
+    if (!leave) leave = (void (*)(int))dlsym(RTLD_DEFAULT, "_exit");
     if (g_devnull < 0) g_devnull = open("/dev/null", O_RDONLY | O_CLOEXEC);
     if (g_devnull < 0) return -1;
     posix_spawn_file_actions_t fa;
@@ -285,12 +318,12 @@ static int proc_spawn_child(const char *path, char **argv, char *cwd, char **env
     int bad = 0;
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-    if (cwd && cwd[0] && posix_spawn_file_actions_addchdir_np(&fa, cwd) != 0) bad = 1;
+    if (s->cwd && s->cwd[0] && posix_spawn_file_actions_addchdir_np(&fa, s->cwd) != 0) bad = 1;
 #pragma clang diagnostic pop
     if (!bad && posix_spawn_file_actions_adddup2(&fa, g_devnull, 0) != 0) bad = 1;
-    if (!bad && posix_spawn_file_actions_adddup2(&fa, wfd, 1) != 0) bad = 1;
-    if (!bad && posix_spawn_file_actions_adddup2(&fa, wfd, 2) != 0) bad = 1;
-    short flags = POSIX_SPAWN_SETSID | POSIX_SPAWN_CLOEXEC_DEFAULT;
+    if (!bad && posix_spawn_file_actions_adddup2(&fa, s->out, 1) != 0) bad = 1;
+    if (!bad && posix_spawn_file_actions_adddup2(&fa, s->out, 2) != 0) bad = 1;
+    short flags = POSIX_SPAWN_SETSID | POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETSIGDEF | (s->fence ? POSIX_SPAWN_SETEXEC : 0);
     sigset_t defs;
     sigemptyset(&defs);
     sigaddset(&defs, SIGPIPE);
@@ -300,27 +333,35 @@ static int proc_spawn_child(const char *path, char **argv, char *cwd, char **env
     sigaddset(&defs, SIGHUP);
     sigaddset(&defs, SIGWINCH);
     if (!bad && posix_spawnattr_setsigdefault(&attr, &defs) != 0) bad = 1;
-    if (!bad) flags |= POSIX_SPAWN_SETSIGDEF;
     if (!bad && posix_spawnattr_setflags(&attr, flags) != 0) bad = 1;
     pid_t pid = -1;
-    int rc = bad ? -1 : posix_spawn(&pid, path, &fa, &attr, argv, envp);
+    if (!bad && s->fence) {
+        pid = fork();
+        if (pid == 0) {
+            // With SETEXEC, what closes on exec is closed before the file actions.
+            fcntl(g_devnull, F_SETFD, 0);
+            fcntl(s->out, F_SETFD, 0);
+            if (fence_enter(s->fence) == 0) {
+                if (s->path) spawn(NULL, s->path, &fa, &attr, s->argv, s->envp);
+                spawn(NULL, s->shell[0], &fa, &attr, s->shell, s->envp);
+            }
+            leave(126);
+        }
+    } else if (!bad && (!s->path || spawn(&pid, s->path, &fa, &attr, s->argv, s->envp) != 0)) {
+        if (spawn(&pid, s->shell[0], &fa, &attr, s->shell, s->envp) != 0) pid = -1;
+    }
     posix_spawn_file_actions_destroy(&fa);
     posix_spawnattr_destroy(&attr);
-    if (bad || rc != 0) return -1;
-    *pid_out = pid;
-    return 0;
+    return pid;
 #else
     pid_t pid = fork();
-    if (pid < 0) return -1;
     if (pid == 0) {
         setsid();
-        if (cwd && cwd[0] && chdir(cwd) != 0) _exit(127);
+        if (s->cwd && s->cwd[0] && chdir(s->cwd) != 0) _exit(127);
         int dn = open("/dev/null", O_RDONLY);
         if (dn < 0 || dup2(dn, 0) < 0) _exit(127);
         if (dn > 2) close(dn);
-        if (dup2(wfd, 1) < 0 || dup2(wfd, 2) < 0) _exit(127);
-        if (wfd > 2) close(wfd);
-        if (rfd > 2) close(rfd);
+        if (dup2(s->out, 1) < 0 || dup2(s->out, 2) < 0) _exit(127);
         struct sigaction sa;
         memset(&sa, 0, sizeof(sa));
         sa.sa_handler = SIG_DFL;
@@ -330,15 +371,38 @@ static int proc_spawn_child(const char *path, char **argv, char *cwd, char **env
         sigset_t none;
         sigemptyset(&none);
         sigprocmask(SIG_SETMASK, &none, NULL);
-        execve(path, argv, envp);
+        if (s->fence && fence_enter(s->fence) != 0) _exit(126);
+        if (s->path) execve(s->path, s->argv, s->envp);
+        execve(s->shell[0], s->shell, s->envp);
         _exit(127);
     }
-    *pid_out = pid;
-    return 0;
+    return pid;
 #endif
 }
 
-int32_t sys_proc_spawn(const uint8_t *cmd, size_t cmd_len, const uint8_t *cwd, size_t cwd_len) {
+// Starts a command that writes to `out`. With a fence that the system cannot enforce it does not start.
+static pid_t proc_start(const uint8_t *cmd, size_t cmd_len, const uint8_t *cwd, size_t cwd_len, const uint8_t *fence, size_t fence_len, int out) {
+    const struct fence *f = fence_len ? fence_of(fence, fence_len) : NULL;
+    const char *profile = f ? fence_wrapper(f) : NULL;
+    if (fence_len && !f) return -1;
+    char *line = proc_dup_bytes(cmd, cmd_len), *dir = proc_dup_bytes(cwd, cwd_len);
+    char **envp = proc_env_build(f ? fence_temp() : NULL, f && fence_strict(f));
+    char *sh = (char *)proc_shell();
+    char *plain[] = {sh, (char *)"-c", line, NULL};
+    char *wrapped[] = {(char *)"/usr/bin/sandbox-exec", (char *)"-p", (char *)profile, sh, (char *)"-c", line, NULL};
+    pid_t pid = -1;
+    if (line && dir && envp) {
+        struct start s = {NULL, g_dargv, profile ? wrapped : plain, envp, dir, profile ? NULL : f, out};
+        if (!profile && proc_direct(cmd, cmd_len, envp)) s.path = g_dpath_name;
+        pid = proc_start_child(&s);
+    }
+    free(line);
+    free(dir);
+    free(envp);
+    return pid;
+}
+
+int32_t sys_proc_spawn_in(const uint8_t *cmd, size_t cmd_len, const uint8_t *cwd, size_t cwd_len, const uint8_t *fence, size_t fence_len) {
     static int started;
     if (!cmd) return -1;
     if (!started) (void)atexit(proc_shutdown);
@@ -348,42 +412,18 @@ int32_t sys_proc_spawn(const uint8_t *cmd, size_t cmd_len, const uint8_t *cwd, s
     int32_t slot = -1;
     for (int i = 0; i < PROC_SLOTS; i++)
         if (!g_slots[i].used) { slot = i; break; }
-    if (slot < 0) return -1;
-    char *cmdz = NULL, *cwdz = NULL;
-    char **envp = NULL;
-    int rfd = -1, wfd = -1;
-    pid_t pid = -1;
-    cmdz = proc_dup_bytes(cmd, cmd_len);
-    if (!cmdz) goto fail;
-    if (cwd && cwd_len > 0 && !(cwdz = proc_dup_bytes(cwd, cwd_len))) goto fail;
-    envp = proc_env_build();
-    if (!envp) goto fail;
     int pfd[2];
-    if (pipe(pfd) != 0) goto fail;
-    rfd = pfd[0];
-    wfd = pfd[1];
-    int nr = proc_move_high(rfd);
-    if (nr < 0) close(rfd);
-    rfd = nr < 0 ? nr : sys_spare_low(nr);
-    if (rfd < 0) goto fail;
-    nr = proc_move_high(wfd);
-    if (nr < 0) close(wfd);
-    wfd = nr;
-    if (wfd < 0) goto fail;
-    int fl = fcntl(rfd, F_GETFL, 0);
-    if (fl < 0 || fcntl(rfd, F_SETFL, fl | O_NONBLOCK) < 0) goto fail;
-    int rc = -1;
-    if (proc_direct(cmd, cmd_len, envp)) rc = proc_spawn_child(g_dpath_name, g_dargv, cwdz, envp, rfd, wfd, &pid);
-    if (rc != 0) {
-        char *shell = (char *)proc_shell();
-        char *argv[4] = {shell, (char *)"-c", cmdz, NULL};
-        rc = proc_spawn_child(shell, argv, cwdz, envp, rfd, wfd, &pid);
+    if (slot < 0 || pipe(pfd) != 0) return -1;
+    int rfd = proc_move_high(pfd[0]), wfd = proc_move_high(pfd[1]);
+    if (rfd >= 0) rfd = sys_spare_low(rfd);
+    int fl = rfd < 0 || wfd < 0 ? -1 : fcntl(rfd, F_GETFL, 0);
+    pid_t pid = -1;
+    if (fl >= 0 && fcntl(rfd, F_SETFL, fl | O_NONBLOCK) == 0) pid = proc_start(cmd, cmd_len, cwd, cwd_len, fence, fence_len, wfd);
+    close(wfd < 0 ? pfd[1] : wfd);
+    if (pid <= 0) {
+        close(rfd < 0 ? pfd[0] : rfd);
+        return -1;
     }
-    close(wfd);
-    wfd = -1;
-    free(cmdz); free(cwdz); free(envp);
-    cmdz = NULL; cwdz = NULL; envp = NULL;
-    if (rc != 0 || pid <= 0) goto fail;
     Slot *s = &g_slots[slot];
     if (slot >= g_top) g_top = slot + 1;
     proc_slot_reset(s);
@@ -391,13 +431,55 @@ int32_t sys_proc_spawn(const uint8_t *cmd, size_t cmd_len, const uint8_t *cwd, s
     s->fd = rfd;
     s->pid = pid;
     return slot;
-fail:
-    if (rfd >= 0) close(rfd);
-    if (wfd >= 0) close(wfd);
-    free(cmdz);
-    free(cwdz);
-    free(envp);
-    return -1;
+}
+
+int32_t sys_proc_spawn(const uint8_t *cmd, size_t cmd_len, const uint8_t *cwd, size_t cwd_len) {
+    return sys_proc_spawn_in(cmd, cmd_len, cwd, cwd_len, NULL, 0);
+}
+
+int32_t sys_proc_detach(const uint8_t *cmd, size_t cmd_len, const uint8_t *cwd, size_t cwd_len, const uint8_t *fence, size_t fence_len,
+                        const uint8_t *log, size_t log_len) {
+    char *path = proc_dup_bytes(log, log_len);
+    int out = path ? open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0600) : -1;
+    free(path);
+    if (out < 0) return -1;
+    int high = proc_move_high(out);
+    sys_watch_children();
+    pid_t pid = high < 0 ? -1 : proc_start(cmd, cmd_len, cwd, cwd_len, fence, fence_len, high);
+    close(high < 0 ? out : high);
+    return pid;
+}
+
+uint64_t sys_proc_born(int32_t pid) {
+    if (pid <= 0) return 0;
+#if defined(__APPLE__)
+    struct proc_bsdinfo info;
+    if (proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, sizeof info) != (int)sizeof info || info.pbi_uid != getuid() || info.pbi_status == 5) return 0;
+    return info.pbi_start_tvsec * 1000000u + info.pbi_start_tvusec;
+#else
+    char path[32], text[1024];
+    snprintf(path, sizeof path, "/proc/%d/stat", pid);
+    struct stat st;
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    ssize_t n = fstat(fd, &st) == 0 && st.st_uid == getuid() ? read(fd, text, sizeof text - 1) : 0;
+    close(fd);
+    text[n > 0 ? n : 0] = '\0';
+    // The name in parentheses can hold anything; the state comes after it, and the start 19 fields later.
+    char *at = strrchr(text, ')');
+    if (!at || at[1] != ' ' || at[2] == 'Z') return 0;
+    at++;
+    for (int i = 0; i < 19 && at; i++) at = strchr(at + 1, ' ');
+    return at ? strtoull(at + 1, NULL, 10) + 1 : 0;
+#endif
+}
+
+int32_t sys_proc_stop(int32_t pid, uint64_t born) {
+    static int32_t asked;
+    if (born == 0 || sys_proc_born(pid) != born || getpgid(pid) != pid) return -1;
+    int sig = asked == pid ? SIGKILL : SIGTERM;
+    asked = pid;
+    return kill(-pid, sig);
 }
 
 int64_t sys_proc_read(int32_t h, uint8_t *buf, size_t cap) {

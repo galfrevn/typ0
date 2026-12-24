@@ -83,6 +83,9 @@ priv struct ProcJob {
     pub deadline_ms: u64 = 0
     pub parallel: bool = true
     pub timed_out: bool = false
+    kind: app.sandbox.Kind = .Open
+    offline: bool = false
+    named: Vec<app.checkpoint.Named> = []
     pub output: app.shell.Output = app.shell.Output.new()
     /// Output ended or the process exited: no event may follow, so poll soon.
     eof: bool = false
@@ -202,6 +205,7 @@ pub struct Agent {
     session_synced: bool = false
     /// Keys of `app.permit.grant`.
     session_allowed: Vec<str> = []
+    box: app.sandbox.Box = app.sandbox.Box {}
     refusal: str = ""
     refusal_words: str = ""
     approval_pos: i64 = -1
@@ -767,6 +771,7 @@ priv fn agent_begin_job(mut a: Agent, job: Job, after: AfterCompact) needs { app
         agent_close_net(mut a)
         if !agent_schedule_retry(mut a, err, false) { a.pending_fail = err }
     }
+    if job == .Chat { a.box = app.sandbox.Box.new(a.cfg, a.cwd) }
 }
 
 priv fn agent_reopen_job(mut a: Agent, mut out: Vec<Event>, job: Job) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
@@ -1178,19 +1183,42 @@ priv fn agent_needs_async(call: app.types.ToolCall) -> bool {
     return call.name == "bash" || call.name == "fetch" || call.name == "search_web"
 }
 
+/// Where the command of a call runs, and whether it needs a question.
+@inline(never)
+priv fn agent_place(mut a: Agent, call: app.types.ToolCall) -> app.permit.Place needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    let guard: i32 = 0
+    if app.permit.runs_command(call) {
+        if !app.sandbox.Box.fits(a.box, a.cfg) { a.box = app.sandbox.Box.new(a.cfg, a.cwd) }
+        if !a.box.work.is_empty() { guard = app.sys.C.fence_ready(a.box.work) }
+    }
+    let p = app.permit.place(a.cfg.mode, call, a.cwd, guard)
+    if p.kind == .Strict && app.sys.C.fence_ready(a.box.strict) == 0 { return app.permit.Place { ask: true, kind: .Work } }
+    if p.keys && !app.sandbox.known_programs(app.json.text_at(call.args, "command") ?? "", a.cwd) { return app.permit.Place { ask: p.ask, kind: .Work } }
+    p
+}
+
+/// The call as the user judges it.
+priv fn agent_question(mut a: Agent, raw: app.types.ToolCall) -> app.types.ToolCall needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    let call = a.undo.gate(raw.clone(), a.cwd)
+    if !app.permit.runs_command(call) { return call }
+    let outside = agent_place(mut a, call).kind == .Open
+    let boxed = !a.box.work.is_empty() && app.sys.C.fence_ready(a.box.work) > 0
+    app.permit.with_place(call, if !boxed { "" } else if outside { "runs outside the sandbox" } else { "runs in the sandbox" })
+}
+
 /// Whether the call runs without a question. What counts is the file that its path leads to.
-priv fn agent_allowed(mut a: Agent, raw: app.types.ToolCall) -> bool needs { std.sys.Fs, std.sys.Env } {
+priv fn agent_allowed(mut a: Agent, raw: app.types.ToolCall) -> bool needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     let call = a.undo.gate(raw.clone(), a.cwd)
     // A tool that does not exist can do nothing, and the model must hear so.
     if call.name == "ask_user" || !app.tools.known(call.name) { return true }
     // Every mode asks: a page or a file could have talked the model into it.
     if call.name == "remember" { return false }
     if a.gate_writes && (call.name == "write" || call.name == "edit") { return false }
-    if app.permit.check(a.cfg.mode, call, a.cwd) == .Run { return true }
+    if !agent_place(mut a, call).ask { return true }
     a.session_allowed.len() > 0 && a.session_allowed.contains(app.permit.grant(call, a.cwd).key)
 }
 
-priv fn agent_may_run(mut a: Agent, pos: u64, call: app.types.ToolCall) -> bool needs { std.sys.Fs, std.sys.Env } {
+priv fn agent_may_run(mut a: Agent, pos: u64, call: app.types.ToolCall) -> bool needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     if pos >= a.calls.len() { return false }
     if !a.calls[pos].approved { a.calls[pos].approved = agent_allowed(mut a, call) }
     a.calls[pos].approved
@@ -1889,7 +1917,7 @@ priv fn agent_script_advance(mut a: Agent, mut out: Vec<Event>) needs { app.sys.
                 a.script_approval = true
                 a.approval_pos = a.script_outer.to_i64()
                 a.phase = .Approval
-                out.push(.NeedApproval(a.undo.gate(call, a.cwd)))
+                out.push(.NeedApproval(agent_question(mut a, call)))
                 return
             }
             a.script_approved = true
@@ -1959,7 +1987,7 @@ priv fn agent_poll_tools(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, s
             if !agent_may_run(mut a, pos, call.clone()) {
                 a.approval_pos = pos.to_i64()
                 a.phase = .Approval
-                out.push(.NeedApproval(a.undo.gate(call, a.cwd)))
+                out.push(.NeedApproval(agent_question(mut a, call)))
                 return
             }
         }
@@ -2016,13 +2044,18 @@ needs { std.sys.Fs, std.sys.Env } {
 }
 
 @inline(never)
-priv fn agent_begin_bash(call: app.types.ToolCall, cwd: str, slot: u64, parallel: bool) -> Result<ProcJob, app.types.ToolResult> needs { app.sys.C } {
+priv fn agent_begin_bash(mut a: Agent, call: app.types.ToolCall, slot: u64, parallel: bool) -> Result<ProcJob, app.types.ToolResult> needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     let parsed = app.shell.parse(call.args)
     let .Some(spec) = parsed else {
         return .Err(agent_failed(.Run, "bash needs a command", "Invalid command"))
     }
     let timeout = if spec.timeout_ms == 0 { DEFAULT_BASH_TIMEOUT_MS } else { spec.timeout_ms }
-    let h = app.sys.C.proc_spawn(spec.command, cwd)
+    let p = agent_place(mut a, call)
+    let line = if p.keys { app.shell.without_hooks(spec.command) } else { spec.command.clone() }
+    let named: Vec<app.checkpoint.Named> = if app.shell.read_only(spec.command) { [] } else { app.checkpoint.named(spec.command, a.cwd) }
+    let h = app.sys.C.proc_spawn_in(line, a.cwd, app.sandbox.Box.fence(a.box, p.kind))
+    // It may have made a repository, whose settings the next command must not reach.
+    if p.keys { a.box = app.sandbox.Box {} }
     if h < 0 {
         return .Err(agent_failed(.Run, "Could not start command", "Could not run command"))
     }
@@ -2033,6 +2066,9 @@ priv fn agent_begin_bash(call: app.types.ToolCall, cwd: str, slot: u64, parallel
         command: spec.command,
         deadline_ms: std.u64.saturating_add(now, timeout),
         parallel: parallel,
+        kind: p.kind,
+        offline: a.cfg.sandbox == .Offline,
+        named: named,
     })
 }
 
@@ -2118,7 +2154,7 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     let failed: Option<app.types.ToolResult> = .None
     if call.name == "bash" {
         a.undo.before(app.json.text_at(call.args, "command") ?? "", a.cwd)
-        match agent_begin_bash(call, a.cwd, slot, parallel) {
+        match agent_begin_bash(mut a, call, slot, parallel) {
             .Ok(job) => a.proc_jobs.push(move job),
             .Err(r) => { failed = .Some(r) },
         }
@@ -2161,7 +2197,8 @@ priv fn agent_run_now(mut a: Agent, call: app.types.ToolCall) -> app.types.ToolR
     defer a.undo.editor.text = .None
     if call.name != "job" { return app.tools.run(call, a.cwd, mut a.undo) }
     if (app.json.text_at(call.args, "action") ?? "") == "start" {
-        return app.monitor.Jobs.start(mut a.jobs, call.args, a.cwd.clone())
+        let kind = agent_place(mut a, call).kind
+        return app.monitor.Jobs.start(mut a.jobs, call.args, a.cwd.clone(), kind, app.sandbox.Box.fence(a.box, kind))
     }
     app.monitor.Jobs.call(mut a.jobs, call.args)
 }
@@ -2210,8 +2247,13 @@ priv fn agent_poll_procs(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, s
             app.sys.C.proc_close(h)
             let why = if j.timed_out { "timed out" } else { "" }
             a.undo.after()
+            let kind = j.kind
+            let offline = j.offline
+            a.undo.log.compare(j.named)
             let r = app.shell.finish(move j.output, j.command, code, why)
+            let note = app.sandbox.note(kind, offline, r.output, code != 0, a.cwd)
             if slot != SCRIPT_SLOT { app.shell.shorten(mut r, j.command, a.session, "bash-${a.step}") }
+            r.output.push(note)
             agent_job_result(mut a, slot, mut r, mut out)
         } else {
             j.eof = eof || code != -1
