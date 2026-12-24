@@ -22,6 +22,10 @@ static const char EDITING[] = "a long line of words that goes on and on until it
                               "\33[200~pasted text\nof two lines\33[201~|\25|\25|resize|\33[I|\33[O|\3|\3|\3";
 static const char ASKING[] = "say hello|\r|||||||||||||\4";
 
+/* Most answers have these. */
+static const char ANSWER_TO_USER[] = "## Done\n\nThe **bug** is in `main.c`, see [the notes](https://example.com/notes):\n\n- *first* this\n- then that\n\n1. one\n2. two\n\n"
+                                     "```ts\n// adds\nconst sum = (a: number) => a + 1;\nreturn \"text\";\n```\n\n| file | lines |\n|---|---|\n| main.c | 12 |\n\nAll tests pass.\n";
+
 static const struct scenario SCENARIOS[] = {
     {OPTION, NEW, "--version", 0, 0, 0, 0}, {OPTION, NEW, "-v", 0, 0, 0, 0}, {OPTION, NEW, "--help", 0, 0, 0, 0}, {OPTION, NEW, "-h", 0, 0, 0, 0},
     {SCREEN, NEW, "", 0, "", 30, 100}, {SCREEN, NEW, "", "TYP0_BASE_URL", "", 30, 100}, {SCREEN, NEW, "", "AI_GATEWAY_API_KEY", "", 30, 100},
@@ -125,6 +129,7 @@ int main(int argc, char **argv) {
     atexit(clean_up);
     signal(SIGPIPE, SIG_IGN);
     start_gateway();
+    last_reply = events_of(ANSWER_TO_USER);
 
     snprintf(record, sizeof record, "%s/record", root);
     int fd = open(record, O_RDWR | O_CREAT, 0600);
