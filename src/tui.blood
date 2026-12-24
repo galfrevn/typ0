@@ -213,6 +213,7 @@ priv fn app_ready(mut ui: App) -> bool needs { std.sys.Env } {
 priv fn app_open_providers(mut ui: App) needs { std.sys.Env } {
     ui.login = false
     app_show_menu(mut ui, "connect a provider", app.login.items(ui.a.cfg), "↑↓ navigate    enter choose    esc not now", 14, MENU_LOGIN)
+    ui.paint_dirty = true
 }
 
 @inline(never)
@@ -824,7 +825,7 @@ priv fn app_models_items(ui: App) -> Vec<app.menu.Item> {
     for m in ui.catalog.models {
         items.push(app.menu.Item {
             name: m.id.clone(),
-            about: if m.context == 0 { "" } else { "${app.models.tokens_text(m.context)} context" },
+            about: if m.context == 0 { "context unknown" } else { "${app.models.tokens_text(m.context)} context" },
             tail: app.models.prices(m),
             value: m.id.clone(),
         })
@@ -835,7 +836,8 @@ priv fn app_models_items(ui: App) -> Vec<app.menu.Item> {
 @inline(never)
 priv fn app_open_models_menu(mut ui: App) {
     app_show_menu(mut ui, "models   dollars per million tokens in / out", app_models_items(ui), "", 10, MENU_MODELS)
-    if ui.want_model.is_empty() { ui.menu.select(ui.a.cfg.model) } else { ui.menu.set_filter(std.mem.take(mut ui.want_model)) }
+    ui.menu.set_filter(std.mem.take(mut ui.want_model))
+    ui.menu.select(ui.a.cfg.model)
 }
 
 priv fn app_ask_models(mut ui: App) needs { app.sys.C, std.sys.Env } {
@@ -1668,11 +1670,20 @@ priv fn app_use_key(mut ui: App, whose: app.login.Account, move v: app.login.Ver
     }
     if !works { return }
     ui.held = held
-    let model = ui.a.cfg.model
+    let model = ui.a.cfg.model.clone()
+    let same = app.providers.name_of(ui.a.cfg, model) == name
     let listed = !v.models.is_empty()
+    let newest = if listed { v.models[0].id.clone() } else { "" }
     if listed { ui.catalog.put(ui.a.cfg, name, std.mem.take(mut v.models)) }
     // A turn that stopped for its key goes on with its model, also when the list does not know that one.
-    if app.providers.name_of(ui.a.cfg, model) != name || (listed && !ui.stuck && !ui.catalog.has(model)) {
+    let unknown = listed && !ui.stuck && !ui.catalog.has(model)
+    if same && unknown {
+        // The gateway writes "claude-sonnet-5.6" where Anthropic has "claude-sonnet-5-6".
+        let dashed = model.replace(".", "-")
+        ui.a.cfg.model = if ui.catalog.has(dashed) { dashed } else { newest }
+        app_sync_context(mut ui)
+    }
+    if !same || unknown {
         if listed || name.is_empty() || name == "openrouter" {
             ui.want_model = if name.is_empty() { "" } else { "$name/" }
             app_ask_models(mut ui)
@@ -1730,7 +1741,7 @@ priv fn app_cmd_copy(mut ui: App, now: u64) needs { app.sys.C } {
 
 @inline(never)
 priv fn app_cmd_status(mut ui: App) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
-    let text = "session ${ui.a.session}\nmodel ${ui.a.cfg.model}\neffort ${if ui.a.cfg.effort.is_empty() { "default" } else { ui.a.cfg.effort }}\nmode ${app.config.mode_name(ui.a.cfg.mode)}\nsandbox ${app.sandbox.describe(ui.a.cfg, ui.cwd)}\nfolder ${ui.cwd}\nmessages ${ui.a.msgs.len()}\ncontext ${app_context_pct(ui)}% of ${app.models.tokens_text(if ui.a.context > 0 { ui.a.context } else { 128_000 })} tokens\ncost ${app.activity.cost_text(ui.a.spent)}"
+    let text = "session ${ui.a.session}\nmodel ${ui.a.cfg.model}\neffort ${if ui.a.cfg.effort.is_empty() { "default" } else { ui.a.cfg.effort }}\nmode ${app.config.mode_name(ui.a.cfg.mode)}\nsandbox ${app.sandbox.describe(ui.a.cfg, ui.cwd)}\nfolder ${ui.cwd}\nmessages ${ui.a.msgs.len()}\ncontext ${app_context_pct(ui)}% of ${if ui.a.context > 0 { app.models.tokens_text(ui.a.context) } else { "an unknown size, taken for 128K" }} tokens\ncost ${app.activity.cost_text(ui.a.spent)}"
     let rows = app.activity.notice(text, false, ui.scr.cols)
     app_commit_block(mut ui, rows)
     ui.paint_dirty = true
@@ -2015,12 +2026,9 @@ priv fn app_login_key(mut ui: App, k: app.keys.Key, now: u64) needs { app.sys.C,
         app_leave_key(mut ui, now)
         return
     }
+    if k is .Enter && ui.secret.text.trim_view().is_empty() && !ui.check.busy() && (ui.has_key || !ui.whose.base.is_empty()) { app_take_key(mut ui, ui.whose.clone()) }
     if ui.secret.key(k) != .Submit { return }
     let line = ui.secret.full().trim()
-    if line.is_empty() {
-        if ui.has_key || !ui.whose.base.is_empty() { app_take_key(mut ui, ui.whose) }
-        return
-    }
     let asked = ui.whose.clone()
     // A server on the net gives long keys, so "continue" is none.
     let base = if asked.name.is_empty() { ui.a.cfg.base.clone() } else if asked.base.is_empty() { app.providers.server(ui.a.cfg, asked.name).base } else { asked.base.clone() }
