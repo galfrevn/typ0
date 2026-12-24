@@ -57,14 +57,14 @@ typ0 race -n 3 --check "npm test" "fix the login bug"   # the first try that pas
 
 ## How fast, how small
 
-Medians against [fx](https://github.com/vercel-labs/fx) 0.0.21, on an Apple M3 Pro ([full results](https://typ0.sh/bench.txt)):
+Medians against [fx](https://github.com/vercel-labs/fx) 0.0.21, on an Apple M3 Pro ([full results](https://typ0.sh/bench.txt)). In this run macOS gave both its fast cores; on the slow ones the first frame of both takes three to four times as long.
 
-| | typ0 0.0.2 | fx |
+| | typ0 0.1.0 | fx |
 | --- | ---: | ---: |
-| File on disk | **214 KB** | 7.9 MB |
-| First frame | **3.3 ms** | 5.7 ms |
-| Each streamed word on screen | **0.8 ms** | 15.2 ms |
-| Memory at rest | **1.9 MB** | 9.4 MB |
+| File on disk | **296 KB** | 7.9 MB |
+| First frame | **3.6 ms** | 5.7 ms |
+| Each streamed word on screen | **0.6 ms** | 15.4 ms |
+| Memory at rest | **2.0 MB** | 9.1 MB |
 
 Three ideas do most of the work:
 
