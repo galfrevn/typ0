@@ -9,6 +9,7 @@ priv const QUIET_MS: u64 = 400
 priv const TYPING_MS: u64 = 800
 priv const NO_OPTION: u64 = 9
 priv const ESC_MS: u64 = 30
+priv const DRAFT_MS: u64 = 1000
 priv const FILE_CAP: u64 = 2000
 priv const FUZZY_CAP: u64 = 20
 priv const MAX_BODY_BYTES: u64 = 4_194_304
@@ -127,6 +128,9 @@ priv struct App {
     prompts_loaded: bool = false
     prompt_search: Option<app.prompts.Search> = .None
     picker: Option<app.picker.Picker> = .None
+    /// The input as it is on disk, and when to save it next, 0 for not at all.
+    draft: str = ""
+    draft_due: u64 = 0
 }
 
 priv fn app_now_sub(a: u64, b: u64) -> u64 {
@@ -557,6 +561,7 @@ priv fn app_timeout(a: App, now: u64) -> i32 needs { app.sys.C } {
     }
     if a.esc_deadline > 0 { best = app_min_due(best, a.esc_deadline, now) }
     if a.note_until > 0 { best = app_min_due(best, a.note_until, now) }
+    if a.draft_due > 0 { best = app_min_due(best, a.draft_due, now) }
     if a.armed_until > 0 { best = app_min_due(best, a.armed_until, now) }
     if a.quiet_until > now { best = app_min_due(best, a.quiet_until, now) }
     if best < 0 { return -1 }
@@ -854,13 +859,15 @@ priv fn app_step_picker(mut ui: App) needs { app.sys.C, std.sys.Fs, std.sys.Env 
 }
 
 /// Goes on in the folder of a session, as if the program had been started there.
-priv fn app_enter_folder(mut ui: App, cwd: str) needs { std.sys.Fs } {
+priv fn app_enter_folder(mut ui: App, cwd: str) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     if cwd.is_empty() || cwd == ui.cwd { return }
     let there = if (try std.sys.Fs.stat(cwd)) is .Ok(st) { st.kind is .Dir } else { false }
     if !there {
         app_notice_block(mut ui, "The folder of this conversation is gone: $cwd. Going on in ${ui.cwd}.", true)
         return
     }
+    app.draft.save(ui.cwd, "")
+    ui.draft = ""
     ui.cwd = cwd.clone()
     ui.branch = app_branch(cwd)
     ui.files_built = false
@@ -2022,6 +2029,18 @@ priv fn app_load_history(mut ui: App) needs { std.sys.Fs, std.sys.Env } {
     if all.len() >= ui.comp.history.len() { ui.comp.history = move all }
 }
 
+/// Saves what is typed and not sent, also prompts that wait for the turn to end. Never a key that is being entered.
+priv fn app_save_draft(mut ui: App) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    ui.draft_due = 0
+    if ui.login { return }
+    let text = ui.comp.full()
+    for i in 0..ui.queued.len() { text = "${ui.queued[ui.queued.len() - 1 - i]}\n$text" }
+    if text.starts_with("/login") { text = "" }
+    if text == ui.draft { return }
+    app.draft.save(ui.cwd, text)
+    ui.draft = text
+}
+
 priv fn app_search_key(mut ui: App, k: app.keys.Key) {
     ui.paint_dirty = true
     let .Some(search) = std.mem.take(mut ui.prompt_search) else { return }
@@ -2310,6 +2329,7 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env } {
             }
             .TurnEnd => app_turn_end(mut ui, now),
             .Joined(n) => {
+                ui.draft_due = std.u64.saturating_add(now, DRAFT_MS)
                 let count = std.num.min(n, ui.queued.len())
                 for i in 0..count {
                     app_commit_block(mut ui, app.activity.prompt_card(ui.queued[i], cols))
@@ -2360,6 +2380,7 @@ priv fn app_turn_end(mut ui: App, now: u64) {
             app.notify.done(title, body, mut ui.out)
         }
     }
+    ui.draft_due = std.u64.saturating_add(now, DRAFT_MS)
     ui.turn_results.clear()
     ui.cancel_requested = false
     ui.spinner_word = "Working"
@@ -2482,6 +2503,15 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
             app_send_prompt(mut ui, args.prompt, app.sys.C.now_ms())
         }
     }
+    if args.prompt.is_empty() && !(args.action is .Login) {
+        let left = app.draft.take(ui.cwd)
+        if !left.is_empty() {
+            let _ = ui.comp.key(.Paste(left.clone()))
+            ui.draft = left
+            app_flash_note(mut ui, "Your unsent text is back", app.sys.C.now_ms())
+            ui.paint_dirty = true
+        }
+    }
     while !ui.quit {
         ui.out.clear()
         let now0 = app.sys.C.now_ms()
@@ -2499,6 +2529,7 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
             ui.quiet_until = 0
             ui.paint_dirty = true
         }
+        if ui.draft_due > 0 && now0 >= ui.draft_due { app_save_draft(mut ui) }
         if app_should_paint(ui, now0) {
             app_draw(mut ui, now0)
         }
@@ -2543,6 +2574,7 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
                 app_handle_key(mut ui, k, now2)
                 if ui.quit { break }
             }
+            if ui.draft_due == 0 { ui.draft_due = std.u64.saturating_add(now2, DRAFT_MS) }
         }
         if !ui.quit && ui.pending_eof {
             ui.quit = true
@@ -2569,6 +2601,7 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
             app_draw(mut ui, now2)
         }
     }
+    app_save_draft(mut ui)
     if ui.diff_h >= 0 {
         app.sys.C.proc_kill(ui.diff_h)
         app.sys.C.proc_close(ui.diff_h)
