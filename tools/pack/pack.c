@@ -365,6 +365,7 @@ typedef struct { struct linux_block of[LINUX_BLOCKS]; block b[LINUX_BLOCKS]; int
 
 static void add_linux_block(linux_blocks *l, const void *p, uint32_t at, uint32_t raw, uint32_t words) {
     if (l->n == LINUX_BLOCKS) die("too many blocks");
+    if (words > BLOCK_WORDS) die("a block of code is too large");
     l->of[l->n] = (struct linux_block){.at = at, .raw = raw, .words = words};
     l->b[l->n++] = (block){.bytes = p, .size = (int)(words ? words * 4 : raw), .unit = words ? 4 : 1};
 }
@@ -400,8 +401,8 @@ static void pack_linux(const char *in, const char *out) {
         starts[n] = (int)(to - from);
         add_linux_block(&l, t.op, 0, (uint32_t)t.n * (uint32_t)sizeof *t.op, 0);
         add_bytes(&l, file.p, 0, from);
-        for (int a = 0, b; a < n; a = b) {
-            for (b = a + BLOCK_WORDS < n ? a + BLOCK_WORDS : n; b < n && starts[b] == starts[b - 1]; b--) {}
+        for (int a = 0, b, i = 1; a < n; a = b, i++) {
+            for (b = (int)((int64_t)n * i / (X86_64_THREADS * CODE_BLOCKS)); b < n && starts[b] == starts[b - 1]; b--) {}
             uint32_t at = from + (uint32_t)starts[a], raw = (uint32_t)(starts[b] - starts[a]);
             uint8_t *back = need(raw + 16);
             if (x86_assemble(t.op, &t.layout, words + a, (uint32_t)(b - a), back, raw, at + h.address) != back + raw || memcmp(back, file.p + at, raw)) die("a block does not assemble back");
@@ -412,8 +413,8 @@ static void pack_linux(const char *in, const char *out) {
         to &= ~3u;
         add_bytes(&l, file.p, 0, from);
         filter_arm64(file.p, from, to);
-        for (uint32_t a = from, b; a < to; a = b) {
-            b = to - a > BLOCK_WORDS * 4 ? a + BLOCK_WORDS * 4 : to;
+        for (uint32_t a = from, b, i = 1; a < to; a = b, i++) {
+            b = from + (uint32_t)((uint64_t)(to - from) / 4 * i / (ARM64_THREADS * CODE_BLOCKS)) * 4;
             add_linux_block(&l, file.p + a, a, b - a, (b - a) / 4);
         }
     } else {
