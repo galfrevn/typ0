@@ -242,18 +242,16 @@ uint32_t sys_wait(int32_t timeout_ms) {
         if (child_ms >= 0 && (wait_ms < 0 || child_ms < wait_ms)) wait_ms = child_ms;
         if (atomic_load_explicit(&g_pending, memory_order_relaxed)) wait_ms = 0;
 
-        int r = children ? -2 : sys_net_poll(p, wait_ms);
-        if (r == -2) r = poll(p, (nfds_t)(CHILD + children), wait_ms);
+        int net = children ? -2 : sys_net_poll(p, wait_ms);
+        int r = net == -2 ? poll(p, (nfds_t)(CHILD + children), wait_ms) : net;
         int failed = r < 0 && errno != EINTR;
         uint32_t ev = 0;
         if (r > 0) {
             if (p[IN].revents) ev |= SYS_EV_STDIN;
             if (p[IN].revents & (POLLHUP | POLLERR)) g_stdin_hup = 1;
             if (p[IN].revents & POLLNVAL) g_stdin_eof = 1;
-            if (p[NET].revents) {
-                sys_net_wake_drain();
-                ev |= SYS_EV_NET;
-            }
+            if (p[NET].revents) ev |= SYS_EV_NET;
+            if (p[NET].revents && net == -2) sys_net_wake_drain();
             if (p[WAKE].revents) drain_wake_pipe();
             for (int i = 0; i < children; i++)
                 if (p[CHILD + i].revents) ev |= SYS_EV_PROC;
