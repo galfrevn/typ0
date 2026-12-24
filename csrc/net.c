@@ -85,10 +85,10 @@ static int events_on(void) {
     return g_events >= 0;
 }
 #ifdef __APPLE__
-static void watch(uintptr_t id, int filter, int flags, int64_t data, Conn *c) {
+static int watch(uintptr_t id, int filter, int flags, int64_t data, Conn *c) {
     struct kevent ev;
     EV_SET(&ev, id, filter, EV_ADD | flags, 0, data, c);
-    kevent(g_events, &ev, 1, NULL, 0, NULL);
+    return kevent(g_events, &ev, 1, NULL, 0, NULL);
 }
 static void watch_read(Conn *c) { watch((uintptr_t)c->fd, EVFILT_READ, EV_CLEAR, 0, c); }
 #else
@@ -556,8 +556,12 @@ static void drive(Conn *c) {
     if (!c->owned) { forget_request(c); c->state = C_IDLE; return; }
     while (c->opos < c->olen) {
         ssize_t n = io(c, 1, c->out + c->opos, c->olen - c->opos);
-        if (n < 0) { fail(c, "connection lost"); return; }
-        if (!n) { watch((uintptr_t)c->fd, EVFILT_WRITE, EV_ONESHOT, 0, c); return; }
+        if (n <= 0) {
+            ssize_t got = fill(c);
+            if (!n && !got) { watch((uintptr_t)c->fd, EVFILT_WRITE, EV_ONESHOT, 0, c); return; }
+            c->keep = 0;  // an answer before the end of the request, or no answer to expect
+            break;
+        }
         c->opos += (size_t)n;
     }
     free(c->out); c->out = NULL; c->state = C_HEAD;
@@ -783,31 +787,53 @@ void sys_net_close(int32_t h) {
     drop(c);
 }
 int32_t sys_net_wake_fd(void) { return g_events; }
-void sys_net_wake_drain(void) {
 #ifdef __APPLE__
-    struct kevent ev[16];
+static struct kevent g_ready[16];
+static int g_ready_count;
+int32_t sys_net_poll(struct pollfd *p, int32_t ms) {
+    static int joined[3];
+    struct timespec t = {ms / 1000, ms % 1000 * 1000000L};
+    if (g_events < 0) return -2;
+    for (int i = 0; i < 3; i += 2) {
+        if (p[i].fd >= 0 && !joined[i]) joined[i] = watch((uintptr_t)p[i].fd, EVFILT_READ, EV_CLEAR, 0, NULL) < 0 ? -1 : 1;
+        if (joined[i] < 0) return -2;
+    }
+    g_ready_count = kevent(g_events, NULL, 0, g_ready, 16, ms < 0 ? NULL : &t);
+    for (int i = 0; i < g_ready_count; i++) {
+        struct pollfd *f = g_ready[i].udata ? &p[1] : (int)g_ready[i].ident == p[0].fd ? &p[0] : &p[2];
+        f->revents = g_ready[i].flags & EV_EOF ? POLLIN | POLLHUP : POLLIN;
+    }
+    return g_ready_count;
+}
+void sys_net_wake_drain(void) {
     struct timespec now = {0};
-    int n = kevent(g_events, NULL, 0, ev, 16, &now);
-    for (int i = 0; i < n; i++) {
-        Conn *c = ev[i].udata;
-        int fd = (int)ev[i].ident;
-        if (ev[i].filter == EVFILT_TIMER) tick(c);
+    if (g_ready_count <= 0) g_ready_count = kevent(g_events, NULL, 0, g_ready, 16, &now);
+    for (int i = 0; i < g_ready_count; i++) {
+        struct kevent *e = &g_ready[i];
+        Conn *c = e->udata;
+        int fd = (int)e->ident;
+        if (!c) continue;
+        if (e->filter == EVFILT_TIMER) tick(c);
         else if (c->dns && fd == DNSServiceRefSockFD(c->dns)) {
             if (DNSServiceProcessResult(c->dns)) give_up(c);
             else if (c->state == C_DIAL && (c->naddr > c->next ? !c->next : c->families == 3)) dial(c);
         }
         else if (c->state == C_DIAL) dialed(c, fd);
         else if (fd == c->fd) {
-            c->dry = 0; c->ended = (ev[i].flags & EV_EOF) != 0;
+            c->dry = 0; c->ended = (e->flags & EV_EOF) != 0;
             if (c->state != C_IDLE) drive(c); else if (fill(c)) drop(c);
         }
     }
+    g_ready_count = 0;
+}
 #else
+int32_t sys_net_poll(struct pollfd *p, int32_t ms) { (void)p; (void)ms; return -2; }
+void sys_net_wake_drain(void) {
     struct epoll_event ev[16];
     int n = epoll_wait(g_events, ev, 16, 0);
     while (n-- > 0) {
         Conn *c = ev[n].data.ptr;
         c->dry = 0; c->ended = (ev[n].events & EPOLLHUP) != 0;
     }
-#endif
 }
+#endif

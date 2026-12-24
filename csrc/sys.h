@@ -33,6 +33,8 @@ int32_t sys_net_status(int32_t h);                           // HTTP status, 0 b
 int64_t sys_net_error(int32_t h, uint8_t *buf, size_t cap);  // transport error text
 void sys_net_close(int32_t h);                               // cancels if still running and frees the slot
 int32_t sys_net_wake_fd(void);   // used by sys_wait; -1 until started
+struct pollfd;
+int32_t sys_net_poll(struct pollfd *p, int32_t ms);  // poll for sys_wait's first three in one cheaper call, -2 when it cannot
 void sys_net_wake_drain(void);
 
 // ---- proc.c: shell commands in their own process group, stdout and stderr merged

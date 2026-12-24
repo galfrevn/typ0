@@ -5,7 +5,6 @@ priv const DEFAULT_BASE: str = "https://ai-gateway.vercel.sh/v1"
 priv const SPINNER_MS: u64 = 500
 priv const NOTE_MS: u64 = 3000
 priv const EXIT_ARM_MS: u64 = 2000
-priv const STREAM_MS: u64 = 8
 priv const ESC_MS: u64 = 30
 priv const FILE_CAP: u64 = 2000
 priv const FUZZY_CAP: u64 = 20
@@ -112,7 +111,6 @@ priv struct App {
     stream_dirty: bool = false
     force_paint: bool = false
     force_live: bool = false
-    last_paint_ms: u64 = 0
     last_blink: u64 = 0
     quit: bool = false
     exit_code: u8 = 0
@@ -479,8 +477,6 @@ priv fn app_paint(mut ui: App, now: u64) needs { app.sys.C } {
             ui.out.push_str("\x1b]0;${app.NAME} v${app.VERSION}\x07\x1b]9;4;0\x07")
         }
     }
-    // The spinner's own paints do not hold back the next word.
-    if ui.stream_dirty { ui.last_paint_ms = now }
     ui.last_blink = now / SPINNER_MS
     ui.paint_dirty = false
     ui.stream_dirty = false
@@ -495,11 +491,8 @@ priv fn app_draw(mut ui: App, now: u64) needs { app.sys.C } {
 }
 
 priv fn app_should_paint(a: App, now: u64) -> bool {
-    if a.force_paint || a.paint_dirty { return true }
-    if a.stream_dirty {
-        let due = std.u64.saturating_add(a.last_paint_ms, STREAM_MS)
-        if a.last_paint_ms == 0 || now >= due { return true }
-    }
+    // Every word that arrives is painted; words that arrive together share a paint.
+    if a.force_paint || a.paint_dirty || a.stream_dirty { return true }
     if app_busy(a) {
         if a.last_blink != now / SPINNER_MS { return true }
     }
@@ -526,9 +519,6 @@ priv fn app_timeout(a: App, now: u64) -> i32 needs { app.sys.C } {
     if a.esc_deadline > 0 { best = app_min_due(best, a.esc_deadline, now) }
     if a.note_until > 0 { best = app_min_due(best, a.note_until, now) }
     if a.armed_until > 0 { best = app_min_due(best, a.armed_until, now) }
-    if a.stream_dirty && a.last_paint_ms > 0 {
-        best = app_min_due(best, std.u64.saturating_add(a.last_paint_ms, STREAM_MS), now)
-    }
     if best < 0 { return -1 }
     if best > 2_000_000_000 { return 2_000_000_000 }
     best.to_i32()
@@ -2011,8 +2001,6 @@ priv fn app_take_reply(mut ui: App) {
 @inline(never)
 priv fn app_text_event(mut ui: App, t: str) {
     ui.spinner_word = "Generating"
-    // The first words must not wait for the frame that follows the last repaint.
-    if ui.cur_reply.is_empty() { ui.last_paint_ms = 0 }
     ui.cur_reply.push(t)
     app.markdown.Live.push(mut ui.live, t)
     let rows = app.markdown.Live.take(mut ui.live, ui.scr.cols)
