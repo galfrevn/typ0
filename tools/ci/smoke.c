@@ -1144,7 +1144,7 @@ static void end_token(const char *name) {
 
 /* A ChatGPT account instead of a key. */
 static void chatgpt(void) {
-#define SETUP "unset AI_GATEWAY_API_KEY; export SSH_CONNECTION=smoke TYP0_CHATGPT=${TYP0_BASE_URL%/v1}; "
+#define SETUP "unset AI_GATEWAY_API_KEY; export SSH_CONNECTION=smoke TYP0_CHATGPT=$(echo $TYP0_BASE_URL | tr -dc 0-9:/ | cut -d: -f3 | cut -d/ -f1); "
     static const char DONE[] = SAYS("response.output_text.delta", "\"output_index\":0,\"delta\":\"It is written.\"") SAYS("response.completed", "\"response\":{" USED "}");
     char page[64], path[400], state[80], challenge[80], command[600], *text = malloc(4096);
     struct stat facts;
@@ -1219,6 +1219,12 @@ static void chatgpt(void) {
     check(!strstr(seen, "of-the-smoke-test") && strstr(file("chatgpt-home/.typ0/chatgpt.json"), path), "the old one stays, and nobody sees the answer", seen);
     plan.keep = 0;
     plan.issued--; /* that one is still good */
+    /* As if they were from OpenAI itself. The proxy is there to keep the request in. */
+    snprintf(command, sizeof command, "%sexport https_proxy=http://127.0.0.1:1; cp -R %s/chatgpt-home/.typ0 ~/.typ0; sed 's/\"server\"/\"was\"/; s/\"expires\":[0-9]*/\"expires\":1/' ~/.typ0/chatgpt.json > new; cat new > ~/.typ0/chatgpt.json; \"$TYP0\" ask hello & sleep 3; kill $!; grep -q refresh- ~/.typ0/chatgpt.json", SETUP, root);
+    int sent = plan.issued + plan.reused;
+    keys_sent[0] = 0;
+    ask("chatgpt-real", command, first_reply, DONE, 0, "a server for tests is asked");
+    check(plan.issued + plan.reused == sent && !*keys_sent, "but gets no tokens of OpenAI", keys_sent);
     pid = start("chatgpt-out", (snprintf(command, sizeof command, "%sexport HOME=%s/chatgpt-home; exec \"$TYP0\"", SETUP, root), command), 1, &fd);
     check(shows(fd, "/help", 20), "the first frame shows", seen);
     type(fd, "/logout chatgpt\r");

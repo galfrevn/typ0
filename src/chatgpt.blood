@@ -7,13 +7,13 @@ pub const USAGE: str = "https://chatgpt.com/settings/usage"
 priv const AUTH: str = "https://auth.openai.com"
 priv const API: str = "https://api.openai.com/v1"
 pub const LIMIT: str = "The limit of your ChatGPT plan, or of this program in it, is reached. See https://chatgpt.com/settings/usage"
-priv const HERE: str = "http://127.0.0.1:"
 priv const PLAN: str = "chatgpt.tokens.use.direct"
 /// A token lasts an hour. It is renewed so long before its end that a slow request still arrives with a good one.
 priv const EARLY_MS: u64 = 300_000
 priv const MAX_ANSWER: u64 = 65536
 priv const NO_TOKENS: str = "OpenAI sent no tokens"
 priv const UNWRITTEN: str = "~/.typ0/chatgpt.json cannot be written"
+priv const OTHER: str = "That is another account than before. /logout chatgpt twice forgets the old one"
 
 /// The account in ~/.typ0/chatgpt.json. `text` is the file: "host" names this computer, "client" is what OpenAI calls typ0 for this account, and
 /// "access", "refresh" and "expires" are gone after a sign-out.
@@ -23,9 +23,10 @@ pub fn load() -> Login needs { std.sys.Fs, std.sys.Env } {
     let l = Login { path: "${std.sys.Fs.resolve(app.home.path("")) ?? ""}/$NAME.json" }
     l.text = std.sys.Fs.read_text(l.path) ?? ""
     if !app.json.is_object(l.text) { l.text = "{}" }
-    let test_server = std.sys.Env.var("TYP0_CHATGPT") ?? ""
-    // The tokens go there, so it is a port of this computer and nothing else.
-    if test_server.starts_with(HERE) && (std.text.parse_u64(test_server[HERE.len()..]) ?? 0) > 0 { l.auth = test_server }
+    // For tests, a port of this computer. It gets no tokens but its own: whoever sets the variable may also listen there.
+    let port = std.text.parse_u64(std.sys.Env.var("TYP0_CHATGPT") ?? "") ?? 0
+    let there = "http://127.0.0.1:$port"
+    if port > 0 && (l.get("refresh").is_empty() || l.get("server") == there) { l.auth = there }
     l
 }
 
@@ -410,7 +411,7 @@ priv fn SignIn.wait_for_browser(mut s: SignIn) -> Option<str> needs { app.sys.C 
         let client = value_of(query, "client_id")
         let known = s.login.get("client")
         if client.is_empty() { client = known.clone() }
-        if client.is_empty() || !(known.is_empty() || known == client) { return .Some("OpenAI answered for another client. /logout $NAME twice forgets the old account") }
+        if !known.is_empty() && known != client { return .Some(OTHER) }
         s.client = client.clone()
         let form = grant("authorization_code", client)
         pair(mut form, "code_verifier", s.verifier)
@@ -433,7 +434,8 @@ priv fn SignIn.take(mut s: SignIn) -> str needs { app.sys.C } {
     if whose.is_empty() || (app.json.text_at(id, "nonce") ?? "") != s.nonce || (app.json.text_at(id, "iss") ?? "") != AUTH
         || audience != app.json.quoted(s.client) || ends < app.sys.C.unix_ms() { return "OpenAI's answer does not belong to this sign-in" }
     let before = s.login.get("sub")
-    if !before.is_empty() && before != whose { return "That is another account than before. /logout $NAME twice forgets the old one" }
+    if !before.is_empty() && before != whose { return OTHER }
+    s.login.set("server", s.login.auth)
     s.login.set("client", s.client)
     s.login.set("sub", whose)
     s.login.set("email", app.stream.plain(app.json.text_at(id, "email") ?? ""))
