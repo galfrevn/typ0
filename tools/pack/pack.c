@@ -38,7 +38,7 @@ static void filter_arm64(uint8_t *image, uint32_t from, uint32_t to) {
 #include <mach-o/loader.h>
 #include "macos.h"
 
-enum { PAGE = 0x4000, MOST_RANGES = 256 };
+enum { PAGE = 0x4000 };
 
 typedef struct { uint32_t at, size; } range;
 
@@ -47,7 +47,7 @@ typedef struct {
     uint8_t *data;
     size_t size;
     struct segment_command_64 *text, *writable, *linkedit;
-    range code, stubs, inits, unwind, thread_vars, thread_data;
+    range code, stubs, inits, unwind;
     uint32_t entry;
     const uint8_t *fixups;
     uint32_t fixups_size;
@@ -79,12 +79,11 @@ static program read_program(const char *path) {
         for (uint32_t k = 0; k < s->nsects; k++, c++) {
             static const struct { const char *name; size_t where; } known[] = {
                 {"__text", offsetof(program, code)}, {"__stubs", offsetof(program, stubs)}, {"__init_offsets", offsetof(program, inits)},
-                {"__unwind_info", offsetof(program, unwind)}, {"__thread_vars", offsetof(program, thread_vars)},
-                {"__thread_data", offsetof(program, thread_data)},
+                {"__unwind_info", offsetof(program, unwind)},
             };
             range r = {(uint32_t)(c->addr - p.text->vmaddr), (uint32_t)c->size};
             for (size_t j = 0; j < sizeof known / sizeof *known; j++) if (is_named(c->sectname, known[j].name)) memcpy((char *)&p + known[j].where, &r, sizeof r);
-            if (is_named(c->sectname, "__thread_bss") && !p.thread_data.size) p.thread_data = r;
+            if (is_named(c->sectname, "__thread_vars")) die("the launcher does not know thread variables");
         }
     }
     if (!p.text || !p.writable || !p.linkedit || !p.fixups || !p.entry || !p.code.size) die("a part of the program is missing");
@@ -141,9 +140,6 @@ static void pack_macos(const char *in, const char *out, const char *cuts) {
 
     pointer *pointers;
     int n = read_pointers(&p, image, h.size, &pointers);
-    /* The descriptor of a thread variable gets its address instead of its offset. */
-    for (uint32_t at = p.thread_vars.at; at < p.thread_vars.at + p.thread_vars.size; at += 24)
-        pointers[n++] = (pointer){at + 16, 0, p.thread_data.at + load32(image + at + 16)};
     if (!n) die("no pointers");
     qsort(pointers, (size_t)n, sizeof *pointers, by_place);
     for (int i = 0; i < n; i++) {
@@ -160,8 +156,8 @@ static void pack_macos(const char *in, const char *out, const char *cuts) {
     h.names = end;
     for (uint32_t i = 0; i < f->imports_count; i++) {
         const char *name = (const char *)p.fixups + f->symbols_offset + (load32(p.fixups + f->imports_offset + 4 * i) >> 9);
-        if (!strcmp(name, "__tlv_bootstrap")) name = "_\1";
-        if (!strcmp(name, "_sigaction")) name = "_\2", has_sigaction = 1;
+        const char ours[] = {'_', OURS, 0};
+        if (!strcmp(name, "_sigaction")) name = ours, has_sigaction = 1;
         size_t size = strlen(name + 1) + 1;
         if (end + size > h.size) die("no room for the names of the imports");
         memcpy(image + end, name + 1, size);

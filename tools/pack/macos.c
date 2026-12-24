@@ -31,6 +31,9 @@ static struct unpack_model model;
 static atomic_uint unpacked_sections;
 static protect_fn protect;
 static sigaction_fn set_action;
+static int (*send)(int);
+static pid_t (*process)(void);
+static pid_t owner;
 static atomic_uchar state[MAX_BLOCKS];
 static atomic_uint taken;
 static uint32_t ahead;
@@ -66,12 +69,21 @@ static void load_section(uint32_t i) {
     atomic_fetch_add(&unpacked_sections, 1);
 }
 
-/* Makes a block ready, or waits until the thread that is at it has done so. Until then no other thread can run or read any of it. */
+/* Makes a block ready, or waits until the thread that is at it has done so. Until then no other thread can run any of it. */
 static void load(uint32_t i) {
-    unsigned char packed = PACKED;
-    if (!atomic_compare_exchange_strong(&state[i], &packed, BUSY)) {
-        while (atomic_load(&state[i]) != READY) __asm__ volatile("yield");
-        return;
+    for (;;) {
+        unsigned char seen = PACKED;
+        if (atomic_compare_exchange_strong(&state[i], &seen, BUSY)) break;
+        if (seen == READY) return;
+        /* A fork copies the blocks that other threads were at, but not the threads: the child starts those over. */
+        if (process() != owner) {
+            owner = process();
+            for (uint32_t k = 0; k < pack.nblocks; k++) {
+                seen = BUSY;
+                atomic_compare_exchange_strong(&state[k], &seen, PACKED);
+            }
+        }
+        __asm__ volatile("yield");
     }
     const struct packed_block *b = &pack.blocks[i];
     uint8_t *p = image + b->at;
@@ -110,6 +122,7 @@ static void *help(void *unused) {
 
 /* Runs with all signals blocked, for the same reason. */
 static void on_fault(int sig, siginfo_t *info, void *context) {
+    (void)info;
     int saved = errno;
     const _STRUCT_MCONTEXT64 *cpu = ((const ucontext_t *)context)->uc_mcontext;
     uint64_t at = cpu->__es.__far - (uint64_t)image;
@@ -119,13 +132,13 @@ static void on_fault(int sig, siginfo_t *info, void *context) {
         while (i + 1 < pack.nblocks && at >= pack.blocks[i + 1].at) i++;
         load(i);
     } else {
-        /* A crash is the program's own matter: the instruction faults again, into its handler, which may be in any block. */
+        /* A crash, or a signal that somebody sent, and nothing tells which: the kernel reports the address of an older fault with a sent one. Both
+           are the program's own matter from now on. Its handler may be in any block, and gets the signal as soon as this one returns. */
         for (uint32_t i = CODE; i < pack.nblocks; i++) load(i);
         atomic_store(&given_back, 1);
         set_action(SIGSEGV, &theirs[0], NULL);
         set_action(SIGBUS, &theirs[1], NULL);
-        /* A signal that somebody sent does not come again by itself. */
-        if (!info->si_addr) CALL(int (*)(int), "raise")(sig);
+        send(sig);
     }
     errno = saved;
 }
@@ -140,17 +153,12 @@ static int hook_sigaction(int sig, const struct sigaction *new, struct sigaction
     return 0;
 }
 
-/* Where the program asks for a thread variable. All threads share one set, in the data: the packer has put the addresses in the descriptors. */
-extern char thread_variable[] __asm("_thread_variable");
-__asm__(".text\n.p2align 2\n_thread_variable:\nldr x0, [x0, #16]\nret\n");
-
 /* Fills in the pointers of the data. */
 static void bind(void) {
     void *imports[MAX_IMPORTS];
     char *name = (char *)image + pack.names;
     for (uint32_t i = 0; name < (char *)image + pack.names_end; i++) {
-        /* The packer writes 1 and 2 for the two that are ours. */
-        imports[i] = *name == 1 ? (void *)thread_variable : *name == 2 ? (void *)hook_sigaction : find(name);
+        imports[i] = *name == OURS ? (void *)hook_sigaction : find(name);
         /* The program expects zeros where the names are. */
         while (*name) *name++ = 0;
         name++;
@@ -168,6 +176,9 @@ static void bind(void) {
 int main(int argc, char **argv, char **envp) {
     protect = CALL(protect_fn, "mprotect");
     set_action = CALL(sigaction_fn, "sigaction");
+    send = CALL(int (*)(int), "raise");
+    process = CALL(pid_t (*)(void), "getpid");
+    owner = process();
     image = CALL(void *(*)(void *, size_t, int, int, int, off_t), "mmap")(NULL, pack.size, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (image == MAP_FAILED) return 127;
     uint32_t shared = pack.blocks[SHARED].at;

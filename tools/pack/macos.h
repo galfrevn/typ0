@@ -12,6 +12,9 @@ enum {
    Every block ends in the payload where the next one starts. */
 enum { DATA, CONSTANTS, SHARED = CONSTANTS + 2, CODE };
 
+/* Stands for the name of sigaction among the imports, as the launcher has its own. */
+enum { OURS = 1 };
+
 struct packed_block {
     uint32_t at, raw, src;
 };
