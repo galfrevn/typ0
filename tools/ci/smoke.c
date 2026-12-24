@@ -43,7 +43,8 @@ static const char PAGE[] = "<html><body><p>caf&#233; &euro;</p></body></html>";
 static const char *models = MODELS, *first_reply = CALLS, *last_reply = ANSWER;
 static const char *refusal;    /* the status and the message for each request to the model */
 static const char *wanted_key; /* every other one is refused */
-static int pause_ms; /* between the events of an answer */
+static int pause_ms; /* between the events of an answer, and before a refusal */
+static char keys_sent[1 << 16]; /* "PATH KEY" of each request with a key */
 static const char *binary;
 static char root[] = "/tmp/typ0-smoke.XXXXXX";
 static int port;
@@ -122,6 +123,7 @@ static void reply(FILE *client, const char *body, int page, int known) {
     const char *kind = page ? "text/html" : "application/json", *content = page ? PAGE : models;
     if (!known || (*body && refusal)) {
         const char *why = known ? refusal : "401 Unauthorized\r\n\r\n{\"error\":{\"message\":\"Authentication failed.\"}}";
+        if (*body) usleep((useconds_t)pause_ms * 1000);
         fprintf(client, "HTTP/1.1 %.*s\r\ncontent-length: %zu%s", (int)strcspn(why, "\r"), why, strlen(strstr(why, "\r\n\r\n") + 4), strchr(why, '\r'));
         fflush(client);
         return;
@@ -142,11 +144,13 @@ static void reply(FILE *client, const char *body, int page, int known) {
 
 static void *serve(void *arg) {
     FILE *in = fdopen((int)(long)arg, "r"), *out = fdopen(dup((int)(long)arg), "w");
-    char line[4096], *body = calloc(1, sizeof last_request);
+    char line[4096], path[128] = "", *body = calloc(1, sizeof last_request);
     size_t length = 0;
     int page = 0, open = 0, known = 0;
     while (fgets(line, sizeof line, in)) {
         if (!strncmp(line, "GET ", 4)) page = !strncmp(line + 4, "/page", 5);
+        if (strstr(line, " HTTP/1.1")) snprintf(path, sizeof path, "%s", strchr(line, '/')), path[strcspn(path, " ")] = 0;
+        if (!strncasecmp(line, "authorization: Bearer ", 22) && strlen(keys_sent) + sizeof path + strlen(line) < sizeof keys_sent) sprintf(keys_sent + strlen(keys_sent), "%s %s", path, line + 22);
         if (strstr(line, " HTTP/1.1")) open = page || strstr(line, "/models"), known = 0;
         if (wanted_key && !strncasecmp(line, "authorization: Bearer ", 22)) known = !strncmp(line + 22, wanted_key, strcspn(line + 22, "\r")) && strlen(wanted_key) == strcspn(line + 22, "\r");
         if (!strncasecmp(line, "content-length:", 15)) length = strtoul(line + 15, NULL, 10);
@@ -700,6 +704,7 @@ static void key(void) {
     check(shows(fd, "goes out once the key works", 10), "without a key the first thing is the question for one", seen);
     type(fd, "\33[200~vck_nobody-can-check\33[201~\r");
     check(shows(fd, "No answer from the gateway", 10), "without a network the program says so", seen);
+    usleep(500000); /* an enter right after it would be one for the question */
     type(fd, "\r");
     check(shows(fd, "say hello", 5), "and enter sends the prompt, which was not lost", seen);
     type(fd, "\33");
@@ -741,9 +746,10 @@ static void late_key(void) {
         while (poll(&ready, 1, 0) > 0 && read(fd, fresh, sizeof fresh) > 0) {}
     }
     check(access(in_root("late-yes/made"), F_OK) != 0, "what is typed while the key is looked at says yes to no command", seen);
-    usleep(1200000);
+    type(fd, "\33");
+    usleep(600000);
     type(fd, "1");
-    check(shows(fd, "finished.", 15) && !access(in_root("late-yes/made"), F_OK), "after a pause it does", seen);
+    check(shows(fd, "finished.", 15) && !access(in_root("late-yes/made"), F_OK), "once the question is left it does", seen);
     struct winsize small = {.ws_row = 6, .ws_col = 20};
     ioctl(fd, TIOCSWINSZ, &small);
     usleep(500000);
@@ -753,6 +759,88 @@ static void late_key(void) {
     check(shows(fd, "***", 5), "a window of 20 by 6 shows that something is typed", seen);
     type(fd, "\33");
     usleep(200000);
+    type(fd, "\25");
+    close_session(pid, fd);
+}
+
+/* Each key has one server, and each press the question that showed. */
+static void whose_key(void) {
+    /* The proxy is a port where nobody listens: nothing reaches a real provider. */
+    static const char SETUP[] = "unset AI_GATEWAY_API_KEY; export https_proxy=http://127.0.0.1:1; mkdir ~/.typ0; echo '{\"api_key\":\"vck_the-first-key-of-the-smoke-test\",\"model\":\"corp/m\",\"providers\":{"
+                                "\"corp\":{\"base_url\":\"'${TYP0_BASE_URL%/v1}'/corp\",\"api_key\":\"sk-corp-an-old-key-of-the-smoke-test\"}}}' > ~/.typ0/config.json; ";
+    int fd;
+    models = "{\"balance\":\"5\",\n\n\"total_used\":\"1\"}";
+    pause_ms = 500;
+    keys_sent[0] = 0;
+    first_reply = last_reply = ANSWER;
+    pid_t pid = open_session("whose", SETUP, &fd);
+    type(fd, "/credits\r");
+    usleep(200000);
+    type(fd, "/logout\r");
+    usleep(1500000);
+    check(!strstr(file("whose-home/.typ0/config.json"), "vck_"), "no answer that comes late signs in again", file("whose-home/.typ0/config.json"));
+    type(fd, "/login anthropic sk-ant-a-key-that-is-for-somebody-else\r");
+    check(shows(fd, "No provider has that name", 5), "a key for a name that is no provider goes nowhere", seen);
+    type(fd, "/login\r\33[200~ANTHROPIC_API_KEY=sk-ant-a-key-that-is-for-somebody-else\33[201~\r");
+    check(shows(fd, "No provider has that name", 5), "nor does the line that sets it", seen);
+    type(fd, "\33[200~export DEEPSEEK_API_KEY=sk-a-key-of-deepseek-for-the-smoke-test\33[201~\r");
+    check(shows(fd, "key saved", 5) && strstr(file("whose-home/.typ0/config.json"), "\"deepseek\":{\"api_key\":\"sk-a-key"), "the line of a provider that is known is for that one", file("whose-home/.typ0/config.json"));
+    usleep(500000);
+    type(fd, "/login\r");
+    type(fd, "\33[200~corp sk-corp-a-new-key-of-the-smoke-test\33[201~\r");
+    check(shows(fd, "key saved", 5) && strstr(file("whose-home/.typ0/config.json"), "\"sk-corp-a-new-key-of-the-smoke-test\""), "a name before the key says whose it is", file("whose-home/.typ0/config.json"));
+    /* The question for corp stays open while the next prompt fails for the same key. */
+    refusal = "401 Unauthorized\r\n\r\n{}";
+    pause_ms = 0;
+    type(fd, "go\r");
+    check(shows(fd, "API key for corp", 5), "a refused key opens the question", seen);
+    type(fd, "go on\r");
+    check(shows(fd, "did not accept the key", 5), "what is typed at that moment is a prompt", seen);
+    type(fd, "\33[200~sk-corp-the-last-key-of-the-smoke-test\33[201~\r");
+    check(shows(fd, "did not accept the key", 5) && strstr(seen, "key saved"), "a key that is pasted right after its failure is a key, and the turn tries it", seen);
+    usleep(300000);
+    for (int i = 0; i < 3; i++) type(fd, "\33"), usleep(150000);
+    type(fd, "/model openrouter/m\r");
+    usleep(300000);
+    refusal = NULL;
+    type(fd, "/login openrouter\r");
+    check(shows(fd, "API key for openrouter", 5), "esc leaves the question, however fast", seen);
+    type(fd, "continue\r");
+    check(shows(fd, "goes out once the key works", 5), "a word is a prompt and no key", seen);
+    check(!strstr(file("whose-home/.typ0/config.json"), "continue"), "nothing saves it", file("whose-home/.typ0/config.json"));
+    type(fd, "\33");
+    usleep(200000);
+    type(fd, "\25/logout corp\r");
+    check(shows(fd, "Signed out", 5) && !strstr(file("whose-home/.typ0/config.json"), "sk-corp"), "/logout takes a name", file("whose-home/.typ0/config.json"));
+    type(fd, "\25");
+    close_session(pid, fd);
+    check(!strstr(keys_sent, "sk-ant-") && !strstr(keys_sent, "/v1/credits sk-") && !strstr(keys_sent, "/corp/chat/completions vck_"), "every key went to its own server", keys_sent);
+    check(!strstr(last_request, "sk-corp"), "and none into a prompt", last_request);
+    /* A turn that ends returns the prompts that waited for it, but not above a /login that is being written. */
+    refusal = "402 Payment Required\r\n\r\n{}";
+    pause_ms = 1000;
+    first_reply = CALL("0", "bash", "{\\\"command\\\":\\\"touch made\\\"}") FINISH("tool_calls");
+    pid = open_session("whose-line", "", &fd);
+    type(fd, "one\r");
+    usleep(300000);
+    type(fd, "two\r/login ");
+    check(shows(fd, "Out of credits", 10), "the turn fails while a prompt waits and a /login is written", seen);
+    type(fd, "\33[200~vck_a-key-typed-while-a-turn-failed\33[201~\r");
+    check(shows(fd, "stays here", 5) && strstr(seen, "two") && !strstr(seen, "vck_"), "the line gets its key, and then the prompt is back", seen);
+    check(shows(fd, "key saved", 10), "that key is saved", seen);
+    refusal = NULL;
+    type(fd, "\25/mode ask\r");
+    usleep(300000);
+    type(fd, "three\r/login\r");
+    check(shows(fd, "Paste your API key", 5), "/login asks while a turn runs", seen);
+    usleep(3000000);
+    type(fd, "\33");
+    usleep(60000);
+    type(fd, "1");
+    usleep(1500000);
+    check(access(in_root("whose-line/made"), F_OK) != 0, "a press right after the question is no yes to the panel under it", seen);
+    type(fd, "\33");
+    usleep(500000);
     type(fd, "\25");
     close_session(pid, fd);
 }
@@ -836,7 +924,7 @@ static const struct {
     {"headless", headless}, {"interactive", interactive}, {"keys", keys}, {"page", page}, {"comment", comment}, {"long", long_reply}, {"undo", undo}, {"many", undo_many},
     {"diff", diff}, {"resume", resume}, {"bang", bang}, {"theme", theme}, {"earlier", earlier}, {"upgrade", upgrade}, {"each", each}, {"secrets", secrets}, {"pr", pull_request},
     {"tricks", tricks}, {"git-settings", git_settings}, {"other-git", other_git}, {"strict", strict},
-    {"codes", codes}, {"doctor", doctor}, {"broken", broken}, {"endless", endless}, {"login", sign_in}, {"address", address}, {"key", key}, {"late-key", late_key}, {"starts", starts}, {"refused", refused},
+    {"codes", codes}, {"doctor", doctor}, {"broken", broken}, {"endless", endless}, {"login", sign_in}, {"address", address}, {"key", key}, {"late-key", late_key}, {"whose-key", whose_key}, {"starts", starts}, {"refused", refused},
 };
 
 int main(int argc, char **argv) {
