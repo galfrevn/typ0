@@ -28,8 +28,6 @@ else
         target=(--target=arm64-apple-macosx15.0 -mcpu=apple-m1 -mno-outline)
         link=(-Wl,-dead_strip -Wl,-no_data_const -Wl,-no_function_starts)
         order=-Wl,-order_file,
-        # Two words for a text instead of its address are more code. On Linux they save the relocation of a constant text, which is as much.
-        passes="$("$llvm/opt" -passes="$passes" -print-pipeline-passes -disable-output /dev/null | sed 's/,argpromotion//g; s/argpromotion,//g')"
     else
         cc="$llvm/clang"
         target=(-ffunction-sections -fdata-sections -fPIE -fno-ident)
@@ -40,6 +38,8 @@ else
         [ "$(uname -m)" = x86_64 ] || link+=(-Wl,--no-relax)
     fi
     optimizer=(-inline-threshold=0)
+    # Two words for a text instead of its address are more code.
+    passes="$("$llvm/opt" -passes="$passes" -print-pipeline-passes -disable-output /dev/null | sed 's/,argpromotion//g; s/argpromotion,//g')"
     if [ "$(uname -m)" = x86_64 ]; then
         plain+=(-x86-cmov-converter=false -disable-x86-lea-opt -disable-block-placement -disable-constant-hoisting -terminal-rule=false -tail-merge-size=2)
         optimizer=(-inline-threshold=5 -bonus-inst-threshold=0)
@@ -66,7 +66,8 @@ else
         -passes="$passes" "$work/early.ll" -S -o "$work/opt.ll"
     tool shrink late "$work/opt.ll" "$work/late.ll"
     "$llvm/opt" -passes='function(simplifycfg,dce,adce,simplifycfg),mergefunc,globaldce,function(instnamer)' "$work/late.ll" -S -o "$work/named.ll"
-    "$work/shrink2" slots "$work/named.ll" "$work/small.ll"
+    "$work/shrink2" slots "$work/named.ll" "$work/slots.ll"
+    "$work/shrink2" texts "$work/slots.ll" "$work/small.ll"
     if [ "$(uname -m)" = x86_64 ]; then
         # Only 6 registers survive a call there. ARM64 has 10, and would get slower for a few hundred bytes.
         "$work/shrink2" calls "$work/small.ll" "$work/calls.ll"
