@@ -483,6 +483,9 @@ priv fn unsafe_syntax(b: [u8]) -> bool {
             continue
         }
         if c == '\'' || c == '"' { quote = c; i += 1; continue }
+        // Where the shell reads quotes in another way than the functions here: comments, heredocs and $'\''.
+        let next: u8 = if i + 1 < n { b[i + 1] } else { 0 }
+        if (c == '#' && (i == 0 || one_of(" \t\n;|&", b[i - 1]))) || (c == '<' && next == '<') || (c == '$' && next == '\'') { return true }
         if c == '`' { return true }
         if c == '&' {
             if i + 1 < n && b[i + 1] == '&' { i += 2; continue }
@@ -495,7 +498,8 @@ priv fn unsafe_syntax(b: [u8]) -> bool {
         if c == '>' {
             let j = i + 1
             if j < n && b[j] == '&' {
-                if j + 1 < n && b[j + 1] >= '0' && b[j + 1] <= '9' {
+                // ">&2x" is a file.
+                if j + 1 < n && b[j + 1] >= '0' && b[j + 1] <= '9' && (j + 2 == n || one_of(" \t\n;|&", b[j + 2])) {
                     i = j + 2
                     continue
                 }
@@ -518,7 +522,7 @@ priv fn unsafe_syntax(b: [u8]) -> bool {
     false
 }
 
-priv const READ_PROGS: str = "1find\x002git\x003sort\x004tree\x005uniq\x006date\x007rg\x000ls\x000cat\x000head\x000tail\x000wc\x000grep\x000pwd\x000echo\x000which\x000file\x000stat\x000du\x000df\x000cut\x000jq\x000uname"
+priv const READ_PROGS: str = "1find\x002git\x003sort\x003tree\x005uniq\x006date\x007rg\x000ls\x000cat\x000head\x000tail\x000wc\x000grep\x000pwd\x000echo\x000which\x000file\x000stat\x000du\x000df\x000cut\x000jq\x000uname"
 
 priv fn read_kind(w: [u8]) -> u8 {
     let t: [u8] = READ_PROGS
@@ -546,9 +550,9 @@ priv fn segment_read_only(seg: [u8], mut buf: std.bytes.Bytes) -> bool {
     let kind: u8 = 0
     while next_word(seg, mut pos, mut buf) {
         let w = buf.view_of()
-        if var_prefix(w) || wrapper_word(w) { continue }
-        let base = w[base_start(w)..]
-        kind = read_kind(base)
+        if wrapper_word(w) { continue }
+        // Not with a variable, which can name a program that git runs, and not ./cat.
+        kind = read_kind(w)
         if kind == 8 { return false }
         if kind == 0 { return true }
         break
@@ -564,10 +568,8 @@ priv fn segment_read_only(seg: [u8], mut buf: std.bytes.Bytes) -> bool {
             if listed(w, "-delete\x00-exec*\x00-ok*\x00-fprint*\x00-fls*") { return false }
         } else if kind == 2 {
             if sub == 0 {
-                if w.len > 0u64 && w[0] == '-' {
-                    if listed(w, "-C\x00-c") { skip = true }
-                    continue
-                }
+                // Another folder can be a repository that came with this one, and git runs what its settings name.
+                if listed(w, "--no-pager\x00-P") { continue }
                 if listed(w, "status\x00log\x00diff\x00show\x00branch") {
                     sub = if listed(w, "branch") { 1 } else { 2 }
                     continue
@@ -580,9 +582,8 @@ priv fn segment_read_only(seg: [u8], mut buf: std.bytes.Bytes) -> bool {
                 if listed(w, "--output\x00--output=*\x00-o\x00--ext-diff") { return false }
             }
         } else if kind == 3 {
-            if listed(w, "-o*\x00--output*\x00-T*\x00--compress-program*") { return false }
-        } else if kind == 4 {
-            if listed(w, "-o*\x00--output*") { return false }
+            // -ro is -r -o, and --out is --output.
+            if listed(w, "--o*\x00--t*\x00--co*") || (w.len > 1 && w[0] == '-' && w[1] != '-' && (one_of(w, 'o') || one_of(w, 'T') || one_of(w, 'R'))) { return false }
         } else if kind == 5 {
             if listed(w, "-f\x00-s\x00-w") { skip = true }
             else if w.len == 0u64 || w[0] != '-' { positional += 1 }
@@ -665,7 +666,8 @@ pub fn needs_keys(command: str, git: bool) -> bool {
         if !next_word(part, mut at, mut buf) { return false }
         if listed(buf.view_of(), "gh") {
             while next_word(part, mut at, mut buf) {
-                if listed(buf.view_of(), "checkout\x00browse\x00--web\x00-w") { return false }
+                // `--jq env` prints the user's variables.
+                if listed(buf.view_of(), "checkout\x00browse\x00--web\x00-w") || std.text.from_utf8_lossy(buf.view_of()).contains("env") { return false }
             }
             any = true
         } else if git && listed(buf.view_of(), "git") {
