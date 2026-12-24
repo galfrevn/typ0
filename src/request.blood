@@ -1,5 +1,8 @@
-/// Builds the body of POST {base}/chat/completions for Vercel AI Gateway (OpenAI-compatible).
+/// Builds the body of POST {base}/chat/completions for Vercel AI Gateway and other OpenAI-compatible servers.
 namespace app.request
+
+/// How much of the request a server understands. Bare: only what every server must.
+@derive(Copy, Eq) pub enum Dialect { Gateway, OpenRouter, OpenAi, Bare }
 
 pub struct Options {
     pub model: str
@@ -8,6 +11,9 @@ pub struct Options {
     pub max_output: u64 = 0
     /// JSON array text from `app.tools.schemas()`, or "" for none.
     pub tools: str = ""
+    pub dialect: Dialect = .Gateway
+    /// DeepSeek and Moonshot want the model's thoughts back.
+    pub echo: bool = false
 }
 
 priv const CONTENT_PARTS_OPEN: str = "[{\"type\":\"text\",\"text\":"
@@ -15,7 +21,7 @@ priv const CACHE_CONTROL: str = ",\"cache_control\":{\"type\":\"ephemeral\"}"
 
 /// Writes over `out`, which the next step can use again.
 pub fn body(mut out: std.bytes.Bytes, msgs: [app.types.Msg], o: Options) {
-    let anthropic: bool = o.model.starts_with("anthropic/")
+    let marks: bool = wants_marks(o)
     let last: Option<u64> = last_break(msgs)
     out.clear()
     out.reserve(cap_body(msgs, o))
@@ -26,23 +32,36 @@ pub fn body(mut out: std.bytes.Bytes, msgs: [app.types.Msg], o: Options) {
         if i > 0 {
             out.push_byte(',')
         }
-        write_msg(mut out, msgs[i], anthropic, is_at(last, i))
+        write_msg(mut out, msgs[i], marks, is_at(last, i), o.echo)
     }
-    out.push_str("],\"stream\":true,\"stream_options\":{\"include_usage\":true}")
+    out.push_str("],\"stream\":true")
+    if o.dialect != .Bare { out.push_str(",\"stream_options\":{\"include_usage\":true}") }
     if !o.tools.is_empty() {
         out.push_str(",\"tools\":")
         out.push_str(o.tools)
     }
-    if !o.effort.is_empty() {
-        out.push_str(",\"reasoning\":{\"effort\":")
+    if !o.effort.is_empty() && o.dialect != .Bare {
+        let flat = o.dialect == .OpenAi
+        out.push_str(if flat { ",\"reasoning_effort\":" } else { ",\"reasoning\":{\"effort\":" })
         app.json.quote(mut out, o.effort)
-        out.push_byte('}')
+        if !flat { out.push_byte('}') }
     }
     if o.max_output > 0 {
         out.push_str(",\"max_tokens\":")
         out.push_u64(o.max_output)
     }
-    out.push_str(",\"providerOptions\":{\"gateway\":{\"caching\":\"auto\"}}}")
+    if o.dialect == .Gateway { out.push_str(",\"providerOptions\":{\"gateway\":{\"caching\":\"auto\"}}") }
+    out.push_byte('}')
+}
+
+/// These models cache only up to a mark; for the others the servers find the common start by themselves.
+priv fn wants_marks(o: Options) -> bool {
+    match o.dialect {
+        .Gateway => o.model.starts_with("anthropic/"),
+        .OpenRouter => o.model.contains("claude") || o.model.starts_with("qwen/"),
+        .OpenAi => o.model.contains("claude"),
+        .Bare => false,
+    }
 }
 
 /// "Name: value\n" lines: content type, accept, authorization and app attribution.
@@ -62,7 +81,7 @@ pub fn headers(key: str) -> str {
     out.into_str() ?? ""
 }
 
-priv fn has_line_break(s: str) -> bool {
+pub fn has_line_break(s: str) -> bool {
     for i in 0..s.len() {
         let b: u8 = s.byte(i)
         if b == '\n' || b == '\r' {
@@ -89,23 +108,23 @@ priv fn is_at(last: Option<u64>, i: u64) -> bool {
     }
 }
 
-priv fn write_msg(mut out: std.bytes.Bytes, m: app.types.Msg, anthropic: bool, mark_last: bool) {
+priv fn write_msg(mut out: std.bytes.Bytes, m: app.types.Msg, marks: bool, mark_last: bool, echo: bool) {
     match m.role {
         .System => {
             out.push_str("{\"role\":\"system\",\"content\":")
-            write_content(mut out, m.text, anthropic, anthropic)
+            write_content(mut out, m.text, marks, marks)
             out.push_byte('}')
         }
         .User => {
             out.push_str("{\"role\":\"user\",\"content\":")
-            write_content(mut out, m.text, anthropic, anthropic && mark_last)
+            write_content(mut out, m.text, marks, marks && mark_last)
             out.push_byte('}')
         }
         .Tool => {
             out.push_str("{\"role\":\"tool\",\"tool_call_id\":")
             app.json.quote(mut out, m.call_id)
             out.push_str(",\"content\":")
-            write_content(mut out, m.text, anthropic, anthropic && mark_last)
+            write_content(mut out, m.text, marks, marks && mark_last)
             out.push_byte('}')
         }
         .Assistant => {
@@ -114,6 +133,10 @@ priv fn write_msg(mut out: std.bytes.Bytes, m: app.types.Msg, anthropic: bool, m
                 out.push_str("null")
             } else {
                 app.json.quote(mut out, m.text)
+            }
+            if echo {
+                out.push_str(",\"reasoning_content\":")
+                app.json.quote(mut out, m.reasoning)
             }
             if !m.calls.is_empty() {
                 out.push_str(",\"tool_calls\":[")
@@ -161,7 +184,7 @@ priv fn write_content(mut out: std.bytes.Bytes, text: str, parts: bool, mark: bo
 priv fn cap_body(msgs: [app.types.Msg], o: Options) -> u64 {
     let n: u64 = 256 + o.model.len() + o.tools.len() + o.effort.len()
     for m in msgs {
-        n += 96 + m.text.len() + m.call_id.len()
+        n += 96 + m.text.len() + m.call_id.len() + (if o.echo { m.reasoning.len() } else { 0 })
         for c in m.calls {
             n += 64 + c.id.len() + c.name.len() + c.args.len()
         }

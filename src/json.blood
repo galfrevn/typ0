@@ -326,8 +326,9 @@ priv fn skip_string(bytes: [u8], from: u64) -> Option<u64> {
     }
 }
 
+/// The end of the value that starts at `from`.
 @overflow(wrap)
-priv fn skip_value(bytes: [u8], from: u64, depth: u64) -> Option<u64> {
+pub fn skip_value(bytes: [u8], from: u64, depth: u64) -> Option<u64> {
     try {
         .Some(check_val(bytes, from, depth, MAX_DEPTH)?)
     } catch {
@@ -484,6 +485,50 @@ pub fn text_at(text: str, key: str) -> Option<str> {
     decode_string(bytes, s, e)
 }
 
+/// The JSON text of the value at `key`, "" when absent.
+pub fn raw_at(text: str, key: str) -> str {
+    let .Some(span) = find_field(text, key) else { return "" }
+    text[span.0..span.1].clone()
+}
+
+/// The object `text` with `key` set to the JSON text `value`, in the same place when it was there; "" removes it.
+/// None when `text` is no object.
+pub fn with_field(text: str, key: str, value: str) -> Option<str> {
+    let bytes: [u8] = text
+    let out = std.bytes.Bytes.with_capacity(text.len() + key.len() + value.len() + 8)
+    let done = value.is_empty()
+    let pos: u64 = 0
+    let more = true
+    out.push_byte('{')
+    while more {
+        let .Some(step) = next_field(bytes, pos) else { return .None }
+        pos = step.1
+        let raw: view str = ""
+        if step.0 is .Some(f) {
+            raw = text[f.val_start..f.val_end]
+            if key_eq(bytes, f.key_start, f.key_end, key) {
+                raw = if done { "" } else { value }
+                done = true
+            }
+            if raw.len() > 0 {
+                if out.len() > 1 { out.push_byte(',') }
+                out.push_bytes(bytes[f.key_start..f.key_end])
+                out.push_byte(':')
+                out.push_str(raw)
+            }
+        } else { more = false }
+    }
+    if !done {
+        if out.len() > 1 { out.push_byte(',') }
+        quote(mut out, key)
+        out.push_byte(':')
+        out.push_str(value)
+    }
+    out.push_byte('}')
+    let made = out.into_str() ?? return .None
+    .Some(made)
+}
+
 /// The non-negative integer at `start..end`, also accepting a numeric string.
 @overflow(wrap)
 pub fn number_span(bytes: [u8], start: u64, end: u64) -> Option<u64> {
@@ -584,6 +629,13 @@ pub fn next_field(bytes: [u8], from: u64) -> Option<(Option<Field>, u64)> {
 @overflow(wrap)
 pub fn key_is(bytes: [u8], start: u64, end: u64, want: str) -> bool {
     key_eq(bytes, start, end, want)
+}
+
+/// `s` as a quoted JSON string.
+pub fn quoted(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 2)
+    quote(mut out, s)
+    out.into_str() ?? ""
 }
 
 /// The decoded string value at `start..end`, or None when it is not a JSON string.

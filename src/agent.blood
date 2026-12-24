@@ -23,6 +23,8 @@ pub enum Event {
     Failed(str)
 }
 
+priv const SEARCH_MODEL: str = "deepseek/deepseek-v4.1-flash"
+priv const FAILED: str = "Request failed: "
 const MAX_STEPS: u64 = 200
 const RETRY_WAITS: [u64; 4] = [500, 1000, 2000, 4000]
 const READ_BUF: u64 = 8192
@@ -87,6 +89,13 @@ pub struct Agent {
     /// Context window of the current model, 0 when unknown.
     pub context: u64 = 0
 
+    /// Where the last request went.
+    pub route: app.providers.Route = app.providers.Route {}
+    /// What the server at `route` has refused: fields that not every server knows, thoughts left out.
+    bare: bool = false
+    echo: bool = false
+    /// The tools of the last request, for replies that print their calls; "" for the gateway.
+    offered: str = ""
     net_h: i32 = -1
     job: Job = .None
     sd: app.stream.Decoder = app.stream.Decoder.new()
@@ -164,6 +173,24 @@ pub fn Agent.submit(mut a: Agent, prompt: str) needs { app.sys.C, std.sys.Fs, st
     agent_prepare_turn(mut a)
     agent_flush_job_notes(mut a)
     a.msgs.push(app.types.Msg { role: .User, text: prompt.clone() })
+    agent_save_new(mut a)
+    agent_begin_job(mut a, .Chat, .Idle)
+}
+
+/// Goes on with a turn that failed, with whatever model is set now.
+pub fn Agent.go_on(mut a: Agent) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    if a.phase != .Idle || a.msgs.len() < 2 { return }
+    if a.msgs[a.msgs.len() - 1].role == .Assistant {
+        if a.msgs[a.msgs.len() - 1].text.starts_with(FAILED) {
+            a.msgs.truncate(a.msgs.len() - 1)
+            if !a.session.is_empty() { app.session.replace(a.session, a.cwd, a.msgs) }
+            a.saved = a.msgs.len()
+        } else {
+            // Few servers continue a reply that was cut off.
+            a.msgs.push(app.types.Msg { role: .User, text: "Go on from where you stopped." })
+        }
+    }
+    agent_prepare_turn(mut a)
     agent_save_new(mut a)
     agent_begin_job(mut a, .Chat, .Idle)
 }
@@ -582,7 +609,7 @@ priv fn agent_begin_job(mut a: Agent, job: Job, after: AfterCompact) needs { app
     let err = agent_open_net(mut a, job)
     if err.len() > 0 {
         agent_close_net(mut a)
-        if !agent_schedule_retry(mut a) {
+        if a.route.problem.len() > 0 || !agent_schedule_retry(mut a) {
             a.pending_fail = err
         }
     }
@@ -609,13 +636,22 @@ priv fn agent_open_net(mut a: Agent, job: Job) -> str needs { app.sys.C, std.sys
         let _ = app.prune.run(mut a.msgs, context, idle)
     }
     a.last_req_ms = now
+    let route = app.providers.route(a.cfg, a.cfg.model)
+    if route.base != a.route.base || route.model != a.route.model {
+        a.bare = false
+        a.echo = false
+    }
+    a.route = route
+    if a.route.problem.len() > 0 { return a.route.problem.clone() }
+    if a.route.context > 0 { a.context = a.route.context }
+    let other = a.route.name.len() > 0
     if job == .Chat && a.hub.is_empty() {
         a.hub.push(app.mcp.Hub.new(a.cwd))
     }
     let tools: str = if job == .Compact {
         ""
     } else {
-        let base = app.tools.schemas()
+        let base = app.tools.schemas(!other || a.cfg.key.len() > 0)
         let extra = if !a.hub.is_empty() && app.mcp.Hub.any(a.hub[0]) { app.mcp.schema(a.hub[0]) } else { "" }
         if extra.len() > 0 && base.len() > 1 {
             let out = std.bytes.Bytes.with_capacity(base.len() + extra.len() + 2)
@@ -629,16 +665,22 @@ priv fn agent_open_net(mut a: Agent, job: Job) -> str needs { app.sys.C, std.sys
         }
     }
     let opts = app.request.Options {
-        model: a.cfg.model.clone(),
+        model: a.route.model.clone(),
         effort: a.cfg.effort.clone(),
         tools: tools,
+        dialect: if !other { .Gateway } else if a.bare { .Bare } else if a.route.is_openrouter() { .OpenRouter } else { .OpenAi },
+        echo: a.echo,
     }
     let n = a.msgs.len()
     if job == .Compact { a.msgs.push(app.types.Msg { role: .User, text: app.compact.request() }) }
     app.request.body(mut a.body, a.msgs, opts)
     a.msgs.truncate(n)
-    let headers = app.request.headers(a.cfg.key)
-    let url = std.text.concat(a.cfg.base, "/chat/completions")
+    a.sd.loose = other
+    a.offered = if other { opts.tools.clone() } else { "" }
+    let headers = "${app.request.headers(a.route.key)}${a.route.headers}"
+    // Both send the next step to the server that has this conversation in its cache.
+    if a.session.len() > 0 && (!other || a.route.is_openrouter()) { headers.push("x-session-id: ${a.session}\n") }
+    let url = std.text.concat(a.route.base, "/chat/completions")
     let h = app.sys.C.net_open(url, headers, a.body)
     if h < 0 { return "Network error" }
     a.net_h = h
@@ -687,7 +729,7 @@ priv fn agent_fail_turn(mut a: Agent, mut out: Vec<Event>, msg: str) needs { app
         } else {
             let n = a.msgs.len()
             if n == 0u64 || a.msgs[n - 1u64].role != .Assistant {
-                a.msgs.push(app.types.Msg { role: .Assistant, text: std.text.concat("Request failed: ", msg) })
+                a.msgs.push(app.types.Msg { role: .Assistant, text: std.text.concat(FAILED, msg) })
             }
             agent_save_new(mut a)
         }
@@ -1065,11 +1107,16 @@ priv fn agent_process_events(mut a: Agent, mut out: Vec<Event>) needs { app.sys.
     let evs = std.mem.take(mut a.decoded)
     for ev in move evs {
         match ev {
-            .Text(s) => {
-                a.stream_text.push_str(s)
-                if chat {
-                    a.stream_shown = true
-                    out.push(.Text(s))
+            .Text(s) => agent_take_text(mut a, s, mut out)
+            .Printed(s) => {
+                let calls = if chat { app.repair.calls(s, a.offered) } else { [] }
+                if calls.len() == 0 || agent_quoted(a, calls) {
+                    agent_take_text(mut a, s, mut out)
+                } else {
+                    for c in calls {
+                        agent_open_call(mut a, a.calls.len(), "", c.name, mut out)
+                        a.calls[a.calls.len() - 1].args = c.args.clone()
+                    }
                 }
             }
             .Reasoning(s) => {
@@ -1080,14 +1127,7 @@ priv fn agent_process_events(mut a: Agent, mut out: Vec<Event>) needs { app.sys.
                 }
             }
             .CallStart { index, id, name } => {
-                if chat {
-                    if a.calls.len() == 0 && !a.text_end_sent {
-                        a.text_end_sent = true
-                        out.push(.TextEnd)
-                    }
-                    let cid = agent_unique_id(a, move id)
-                    agent_push_call(mut a, CallItem { index: index, id: cid, name: name })
-                }
+                if chat { agent_open_call(mut a, index, id, name, mut out) }
             }
             .CallArgs { index, part } => {
                 if chat {
@@ -1113,10 +1153,36 @@ priv fn agent_process_events(mut a: Agent, mut out: Vec<Event>) needs { app.sys.
                 agent_add_usage(mut a, u)
             }
             .Failed(m) => {
-                a.stream_fail = m.clone()
+                a.stream_fail = a.route.redact(app.stream.plain(m))
             }
         }
     }
+}
+
+priv fn agent_take_text(mut a: Agent, s: str, mut out: Vec<Event>) {
+    a.stream_text.push_str(s)
+    if a.job == .Chat {
+        a.stream_shown = true
+        out.push(.Text(s.clone()))
+    }
+}
+
+priv fn agent_open_call(mut a: Agent, index: u64, id: str, name: str, mut out: Vec<Event>) {
+    if a.calls.len() == 0 && !a.text_end_sent {
+        a.text_end_sent = true
+        out.push(.TextEnd)
+    }
+    let cid = agent_unique_id(a, id.clone())
+    agent_push_call(mut a, CallItem { index: index, id: cid, name: name.clone() })
+}
+
+/// A printed call that stands word for word in a file, a web page or a prompt is a quote of it and must not run.
+priv fn agent_quoted(a: Agent, calls: Vec<app.repair.Printed>) -> bool {
+    for m in a.msgs {
+        if m.role != .Tool && m.role != .User { continue }
+        for c in calls { if m.text.contains(c.raw) { return true } }
+    }
+    false
 }
 
 priv fn agent_add_usage(mut a: Agent, u: app.types.Usage) {
@@ -1171,7 +1237,8 @@ priv fn agent_error_msg(mut a: Agent, h: i32, fallback: str) -> str needs { app.
     let n = app.sys.C.net_error(h, mut a.buf)
     let len = agent_clamp_len(n, READ_BUF)
     if len > 0 {
-        return std.text.from_utf8_lossy(a.buf[0..len])
+        let why = std.text.from_utf8_lossy(a.buf[0..len])
+        return if a.route.name.is_empty() { why } else { "${a.route.name} at ${a.route.base}: $why" }
     }
     fallback.clone()
 }
@@ -1252,6 +1319,7 @@ priv fn agent_handle_chat_eof(mut a: Agent, mut out: Vec<Event>) needs { app.sys
     agent_close_net(mut a)
     if a.stream_fail.len() > 0 {
         let msg = a.stream_fail.clone()
+        if !a.stream_shown && agent_shorten(mut a, msg) { return }
         agent_handle_transport_error(mut a, mut out, msg)
         return
     }
@@ -1329,17 +1397,41 @@ priv fn agent_has_ci(text: str, needle: str) -> bool {
 priv fn agent_too_long(text: str) -> bool {
     return agent_has_ci(text, "context length") || agent_has_ci(text, "context_length") ||
         agent_has_ci(text, "context window") || agent_has_ci(text, "maximum context") ||
-        agent_has_ci(text, "prompt is too long") || agent_has_ci(text, "maximum prompt length")
+        agent_has_ci(text, "prompt is too long") || agent_has_ci(text, "maximum prompt length") ||
+        agent_has_ci(text, "context size") || agent_has_ci(text, "context limit") || agent_has_ci(text, "input token count") ||
+        agent_has_ci(text, "reduce the length") || agent_has_ci(text, "maximum model length") || agent_has_ci(text, "model token limit") ||
+        agent_has_ci(text, "exceeds max length")
+}
+
+/// Compacts and sends the step again when `text` says that the conversation is too long. False when that is not it.
+priv fn agent_shorten(mut a: Agent, text: str) -> bool needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    if a.job != .Chat || a.len_compacted || !agent_too_long(text) { return false }
+    a.len_compacted = true
+    agent_begin_job(mut a, .Compact, .RetryStep)
+    true
+}
+
+/// What to leave out or add after a refusal by a server that is not the gateway. False when it was tried already.
+priv fn agent_adapt(mut a: Agent, status: i32, text: str) -> bool {
+    if a.route.name.is_empty() || (status != 400 && status != 422) { return false }
+    if !a.echo && text.contains("reasoning_content") {
+        a.echo = true
+        return true
+    }
+    if a.bare { return false }
+    a.bare = true
+    true
 }
 
 priv fn agent_handle_status_error(mut a: Agent, mut out: Vec<Event>, status: i32) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
-    let text = app.stream.error_text(status, a.http_body.view_of())
-    if a.job == .Chat && agent_too_long(text) && !a.len_compacted {
-        a.len_compacted = true
-        agent_begin_job(mut a, .Compact, .RetryStep)
+    let text = a.route.redact(app.stream.error_text(a.route.who(), status, a.http_body.view_of()))
+    if agent_shorten(mut a, text) { return }
+    if agent_adapt(mut a, status, text) {
+        let job = a.job
+        agent_reopen_job(mut a, mut out, job)
         return
     }
-    let retryable = status == 408 || status == 409 || status == 429 || status >= 500
+    let retryable = status == 408 || status == 409 || (status == 429 && !app.stream.no_credit(text)) || status >= 500
     if retryable && (a.job == .Compact || !a.stream_shown) {
         agent_handle_transport_error(mut a, mut out, text)
     } else {
@@ -1360,7 +1452,7 @@ priv fn agent_handle_compact_eof(mut a: Agent, mut out: Vec<Event>) needs { app.
     }
     let summary = a.stream_text.to_str() ?? ""
     let old = std.mem.take(mut a.msgs)
-    a.msgs = app.compact.apply(move old, summary)
+    a.msgs = app.compact.apply(move old, summary, a.context)
     if !a.session.is_empty() {
         app.session.replace(a.session, a.cwd, a.msgs)
     }
@@ -1664,6 +1756,8 @@ priv fn agent_begin_fetch(cfg: app.config.Config, call: app.types.ToolCall, slot
     let failed = "Search failed"
     let why = "Could not search the web"
     if search {
+        // The search is the gateway's, whatever server the model is on.
+        let model = if app.providers.name_of(cfg, cfg.model).is_empty() { cfg.model.clone() } else { SEARCH_MODEL }
         match app.websearch.request(call.args, cfg.base) {
             .Ok(pair) => {
                 url = pair.0.clone()
@@ -1671,7 +1765,7 @@ priv fn agent_begin_fetch(cfg: app.config.Config, call: app.types.ToolCall, slot
             },
             .Err(e) => return .Err(agent_failed(.Fetch, e, failed)),
         }
-        headers = "${app.request.headers(cfg.key)}${app.websearch.headers(cfg.model)}"
+        headers = "${app.request.headers(cfg.key)}${app.websearch.headers(model)}"
     } else {
         url = app.json.text_at(call.args, "url") ?? ""
         if !url.starts_with("http://") && !url.starts_with("https://") {
@@ -1885,13 +1979,7 @@ priv fn agent_poll_mcp(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, std
 
 priv fn agent_start_task(mut a: Agent, pos: u64, call: app.types.ToolCall, mut out: Vec<Event>)
 needs { app.sys.C, std.sys.Fs, std.sys.Env } {
-    let cfg = app.config.Config {
-        model: a.cfg.model.clone(),
-        effort: a.cfg.effort.clone(),
-        mode: a.cfg.mode,
-        base: a.cfg.base.clone(),
-        key: a.cfg.key.clone(),
-    }
+    let cfg = a.cfg.clone()
     if a.pool == 0 {
         let fresh = app.subagent.Pool.new()
         a.pool = match std.hot.try_box_new<app.subagent.Pool>(move fresh) {
