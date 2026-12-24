@@ -1,12 +1,12 @@
 #!/bin/sh
 # The packed program unpacks its code when it first runs, so what runs first is kept together. hot.txt lists those functions in groups with an
-# empty line between: options that answer and leave; the first screen; typing and leaving; a first prompt; the common tools and what answers look
-# like. After those come the features below, each a group of its own, and before them what has no feature. A function that is missing in the list
+# empty line between: options that answer and leave; the first screen; typing and leaving; a first prompt and its answer; the common
+# tools. After those come the features below, each a group of its own, and before them what has no feature. A function that is missing in the list
 # costs some time at its first call. A name that the program does not have is an error, unless it ends in a hash, which changes with types.
 # usage: hot.sh record             makes the list again, after changes to the code: builds typ0, starts it in many ways, writes hot.txt
-#        hot.sh order ORDER_FILE    prints the order file by groups, with a # where new constants start: for a first prompt, and for the features
-#        hot.sh pages PROGRAM       prints the addresses where the groups end and, after slashes, where those constants start and where mix_unpack is, for the
-#                                   packer
+#        hot.sh order ORDER_FILE    prints the order file by groups. Each but the first starts with a function that shrink2 makes up: typ0_part_N, or
+#                                   typ0_page_N if it needs pages of its own, or typ0_later_N if its constants do, too, as they are unpacked later
+#        hot.sh pages PROGRAM       prints for the packer where the groups start after the first one, a slash, and where mix_unpack is
 #        hot.sh list PROGRAM        prints the list that `record` writes
 set -eu
 here="$(dirname "$0")"
@@ -58,7 +58,7 @@ elif [ "$1" = list ]; then
         }' "$work/ran" | LC_ALL=C sort | awk 'last && last != $1 { print "" } { print $2; last = $1 }'
     exit
 fi
-if [ "$1" = order ]; then cat "$2"; else nm -n "$2" | awk 'NF == 3 && $3 !~ /^(_init|_fini|frame_dummy|_start)$|_tm_clones$|_global_dtors_aux$/ && ($2 ~ /[tT]/ || /typ0_constants_/) { print $3, $1 }'; fi | awk -v mode="$1" -v features="$features" "$names"'
+if [ "$1" = order ]; then cat "$2"; else nm -n "$2" | awk 'NF == 3 && $3 !~ /^(_init|_fini|frame_dummy|_start)$|_tm_clones$|_global_dtors_aux$/ && $2 ~ /[tT]/ { print $3, $1 }'; fi | awk -v mode="$1" -v features="$features" "$names"'
     BEGIN {
         count = split(features, lists, "|")
         for (i = 1; i <= count; i++) for (k = split(lists[i], modules, " "); k; k--) feature[modules[k]] = i
@@ -83,11 +83,10 @@ if [ "$1" = order ]; then cat "$2"; else nm -n "$2" | awk 'NF == 3 && $3 !~ /^(_
     }
     NR == FNR { if ($0 == "") groups++; else { of[$0] = groups; listed[++n] = $0 }; next }
     !lines_seen++ { elf = $1 !~ /^_/ }
-    $1 ~ /^_?typ0_constants_/ { constants = constants (constants ? "," : "/") offset($2); next }
+    $1 ~ /^_?typ0_(part|page|later)_/ { sub(/.*_/, "", $1); start[$1] = offset($2); next }
     $1 ~ /^_?mix_unpack$/ { mixer = "/" offset($2) }
     { name = key($1); found[name] = found[plain(name)] = 1; k = group(name) }
     mode == "order" { lines[k] = lines[k] $1 "\n"; next }
-    { if (last) end[last] = offset($2); last = k }
     END {
         for (i = 1; i <= n; i++) if (!(listed[i] in found)) {
             # The order file does not have the functions of the C files.
@@ -96,10 +95,8 @@ if [ "$1" = order ]; then cat "$2"; else nm -n "$2" | awk 'NF == 3 && $3 !~ /^(_
         }
         if (bad) exit 1
         for (k = 1; k <= groups + count + 1; k++) {
-            if (mode == "order") printf "%s%s", (k == 4 || k == groups + 1 ? "#\n" : ""), lines[k]
-            else if (k <= groups + count) {
-                if (!(k in end)) end[k] = end[k - 1]
-                printf "%d%s", end[k], (k < groups + count ? "," : constants mixer "\n")
-            }
+            if (mode != "order") { if (k > 1) printf "%d%s", start[k], (k <= groups + count ? "," : mixer "\n"); continue }
+            if (k > 1) print (elf ? "" : "_") "typ0_" (k == 3 ? "page" : k > 3 && k <= groups + 1 ? "later" : "part") "_" k
+            printf "%s", lines[k]
         }
     }' groups=1 "$hot" -

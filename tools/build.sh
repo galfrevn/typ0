@@ -25,15 +25,12 @@ else
     if [ "$(uname -s)" = Darwin ]; then
         cc=cc
         target=(--target=arm64-apple-macosx15.0 -mcpu=apple-m1 -mno-outline)
-        link=(-Wl,-dead_strip -Wl,-no_data_const -Wl,-no_function_starts -Wl,-sectalign,__TEXT,__const,4000
-            -Wl,-u,_typ0_constants_1 -Wl,-u,_typ0_constants_2 -Wl,-u,_mix_unpack)
-        order=-Wl,-order_file,
+        link=(-Wl,-dead_strip -Wl,-no_data_const -Wl,-no_function_starts -Wl,-sectalign,__TEXT,__const,4000)
     else
         cc="$llvm/clang"
         target=(-ffunction-sections -fdata-sections -fPIE -fno-ident)
         link=(-pie "--ld-path=$llvm/ld.lld" -Wl,--gc-sections -Wl,--icf=all -Wl,-O2 -Wl,-s -Wl,-z,norelro -Wl,--build-id=none
             -Wl,--no-warn-symbol-ordering -lm -ldl -pthread)
-        order=-Wl,--symbol-ordering-file,
     fi
     if [ "$(uname -m)" = x86_64 ]; then plain+=(-x86-cmov-converter=false -disable-x86-lea-opt); else plain+=(-homogeneous-prolog-epilog -frame-helper-size-threshold=6); fi
     codegen=(-mllvm -disable-lsr -mllvm -enable-machine-outliner=never)
@@ -74,23 +71,26 @@ else
                 { print }' "$work/code.s" > "$work/movs.s"
             mv "$work/movs.s" "$work/code.s"
         fi
-        "$llvm/clang" "${target[@]}" -c "$work/code.s" -o "$2"
+        # The constants that LLVM makes for a function go with the first ones, where every function may use them.
+        sed -E 's/^(\t\.section\t__TEXT,__)literal[0-9]+,.*/\1const/' "$work/code.s" > "$work/final.s"
+        "$llvm/clang" "${target[@]}" -c "$work/final.s" -o "$2"
     }
     generate "$work/small.ll" "$work/small.o"
     tool order "$work/small.o" "$work/similar.txt"
     parts=("$work/bind.o")
     if [ "$(uname -s)" = Darwin ]; then
-        # Constants go by the order of the code, and the launcher finds a part of itself in the program.
-        tools/pack/hot.sh order "$work/similar.txt" > "$work/order.txt"
-        "$work/shrink2" constants "$work/small.ll" "$work/ordered.ll" "$work/order.txt"
+        # The launcher finds a part of itself in the program.
+        tools/pack/hot.sh order "$work/similar.txt" > "$work/groups.txt"
+        "$work/shrink2" order "$work/small.ll" "$work/ordered.ll" "$work/groups.txt"
+        for name in mix_unpack $(sed -nE 's/^_(typ0_(part|page|later)_[0-9]+)$/\1/p' "$work/groups.txt"); do link+=("-Wl,-u,_$name"); done
         generate "$work/ordered.ll" "$work/small.o"
         "$llvm/clang" "${target[@]}" -std=gnu11 -O2 -fwrapv -fno-builtin -fno-stack-protector -fno-asynchronous-unwind-tables -fno-vectorize \
             -fno-slp-vectorize -fno-unroll-loops -Wno-unused-function -c tools/pack/mix.c -o "$work/mix.o"
         parts+=("$work/mix.o") # before the others, or its constants would be among those that it unpacks
     else
-        mv "$work/similar.txt" "$work/order.txt"
+        link+=("-Wl,--symbol-ordering-file,$work/similar.txt")
     fi
-    "$cc" "${target[@]}" -o "$out" "${parts[@]}" "$work/small.o" "${link[@]}" "$order$work/order.txt"
+    "$cc" "${target[@]}" -o "$out" "${parts[@]}" "$work/small.o" "${link[@]}"
     if [ "$(uname -s)" = Darwin ]; then
         if [ -n "${RECORD:-}" ]; then
             tools/pack/hot.sh list "$out" > "$work/hot.txt"

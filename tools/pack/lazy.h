@@ -13,15 +13,17 @@
 #define FIND(name) ((__typeof__(&name))find(#name))
 
 /* BUSY: a thread is at it. AWAITED: and another one sleeps until it is done. */
-enum { PACKED, BUSY, AWAITED, READY };
+enum { PACKED, BUSY, AWAITED, READY, FREE = PACKED };
 
 static uint8_t *image;
 static struct unpack_model model;
 static atomic_uint unpacked_parts;
 static atomic_uint state[MAX_BLOCKS];
 static atomic_uint taken;
-/* A helper sleeps on `wanted` until the first fault on a mixed block, which comes with the first key, and then unpacks what a prompt needs. */
+/* A helper sleeps on `wanted` until the first fault after the first keys, and then unpacks what a prompt needs. */
 static atomic_uint wanted;
+static atomic_uint mixing; /* the tools come after that, from one helper alone */
+static atomic_uint mixer;  /* one thread at a time, as it needs a few MB */
 #if defined(__x86_64__)
 #include "x86.h"
 static struct x86_op operations[2048];
@@ -70,7 +72,10 @@ static void unpack_plain(uint32_t i, uint8_t *to, uint32_t size) {
 static void unpack_mixed(uint32_t i, uint8_t *text, struct mix_work *work, uint8_t **memory, size_t *size) {
     const struct packed_block *b = &pack.blocks[i], *first = &pack.blocks[CONSTANTS + 1];
     uint32_t known = 0;
-    for (uint32_t k = CODE; k < pack.mixed; k++) known += pack.blocks[k].words, load(k);
+    for (uint32_t k = pack.learned; k < pack.learned_end; k++) known += pack.blocks[k].words;
+    for (uint32_t k = CODE; k < pack.ahead[KEYS]; k++) load(k); /* the mixer is in there */
+    for (unsigned now = FREE; !atomic_compare_exchange_strong(&mixer, &now, BUSY); now = FREE)
+        if (now == AWAITED || atomic_compare_exchange_strong(&mixer, &now, AWAITED)) sleep_while(&mixer, AWAITED);
     *size = sizeof(struct mixer) + sizeof(struct mix_list) + (known + b->words + 4) * 5;
     *memory = map(*size);
     work->memory = (struct mixer *)*memory;
@@ -83,7 +88,7 @@ static void unpack_mixed(uint32_t i, uint8_t *text, struct mix_work *work, uint8
         work->class_of = (uint8_t *)(w + known + b->words) + 4;
         work->known = known;
         work->n = b->words;
-        for (uint32_t k = CODE; k < pack.mixed; w += pack.blocks[k++].words) unpack_plain(k, (uint8_t *)w, pack.blocks[k].words * 4);
+        for (uint32_t k = pack.learned; k < pack.learned_end; w += pack.blocks[k++].words) if (is_code(k)) unpack_plain(k, (uint8_t *)w, pack.blocks[k].words * 4);
         if (!unpack_block((const uint8_t *)&pack + pack.classes, pack.blocks[0].src - pack.classes, list->bytes, LIST_ROOM(pack.classes_size))) fail();
     } else {
         work->text = text;
@@ -144,19 +149,21 @@ static void unpack(uint32_t i) {
 #endif
         unpack_plain(i, (uint8_t *)work.words, b->words * 4);
     }
-    if (is_code(i)) {
-        place_code(i, work.words + work.known, to);
-        /* The constants that it uses, as it may give them to the kernel without looking at them. */
-        for (uint32_t k = pack.mixed; k < i; k++) if (!is_code(k)) load(k);
-    }
+    if (is_code(i)) place_code(i, work.words + work.known, to);
     if (memory) unmap(memory, size);
+    if (i >= pack.mixed && atomic_exchange(&mixer, FREE) == AWAITED) wake_all(&mixer);
+    /* The constants that it uses, as it may give them to the kernel without looking at them. */
+    if (is_code(i)) for (uint32_t k = CODE; k < i; k++) if (!is_code(k)) load(k);
     close_block(b->at, b->raw, to, is_code(i));
 }
 
 /* Makes a block ready, or waits until the thread that is at it has done so. */
 static void load(uint32_t i) {
     /* A fork copies the blocks that other threads were at, but not the threads: the child starts those over. */
-    if (has_forked()) for (uint32_t k = 0; k < pack.nblocks; k++) if (atomic_load(&state[k]) != READY) atomic_store(&state[k], PACKED);
+    if (has_forked()) {
+        for (uint32_t k = 0; k < pack.nblocks; k++) if (atomic_load(&state[k]) != READY) atomic_store(&state[k], PACKED);
+        atomic_store(&mixer, FREE);
+    }
     for (unsigned now; (now = atomic_load(&state[i])) != READY;) {
         if (now == PACKED) {
             if (!atomic_compare_exchange_strong(&state[i], &now, BUSY)) continue;
@@ -182,9 +189,10 @@ static void work_ahead(uint32_t group) {
 /* What a helper does. No signal may land on it: the handler could be in the very block that it is unpacking. */
 static void help(uint32_t group) {
     work_ahead(group);
-    if (group != KEYS) return;
-    while (!atomic_load(&wanted)) sleep_while(&wanted, 0);
-    work_ahead(TOOLS);
+    if (group < KEYS) return;
+    while (group == KEYS && !atomic_load(&wanted)) sleep_while(&wanted, 0);
+    work_ahead(PROMPT);
+    if (!atomic_exchange(&mixing, 1)) work_ahead(TOOLS);
 }
 
 /* The block that an address of the image is in, or `nblocks`. Blocks end with their last page. */
@@ -196,7 +204,7 @@ static uint32_t block_of(uint64_t at) {
 
 /* For the handler of the faults. The first key comes with one, and then the helpers go on with what a prompt needs. */
 static void load_on_fault(uint32_t i) {
-    if (i >= pack.mixed && !atomic_exchange(&wanted, 1)) wake_all(&wanted);
+    if (i >= pack.ahead[KEYS] && !atomic_exchange(&wanted, 1)) wake_all(&wanted);
     load(i);
 }
 
@@ -228,12 +236,12 @@ static void bind(void *const *ours) {
 
 /* Unpacks what the program needs to start: after an option, on a screen, or for a prompt. The helpers go on with what comes next. */
 static uint32_t group_for(int argc, char **argv) { return argc < 2 ? SCREEN : argv[1][0] == '-' ? OPTION : PROMPT; }
-static uint32_t group_ahead(uint32_t group) { return group == SCREEN ? KEYS : group == PROMPT ? TOOLS : group; }
+static uint32_t group_ahead(uint32_t group) { return group == SCREEN ? KEYS : group; }
 
 static void unpack_start(uint32_t group, void *const *ours) {
     unpack_with = &model;
     load(DATA);
     bind(ours);
     work_ahead(group);
-    for (uint32_t i = CONSTANTS; i < CODE + 1; i++) load(i);
+    for (uint32_t i = CONSTANTS; i < pack.needed; i++) load(i);
 }

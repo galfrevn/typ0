@@ -8,14 +8,14 @@ enum { MAX_BLOCKS = 128, MAX_IMPORTS = 256 };
 #define PAGE 0x4000u
 #endif
 
-/* The groups of hot.txt: what an option needs, the first screen, the first keys, a first prompt, and the common tools. Those from PROMPT on are mixed
+/* The groups of hot.txt: what an option needs, the first screen, the first keys, a first prompt with its answer, and the common tools. These are mixed
    (mix.h), as is the code that comes after them, by features. */
 enum { OPTION, SCREEN, KEYS, PROMPT, TOOLS, GROUPS_AHEAD };
 
 /* The image is, in the order of the system, code, constants and data. Block 0 is the data; for x86-64 the operations of x86.h come next. Then the
    constants that the groups up to KEYS use, in two halves, and from CODE on the code: first its last page, which has the calls to libraries, then
-   these groups. Then the constants for the next two groups, those groups, the constants for the rest, and the rest. So a block of code may use the
-   constants of all blocks before its own. Every block ends in the payload where the next one starts. */
+   these groups. Then the constants for PROMPT and that group, the same for TOOLS, and the same for the rest. So a block of code may use the constants
+   of all blocks before its own. Every block ends in the payload where the next one starts. */
 enum { DATA, CONSTANTS, CODE = CONSTANTS + 2 };
 
 /* Lists have zeros at their end, as a block of bytes needs room for whole rounds of literals. */
@@ -41,7 +41,9 @@ struct pack {
     uint32_t pointers, names, names_end;
     uint32_t code, globals;       /* x86-64: see x86_layout */
     uint32_t ahead[GROUPS_AHEAD]; /* where the blocks of each group end */
+    uint32_t needed;              /* the blocks before this one are there when the program starts */
     uint32_t nblocks, mixed;      /* and the first mixed one */
+    uint32_t learned, learned_end; /* the blocks of code that the mixer learns from */
     uint32_t mixer;               /* where mix_unpack is in the image */
     uint32_t sections[3];         /* of the model */
     uint32_t operations, operations_size; /* x86-64: a block of bytes, up to the classes */

@@ -37,7 +37,11 @@ static pid_t owner;
 static struct sigaction theirs;
 static atomic_uchar given_back;
 
-static void fail(void) { __builtin_trap(); }
+/* A trap would not end the program where signals are blocked: such a thread would hang instead. */
+static void fail(void) {
+    ((void (*)(int))dlsym(RTLD_NEXT, "_exit"))(127);
+    __builtin_trap();
+}
 
 static void *find(const char *name) {
     void *symbol = dlsym(RTLD_NEXT, name);
@@ -90,19 +94,21 @@ static void *start_helper(void *group) {
 #include "record.h"
 #endif
 
-/* Runs with all signals blocked, as the handler of another one could be in the very block that this is unpacking. */
+/* Runs with all other signals blocked, as the handler of another one could be in the very block that this is unpacking. */
 static void on_fault(int sig, siginfo_t *info, void *context) {
     (void)info;
     int saved = errno;
     const _STRUCT_MCONTEXT64 *cpu = ((const ucontext_t *)context)->uc_mcontext;
-    uint64_t at = cpu->__es.__far - (uint64_t)image;
+    uint64_t at = cpu->__es.__far - (uint64_t)image, pc = cpu->__ss.__pc;
+    /* A fault in the unpacking itself is a mistake in here. With this signal blocked, macOS would try that instruction again for ever. */
+    if ((uint64_t)&pack - pc < 0x4000 || (uint64_t)image + pack.mixer - pc < 0x2000) fail();
 #ifdef RECORD
     if (record_hit(at, context)) return;
 #endif
     /* An instruction that could not be fetched, 0x20, or read, 0x24, which happens only where code gets at constants in a way that the packer cannot
        see. The report can be about an older fault, and then the pc is another one. */
     uint32_t i = block_of(at), kind = cpu->__es.__esr >> 26;
-    if (i < pack.nblocks && is_code(i) ? kind == 0x20 && cpu->__es.__far == cpu->__ss.__pc : i < pack.nblocks && kind == 0x24 && atomic_load(&state[i]) != READY) {
+    if (i < pack.nblocks && is_code(i) ? kind == 0x20 && cpu->__es.__far == pc : i < pack.nblocks && kind == 0x24 && atomic_load(&state[i]) != READY) {
         load_on_fault(i);
     } else {
         /* A crash, or a signal that somebody sent: nothing tells which. Both are the program's own matter from now on. Its handler may be in any
@@ -147,7 +153,7 @@ int main(int argc, char **argv, char **envp) {
     ours[OUR_SIGACTION] = (void *)our_sigaction;
     unpack_start(group, ours);
 
-    struct sigaction action = {.sa_mask = ~0u, .sa_flags = SA_SIGINFO};
+    struct sigaction action = {.sa_mask = ~(1u << (SIGBUS - 1)), .sa_flags = SA_SIGINFO | SA_NODEFER};
     action.sa_sigaction = on_fault;
     set_action(SIGBUS, &action, NULL);
 #ifdef RECORD
