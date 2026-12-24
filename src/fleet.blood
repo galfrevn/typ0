@@ -75,6 +75,7 @@ priv struct Seen {
 priv struct Fleet {
     o: Options
     cfg: app.config.Config
+    fence_told: bool = false
     cwd: str
     system: str = ""
     items: Vec<str> = []
@@ -128,8 +129,9 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
         std.sys.Stdio.eprintln("${app.NAME} each: no lines. Pipe them in: git ls-files | ${app.NAME} each \"...\"")
         return 2
     }
-    if cfg.key.is_empty() && cfg.base == (app.config.Config {}).base {
-        std.sys.Stdio.eprintln("no key. Run `${app.NAME} login` or set AI_GATEWAY_API_KEY")
+    let problem = app.providers.route(cfg, cfg.model).problem
+    if !problem.is_empty() {
+        std.sys.Stdio.eprintln(problem.replace("/login", "${app.NAME} login").replace("/model", "--model"))
         return 1
     }
     let f = Fleet { o: move o, cfg: move cfg, cwd: cwd.clone(), buf: std.Vec.zeroed_u8(8192) }
@@ -541,6 +543,11 @@ priv fn serve(mut f: Fleet, i: u64, now: u64) needs { app.sys.C, std.sys.Fs, std
             .TextEnd => { f.team[i].steps += 1 }
             .CallBegan(call) => {
                 f.team[i].doing = app.tools.doing(call)
+                if call.name == "bash" && !f.fence_told {
+                    f.fence_told = true
+                    let warning = app.sandbox.warning(f.cfg, f.cwd)
+                    if !warning.is_empty() { say(mut f, warning) }
+                }
                 if call.name == "read" { note_read(mut f, f.team[i].item, real_path(call.args, f.cwd)) }
             }
             .StepEnd => { f.team[i].doing = "" }

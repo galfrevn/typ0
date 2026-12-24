@@ -1,0 +1,137 @@
+/// Which server answers a model id. The name before its first slash is a provider from the config file or a known one;
+/// every other id goes to the gateway.
+namespace app.providers
+
+priv const NAMES: [str; 8] = ["ollama", "lmstudio", "llamacpp", "vllm", "openrouter", "groq", "openai", "deepseek"]
+priv const BASES: [str; 8] = [
+    "http://127.0.0.1:11434/v1", "http://127.0.0.1:1234/v1", "http://127.0.0.1:8080/v1", "http://127.0.0.1:8000/v1",
+    "https://openrouter.ai/api/v1", "https://api.groq.com/openai/v1", "https://api.openai.com/v1", "https://api.deepseek.com/v1",
+]
+priv const KEYS: [str; 8] = ["", "", "", "", "OPENROUTER_API_KEY", "GROQ_API_KEY", "OPENAI_API_KEY", "DEEPSEEK_API_KEY"]
+/// The gateway has models of the names from here on, so these count only when the config file has them.
+priv const SHARED: u64 = 6
+priv const LOCAL: u64 = 4
+
+pub struct Route {
+    /// "" is the gateway.
+    pub name: str = ""
+    /// The id as the server knows it.
+    pub model: str = ""
+    pub base: str = ""
+    pub key: str = ""
+    /// "Name: value\n" lines from the config file.
+    pub headers: str = ""
+    /// 0 when the config file does not say.
+    pub context: u64 = 0
+    /// Why no request can go out, "" when one can.
+    pub problem: str = ""
+}
+
+pub fn Route.who(r: Route) -> str { if r.name.is_empty() { "The gateway" } else { r.name.clone() } }
+
+pub fn Route.is_openrouter(r: Route) -> bool { r.base.starts_with("https://openrouter.ai/") }
+
+/// `text` without the secrets that went out with the request: a server may repeat them in an error.
+pub fn Route.redact(r: Route, move text: str) -> str {
+    if r.key.len() >= 8 { text = text.replace(r.key, "[key]") }
+    for line in r.headers.split("\n") {
+        let at = line.find(": ") ?? continue
+        let value: str = line[at + 2..].clone()
+        if value.len() >= 8 { text = text.replace(value, "[key]") }
+    }
+    text
+}
+
+priv fn known_index(name: str) -> u64 {
+    for i in 0..NAMES.len() {
+        if name == NAMES[i] { return i }
+    }
+    NAMES.len()
+}
+
+/// The provider a model id names, "" for the gateway.
+pub fn name_of(c: app.config.Config, id: str) -> str {
+    let at = id.find("/") ?? return ""
+    let name: str = id[0..at].clone()
+    if known_index(name) < SHARED || (!c.providers.is_empty() && app.json.is_object(app.json.raw_at(c.providers, name))) { name } else { "" }
+}
+
+/// Every provider worth asking for models: those of the config file, the local servers, and the known ones with a key.
+pub fn names(c: app.config.Config) -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    let bytes: [u8] = c.providers
+    let pos: u64 = 0
+    while app.json.next_field(bytes, pos) is .Some(step) {
+        let .Some(f) = step.0 else { break }
+        pos = step.1
+        if app.json.string_span(bytes, f.key_start, f.key_end) is .Some(name) { out.push(name) }
+    }
+    for i in 0..SHARED {
+        let usable = i < LOCAL || std.sys.Env.var_non_empty(KEYS[i]) is .Some(_)
+        if usable && !out.contains(NAMES[i]) { out.push(NAMES[i].clone()) }
+    }
+    out
+}
+
+/// `text`, or the environment variable that it names as "$NAME".
+priv fn secret(text: str) -> str needs { std.sys.Env } {
+    if text.starts_with("$$") { std.sys.Env.var_non_empty(text[1..].clone()) ?? "" } else { text.clone() }
+}
+
+priv fn read_headers(raw: str) -> str needs { std.sys.Env } {
+    let out = ""
+    let bytes: [u8] = raw
+    let pos: u64 = 0
+    while app.json.next_field(bytes, pos) is .Some(step) {
+        let .Some(f) = step.0 else { break }
+        pos = step.1
+        let name = app.json.string_span(bytes, f.key_start, f.key_end) ?? ""
+        let value = secret(app.json.string_span(bytes, f.val_start, f.val_end) ?? "")
+        if !name.is_empty() && !app.request.has_line_break(name) && !app.request.has_line_break(value) { out.push("$name: $value\n") }
+    }
+    out
+}
+
+/// Where a request for model `id` goes.
+pub fn route(c: app.config.Config, id: str) -> Route needs { std.sys.Env } {
+    let name = name_of(c, id)
+    if name.is_empty() {
+        let problem = if c.key.is_empty() && c.base == app.config.GATEWAY {
+            "No API key set. Run /login to save one, set AI_GATEWAY_API_KEY, or choose a model of your own server with /model."
+        } else { "" }
+        return Route { model: id.clone(), base: c.base.clone(), key: c.key.clone(), problem: problem }
+    }
+    let r = Route { model: id[name.len() + 1..].clone() }
+    let at = known_index(name)
+    let entry = app.json.raw_at(c.providers, name)
+    let base = app.json.text_at(entry, "base_url") ?? (if at < BASES.len() { BASES[at].clone() } else { "" })
+    let env: str = if at < KEYS.len() { KEYS[at].clone() } else { "" }
+    let saved = app.json.text_at(entry, "api_key") ?? ""
+    if saved.starts_with("$$") { env = saved[1..].clone() }
+    r.key = if saved.is_empty() { std.sys.Env.var_non_empty(env) ?? "" } else { secret(saved) }
+    r.headers = read_headers(app.json.raw_at(entry, "headers"))
+    r.context = app.json.num_at(entry, "context") ?? 0
+    match app.config.normalize_base(base) {
+        .Some(b) => { r.base = b }
+        .None => { r.problem = "The base_url of $name must start with https://, or with http:// for a local address." }
+    }
+    if r.key.is_empty() && !env.is_empty() && r.problem.is_empty() {
+        r.problem = "No API key for $name. Run /login $name to save one or set $env."
+    }
+    r.name = name
+    r
+}
+
+/// Saves "KEY" for the gateway or "NAME KEY" for a provider. Returns who has it now, None when it could not be saved.
+pub fn save_key(c: app.config.Config, text: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let at = text.find(" ") ?? 0
+    let name: str = text[0..at].clone()
+    let key: str = text[at..].trim()
+    if !name.is_empty() && !is_name(c, name) { return .None }
+    if app.config.save_key(name, key) { .Some(if name.is_empty() { "gateway" } else { name }) } else { .None }
+}
+
+/// True when `word` can take a key by its name.
+pub fn is_name(c: app.config.Config, word: str) -> bool {
+    known_index(word) < NAMES.len() || (!c.providers.is_empty() && !app.json.raw_at(c.providers, word).is_empty())
+}

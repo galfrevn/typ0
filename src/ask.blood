@@ -1,7 +1,6 @@
 /// `ask`: one request without the TUI. Answer on stdout, progress on stderr.
 namespace app.ask
 
-priv const DEFAULT_BASE: str = "https://ai-gateway.vercel.sh/v1"
 pub const NOT_APPROVED: str = "Not run: this call needs the user's approval, and nobody is here to give it. Reach the goal in a way that needs none, or say in your answer what is left to do."
 
 priv const FAILED: u8 = 1
@@ -38,8 +37,10 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
         .Some(m) => { cfg.mode = m }
         .None => {}
     }
-    if cfg.key.is_empty() && cfg.base == DEFAULT_BASE {
-        std.sys.Stdio.eprintln("no key. Run `login` or set AI_GATEWAY_API_KEY")
+    if cfg.broken { std.sys.Stdio.eprintln(app.config.BROKEN) }
+    let problem = app.providers.route(cfg, cfg.model).problem
+    if !problem.is_empty() {
+        std.sys.Stdio.eprintln(problem.replace("/login", "${app.NAME} login").replace("/model", "--model"))
         return FAILED
     }
     let schema = ""
@@ -112,6 +113,7 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     let pending: Vec<app.types.ToolResult> = []
     let repairs: u64 = 0
     let finished = false
+    let told = false
     let styled = std.sys.Stdio.is_tty(2) && app.style.colors()
     let tries: u64 = 0
     while !finished {
@@ -155,6 +157,11 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
                 }
                 .TextEnd => { r.steps += 1 }
                 .CallBegan(call) => {
+                    if call.name == "bash" && !told {
+                        told = true
+                        let warning = app.sandbox.warning(agent.cfg, cwd)
+                        if !warning.is_empty() { std.sys.Stdio.eprintln(warning) }
+                    }
                     if args.stream { event("tool_start", [("tool", call.name.clone()), ("label", app.tools.doing(call))]) }
                 }
                 .CallDone(done) => {
@@ -407,7 +414,9 @@ priv fn json_result(r: Report) -> str {
     let part = "${r.used.cost % 1_000_000}"
     out.push_str(",\"cost_usd\":${r.used.cost / 1_000_000}.${std.text.repeat("0", 6 - part.len())}$part,\"cache\":{\"hit_rate\":")
     push_rate(mut out, r.used.cached, r.used.input)
-    out.push_str(",\"missed\":${r.meter.missed}},\"calls\":{\"total\":${r.meter.calls},\"failed\":${r.meter.failed}},\"edits\":{\"total\":${r.meter.edits},\"first_try\":${r.meter.first_try}},\"tool_calls\":[")
+    let declined: u64 = 0
+    for one in r.results { if one.label.starts_with("Declined ") { declined += 1 } }
+    out.push_str(",\"missed\":${r.meter.missed}},\"calls\":{\"total\":${r.meter.calls},\"failed\":${r.meter.failed},\"declined\":$declined},\"edits\":{\"total\":${r.meter.edits},\"first_try\":${r.meter.first_try}},\"tool_calls\":[")
     let paths: Vec<str> = []
     for i in 0..r.results.len() {
         out.push_str(if i > 0 { ",{" } else { "{" })

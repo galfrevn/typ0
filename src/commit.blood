@@ -3,7 +3,6 @@ namespace app.commit
 
 /// Small and fast is enough for a message; other servers use the configured model.
 priv const MODEL: str = "deepseek/deepseek-v4.1-flash"
-priv const GATEWAY: str = "https://ai-gateway.vercel.sh/v1"
 priv const DIFF_SHOWN: u64 = 40_960
 priv const FILE_SHOWN: u64 = 10_240
 priv const LINE_SHOWN: u64 = 240
@@ -49,9 +48,11 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
 
 priv fn message(args: app.cli.Args, move cfg: app.config.Config, cwd: str, hook: bool) -> Result<str, str>
 needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
-    if !args.model.is_empty() { cfg.model = args.model.clone() } else if cfg.base == GATEWAY { cfg.model = MODEL }
-    if cfg.key.is_empty() && cfg.base == GATEWAY { return .Err("no key. Run `login` or set AI_GATEWAY_API_KEY") }
-    app.sys.C.net_warm("${cfg.base}/models")
+    if !args.model.is_empty() { cfg.model = args.model.clone() } else if cfg.base == app.config.GATEWAY && app.providers.name_of(cfg, cfg.model).is_empty() { cfg.model = MODEL }
+    // With a model of the user's own server the diff goes there and nowhere else.
+    let route = app.providers.route(cfg, cfg.model)
+    if !route.problem.is_empty() { return .Err(route.problem.replace("/login", "login").replace("/model", "--model")) }
+    app.sys.C.net_warm("${route.base}/models")
     let diff = app.command.run("git rev-parse --git-dir >/dev/null && git diff --cached --no-color --no-ext-diff --no-textconv -M -U2", cwd)
     if diff.0 != 0 { return .Err(app.command.first_line(diff.1)) }
     if diff.1.is_empty() { return .Err("nothing is staged; git add what belongs into the commit") }
@@ -62,23 +63,29 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
         if line.starts_with("### ") && line.ends_with("$SECRET)") { std.sys.Stdio.eprintln("careful, this may hold secrets: ${line[4..]}") }
     }
     if !hook && !args.prompt.is_empty() { request = "The user says about this commit: ${args.prompt}\n\n$request" }
-    let answer = ask(cfg, request, if hook { HOOK_WAIT_MS } else { WAIT_MS })?
+    let answer = ask(route, request, if hook { HOOK_WAIT_MS } else { WAIT_MS })?
     let text = clean(answer)
     if text.is_empty() { .Err("the model gave no message") } else { .Ok(text) }
 }
 
 /// One request without tools.
-priv fn ask(cfg: app.config.Config, request: str, limit_ms: u64) -> Result<str, str> needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+priv fn ask(route: app.providers.Route, request: str, limit_ms: u64) -> Result<str, str> needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    let other = !route.name.is_empty()
     let msgs: Vec<app.types.Msg> = [app.types.Msg { role: .System, text: RULES.clone() }, app.types.Msg { role: .User, text: request.clone() }]
     let body = std.bytes.Bytes.new()
-    app.request.body(mut body, msgs, app.request.Options { model: cfg.model.clone(), effort: "low", max_output: 4000 })
-    let h = app.sys.C.net_open("${cfg.base}/chat/completions", app.request.headers(cfg.key), body.view_of())
+    app.request.body(mut body, msgs, if other {
+        app.request.Options { model: route.model.clone(), dialect: .Bare }
+    } else {
+        app.request.Options { model: route.model.clone(), effort: "low", max_output: 4000 }
+    })
+    let h = app.sys.C.net_open("${route.base}/chat/completions", "${app.request.headers(route.key)}${route.headers}", body.view_of())
     if h < 0 { return .Err("network error") }
     let end = app.sys.C.now_ms() + limit_ms
     let answer = std.bytes.Bytes.new()
     let error_body = std.bytes.Bytes.new()
     let problem = ""
     let decoder = app.stream.Decoder.new()
+    decoder.loose = other
     let buf: [u8; 8192] = [0; 8192]
     loop {
         let now = app.sys.C.now_ms()
@@ -91,7 +98,7 @@ priv fn ask(cfg: app.config.Config, request: str, limit_ms: u64) -> Result<str, 
         }
         let n = if status == 0 { 0 } else { app.sys.C.net_read(h, mut buf) }
         if n < 0 {
-            if status != 200 { problem = app.stream.error_text(status, error_body.view_of()) }
+            if status != 200 { problem = app.stream.error_text(route.who(), status, error_body.view_of()) }
             break
         }
         if n == 0 {
@@ -106,14 +113,14 @@ priv fn ask(cfg: app.config.Config, request: str, limit_ms: u64) -> Result<str, 
         decoder.feed(buf[0..n.to_u64()], mut events)
         for e in move events {
             match e {
-                .Text(t) => answer.push_str(t),
+                .Text(t) | .Printed(t) => answer.push_str(t),
                 .Failed(why) => { problem = why },
                 _ => {},
             }
         }
     }
     app.sys.C.net_close(h)
-    if problem.is_empty() { .Ok(std.text.from_utf8_lossy(answer.view_of())) } else { .Err(problem) }
+    if problem.is_empty() { .Ok(std.text.from_utf8_lossy(answer.view_of())) } else { .Err(route.redact(app.stream.plain(problem))) }
 }
 
 /// The history without trailers, which the model would copy.
