@@ -60,8 +60,12 @@ else
         -passes="$passes" "$work/early.ll" -S -o "$work/opt.ll"
     tool shrink late "$work/opt.ll" "$work/late.ll"
     "$llvm/opt" -passes='function(simplifycfg,dce,adce,simplifycfg),mergefunc,globaldce,function(instnamer)' "$work/late.ll" -S -o "$work/named.ll"
-    "$work/shrink2" slots "$work/named.ll" "$work/slots.ll"
-    "$work/shrink2" calls "$work/slots.ll" "$work/small.ll"
+    "$work/shrink2" slots "$work/named.ll" "$work/small.ll"
+    if [ "$(uname -m)" = x86_64 ]; then
+        # Only 6 registers survive a call there. ARM64 has 10, and would get slower for a few hundred bytes.
+        "$work/shrink2" calls "$work/small.ll" "$work/calls.ll"
+        mv "$work/calls.ll" "$work/small.ll"
+    fi
     "$llvm/clang" "${target[@]}" -Oz -Wno-override-module "${codegen[@]}" -S "$work/small.ll" -o "$work/small.s"
     if [ "$(uname -m)" = x86_64 ]; then
         # LLVM makes small constants with a push and a pop, which are shorter than a mov. As two instructions they pack worse.
