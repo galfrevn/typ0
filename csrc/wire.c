@@ -117,7 +117,8 @@ static const char ssl_names[] =
     "X509_STORE_CTX_get1_issuer\0X509_STORE_add_cert\0X509_get_issuer_name\0i2d_X509_NAME\0d2i_X509\0i2d_X509\0X509_free\0"
     "X509_verify_cert_error_string\0sk_num\0sk_value\0ERR_clear_error\0ERR_get_error\0"
     "ERR_reason_error_string\0";
-enum { WANT_READ = 2, WANT_WRITE = 3, CLOSED = 5, GOODBYE = 6, NEW_VERSION = 0x0303, PEER = 1, MODE = 33, HOST_NAME = 55, NO_PARTIAL_WILDCARDS = 4 };
+enum { WANT_READ = 2, WANT_WRITE = 3, GOODBYE = 6, NEW_VERSION = 0x0303, PEER = 1, MODE = 33, HOST_NAME = 55 };
+enum { STRICT = 4 | 32 };  // no star for a part of a word, and no name from the subject when the list of names has none
 enum { MODES = 1 | 2 | 16 };  // a write may take a part, go on from elsewhere, and an idle connection keeps no buffers
 static const char ROOTS[] = "/etc/ssl/cert.pem";
 static Any *g_tls;
@@ -673,8 +674,9 @@ int64_t sys_wire_recv(int32_t h, uint8_t *to, size_t cap) {
         int e = r > 0 ? 0 : ssl.error(w->tls, (int)r);
         if (e == WANT_WRITE) sys_net_watch(w->fd, w, 1);
         if (e == WANT_READ || e == WANT_WRITE) { w->in = w->ended; return 0; }
-        // Many servers, the gateway among them, only close and leave out the goodbye of TLS: that is an end as well. A reset is not.
-        if (r <= 0) return e == GOODBYE || (e == CLOSED && !r) ? -1 : -2;
+        // Many servers, the gateway among them, only close and leave out the goodbye of TLS. Anybody on the way can do that too: it ends no answer
+        // that does not say itself how long it is.
+        if (r <= 0) return e == GOODBYE ? -1 : -2;
     } else
 #endif
     {
