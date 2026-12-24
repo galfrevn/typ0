@@ -58,81 +58,91 @@ priv fn fit(root: str, schema: str, value: str, at: str, depth: u64) -> str {
     let known: Vec<str> = []
     let rest = ""
     for f in fields(schema) {
-        let key = f.0
-        let rule = f.1
-        let why = ""
-        if key == "$$ref" {
-            let .Some(target) = resolve(root, string(rule)) else { return "the schema has no ${string(rule)}" }
-            why = fit(root, target, value, at, depth + 1)
-        } else if key == "type" {
-            let types: Vec<str> = if rule.starts_with("[") { items(rule) } else { [rule.clone()] }
-            let ok = false
-            for t in types { ok = ok || has_type(value, string(t)) }
-            if !ok { why = "$at must be of type ${rule.replace("\"", "")}" }
-        } else if key == "enum" || key == "const" {
-            let ok = false
-            let choices: Vec<str> = if key == "enum" { items(rule) } else { [rule.clone()] }
-            for v in choices { ok = ok || same(v, value) }
-            if !ok { why = "$at must be ${if key == "enum" { "one of " } else { "" }}$rule" }
-        } else if key == "anyOf" || key == "oneOf" || key == "allOf" {
-            let good: u64 = 0
-            let first = ""
-            let all = items(rule)
-            for s in all {
-                let one = fit(root, s, value, at, depth + 1)
-                if one.is_empty() { good += 1 } else if first.is_empty() { first = one }
-            }
-            if key == "allOf" { why = first }
-            else if good == 0 { why = first }
-            else if key == "oneOf" && good > 1 { why = "$at fits more than one of the choices" }
-        } else if value.starts_with("{") {
-            let have = fields(value)
-            if key == "properties" {
-                for p in fields(rule) {
-                    known.push(p.0.clone())
-                    if get(have, p.0) is .Some(v) {
-                        if why.is_empty() { why = fit(root, p.1, v, "$at.${p.0}", depth + 1) }
-                    }
-                }
-            } else if key == "required" {
-                for name in items(rule) {
-                    if get(have, string(name)) is .None { why = "$at needs the field $name" }
-                }
-            } else if key == "additionalProperties" { rest = rule.clone() }
-        } else if value.starts_with("[") {
-            let have = items(value)
-            if key == "items" {
-                for i in 0..have.len() {
-                    if why.is_empty() { why = fit(root, rule, have[i], "$at[$i]", depth + 1) }
-                }
-            } else if key == "minItems" || key == "maxItems" { why = bound("${have.len()}", key, rule, "$at must have", " items") }
-        } else if value.starts_with("\"") {
-            if key == "minLength" || key == "maxLength" {
-                let n: u64 = 0
-                for _ in string(value).chars() { n += 1 }
-                why = bound("$n", key, rule, "$at must have", " characters")
-            }
-        } else if key.starts_with("min") || key.starts_with("max") || key.starts_with("excl") {
-            if has_type(value, "number") { why = bound(value, key, rule, "$at must be", "") }
-        }
+        let why = holds(root, f.0, f.1, value, at, depth + 1)
         if !why.is_empty() { return why }
-    }
-    if !rest.is_empty() {
-        for f in fields(value) {
-            if known.contains(f.0) { continue }
-            let why = fit(root, rest, f.1, "$at.${f.0}", depth + 1)
-            if !why.is_empty() { return why }
+        if f.0 == "additionalProperties" { rest = f.1.clone() }
+        if f.0 == "properties" {
+            for p in fields(f.1) { known.push(p.0.clone()) }
         }
+    }
+    for f in fields(value) {
+        if rest.is_empty() || known.contains(f.0) { continue }
+        let why = fit(root, rest, f.1, "$at.${f.0}", depth + 1)
+        if !why.is_empty() { return why }
     }
     ""
 }
 
-priv fn bound(n: str, key: str, rule: str, lead: str, unit: str) -> str {
+/// Checks one keyword of a schema.
+priv fn holds(root: str, key: str, rule: str, value: str, at: str, depth: u64) -> str {
+    if key == "$$ref" {
+        let name = string(rule)
+        let .Some(target) = resolve(root, name) else { return "the schema has no $name" }
+        return fit(root, target, value, at, depth)
+    }
+    if key == "type" {
+        let types: Vec<str> = if rule.starts_with("[") { items(rule) } else { [rule.clone()] }
+        for t in types {
+            if has_type(value, string(t)) { return "" }
+        }
+        return "$at must be of type ${rule.replace("\"", "")}"
+    }
+    if key == "const" { return if same(rule, value) { "" } else { "$at must be $rule" } }
+    if key == "enum" {
+        for v in items(rule) {
+            if same(v, value) { return "" }
+        }
+        return "$at must be one of $rule"
+    }
+    if key.ends_with("Of") {
+        let good: u64 = 0
+        let first = ""
+        for s in items(rule) {
+            let one = fit(root, s, value, at, depth)
+            if one.is_empty() { good += 1 } else if first.is_empty() { first = one }
+        }
+        if key == "allOf" || good == 0 { return first }
+        return if key == "oneOf" && good > 1 { "$at fits more than one of the choices" } else { "" }
+    }
+    if value.starts_with("{") {
+        let why = ""
+        let have = fields(value)
+        if key == "properties" {
+            for p in fields(rule) {
+                if why.is_empty() && get(have, p.0) is .Some(v) { why = fit(root, p.1, v, "$at.${p.0}", depth) }
+            }
+        } else if key == "required" {
+            for name in items(rule) {
+                if get(have, string(name)) is .None { why = "$at needs the field $name" }
+            }
+        }
+        return why
+    }
+    if value.starts_with("[") {
+        let have = items(value)
+        if key == "items" {
+            for i in 0..have.len() {
+                let why = fit(root, rule, have[i], "$at[$i]", depth)
+                if !why.is_empty() { return why }
+            }
+        }
+        return if key.ends_with("Items") { bound("${have.len()}", key, rule, at, " items") } else { "" }
+    }
+    if value.starts_with("\"") {
+        if !key.ends_with("Length") { return "" }
+        let n: u64 = 0
+        for _ in string(value).chars() { n += 1 }
+        return bound("$n", key, rule, at, " characters")
+    }
+    if (key.starts_with("min") || key.starts_with("max") || key.starts_with("excl")) && has_type(value, "number") { bound(value, key, rule, at, "") } else { "" }
+}
+
+priv fn bound(n: str, key: str, rule: str, at: str, unit: str) -> str {
     let low = key.starts_with("min") || key == "exclusiveMinimum"
     let open = key.starts_with("excl")
     let side = compare(number(n), number(rule))
     if (side == .Equal && !open) || (low && side == .Greater) || (!low && side == .Less) { return "" }
-    "$lead ${if open { if low { "more than" } else { "less than" } } else if low { "at least" } else { "at most" }} $rule$unit"
+    "$at must ${if unit.is_empty() { "be" } else { "have" }} ${if open { if low { "more than" } else { "less than" } } else if low { "at least" } else { "at most" }} $rule$unit"
 }
 
 /// 0.digits times ten to the power of `power`; digits start and end with something else than 0.
