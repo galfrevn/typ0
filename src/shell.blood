@@ -615,10 +615,7 @@ pub fn read_only(command: str) -> bool {
 }
 
 priv fn unclear(word: str) -> bool {
-    let marks: [u8] = "$$`*?{}()<|&;=:~"
-    for i in 0..marks.len {
-        if std.bytes.find_byte(word, 0, word.len(), marks[i]) < word.len() { return true }
-    }
+    for i in 0..word.len() { if one_of("$$`*?{}()<|&;=:~", word.byte(i)) { return true } }
     false
 }
 
@@ -652,62 +649,72 @@ pub fn paths(command: str, cwd: str) -> Vec<str> {
     out
 }
 
-/// True when nothing in the line but reading happens, and one program in it needs the keys that the sandbox hides: gh, or git at its remote.
+/// True when the line is `gh` that only reads, with filters after it, or `git init` alone: they need what the sandbox closes. Everything else on
+/// such a line runs outside too, so no word may become another one, and no filter may open a file, which could be a link.
 /// `git` says that nobody inside the sandbox can change what git itself runs.
 @overflow(wrap)
 pub fn needs_keys(command: str, git: bool) -> bool {
     let b: [u8] = command
-    if unsafe_syntax(b) { return false }
+    if unsafe_syntax(b) || expands(b) { return false }
     let pos: u64 = 0
     let any = false
     let buf = std.bytes.Bytes.new()
     while next_segment(b, pos) is .Some(seg) {
         let part = b[seg.start..seg.end]
         let at: u64 = 0
-        let named = next_word(part, mut at, mut buf)
-        if named && listed(buf.view_of(), "gh") {
+        if !next_word(part, mut at, mut buf) { return false }
+        if listed(buf.view_of(), "gh") {
             while next_word(part, mut at, mut buf) {
                 if listed(buf.view_of(), "checkout\x00browse\x00--web\x00-w") { return false }
             }
             any = true
-        } else if git && plain_git(part, mut buf) {
-            // The hooks of a fetch would run outside, so the line has to be this one command, which is then started without them.
-            return seg.start == 0 && seg.next >= b.len
-        } else if !segment_read_only(part, mut buf) { return false }
+        } else if git && listed(buf.view_of(), "git") {
+            while next_word(part, mut at, mut buf) {
+                if !listed(buf.view_of(), "init\x00-q\x00--quiet\x00--initial-branch=*") { return false }
+                any = any || listed(buf.view_of(), "init")
+            }
+            return any && seg.start == 0 && seg.next >= b.len
+        } else if !filters(part, at, mut buf) { return false }
         pos = seg.next
     }
     any
 }
 
-/// `git fetch` from a remote by name, or `git init` here, and nothing that names a place or a program.
-priv fn plain_git(seg: [u8], mut buf: std.bytes.Bytes) -> bool {
-    let pos: u64 = 0
-    if !next_word(seg, mut pos, mut buf) || !listed(buf.view_of(), "git") { return false }
-    if !next_word(seg, mut pos, mut buf) { return false }
-    let fetch = listed(buf.view_of(), "fetch")
-    if !fetch && !listed(buf.view_of(), "init") { return false }
-    let names: u64 = 0
-    while next_word(seg, mut pos, mut buf) {
-        let w = buf.view_of()
-        if w.len == 0 { return false }
-        if w[0] == '-' {
-            if !listed(w, if fetch { "--all\x00--prune\x00-p\x00--tags\x00-t\x00--quiet\x00-q" } else { "-q\x00--quiet\x00--initial-branch=*" }) { return false }
-            continue
-        }
-        for i in 0..w.len {
-            let c = w[i]
-            if !(std.text.is_ascii_alnum(c) || c == '-' || c == '_' || c == '.' || (c == '/' && names > 0)) { return false }
-        }
-        names += 1
-        if !fetch || (names == 1 && !listed(w, "origin\x00upstream")) { return false }
+/// Whether the shell may put other words in the place of what stands here.
+priv fn expands(b: [u8]) -> bool {
+    let quote: u8 = 0
+    let i: u64 = 0
+    while i < b.len {
+        let c = b[i]
+        if c == '$' || (quote == 0 && one_of("*?[{<~", c)) { return true }
+        if c == '\\' && quote != '\'' { i += 1 }
+        else if quote == 0 && (c == '\'' || c == '"') { quote = c }
+        else if c == quote { quote = 0 }
+        i += 1
     }
-    true
+    false
 }
 
-/// How such a command starts: git without hooks, which are files that others can write.
-pub fn without_hooks(command: str) -> str {
-    if !command.starts_with("git ") { return command.clone() }
-    let out = "git -c core.hooksPath=/dev/null "
-    out.push(command[4..])
-    out
+priv fn one_of(set: [u8], c: u8) -> bool { std.bytes.find_byte(set, 0, set.len, c) < set.len }
+
+/// `head -n 5`, `wc -l` or `grep -i word`, whose first word ends at `at`: they read what comes through the pipe and name no file.
+priv fn filters(seg: [u8], at: u64, mut buf: std.bytes.Bytes) -> bool {
+    let grep = listed(buf.view_of(), "grep")
+    if !grep && !listed(buf.view_of(), "head\x00tail\x00wc") { return false }
+    let letters: [u8] = if grep { "ivEFPnowxchqsABCm+0123456789" } else { "lwmLqnc+0123456789" }
+    let counted: [u8] = if grep { "ABCm" } else { "nc" }
+    let words: u64 = if grep { 1 } else { 0 }
+    let last: u8 = 0
+    let pos = at
+    while next_word(seg, mut pos, mut buf) {
+        let w = buf.view_of()
+        let option = w.len > 1 && w[0] == '-'
+        let number = !option && one_of(counted, last)
+        last = 0
+        if option || number {
+            for i in (if option { 1u64 } else { 0 })..w.len { if !one_of(if number { "+0123456789" } else { letters }, w[i]) { return false } }
+            if option { last = w[w.len - 1] }
+        } else if words == 0 { return false } else { words -= 1 }
+    }
+    true
 }

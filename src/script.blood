@@ -4,308 +4,103 @@ namespace app.script
 priv const MAX_REPEAT: u64 = 30
 priv const MAX_OUTPUT: u64 = 40 * 1024
 priv const TRUNC_MARK: str = "\n...[truncated]"
-priv const TOOL_READ: u8 = 1
-priv const TOOL_WRITE: u8 = 2
-priv const TOOL_EDIT: u8 = 3
-priv const TOOL_BASH: u8 = 4
-priv const TOOL_GREP: u8 = 5
-priv const TOOL_GLOB: u8 = 6
-priv const TOOL_LIST: u8 = 7
-priv const TOOL_FETCH: u8 = 8
+priv const TOOLS: [str; 8] = ["read", "write", "edit", "bash", "grep", "glob", "list", "fetch"]
 
-@derive(Copy)
-priv struct Step {
-    tool: u8 = 0
-    args_s: u64 = 0
-    args_e: u64 = 0
-    name_s: u64 = 0
-    name_e: u64 = 0
-    each_s: u64 = 0
-    each_e: u64 = 0
-    when_s: u64 = 0
-    when_e: u64 = 0
-    keep: u8 = 0
-}
+/// What `keep` says: 0 nothing, 1 true, 2 false.
+priv struct Step { tool: str = "", args: str = "", name: str = "", each: str = "", when: str = "", keep: u8 = 0 }
 
-priv struct Done {
-    step: u64 = 0
-    item: str = ""
-    ok: bool = true
-    output: str = ""
-    code: i64 = 0
-    added: u64 = 0
-    removed: u64 = 0
-    keep: u8 = 0
-}
+priv struct Done { step: u64, item: str, ok: bool, output: str, code: i64, added: u64, removed: u64 }
 
 pub struct Script {
-    src: str = ""
-    pool: std.bytes.Bytes = std.bytes.Bytes.new()
     steps: Vec<Step> = []
     done: Vec<Done> = []
     idx: u64 = 0
+    /// The lines the current step repeats for, how many there are and which one comes next.
     items: str = ""
+    item: str = ""
     item_count: u64 = 0
     item_pos: u64 = 0
-    keep_any: bool = false
     live: bool = false
     pending: bool = false
     ran: u64 = 0
-    finished: bool = false
-    failed: bool = false
-    halted: bool = false
-    halt_s: u64 = 0
-    halt_e: u64 = 0
+    /// The name of the step that failed: only steps that ask for it run after that.
+    failed: Option<str> = .None
 }
 
 /// One OpenAI function tool as JSON text.
-@overflow(wrap)
 pub fn schema() -> str {
     r#"[{"type":"function","function":{"name":"script","description":"Run tools in order; use earlier as names: {{name}}, {{name.paths}}, {{name.lines[0:20]}}, {{name.code}}, {{name.ok}}, and {{item}} in each. Failure stops unless a later when names it. Ex: {\"tool\":\"read\",\"args\":{\"path\":\"a\"},\"as\":\"f\"}","parameters":{"type":"object","properties":{"steps":{"type":"array","items":{"type":"object","properties":{"tool":{"type":"string"},"args":{"type":"object"},"as":{"type":"string"},"each":{"type":"string"},"when":{"type":"string"},"keep":{"type":"boolean"}},"required":["tool","args"]}}},"required":["steps"]}}}]"#}
 
+/// One step of `steps`, or what is wrong with it.
 @overflow(wrap)
-priv fn tool_name(t: u8) -> str {
-    if t == TOOL_READ {
-        "read"
-    } else if t == TOOL_WRITE {
-        "write"
-    } else if t == TOOL_EDIT {
-        "edit"
-    } else if t == TOOL_BASH {
-        "bash"
-    } else if t == TOOL_GREP {
-        "grep"
-    } else if t == TOOL_GLOB {
-        "glob"
-    } else if t == TOOL_LIST {
-        "list"
-    } else if t == TOOL_FETCH {
-        "fetch"
-    } else {
-        ""
-    }
-}
-
-@overflow(wrap)
-priv fn tool_of(t: [u8]) -> u8 {
-    if std.bytes.eq(t, b"read") {
-        TOOL_READ
-    } else if std.bytes.eq(t, b"write") {
-        TOOL_WRITE
-    } else if std.bytes.eq(t, b"edit") {
-        TOOL_EDIT
-    } else if std.bytes.eq(t, b"bash") {
-        TOOL_BASH
-    } else if std.bytes.eq(t, b"grep") {
-        TOOL_GREP
-    } else if std.bytes.eq(t, b"glob") {
-        TOOL_GLOB
-    } else if std.bytes.eq(t, b"list") {
-        TOOL_LIST
-    } else if std.bytes.eq(t, b"fetch") {
-        TOOL_FETCH
-    } else {
-        0
-    }
-}
-
-@overflow(wrap)
-priv fn script_step_err(code: u8) -> str {
-    if code == 1 {
-        "script steps must be objects like {tool, args}"
-    } else if code == 2 {
-        "script step: tool must be read, write, edit, bash, grep, glob, list or fetch"
-    } else if code == 3 {
-        "script step: args must be a JSON object"
-    } else if code == 4 {
-        "script step: as, each and when must be strings"
-    } else {
-        "script step: keep must be true or false"
-    }
-}
-
-@overflow(wrap)
-priv fn script_trim(b: [u8], lo: u64, hi: u64) -> (u64, u64) {
-    if lo >= hi { return (lo, lo) }
-    let s = lo
-    let e = hi
-    while s < e {
-        let c = b[s]
-        if c != ' ' && c != '\t' && c != '\n' && c != '\r' && c != 0x0cu8 { break }
-        s += 1
-    }
-    while e > s {
-        let c = b[e - 1]
-        if c != ' ' && c != '\t' && c != '\n' && c != '\r' && c != 0x0cu8 { break }
-        e -= 1
-    }
-    (s, e)
-}
-
-@overflow(wrap)
-@inline(never)
-priv fn script_range_eq(b: [u8], s: u64, e: u64, want: [u8]) -> bool {
-    if s > e || e > b.len { return false }
-    std.bytes.eq(b[s..e], want)
-}
-
-@overflow(wrap)
-@inline(never)
-priv fn script_key(b: [u8], ks: u64, ke: u64, want: [u8]) -> bool {
-    if ke < ks + 2 { return false }
-    script_range_eq(b, ks + 1, ke - 1, want)
-}
-
-@overflow(wrap)
-priv fn script_same(a: [u8], s1: u64, e1: u64, b: [u8], s2: u64, e2: u64) -> bool {
-    if s1 > e1 || e1 > a.len || s2 > e2 || e2 > b.len { return false }
-    if e1 - s1 != e2 - s2 { return false }
-    std.bytes.eq(a[s1..e1], b[s2..e2])
-}
-
-@overflow(wrap)
-priv fn script_prefix(b: [u8], s: u64, e: u64, want: [u8]) -> bool {
-    if s > e || e > b.len || e - s < want.len { return false }
-    script_range_eq(b, s, s + want.len, want)
-}
-
-@overflow(wrap)
-priv fn script_suffix(b: [u8], s: u64, e: u64, want: [u8]) -> bool {
-    if s > e || e > b.len || e - s < want.len { return false }
-    script_range_eq(b, e - want.len, e, want)
-}
-
-@overflow(wrap)
-priv fn script_save(mut pool: std.bytes.Bytes, t: [u8]) -> (u64, u64) {
-    let s = pool.len()
-    pool.push_bytes(t)
-    (s, pool.len())
-}
-
-@overflow(wrap)
-@inline(never)
-priv fn script_step(sub: [u8], base: u64, mut pool: std.bytes.Bytes) -> Result<Step, str> {
+priv fn script_step(text: str) -> Result<Step, str> {
     let st = Step {}
     let pos: u64 = 0
-    let err: u8 = 0
     loop {
-        let f_opt = app.json.next_field(sub, pos)
-        let .Some(f) = f_opt else { err = 1; break }
-        let .Some(fld) = f.0 else { break }
+        let .Some(f) = app.json.next_field(text, pos) else { return .Err("script steps must be objects like {tool, args}") }
+        let .Some(at) = f.0 else { break }
         pos = f.1
-        let ks = fld.key_start
-        let ke = fld.key_end
-        let vs = fld.val_start
-        let ve = fld.val_end
-        if script_key(sub, ks, ke, b"args") {
-            if vs >= ve || sub[vs] != '{' { err = 3; break }
-            st.args_s = base + vs
-            st.args_e = base + ve
-        } else if script_key(sub, ks, ke, b"keep") {
-            let vl = ve - vs
-            if vl == 4 && script_range_eq(sub, vs, ve, b"true") {
-                st.keep = 1
-            } else if vl == 5 && script_range_eq(sub, vs, ve, b"false") {
-                st.keep = 2
-            } else {
-                err = 5
-                break
+        let key: view str = text[at.key_start + 1..at.key_end - 1]
+        let value: view str = text[at.val_start..at.val_end]
+        if key == "args" {
+            if !value.starts_with("{") { return .Err(BAD_ARGS) }
+            st.args = value.to_owned()
+        } else if key == "keep" {
+            st.keep = if value == "true" { 1 } else if value == "false" { 2 } else { return .Err("script step: keep must be true or false") }
+        } else if key == "tool" || key == "as" || key == "each" || key == "when" {
+            let .Some(raw) = app.json.string_span(value, 0, value.len()) else {
+                return .Err(if key == "tool" { BAD_TOOL } else { "script step: as, each and when must be strings" })
             }
-        } else {
-            let what: u8 = if script_key(sub, ks, ke, b"tool") {
-                1
-            } else if script_key(sub, ks, ke, b"as") {
-                2
-            } else if script_key(sub, ks, ke, b"each") {
-                3
-            } else if script_key(sub, ks, ke, b"when") {
-                4
-            } else {
-                0
-            }
-            if what == 0 { continue }
-            let s_opt = app.json.string_span(sub, vs, ve)
-            let .Some(s) = s_opt else { err = if what == 1 { 2 } else { 4 }; break }
-            let sb: [u8] = s
-            let tr = script_trim(sb, 0, sb.len)
-            let t = sb[tr.0..tr.1]
-            if what == 1 {
-                st.tool = tool_of(t)
-            } else {
-                let r = script_save(mut pool, t)
-                if what == 2 {
-                    st.name_s = r.0
-                    st.name_e = r.1
-                } else if what == 3 {
-                    st.each_s = r.0
-                    st.each_e = r.1
-                } else {
-                    st.when_s = r.0
-                    st.when_e = r.1
-                }
-            }
+            let word = raw.trim()
+            if key == "tool" { st.tool = word } else if key == "as" { st.name = word } else if key == "each" { st.each = word } else { st.when = word }
         }
     }
-    if err == 0 && st.tool == 0 { err = 2 }
-    if err == 0 && st.args_e <= st.args_s { err = 3 }
-    if err > 0 { return .Err(script_step_err(err)) }
+    let known = false
+    for t in TOOLS { known = known || st.tool == t }
+    if !known { return .Err(BAD_TOOL) }
+    if st.args.is_empty() { return .Err(BAD_ARGS) }
     .Ok(st)
 }
 
-@overflow(wrap)
-priv fn script_name_before(steps: Vec<Step>, pb: [u8], s: u64, e: u64) -> bool {
-    if e <= s { return false }
+priv const BAD_ARGS: str = "script step: args must be a JSON object"
+priv const BAD_TOOL: str = "script step: tool must be read, write, edit, bash, grep, glob, list or fetch"
+
+priv fn script_has_name(steps: Vec<Step>, name: str) -> bool {
     for st in steps {
-        if st.name_e > st.name_s && script_same(pb, st.name_s, st.name_e, pb, s, e) {
-            return true
-        }
+        if st.name == name { return !name.is_empty() }
     }
     false
 }
 
+/// What stands between the braces of "{{ x }}", or "".
 @overflow(wrap)
-priv fn script_each_base(b: [u8], lo: u64, hi: u64) -> Option<(u64, u64)> {
-    let t = script_trim(b, lo, hi)
-    let tl = t.1 - t.0
-    if tl < 11 || !script_prefix(b, t.0, t.1, b"{{") || !script_suffix(b, t.0, t.1, b"}}") {
-        return .None
-    }
-    let inner = script_trim(b, t.0 + 2, t.1 - 2)
-    let il = inner.1 - inner.0
-    if il < 7 || !script_suffix(b, inner.0, inner.1, b".paths") { return .None }
-    let base = script_trim(b, inner.0, inner.1 - 6)
-    if base.1 <= base.0 { return .None }
-    .Some(base)
+priv fn script_inner(text: str) -> view str from { text } {
+    let t = text.trim_view()
+    if t.len() < 4 || !t.starts_with("{{") || !t.ends_with("}}") { return text[0..0] }
+    let inner: view str = t[2..t.len() - 2]
+    inner.trim_view()
 }
 
+/// The name of the step in "{{name.paths}}", or "".
 @overflow(wrap)
-priv fn script_when_base(b: [u8], lo: u64, hi: u64) -> Option<(u64, u64)> {
-    let t = script_trim(b, lo, hi)
-    let bs = t.0
-    let be = t.1
-    let body = if be > bs && b[bs] == '!' { script_trim(b, bs + 1, be) } else { t }
-    let bl = body.1 - body.0
-    if bl < 4 || !script_prefix(b, body.0, body.1, b"{{") ||
-        !script_suffix(b, body.0, body.1, b"}}") {
-        return .None
-    }
-    let inner = script_trim(b, body.0 + 2, body.1 - 2)
-    let ns = inner.0
-    let ne = inner.1
-    if ne <= ns { return .None }
-    let sep = ne
-    let i = ns
-    while i < ne {
-        let c = b[i]
-        if c == '.' || c == '[' {
-            sep = i
-            break
-        }
-        i += 1
-    }
-    let base = script_trim(b, ns, sep)
-    if base.1 <= base.0 { return .None }
-    .Some(base)
+priv fn script_each_base(text: str) -> view str from { text } {
+    let inner = script_inner(text)
+    if !inner.ends_with(".paths") { return text[0..0] }
+    let base: view str = inner[0..inner.len() - 6]
+    base.trim_view()
+}
+
+/// Where the name ends in "name.detail" or "name[1]".
+priv fn script_name_end(b: [u8]) -> u64 { std.bytes.find_byte2(b, 0, b.len, '.', '[') }
+
+/// The name of the step in "{{name.ok}}" or "!{{name.ok}}", or "".
+priv fn script_when_base(text: str) -> view str from { text } {
+    let t = text.trim_view()
+    let from: u64 = if t.starts_with("!") { 1 } else { 0 }
+    let body: view str = t[from..]
+    let inner = script_inner(body)
+    let base: view str = inner[0..script_name_end(inner)]
+    base.trim_view()
 }
 
 @overflow(wrap)
@@ -313,358 +108,200 @@ pub fn Script.parse(args: str) -> Result<Script, str> {
     if !app.json.is_object(args) {
         return .Err("script needs a JSON object like {\"steps\":[{\"tool\":\"read\",\"args\":{\"path\":\"a\"}}]}")
     }
-    let b: [u8] = args
     let pos: u64 = 0
     let spans: Vec<(u64, u64)> = []
     loop {
-        let f_opt = app.json.next_field(b, pos)
-        let .Some(f) = f_opt else { return .Err("script needs steps: [{tool, args, as?, each?, when?, keep?}]") }
-        let .Some(fld) = f.0 else { break }
+        let .Some(f) = app.json.next_field(args, pos) else { return .Err("script needs steps: [{tool, args, as?, each?, when?, keep?}]") }
+        let .Some(at) = f.0 else { break }
         pos = f.1
-        if script_key(b, fld.key_start, fld.key_end, b"steps") {
-            let s_opt = app.json.array_items(b, fld.val_start, fld.val_end)
-            let .Some(s) = s_opt else { return .Err("script steps must be an array like [{tool, args}]") }
-            spans = s
+        if args[at.key_start..at.key_end] == "\"steps\"" {
+            spans = app.json.array_items(args, at.val_start, at.val_end) ?? return .Err("script steps must be an array like [{tool, args}]")
         }
     }
-    if spans.len() == 0 { return .Err("script needs non-empty steps like [{tool, args}]") }
-    let src = args.clone()
-    let pool = std.bytes.Bytes.with_capacity(64)
-    let steps: Vec<Step> = Vec.with_capacity(spans.len())
-    for i in 0..spans.len() {
-        let sp = spans[i]
-        let st = match script_step(b[sp.0..sp.1], sp.0, mut pool) {
+    if spans.is_empty() { return .Err("script needs non-empty steps like [{tool, args}]") }
+    let steps: Vec<Step> = []
+    for sp in spans {
+        let st = match script_step(args[sp.0..sp.1]) {
             .Ok(x) => x,
-            .Err(e) => { return .Err(e) },
+            .Err(e) => return .Err(e),
         }
-        if st.each_e > st.each_s {
-            let pb = pool.view_of()
-            let eb_opt = script_each_base(pb, st.each_s, st.each_e)
-            let known = if eb_opt is .Some(eb) {
-                script_name_before(steps, pb, eb.0, eb.1)
-            } else {
-                false
-            }
-            if !known { return .Err("script step: each must be {{name.paths}} from an earlier as name") }
+        if !st.each.is_empty() && !script_has_name(steps, script_each_base(st.each)) {
+            return .Err("script step: each must be {{name.paths}} from an earlier as name")
         }
-        if st.when_e > st.when_s {
-            let pb = pool.view_of()
-            let wb_opt = script_when_base(pb, st.when_s, st.when_e)
-            let known = if wb_opt is .Some(wb) {
-                script_name_before(steps, pb, wb.0, wb.1)
-            } else {
-                false
-            }
-            if !known { return .Err("script step: when must be {{name.ok}} or !{{name.ok}} from an earlier as name") }
+        if !st.when.is_empty() && !script_has_name(steps, script_when_base(st.when)) {
+            return .Err("script step: when must be {{name.ok}} or !{{name.ok}} from an earlier as name")
         }
         steps.push(st)
     }
-    .Ok(Script { src: src, pool: pool, steps: steps })
+    .Ok(Script { steps: steps })
 }
 
 @overflow(wrap)
-priv fn script_put(mut out: std.bytes.Bytes, v: [u8], shell: bool) {
+priv fn script_put(mut out: std.bytes.Bytes, v: str, shell: bool) {
     if !shell {
-        out.push_bytes(v)
+        out.push_str(v)
         return
     }
     out.push_byte('\'')
-    for i in 0..v.len {
-        let c = v[i]
-        if c == '\'' {
-            out.push_bytes(b"'\\''")
-        } else {
-            out.push_byte(c)
-        }
-    }
+    out.push_str(v.replace("'", "'\\''"))
     out.push_byte('\'')
 }
 
+/// The last call of the step with this name.
 @overflow(wrap)
-priv fn script_has_name(s: Script, name: [u8]) -> bool {
-    if name.len == 0 { return false }
-    let pb: [u8] = s.pool.view_of()
-    for st in s.steps {
-        if st.name_e > st.name_s && script_same(pb, st.name_s, st.name_e, name, 0, name.len) {
-            return true
-        }
-    }
-    false
-}
-
-@overflow(wrap)
-priv fn script_find_done(s: Script, name: [u8]) -> u64 {
-    let pb: [u8] = s.pool.view_of()
+priv fn script_find_done(s: Script, name: str) -> Option<u64> {
     let i = s.done.len()
     while i > 0 {
         i -= 1
-        let si = s.done[i].step
-        let ns = s.steps[si].name_s
-        let ne = s.steps[si].name_e
-        if script_same(pb, ns, ne, name, 0, name.len) { return i }
+        if s.steps[s.done[i].step].name == name { return .Some(i) }
     }
-    std.u64.MAX
+    .None
 }
 
+/// A line number, `none` when there is no text; None when it is no number.
 @overflow(wrap)
-priv fn script_bound(b: [u8]) -> Option<u64> {
+priv fn script_bound(text: str, none: u64) -> Option<u64> {
     let v: u64 = 0
-    for i in 0..b.len {
-        let c = b[i]
+    let b: [u8] = text.trim_view()
+    if b.len == 0 { return .Some(none) }
+    for c in b {
         if c < '0' || c > '9' { return .None }
         let d = (c - '0').to_u64()
-        if v > (std.u64.MAX - d) / 10 { v = std.u64.MAX } else { v = v * 10 + d }
+        v = if v > (std.u64.MAX - d) / 10 { std.u64.MAX } else { v * 10 + d }
     }
     .Some(v)
 }
 
+/// The lines from `start` up to `end`, without the last line end.
 @overflow(wrap)
-priv fn script_lines_range(b: [u8], start: u64, end: u64) -> str {
-    let out = std.bytes.Bytes.with_capacity(64)
-    if end <= start { return out.into_str_lossy() }
-    let n = b.len
-    let i: u64 = 0
+priv fn script_lines(text: str, start: u64, end: u64) -> str {
+    let b: [u8] = text
+    let from: u64 = 0
+    let at: u64 = 0
     let idx: u64 = 0
-    let first = true
-    while i < n && idx < end {
-        let j = std.bytes.find_byte(b, i, n, '\n')
-        if idx >= start {
-            if !first { out.push_byte('\n') }
-            out.push_bytes(b[i..j])
-            first = false
-        }
-        i = if j < n { j + 1 } else { n }
+    while at < b.len && idx < end {
+        if idx == start { from = at }
+        at = std.bytes.find_byte(b, at, b.len, '\n') + 1
         idx += 1
     }
-    out.into_str_lossy()
+    if idx <= start { "" } else { text[from..at - 1].clone() }
 }
 
 @overflow(wrap)
-priv fn script_count_lines(b: [u8]) -> u64 {
-    if b.len == 0 { return 0 }
-    1 + std.bytes.count_byte(b, '\n')
+priv fn script_count_lines(text: str) -> u64 {
+    if text.is_empty() { 0 } else { 1 + std.bytes.count_byte(text, '\n') }
 }
 
+/// The path in one line of what grep, glob or list gave, or "".
 @overflow(wrap)
-priv fn script_nth(b: [u8], index: u64) -> (u64, u64) {
-    let n = b.len
-    let i: u64 = 0
-    let k: u64 = 0
-    while i < n {
-        let j = std.bytes.find_byte(b, i, n, '\n')
-        if k == index { return (i, j) }
-        k += 1
-        i = if j < n { j + 1 } else { n }
-    }
-    (0, 0)
-}
-
-@overflow(wrap)
-priv fn script_paths_add(mut table: Vec<u64>, ob: [u8], ps: u64, pe: u64, spans: Vec<(u64, u64)>, token: u64) -> bool {
-    let mask = table.len() - 1
-    let h = std.hash.wyhash(ob[ps..pe], 0)
-    let s = h & mask
-    let p: u64 = 0
-    while p < table.len() {
-        let slot = (s + p) & mask
-        let v = table[slot]
-        if v == 0 {
-            table[slot] = token
-            return false
+priv fn script_path_in(tool: str, line: str) -> view str from { line } {
+    let none: view str = line[0..0]
+    if tool == "grep" {
+        if line.starts_with("... ") { return none }
+        let b: [u8] = line
+        let k: u64 = 0
+        while k + 2 < b.len {
+            // path:12:text, or path-12-text for the lines around a hit.
+            let sep = b[k]
+            k += 1
+            if sep != ':' && sep != '-' { continue }
+            let z = k
+            while z < b.len && b[z] >= '0' && b[z] <= '9' { z += 1 }
+            if z > k && z < b.len && b[z] == sep { return line[0..k - 1] }
         }
-        let sp = spans[v - 1]
-        if script_same(ob, ps, pe, ob, sp.0, sp.1) { return true }
-        p += 1
+        return none
     }
-    false
+    let t = line.trim_view()
+    if t.starts_with("... ") { return none }
+    if tool == "glob" { return if t.starts_with("No files") { none } else { t } }
+    if t == "(empty)" { return none }
+    let gap = t.find("  ") ?? t.len()
+    if gap < t.len() {
+        let left: view str = t[0..gap]
+        return left.trim_view()
+    }
+    if t.len() > 1 && (t.ends_with("/") || t.ends_with("@")) { t[0..t.len() - 1] } else { t }
 }
 
+/// The paths in the output of a tool, each once, a line each; `limit` of them at most.
 @overflow(wrap)
-priv fn script_paths_text(tool: u8, ob: [u8], limit: u64) -> str {
-    let out = std.bytes.Bytes.with_capacity(64)
-    if tool != TOOL_GREP && tool != TOOL_GLOB && tool != TOOL_LIST {
-        return out.into_str_lossy()
-    }
-    let spans: Vec<(u64, u64)> = []
-    let n = ob.len
-    let want = script_count_lines(ob) * 2
+priv fn script_paths_text(tool: str, output: str, limit: u64) -> str {
+    let out = ""
+    if tool != "grep" && tool != "glob" && tool != "list" { return out }
     let cap: u64 = 64
-    while cap < want { cap = cap << 1 }
-    let table: Vec<u64> = Vec.with_capacity(cap)
-    let ti: u64 = 0
-    while ti < cap {
-        table.push(0u64)
-        ti += 1
+    while cap < script_count_lines(output) * 2 { cap *= 2 }
+    // Where each path begins and ends in `out`, at the hash of the path or the next free place behind it.
+    let table: Vec<(u64, u64)> = []
+    for _ in 0..cap { table.push((0, 0)) }
+    let count: u64 = 0
+    for line in output.split("\n") {
+        if count == limit { break }
+        let path = script_path_in(tool, line)
+        if path.is_empty() { continue }
+        let at = std.hash.wyhash(path, 0) & (cap - 1)
+        while table[at].1 > 0 && out[table[at].0..table[at].1] != path { at = (at + 1) & (cap - 1) }
+        if table[at].1 > 0 { continue }
+        if count > 0 { out.push("\n") }
+        let from = out.len()
+        out.push(path)
+        table[at] = (from, out.len())
+        count += 1
     }
-    let i: u64 = 0
-    while i < n {
-        if limit > 0 && spans.len() >= limit { break }
-        let j = std.bytes.find_byte(ob, i, n, '\n')
-        let ps: u64 = 0
-        let pe: u64 = 0
-        if tool == TOOL_GREP {
-            if !script_prefix(ob, i, j, b"... ") {
-                let ln = j - i
-                let k: u64 = 0
-                while k + 2 < ln {
-                    let sep = ob[i + k]
-                    if sep == ':' || sep == '-' {
-                        let d = i + k + 1
-                        if ob[d] >= '0' && ob[d] <= '9' {
-                            let z = d
-                            while z < j && ob[z] >= '0' && ob[z] <= '9' { z += 1 }
-                            if z < j && ob[z] == sep {
-                                ps = i
-                                pe = i + k
-                                break
-                            }
-                        }
-                    }
-                    k += 1
-                }
-            }
+    out
+}
+
+/// Puts in place what stands between two braces. False when it is nothing that a script knows.
+@overflow(wrap)
+priv fn script_value(mut out: std.bytes.Bytes, s: Script, inner: str, item: str, shell: bool, has_item: bool) -> bool {
+    if inner == "item" {
+        if has_item { script_put(mut out, item, shell) }
+        return has_item
+    }
+    let sep = script_name_end(inner)
+    let name: view str = inner[0..sep]
+    let detail: view str = inner[sep..]
+    if !script_has_name(s.steps, name) { return false }
+    let found = script_find_done(s, name)
+    let ok = false
+    let code: i64 = 0
+    let tool = ""
+    let text = ""
+    if found is .Some(i) {
+        ok = s.done[i].ok
+        code = s.done[i].code
+        tool = s.steps[s.done[i].step].tool.clone()
+        text = s.done[i].output.clone()
+    }
+    if detail == ".ok" {
+        script_put(mut out, if ok { "true" } else { "false" }, shell)
+        return true
+    }
+    if detail == ".code" {
+        script_put(mut out, "$code", shell)
+        return true
+    }
+    if detail == ".paths" {
+        text = script_paths_text(tool, text, std.u64.MAX)
+    } else if detail.starts_with(".lines[") && detail.ends_with("]") {
+        let range: view str = detail[7..detail.len() - 1]
+        let colon = range.find(":") ?? range.len()
+        let from = script_bound(range[0..colon], 0) ?? return false
+        if colon == range.len() {
+            if from == std.u64.MAX { return false }
+            text = script_lines(text, from, from + 1)
         } else {
-            let tr = script_trim(ob, i, j)
-            let ts = tr.0
-            let te = tr.1
-            let tl = te - ts
-            if tool == TOOL_GLOB {
-                if tl > 0 && !script_prefix(ob, ts, te, b"... ") &&
-                    !script_prefix(ob, ts, te, b"No files") {
-                    ps = ts
-                    pe = te
-                }
-            } else if tl > 0 && !script_same(ob, ts, te, b"(empty)", 0, 7) &&
-                !script_prefix(ob, ts, te, b"... ") {
-                let sp = tl
-                let k: u64 = 0
-                while k + 1 < tl {
-                    if ob[ts + k] == ' ' && ob[ts + k + 1] == ' ' {
-                        sp = k
-                        break
-                    }
-                    k += 1
-                }
-                if sp < tl {
-                    let b2 = script_trim(ob, ts, ts + sp)
-                    ps = b2.0
-                    pe = b2.1
-                } else if tl > 1 &&
-                    (ob[te - 1] == '/' || ob[te - 1] == '@') {
-                    ps = ts
-                    pe = te - 1
-                } else {
-                    ps = ts
-                    pe = te
-                }
-            }
+            text = script_lines(text, from, script_bound(range[colon + 1..], std.u64.MAX) ?? return false)
         }
-        if pe > ps {
-            let token = spans.len() + 1
-            if !script_paths_add(mut table, ob, ps, pe, spans, token) {
-                if spans.len() > 0 { out.push_byte('\n') }
-                out.push_bytes(ob[ps..pe])
-                spans.push((ps, pe))
-            }
-        }
-        i = if j < n { j + 1 } else { n }
+    } else if !detail.is_empty() {
+        return false
     }
-    out.into_str_lossy()
+    if found is .Some(_) { script_put(mut out, text, shell) }
+    true
 }
 
 @overflow(wrap)
-@inline(never)
-priv fn script_value(mut out: std.bytes.Bytes, s: Script, inner: [u8], item: [u8], shell: bool, has_item: bool) -> bool {
-    if std.bytes.eq(inner, b"item") {
-        if !has_item { return false }
-        script_put(mut out, item, shell)
-        return true
-    }
-    let n = inner.len
-    let sep: u64 = n
-    for i in 0..n {
-        let c = inner[i]
-        if c == '.' || c == '[' {
-            sep = i
-            break
-        }
-    }
-    let base = inner[0..sep]
-    let detail = inner[sep..n]
-    if !script_has_name(s, base) { return false }
-    let idx = script_find_done(s, base)
-    let found = idx != std.u64.MAX
-    if detail.len == 0 {
-        if found {
-            let ob: [u8] = s.done[idx].output
-            script_put(mut out, ob, shell)
-        }
-        return true
-    }
-    if std.bytes.eq(detail, b".ok") {
-        let ok = found && s.done[idx].ok
-        let v: [u8] = if ok { b"true" } else { b"false" }
-        script_put(mut out, v, shell)
-        return true
-    }
-    if std.bytes.eq(detail, b".code") {
-        let c: i64 = if found { s.done[idx].code } else { 0 }
-        if shell { out.push_byte('\'') }
-        out.push_i64(c)
-        if shell { out.push_byte('\'') }
-        return true
-    }
-    if std.bytes.eq(detail, b".paths") {
-        if found {
-            let dsi = s.done[idx].step
-            let ob: [u8] = s.done[idx].output
-            let ts = script_paths_text(s.steps[dsi].tool, ob, 0)
-            let tb: [u8] = ts
-            script_put(mut out, tb, shell)
-        }
-        return true
-    }
-    if detail.len >= 8 && std.bytes.starts_with(detail, b".lines[") &&
-        std.bytes.ends_with(detail, b"]") {
-        let sp = script_trim(detail, 7, detail.len - 1)
-        let ss = sp.0
-        let se = sp.1
-        let colon = std.bytes.find_byte(detail, ss, se, ':')
-        let a: u64 = 0
-        let bnd: u64 = std.u64.MAX
-        if colon == se {
-            let b_opt = script_bound(detail[ss..se])
-            let .Some(x) = b_opt else { return false }
-            if x == std.u64.MAX { return false }
-            a = x
-            bnd = x + 1
-        } else {
-            let lt = script_trim(detail, ss, colon)
-            let rt = script_trim(detail, colon + 1, se)
-            if lt.1 > lt.0 {
-                let b_opt = script_bound(detail[lt.0..lt.1])
-                let .Some(x) = b_opt else { return false }
-                a = x
-            }
-            if rt.1 > rt.0 {
-                let b_opt = script_bound(detail[rt.0..rt.1])
-                let .Some(x) = b_opt else { return false }
-                bnd = x
-            }
-        }
-        if found {
-            let ob: [u8] = s.done[idx].output
-            let ts = script_lines_range(ob, a, bnd)
-            let tb: [u8] = ts
-            script_put(mut out, tb, shell)
-        }
-        return true
-    }
-    false
-}
-
-@overflow(wrap)
-priv fn script_subst(tb: [u8], s: Script, item: [u8], has_item: bool, shell: bool) -> str {
+priv fn script_subst(text: str, s: Script, item: str, has_item: bool, shell: bool) -> str {
+    let tb: [u8] = text
     let n = tb.len
     let out = std.bytes.Bytes.with_capacity(n + 16)
     let i: u64 = 0
@@ -685,13 +322,13 @@ priv fn script_subst(tb: [u8], s: Script, item: [u8], has_item: bool, shell: boo
             }
         }
         if c == '{' && i + 1 < n && tb[i + 1] == '{' {
-            let close = std.bytes.find_byte2(tb, i + 2, n, '}', '}')
+            let close = std.bytes.find_byte(tb, i + 2, n, '}')
             if close < n {
-                let tr = script_trim(tb, i + 2, close)
+                let inner: view str = text[i + 2..close]
                 let saved = out.len()
                 if state == 1 { out.push_byte('\'') }
                 if state == 2 { out.push_byte('"') }
-                let ok = script_value(mut out, s, tb[tr.0..tr.1], item, shell, has_item)
+                let ok = script_value(mut out, s, inner.trim_view(), item, shell, has_item)
                 if ok {
                     if state == 1 { out.push_byte('\'') }
                     if state == 2 { out.push_byte('"') }
@@ -710,240 +347,127 @@ priv fn script_subst(tb: [u8], s: Script, item: [u8], has_item: bool, shell: boo
     out.into_str_lossy()
 }
 
+/// Whether `text` asks for the step `name`.
 @overflow(wrap)
-priv fn script_refs(b: [u8], ts: u64, te: u64, ns: u64, ne: u64) -> bool {
-    if ne <= ns || ts >= te || te > b.len || ne > b.len { return false }
-    let nl = ne - ns
-    let i = ts
-    while i + 1 < te {
-        if b[i] == '{' && b[i + 1] == '{' {
-            let j = i + 2
-            while j < te && (b[j] == ' ' || b[j] == '\t') { j += 1 }
-            if j + nl <= te && std.bytes.eq(b[j..j + nl], b[ns..ne]) {
-                let e = j + nl
-                if e >= te { return true }
-                let c = b[e]
-                if c == '.' || c == '[' || c == '}' || c == ' ' || c == '\t' ||
-                    c == '\n' || c == '\r' {
-                    return true
-                }
-            }
-        }
-        i += 1
+priv fn script_refs(text: str, name: str) -> bool {
+    let b: [u8] = text
+    if name.is_empty() { return false }
+    for i in 2..b.len {
+        if b[i - 2] != '{' || b[i - 1] != '{' { continue }
+        let j = i
+        while j < b.len && (b[j] == ' ' || b[j] == '\t') { j += 1 }
+        if !std.bytes.starts_with(b[j..], name) { continue }
+        j += name.len()
+        if j == b.len || std.bytes.find_byte(b".[} \t\n\r", 0, 7, b[j]) < 7 { return true }
     }
     false
 }
 
+/// Whether a condition holds, once its values are in place.
 @overflow(wrap)
-priv fn script_later_refs(s: Script, from: u64, ns: u64, ne: u64) -> bool {
-    let pb: [u8] = s.pool.view_of()
-    for i in from..s.steps.len() {
-        if script_refs(pb, s.steps[i].when_s, s.steps[i].when_e, ns, ne) { return true }
-    }
-    false
-}
-
-@overflow(wrap)
-priv fn script_when(v: [u8]) -> bool {
-    let n = v.len
+priv fn script_when(text: str) -> bool {
     let i: u64 = 0
-    let neg = false
-    while i < n && v[i] == '!' {
-        neg = !neg
-        i += 1
-    }
-    let tr = script_trim(v, i, n)
-    let rest = v[tr.0..tr.1]
-    if std.bytes.starts_with(rest, b"{{") { return false }
-    let val = !(rest.len == 0 || std.bytes.eq(rest, b"0") || std.bytes.eq(rest, b"false"))
-    if neg { !val } else { val }
+    while i < text.len() && text.byte(i) == '!' { i += 1 }
+    let rest: view str = text[i..]
+    let word = rest.trim_view()
+    if word.starts_with("{{") { return false }
+    (word.is_empty() || word == "0" || word == "false") == (i % 2 == 1)
 }
 
+/// The exit code of a command, for other tools 0 or 1.
 @overflow(wrap)
-priv fn script_code(tool: u8, r: app.types.ToolResult) -> i64 {
+priv fn script_code(tool: str, r: app.types.ToolResult) -> i64 {
     if r.ok { return 0 }
-    if tool != TOOL_BASH || !r.label.starts_with("Exited ") { return 1 }
+    if tool != "bash" || !r.label.starts_with("Exited ") { return 1 }
     let b: [u8] = r.label
-    let n = b.len
-    let i: u64 = 7
-    let neg = false
-    if n > 7 && b[7] == '-' {
-        neg = true
-        i = 8
-    }
+    let neg = b.len > 7 && b[7] == '-'
+    let from: u64 = if neg { 8 } else { 7 }
+    let i = from
     let v: i64 = 0
-    let any = false
-    while i < n {
-        let c = b[i]
-        if c < '0' || c > '9' { break }
-        any = true
-        let d = (c - '0').to_i64()
+    while i < b.len && b[i] >= '0' && b[i] <= '9' {
+        let d = (b[i] - '0').to_i64()
         if v > (std.i64.MAX - d) / 10 { return if neg { std.i64.MIN } else { std.i64.MAX } }
         v = v * 10 + d
         i += 1
     }
-    if !any { return 1 }
-    if neg { 0 - v } else { v }
+    if i == from { 1 } else if neg { 0 - v } else { v }
+}
+
+/// Finds out how often the current step runs, and for which lines.
+priv fn script_open(mut s: Script) {
+    s.live = true
+    s.item_pos = 0
+    s.item_count = 0
+    let when = s.steps[s.idx].when.clone()
+    if s.failed is .Some(name) && !script_refs(when, name) { return }
+    if !when.is_empty() && !script_when(script_subst(when, s, "", false, false)) { return }
+    if s.steps[s.idx].each.is_empty() {
+        s.items = ""
+        s.item_count = 1
+        return
+    }
+    let .Some(i) = script_find_done(s, script_each_base(s.steps[s.idx].each)) else { return }
+    s.items = script_paths_text(s.steps[s.done[i].step].tool, s.done[i].output, MAX_REPEAT)
+    s.item_count = script_count_lines(s.items)
 }
 
 @overflow(wrap)
 pub fn Script.next(mut s: Script) -> Option<app.types.ToolCall> {
-    if s.pending || s.finished { return .None }
-    loop {
-        if s.idx >= s.steps.len() {
-            s.finished = true
-            return .None
-        }
-        if s.halted {
-            let pb: [u8] = s.pool.view_of()
-            let ws = s.steps[s.idx].when_s
-            let we = s.steps[s.idx].when_e
-            if !script_refs(pb, ws, we, s.halt_s, s.halt_e) {
-                s.idx += 1
-                continue
-            }
-        }
-        if !s.live {
-            let ws = s.steps[s.idx].when_s
-            let we = s.steps[s.idx].when_e
-            if we > ws {
-                let pb: [u8] = s.pool.view_of()
-                let cv = script_subst(pb[ws..we], s, b"", false, false)
-                let vb: [u8] = cv
-                if !script_when(vb) {
-                    s.idx += 1
-                    continue
-                }
-            }
-            let it: str = ""
-            let count: u64 = 1
-            let es = s.steps[s.idx].each_s
-            let ee = s.steps[s.idx].each_e
-            if ee > es {
-                count = 0
-                let eb_opt = script_each_base(s.pool.view_of(), es, ee)
-                if eb_opt is .Some(eb) {
-                    let pb: [u8] = s.pool.view_of()
-                    let di = script_find_done(s, pb[eb.0..eb.1])
-                    if di != std.u64.MAX {
-                        let dsi = s.done[di].step
-                        let ob: [u8] = s.done[di].output
-                        it = script_paths_text(s.steps[dsi].tool, ob, MAX_REPEAT)
-                        let ib: [u8] = it
-                        count = script_count_lines(ib)
-                    }
-                }
-            }
-            if count == 0 {
-                s.idx += 1
-                continue
-            }
-            s.items = it
-            s.item_count = count
-            s.item_pos = 0
-            s.live = true
-        }
+    if s.pending { return .None }
+    while s.idx < s.steps.len() {
+        if !s.live { script_open(mut s) }
         if s.item_pos >= s.item_count {
             s.live = false
             s.idx += 1
             continue
         }
-        let ib: [u8] = s.items
-        let ir = script_nth(ib, s.item_pos)
-        let item = ib[ir.0..ir.1]
-        let tool = s.steps[s.idx].tool
-        let has_item = s.steps[s.idx].each_e > s.steps[s.idx].each_s
-        let as_ = s.steps[s.idx].args_s
-        let ae_ = s.steps[s.idx].args_e
-        let sb: [u8] = s.src
-        let args = script_walk(sb[as_..ae_], s, item, tool == TOOL_BASH, has_item)
-        let first = s.item_pos == 0
-        let n = s.done.len() + 1
-        s.pending = true
+        s.item = script_lines(s.items, s.item_pos, s.item_pos + 1)
+        if s.item_pos == 0 { s.ran += 1 }
         s.item_pos += 1
-        if first { s.ran += 1 }
-        return .Some(app.types.ToolCall {
-            id: "script.$n",
-            name: tool_name(tool),
-            args: args,
-        })
-    }
-}
-
-@overflow(wrap)
-priv fn script_span(b: [u8], from: u64) -> Option<u64> {
-    let n = b.len
-    if from >= n || b[from] != '"' { return .None }
-    let i = from + 1
-    while i < n {
-        let j = std.bytes.find_byte2(b, i, n, '"', '\\')
-        if j >= n { return .None }
-        if b[j] == '"' { return .Some(j + 1) }
-        if n - j < 2 { return .None }
-        i = j + 2
+        s.pending = true
+        return .Some(app.types.ToolCall { id: "script.${s.done.len() + 1}", name: s.steps[s.idx].tool.clone(), args: script_walk(s) })
     }
     .None
 }
 
+/// The arguments of the current step with everything between braces in place.
 @overflow(wrap)
-priv fn script_ws(b: [u8], from: u64) -> u64 {
-    let n = b.len
-    let i = from
-    while i < n {
-        let c = b[i]
-        if c != ' ' && c != '\t' && c != '\n' && c != '\r' { break }
-        i += 1
-    }
-    i
-}
-
-@overflow(wrap)
-priv fn script_walk(orig: [u8], s: Script, item: [u8], is_bash: bool, has_item: bool) -> str {
-    let b = orig
-    let n = b.len
-    let out = std.bytes.Bytes.with_capacity(n + 32)
+priv fn script_walk(s: Script) -> str {
+    let st = s.steps[s.idx]
+    let b: [u8] = st.args
+    let out = std.bytes.Bytes.with_capacity(b.len + 32)
     let i: u64 = 0
     let depth: u64 = 0
+    // The value that comes next is a shell command, where values need quotes.
     let cmd = false
-    while i < n {
+    while i < b.len {
         let c = b[i]
-        if c == '"' {
-            let e_opt = script_span(b, i)
-            let .Some(e) = e_opt else { out.push_bytes(b[i..n]); break }
-            let q = script_ws(b, e)
-            if q < n && b[q] == ':' && depth == 1 {
-                cmd = is_bash && e - i == 9 && std.bytes.eq(b[i..e], b"\"command\"")
-                out.push_bytes(b[i..e])
-                i = e
-                continue
-            }
-            if std.bytes.find_byte2(b, i + 1, e - 1, '{', '{') >= e - 1 {
-                out.push_bytes(b[i..e])
-            } else {
-                let txt_opt = app.json.string_span(b, i, e)
-                let .Some(txt) = txt_opt else {
-                    out.push_bytes(b[i..e])
-                    cmd = false
-                    i = e
-                    continue
-                }
-                let tbv: [u8] = txt
-                let val = script_subst(tbv, s, item, has_item, cmd)
-                app.json.quote(mut out, val)
-            }
-            cmd = false
-            i = e
+        if c != '"' {
+            if c == '{' || c == '[' { depth += 1 }
+            if c == '}' || c == ']' { depth -= 1 }
+            if c == '{' || c == '[' { cmd = false }
+            out.push_byte(c)
+            i += 1
             continue
         }
-        if c == '{' || c == '[' {
+        let e = i + 1
+        while b[e] != '"' { e += if b[e] == '\\' { 2 } else { 1 } }
+        e += 1
+        let q = e
+        while std.bytes.is_space(b[q]) { q += 1 }
+        let word: view str = st.args[i..e]
+        if b[q] == ':' && depth == 1 {
+            cmd = st.tool == "bash" && word == "\"command\""
+            out.push_str(word)
+        } else {
+            if word.contains("{") {
+                app.json.quote(mut out, script_subst(app.json.string_span(word, 0, word.len()) ?? "", s, s.item, !st.each.is_empty(), cmd))
+            } else {
+                out.push_str(word)
+            }
             cmd = false
-            depth += 1
-        } else if c == '}' || c == ']' {
-            cmd = false
-            if depth > 0 { depth -= 1 }
         }
-        out.push_byte(c)
-        i += 1
+        i = e
     }
     out.into_str_lossy()
 }
@@ -952,108 +476,39 @@ priv fn script_walk(orig: [u8], s: Script, item: [u8], is_bash: bool, has_item: 
 pub fn Script.give(mut s: Script, r: app.types.ToolResult) {
     if !s.pending { return }
     s.pending = false
-    let idx = s.idx
-    if idx >= s.steps.len() { return }
-    let item_idx = if s.item_pos > 0 { s.item_pos - 1 } else { 0 }
-    let item_str: str = if item_idx < s.item_count {
-        let ib: [u8] = s.items
-        let ir = script_nth(ib, item_idx)
-        std.text.from_utf8_lossy(ib[ir.0..ir.1])
-    } else {
-        ""
-    }
-    let keep = s.steps[idx].keep
-    let tool = s.steps[idx].tool
-    let code = script_code(tool, r)
-    s.done.push(Done {
-        step: idx,
-        item: item_str,
-        ok: r.ok,
-        output: r.output.clone(),
-        code: code,
-        added: r.added,
-        removed: r.removed,
-        keep: keep,
-    })
-    if keep == 1 { s.keep_any = true }
     if !r.ok {
-        let ns = s.steps[idx].name_s
-        let ne = s.steps[idx].name_e
-        s.failed = true
-        s.halted = true
-        s.halt_s = ns
-        s.halt_e = ne
+        s.failed = .Some(s.steps[s.idx].name.clone())
         s.item_pos = s.item_count
-        if !script_later_refs(s, idx + 1, ns, ne) {
-            s.finished = true
-            s.idx = s.steps.len()
-            return
-        }
     }
-    if s.item_pos >= s.item_count {
-        s.live = false
-        s.idx = idx + 1
-        if s.idx >= s.steps.len() { s.finished = true }
-    }
-}
-
-@overflow(wrap)
-pub fn Script.done(s: Script) -> bool {
-    s.finished
+    let code = script_code(s.steps[s.idx].tool, r)
+    s.done.push(Done { step: s.idx, item: s.item.clone(), ok: r.ok, output: r.output.clone(), code: code, added: r.added, removed: r.removed })
 }
 
 @overflow(wrap)
 pub fn Script.result(move s: Script) -> app.types.ToolResult {
     let out = std.bytes.Bytes.with_capacity(256)
-    let n = s.done.len()
     let added: u64 = 0
     let removed: u64 = 0
-    let pb: [u8] = s.pool.view_of()
-    for i in 0..n {
+    let keep_any = false
+    for d in s.done { keep_any = keep_any || s.steps[d.step].keep == 1 }
+    for i in 0..s.done.len() {
         let d = s.done[i]
+        let st = s.steps[d.step]
         added = std.u64.saturating_add(added, d.added)
         removed = std.u64.saturating_add(removed, d.removed)
         if out.len() > MAX_OUTPUT { continue }
-        let include = if s.keep_any { d.keep == 1 } else { i + 1 == n && d.keep != 2 }
-        if !include { continue }
-        let si = d.step
+        if !(if keep_any { st.keep == 1 } else { i + 1 == s.done.len() && st.keep != 2 }) { continue }
         out.push_str("## ")
-        let ns = s.steps[si].name_s
-        let ne = s.steps[si].name_e
-        if ne > ns {
-            out.push_bytes(pb[ns..ne])
-        } else {
-            out.push_str(tool_name(s.steps[si].tool))
-        }
-        if d.item.len() > 0 {
+        out.push_str(if st.name.is_empty() { st.tool } else { st.name })
+        if !d.item.is_empty() {
             out.push_str(": ")
             out.push_str(d.item)
         }
         out.push_byte('\n')
         out.push_str(d.output)
-        let ol = d.output.len()
-        if ol > 0 && d.output.byte(ol - 1) != '\n' { out.push_byte('\n') }
+        if !d.output.is_empty() && !d.output.ends_with("\n") { out.push_byte('\n') }
     }
-    if out.len() > MAX_OUTPUT {
-        let ob: [u8] = out.view_of()
-        let cut = MAX_OUTPUT - TRUNC_MARK.len()
-        if cut < ob.len {
-            let k: u64 = cut
-            while k > 0 && (ob[k] & 0xc0) == 0x80 { k -= 1 }
-            out.truncate(k)
-        }
-        out.push_str(TRUNC_MARK)
-    }
-    let txt = out.into_str_lossy()
-    let label: str = "Ran "
-    label.push_u64(s.ran)
-    label.push(" steps")
-    app.types.ToolResult {
-        ok: !s.failed,
-        output: txt,
-        act: .Other,
-        label: label,
-        added: added,
-        removed: removed,
-    }
+    let text = out.into_str_lossy()
+    if text.len() > MAX_OUTPUT { text = "${text[0..text.floor_char_boundary(MAX_OUTPUT - TRUNC_MARK.len())]}$TRUNC_MARK" }
+    app.types.ToolResult { ok: s.failed is .None, output: text, act: .Other, label: "Ran ${s.ran} steps", added: added, removed: removed }
 }

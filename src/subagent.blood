@@ -133,7 +133,7 @@ pub fn Pool.rows(p: Pool, cols: u64) -> Vec<str> needs { app.sys.C } {
     for i in 0..p.tasks.len() {
         let t = p.tasks[i]
         let ms = if t.state == .Running { (now + LIMIT_MS).saturating_sub(t.deadline_ms) } else { t.took_ms }
-        rows.push(app.fleet.row(if i + 1 == p.tasks.len() { "└ " } else { "├ " }, t.title, row_state(p, i), t.steps, ms, p.agents[i].used.cost, cols))
+        rows.push(app.fleet.row(if i + 1 == p.tasks.len() { "  └ " } else { "  ├ " }, t.title, row_state(p, i), t.steps, ms, p.agents[i].used.cost, cols))
     }
     rows
 }
@@ -210,8 +210,9 @@ priv fn approval_choice(write: bool, base_mode: app.types.Mode, cwd: str, call: 
     if call.name == "task" || call.name == "remember" { return 2 }
     // One that only reads may still fetch public pages.
     let mode: app.types.Mode = if write { base_mode } else if call.name == "fetch" || call.name == "search_web" { .Auto } else { .Ask }
-    if app.permit.check(mode, call, cwd) == .Run { return 0 }
-    2
+    // The agent itself knows where a command would run. When it asks, that is outside the sandbox or against the rules.
+    if (mode != .Full && app.permit.runs_command(call)) || app.permit.check(mode, call, cwd) != .Run { return 2 }
+    0
 }
 
 priv fn row_state(p: Pool, i: u64) -> str {

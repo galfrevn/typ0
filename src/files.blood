@@ -530,9 +530,18 @@ priv fn encoded(before: [u8], text: str) -> Option<Vec<u8>> {
         }
         return .Some(out)
     }
-    for c in text.chars() {
-        if c > 0xff { return .None }
-        out.push(c.to_u8())
+    // One byte below 0x80, else two that begin with 0xc2 or 0xc3.
+    let bytes: [u8] = text
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b > 0xc3 { return .None }
+        if b >= 0x80 {
+            i += 1
+            b = (b << 6) | (bytes[i] & 0x3f)
+        }
+        out.push(b)
+        i += 1
     }
     .Some(out)
 }
@@ -564,7 +573,8 @@ priv fn denied(name: str, args: str, cwd: str) -> bool needs { std.sys.Fs, std.s
 priv fn display_path(path: str, cwd: str) -> str {
     let base: str = std.path.normalize(cwd)
     let rel: str = std.path.relative(base, path)
-    if rel.len() == 0 {
+    // Far away the whole path says more than a row of "../".
+    if rel.is_empty() || rel.len() > path.len() {
         path.clone()
     } else {
         rel

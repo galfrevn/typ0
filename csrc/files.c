@@ -20,6 +20,9 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
+#if defined(__linux__)
+#include <sys/syscall.h>
+#endif
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -86,14 +89,33 @@ int32_t sys_file_look(const uint8_t *path, size_t len, uint64_t *out, size_t cap
     return 0;
 }
 
-int64_t sys_file_read(const uint8_t *path, size_t len, uint8_t *buf, size_t cap) {
+// One system call where the kernel can refuse links by itself: searches open many files.
+static int open_file(const uint8_t *path, size_t len) {
+    static char name[sizeof g_path];
+    if (len >= sizeof name || memchr(path, 0, len)) return errno = EINVAL, -1;
+    memcpy(name, path, len);
+    name[len] = 0;
+#if defined(__APPLE__)
+    return open(name, O_RDONLY | O_NOFOLLOW_ANY | O_NONBLOCK | O_CLOEXEC);
+#else
+    const struct { uint64_t flags, mode, resolve; } how = {O_RDONLY | O_NONBLOCK | O_CLOEXEC, 0, 4};  // RESOLVE_NO_SYMLINKS
+    int fd = (int)syscall(437, AT_FDCWD, name, &how, sizeof how);  // openat2, since Linux 5.6
+    if (fd >= 0 || (errno != ENOSYS && errno != EPERM)) return fd;
     char *leaf;
-    struct stat st;
     int dir = folder_of(path, len, 0, &leaf);
-    if (dir < 0) return -errno;
-    int fd = openat(dir, leaf, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC), why = errno;
+    if (dir < 0) return -1;
+    fd = openat(dir, leaf, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    int why = errno;
     close(dir);
-    if (fd < 0) return -why;
+    errno = why;
+    return fd;
+#endif
+}
+
+int64_t sys_file_read(const uint8_t *path, size_t len, uint8_t *buf, size_t cap) {
+    struct stat st;
+    int fd = open_file(path, len), why;
+    if (fd < 0) return -errno;
     size_t got = 0;
     ssize_t n = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) ? 1 : (errno = EINVAL, -1);
     while (n > 0 && got < cap) {

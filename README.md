@@ -21,7 +21,7 @@ It runs on macOS (Apple silicon) and Linux (x86_64 and arm64, with glibc and lib
 
 ## Start
 
-typ0 talks to models through the [Vercel AI Gateway](https://vercel.com/ai-gateway), so you need a key from there.
+typ0 talks to models through the [Vercel AI Gateway](https://vercel.com/ai-gateway), so you need a key from there. Models on your own machine need none: `typ0 -m ollama/qwen3-coder`.
 
 ```sh
 cd your-project
@@ -32,16 +32,26 @@ typ0 -c    # or pick up where you left off
 Type `/login` once to save your key, then say what you want done. `@` adds a file, `!` runs a command, `/` lists the rest, and `ctrl+d` leaves. In scripts, use `ask`:
 
 ```sh
-typ0 ask "why does the build fail?"
-typ0 ask --json "summarize the open TODOs"
+git diff | typ0 ask "what could break here?"
+typ0 ask --json --max-cost 0.10 "summarize the open TODOs"
+typ0 commit                      # writes the message for what is staged
+```
+
+Many small jobs, or one hard one:
+
+```sh
+ls src/*.py | typ0 each "add type hints to {}"          # one agent per line
+typ0 race -n 3 --check "npm test" "fix the login bug"   # the first try that passes wins
 ```
 
 ## What it does
 
-- **Works on code**: searches, reads and edits files, shows each diff, and undoes a change with `/undo`.
+- **Works on code**: searches, reads and edits files, looks at pictures and PDFs, and shows each diff.
+- **Takes it back**: `/undo` restores what a turn changed, and in a git repository also what its commands changed. `/redo` brings it back.
 - **Asks when it matters**: `auto` runs routine work and asks before risky steps. `--mode ask` asks before every edit and most commands, `--mode full` turns the checks off.
+- **Fences commands in**: on macOS, and on Linux 6.2 or later, the system itself keeps a command to your project, temporary folders and build caches, and away from places like `~/.ssh`. Commands can still use the network. `/sandbox` changes this.
 - **Splits big jobs**: subagents work in parallel, and long commands keep running in the background.
-- **Fits your setup**: it follows your `AGENTS.md`, loads [skills](https://agentskills.io) from `.agents/skills`, and starts the MCP servers in `.mcp.json`.
+- **Fits your setup**: it follows your `AGENTS.md`, loads [skills](https://agentskills.io) from `.agents/skills`, starts the MCP servers in `.mcp.json`, and works inside editors that speak the [Agent Client Protocol](https://agentclientprotocol.com) with `typ0 acp`.
 
 ## How fast, how small
 

@@ -267,8 +267,10 @@ priv fn read_items(mut f: Fleet, text: str) {
 }
 
 priv const HOLES: [str; 5] = ["{}", "{/}", "{.}", "{//}", "{#}"]
+priv const VARIABLES: [str; 5] = ["_item", "_name", "_stem", "_folder", "_line"]
 
-/// Puts the line of an item into the prompt or the check; a race has none. In a command every value stays one word, also inside quotes.
+/// Puts the line of an item into the prompt or the check; a race has none. In a command variables stand for it: no name of a file is
+/// read as shell code, also in "$$(...)" and heredocs.
 @overflow(wrap)
 priv fn fill(f: Fleet, text: str, n: u64, command: bool) -> str {
     if f.o.race { return text.clone() }
@@ -277,6 +279,7 @@ priv fn fill(f: Fleet, text: str, n: u64, command: bool) -> str {
     let out = std.bytes.Bytes.with_capacity(text.len() + item.len())
     let quote: u8 = 0
     let any = false
+    let lead = ""
     let i: u64 = 0
     while i < text.len() {
         let c = text.byte(i)
@@ -291,7 +294,11 @@ priv fn fill(f: Fleet, text: str, n: u64, command: bool) -> str {
             any = true
             i += HOLES[hole].len()
             let value: view str = hole_value(hole, item, line)
-            if command { push_word(mut out, value, quote) } else { out.push_str(value) }
+            if command {
+                let name = VARIABLES[hole]
+                lead.push("$name=${app.command.word(value)}\n")
+                out.push_str(if quote == 0 { "\"$${$name}\"" } else if quote == '"' { "$${$name}" } else { "'\"$${$name}\"'" })
+            } else { out.push_str(value) }
             continue
         }
         out.push_byte(c)
@@ -309,7 +316,8 @@ priv fn fill(f: Fleet, text: str, n: u64, command: bool) -> str {
         out.push_str("\n\n")
         out.push_str(item)
     }
-    out.into_str_lossy()
+    lead.push(out.into_str_lossy())
+    lead
 }
 
 @overflow(wrap)
@@ -324,18 +332,6 @@ priv fn hole_value(hole: u64, item: view str, line: view str) -> view str from {
     if hole == 3 { return if base > 1 { item[0..base - 1] } else if base == 1 { "/" } else { "." } }
     if hole == 4 { return line }
     item
-}
-
-/// `quote` is the kind of quotes that the word stands in, 0 for none.
-@overflow(wrap)
-priv fn push_word(mut out: std.bytes.Bytes, value: view str, quote: u8) {
-    if quote == 0 { out.push_byte('\'') }
-    for i in 0..value.len() {
-        let c = value.byte(i)
-        if quote == '"' && (c == '"' || c == '$' || c == '`' || c == '\\') { out.push_byte('\\') }
-        if quote != '"' && c == '\'' { out.push_str("'\\''") } else { out.push_byte(c) }
-    }
-    if quote == 0 { out.push_byte('\'') }
 }
 
 // ---- the journal: which lines of this command are done
