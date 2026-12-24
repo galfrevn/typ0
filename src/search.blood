@@ -251,16 +251,19 @@ priv fn glob_match(p: [u8], t: [u8]) -> bool {
 priv fn load_gitignore(path: str, from: u64, mut rules: Vec<IgnoreRule>) needs { std.sys.Fs } {
     let text: str = std.sys.Fs.read_text(path) ?? ""
     if text.len() > GITIGNORE_BYTES { return }
-    for line in text.lines() {
-        let pat = line.trim()
-        if pat.starts_with("#") { continue }
-        let negated = pat.starts_with("!")
-        if negated { pat = pat[1..].clone() }
-        let dir_only = pat.ends_with("/")
-        if dir_only { pat = pat[..pat.len() - 1].clone() }
-        let anchored = pat.contains("/")
-        if pat.starts_with("/") { pat = pat[1..].clone() }
-        if !pat.is_empty() { rules.push(IgnoreRule { pattern: pat, from: from, negated: negated, dir_only: dir_only, anchored: anchored }) }
+    for raw in text.lines() {
+        let line = raw.trim()
+        let a: u64 = 0
+        let z = line.len()
+        if z == 0 || line.byte(0) == '#' { continue }
+        let negated = line.byte(0) == '!'
+        if negated { a = 1 }
+        let dir_only = z > a && line.byte(z - 1) == '/'
+        if dir_only { z -= 1 }
+        let anchored = false
+        for i in a..z { if line.byte(i) == '/' { anchored = true } }
+        if a < z && line.byte(a) == '/' { a += 1 }
+        if a < z { rules.push(IgnoreRule { pattern: line[a..z].clone(), from: from, negated: negated, dir_only: dir_only, anchored: anchored }) }
     }
 }
 
@@ -563,33 +566,29 @@ priv fn compile_atom(p: [u8], from: u64, to: u64, mut re: Regex) {
         compile_class(p, from, to, mut re)
         return
     }
+    let op = OP_CHAR
+    let a: u64 = 0
     if c == '.' {
-        emit(mut re, OP_ANY, 0u64, 0u64)
-        return
-    }
-    if c == '^' {
-        emit(mut re, OP_BOL, 0u64, 0u64)
-        return
-    }
-    if c == '$' {
-        emit(mut re, OP_EOL, 0u64, 0u64)
-        return
-    }
-    if c == '\\' && from + 1u64 < to {
-        let d: u8 = p[from + 1u64]
-        if d == 'b' || d == 'B' {
-            emit(mut re, OP_WORDB, if d == 'B' { 1 } else { 0 }, 0u64)
-            return
-        }
+        op = OP_ANY
+    } else if c == '^' {
+        op = OP_BOL
+    } else if c == '$' {
+        op = OP_EOL
+    } else if c == '\\' && from + 1u64 < to {
+        c = p[from + 1u64]
         let set: ClassSet = ClassSet { }
-        if add_shorthand(mut set, d, re.icase) {
+        if c == 'b' || c == 'B' {
+            op = OP_WORDB
+            if c == 'B' { a = 1 }
+        } else if add_shorthand(mut set, c, re.icase) {
+            op = OP_CLASS
+            a = re.sets.len()
             re.sets.push(set)
-            emit(mut re, OP_CLASS, re.sets.len() - 1u64, 0u64)
-            return
+        } else {
+            c = escaped(c, mut re)
         }
-        c = escaped(d, mut re)
     }
-    emit(mut re, OP_CHAR, c.to_u64(), 0u64)
+    emit(mut re, op, if op == OP_CHAR { c.to_u64() } else { a }, 0u64)
 }
 
 priv fn compile_piece(p: [u8], mut at: u64, mut re: Regex) {
@@ -933,43 +932,48 @@ priv fn path_matches(pat: str, rel: str) -> bool {
 /// What a glob argument asks for: "a,b", "a b" and "{a,b}" are several patterns, and "!a" leaves out.
 priv struct Globs { take: Vec<str> = [], leave: Vec<str> = [] }
 
+/// The parts between the commas that stand outside of braces.
+priv fn alternatives(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let depth: u64 = 0
+    let from: u64 = 0
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == '{' { depth += 1 }
+        if c == '}' && depth > 0 { depth -= 1 }
+        if c == ',' && depth == 0 {
+            out.push(text[from..i].clone())
+            from = i + 1
+        }
+    }
+    out.push(text[from..].clone())
+    out
+}
+
 priv fn parse_globs(text: str, cwd: str) -> Globs {
     let g = Globs { }
-    let todo: Vec<str> = [text.replace(" *", ",*").replace(" !", ",!")]
+    let todo = alternatives(text.replace(" *", ",*").replace(" !", ",!"))
     let made: u64 = 0
-    while (try todo.pop()).ok() is .Some(t) {
+    while made < MAX_GLOBS && (try todo.pop()).ok() is .Some(t) {
         made += 1
-        if made > MAX_GLOBS { break }
-        let split = false
+        let open = t.find("{") ?? t.len()
+        let close = open
         let depth: u64 = 0
-        let open: u64 = 0
-        let cuts: Vec<u64> = []
-        for i in 0..t.len() {
-            let c = t.byte(i)
-            if c == '{' {
-                if depth == 0 { open = i }
-                depth += 1
-            } else if c == ',' && depth == 0 {
-                todo.push(t[i + 1..].clone())
-                todo.push(t[..i].clone())
-                split = true
-                break
-            } else if c == ',' && depth == 1 {
-                cuts.push(i)
-            } else if c == '}' && depth > 0 {
-                depth -= 1
-                if depth > 0 || cuts.is_empty() { continue }
-                cuts.push(i)
-                let from = open + 1
-                for cut in cuts {
-                    todo.push("${t[..open]}${t[from..cut]}${t[i + 1..]}")
-                    from = cut + 1
-                }
-                split = true
+        for i in open..t.len() {
+            if t.byte(i) == '{' { depth += 1 }
+            if t.byte(i) == '}' { depth -= 1 }
+            if depth == 0 {
+                close = i
                 break
             }
         }
-        if split { continue }
+        if close > open {
+            let inner = alternatives(t[open + 1..close])
+            if inner.len() > 1 {
+                for one in inner { todo.push("${t[..open]}$one${t[close + 1..]}") }
+                continue
+            }
+        }
         let one = t.trim()
         let leave = one.starts_with("!")
         if leave { one = one[1..].clone() }
@@ -1115,23 +1119,26 @@ pub fn grep(args: str, cwd: str) -> app.types.ToolResult needs { std.sys.Fs, std
     }
 
     // When no line matches, the pattern may be meant in another way.
-    let res: Vec<Regex> = [compile_regex(pat, icase)]
-    let how: Vec<str> = [""]
-    let odd = res[0].odd.clone()
-    let basic = as_basic(pat, !odd.is_empty())
-    if basic != pat {
-        res.push(compile_regex(basic, icase))
-        how.push("No line matches this pattern as it is written, but these match $basic\n")
-    }
-    if !res[0].plain {
-        res.push(plain_regex(pat, icase))
-        how.push("No line matches this pattern, but these have it as plain text\n")
-    }
-    for i in 0..res.len() {
-        if !res[i].odd.is_empty() { continue }
+    let re = compile_regex(pat, icase)
+    let odd = re.odd.clone()
+    let plain = re.plain
+    for way in 0..3u64 {
         g.out.clear()
-        g.out.push_str(how[i])
-        grep_files(mut g, res[i], root, files, cwd)
+        if way == 1 {
+            let basic = as_basic(pat, !odd.is_empty())
+            if basic == pat { continue }
+            re = compile_regex(basic, icase)
+            g.out.push_str("No line matches this pattern as it is written, but these match ")
+            g.out.push_str(basic)
+            g.out.push_byte('\n')
+        }
+        if way == 2 {
+            if plain { break }
+            re = plain_regex(pat, icase)
+            g.out.push_str("No line matches this pattern, but these have it as plain text\n")
+        }
+        if !re.odd.is_empty() { continue }
+        grep_files(mut g, re, root, files, cwd)
         if g.shown > 0 { break }
     }
     if g.shown == 0 {
@@ -1178,18 +1185,21 @@ pub fn glob(args: str, cwd: str) -> app.types.ToolResult needs { std.sys.Fs, std
     let st = std.sys.Fs.stat(root) ?? return no_search(.Search, "glob: path not found: $root")
     if !(st.kind is .Dir) { return no_search(.Search, "glob: not a folder: $root") }
     let globs = parse_globs(pat, cwd)
-    let hits: Vec<(i64, str)> = []
+    let hits: Vec<str> = []
+    let times: Vec<u64> = []
     for rel in index(root, 0) {
         let shown = shown_path(root, rel, cwd)
         if !globs.fit(rel, shown) { continue }
-        if (try std.sys.Fs.stat(std.path.join(root, rel))) is .Ok(fs) { hits.push((fs.modified.ns, shown)) }
+        if (try std.sys.Fs.stat(std.path.join(root, rel))) is .Ok(fs) {
+            hits.push(shown)
+            times.push(std.num.max(fs.modified.ns, 0).to_u64())
+        }
     }
-    // The latest change first.
-    hits.sort_by { a, b => if a.0 != b.0 { b.0.cmp(a.0) } else { a.1.cmp(b.1) } }
+    let order = newest_first(times)
     let total: u64 = hits.len()
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512)
     for i in 0..std.num.min(total, MAX_MATCHES) {
-        out.push_str(hits[i].1)
+        out.push_str(hits[order[i]])
         out.push_byte('\n')
     }
     if total > MAX_MATCHES { out.push_str("... ${total - MAX_MATCHES} more files omitted (limit: 200)\n") }
@@ -1230,6 +1240,25 @@ pub fn index(root: str, cap: u64) -> Vec<str> needs { std.sys.Fs } {
     let w = Walk.new(root, cap)
     while !w.step(STEP_FILES) { }
     [w.path(i) for i in 0..w.len()]
+}
+
+/// The places of `times` in the order from the latest to the first, by a Shell sort.
+pub fn newest_first(times: Vec<u64>) -> Vec<u64> {
+    let order: Vec<u64> = [i for i in 0..times.len()]
+    let gap = times.len() / 2
+    while gap > 0 {
+        for i in gap..order.len() {
+            let one = order[i]
+            let j = i
+            while j >= gap && (times[one] > times[order[j - gap]] || (times[one] == times[order[j - gap]] && one < order[j - gap])) {
+                order[j] = order[j - gap]
+                j -= gap
+            }
+            order[j] = one
+        }
+        gap = if gap == 2 { 1 } else { gap * 5 / 11 }
+    }
+    order
 }
 
 /// A match in a list, and how good it is.

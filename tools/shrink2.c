@@ -1,8 +1,9 @@
-// Two passes over textual LLVM IR that make typ0 smaller and that LLVM does not have.
+// Three passes over textual LLVM IR that make typ0 smaller and that LLVM does not have.
 //
 //   shrink2 std   IN.ll OUT.ll   the functions of csrc/std.c take the place of the std functions they are named after
 //   shrink2 slots IN.ll OUT.ll   constant texts stop being built on the stack, and locals that are never in use at the same time
 //                                share one place, which makes frames smaller and their offsets alike
+//   shrink2 calls IN.ll OUT.ll   functions that many places call keep all registers, so that the callers move less out of the way
 //
 // Every name, type and attribute is read from the text, so an unknown form is left as it is.
 #include <ctype.h>
@@ -1193,12 +1194,64 @@ static void share_slots(void) {
     fprintf(stderr, "shrink2: %d locals in %d places, %d constant texts\n", before, after, constant_count);
 }
 
+// ---- calls: who saves the registers
+
+// A register saved at the start of a function takes one or two bytes, once; a value that a caller moves out of the way takes more, at each call.
+// Not for functions whose address is taken, as their callers would not know, nor for results in more than one register.
+enum { MANY_CALLS = 30 };
+
+static void put_convention(Str line, size_t from, size_t name) {
+    const char *old = find((Str){line.at + from, name - from}, S("fastcc "));
+    if (old) from = old - line.at;
+    fprintf(out, "%.*spreserve_mostcc ", (int)from, line.at);
+    from += old ? 7 : 0;
+    put(skip(line, from));
+}
+
+static void keep_registers(void) {
+    Map names = {0}, kept = {0};
+    int *uses = room(line_count, sizeof(int)), *calls = room(line_count, sizeof(int)), count = 0, changed = 0;
+    size_t cap = line_count;
+    for (int i = 0; i < line_count; i++) {
+        Str rest = lines[i];
+        Call c;
+        for (Str n; (n = next_name(&rest, '@')).len;) {
+            int *place = look(&names, n, true);
+            if (*place < 0) *place = count++;
+            if (count > (int)cap) die("too many names", n);
+            uses[*place]++;
+        }
+        if (has(lines[i], S("call ")) && call_of(lines[i], &c) && *c.callee.at == '@') calls[*look(&names, c.callee, true)]++;
+    }
+    for (int i = 0; i < line_count; i++) {
+        Head h;
+        if (!starts(lines[i], S("define internal ")) || !head_of(lines[i], &h) || !is_scalar(result_of(h.before)) || has(h.before, S("preserve_mostcc "))) continue;
+        int place = *look(&names, h.name, true);
+        if (calls[place] >= MANY_CALLS && uses[place] == calls[place] + 1) *look(&kept, h.name, true) = 1;
+    }
+    for (int i = 0; i < line_count; i++) {
+        Head h;
+        Call c;
+        if (starts(lines[i], S("define internal ")) && head_of(lines[i], &h) && look(&kept, h.name, false)) {
+            put_convention(lines[i], 16, h.name.at - lines[i].at);
+        } else if (has(lines[i], S("call ")) && call_of(lines[i], &c) && look(&kept, c.callee, false)) {
+            put_convention(lines[i], find(lines[i], S("call ")) + 5 - lines[i].at, c.callee.at - lines[i].at);
+            changed++;
+        } else {
+            put(lines[i]);
+        }
+        fputc('\n', out);
+    }
+    fprintf(stderr, "shrink2: %zu functions keep all registers at %d calls\n", kept.count, changed);
+}
+
 int main(int argc, char **argv) {
-    if (argc != 4) die("usage: shrink2 std|slots IN.ll OUT.ll", (Str){"", 0});
+    if (argc != 4) die("usage: shrink2 std|slots|calls IN.ll OUT.ll", (Str){"", 0});
     read_all(argv[2]);
     out = fopen(argv[3], "wb");
     if (!out) die("cannot write", text_from(argv[3]));
     if (!strcmp(argv[1], "std")) graft_std();
-    else share_slots();
+    else if (!strcmp(argv[1], "slots")) share_slots();
+    else keep_registers();
     return fclose(out) != 0;
 }

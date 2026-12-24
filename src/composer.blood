@@ -8,15 +8,12 @@ pub struct Composer {
     pub history: Vec<str> = []
     pub hist_at: u64 = 0
     pub draft: str = ""
-    /// Shown dim in place of the rail row while `text` is empty.
-    pub placeholder: str = ""
-    /// Full texts of collapsed pastes; `text` shows "[Pasted text #1 +12 lines]".
-    pub pastes: Vec<str> = []
-    /// What stands for attached files in `text`, "[Image #1 a.png 640x400]"; the cursor and deletion take one as a whole.
-    pub labels: Vec<str> = []
+    /// What stands in `text` for a file, "[Image #1 a.png 640x400]", or for a long paste, "[Pasted text #1 +12 lines]"; deletion takes one as a whole.
+    priv labels: Vec<str> = []
+    /// The texts behind `labels`, "" for a file.
+    priv pastes: Vec<str> = []
     priv kill: str = ""
     priv draft_cursor: u64 = 0
-    priv placeholders: Vec<str> = []
     priv undo: Vec<Snap> = []
     priv redo: Vec<Snap> = []
     priv undo_group: u8 = 0
@@ -133,10 +130,11 @@ priv fn edit(mut c: Composer, start: u64, cut: u64, t: str, grp: u8) -> Done {
 
 @overflow(wrap)
 priv fn shift_snap(mut c: Composer, redo: bool) -> Done {
-    let from = if redo { c.redo } else { c.undo }
-    if from.len() == 0 { return .Ignored }
-    let s = if redo { std.Vec.pop(mut c.redo) ?? Snap { text: "", cursor: 0 } } else { std.Vec.pop(mut c.undo) ?? Snap { text: "", cursor: 0 } }
-    if redo { snap_push(mut c.undo, c.text, c.cursor) } else { snap_push(mut c.redo, c.text, c.cursor) }
+    if redo { std.mem.swap(mut c.undo, mut c.redo) }
+    let found = (try c.undo.pop()).ok()
+    if found is .Some(_) { snap_push(mut c.redo, c.text, c.cursor) }
+    if redo { std.mem.swap(mut c.undo, mut c.redo) }
+    let .Some(s) = found else { return .Ignored }
     c.text = s.text
     c.cursor = clamp_at(c.text, s.cursor)
     c.undo_group = 0
@@ -146,29 +144,10 @@ priv fn shift_snap(mut c: Composer, redo: bool) -> Done {
 }
 
 @overflow(wrap)
-priv fn do_undo(mut c: Composer) -> Done { shift_snap(mut c, false) }
-
-@overflow(wrap)
-priv fn do_redo(mut c: Composer) -> Done { shift_snap(mut c, true) }
-
-@overflow(wrap)
 priv fn text_group(t: str) -> u8 {
     if t.len() == 0 { return 0 }
     let b = t.byte(0)
     if b == ' ' || b == '\t' || b == '\n' || b == '\r' { 2 } else { 1 }
-}
-
-@overflow(wrap)
-priv fn digits_at(s: str, at: u64) -> u64 {
-    let i = at
-    let v: u64 = 0
-    while i < s.len() {
-        let b = s.byte(i)
-        if b < '0' || b > '9' { break }
-        if v <= 1_000_000_000_000_000 { v = v * 10 + (b - '0').to_u64() }
-        i += 1
-    }
-    v
 }
 
 @overflow(wrap)
@@ -187,38 +166,30 @@ priv fn paste_stats(s: str) -> (u64, bool) {
     (lines, chars > 600)
 }
 
-@overflow(wrap)
-priv fn placeholder_for(id: u64, lines: u64) -> str {
-    let tail = if lines == 1 { " line]" } else { " lines]" }
-    let s: str = "[Pasted text #${id} +${lines}${tail}"
-    s
-}
-
-@overflow(wrap)
-priv fn placeholder_at(c: Composer, pos: u64) -> (u64, u64) {
-    let s = c.text
-    for label in c.labels {
-        if std.text.matches_at(s, pos, label) { return (0, label.len()) }
+/// The label at `pos` and its length, which is 0 when there is none.
+priv fn label_at(c: Composer, pos: u64) -> (u64, u64) {
+    for i in 0..c.labels.len() {
+        if std.text.matches_at(c.text, pos, c.labels[i]) { return (i, c.labels[i].len()) }
     }
-    if !std.text.matches_at(s, pos, "[Pasted text #") { return (0, 0) }
-    let id = digits_at(s, pos + 14)
-    if id == 0 || id > c.pastes.len() { return (0, 0) }
-    let ph = if id <= c.placeholders.len() { c.placeholders[id - 1].clone() } else { placeholder_for(id, paste_stats(c.pastes[id - 1]).0) }
-    if std.text.matches_at(s, pos, ph) { (id, ph.len()) } else { (0, 0) }
+    (0, 0)
 }
 
+/// Where the character, the word or the label before the cursor begins.
 @overflow(wrap)
-priv fn placeholder_ending_at(c: Composer, end: u64) -> u64 {
-    let min_start = if end > 96 { end - 96 } else { 0 }
-    let i = end
-    while i > min_start {
+priv fn before(c: Composer, word: bool) -> u64 {
+    let i = c.cursor
+    while i > 0 {
         i -= 1
-        if c.text.byte(i) == '[' {
-            let n = placeholder_at(c, i).1
-            if n > 0 && n == end - i { return i }
-        }
+        if c.text.byte(i) == '[' && label_at(c, i).1 == c.cursor - i { return i }
     }
-    end
+    if word { word_edge(c.text, c.cursor, false) } else { prev_char(c.text, c.cursor) }
+}
+
+/// Where the character, the word or the label behind the cursor ends.
+@overflow(wrap)
+priv fn after(c: Composer, word: bool) -> u64 {
+    let n = label_at(c, c.cursor).1
+    if n > 0 { c.cursor + n } else if word { word_edge(c.text, c.cursor, true) } else { next_char(c.text, c.cursor) }
 }
 
 @derive(Copy) priv struct Span { start: u64, end: u64 }
@@ -283,29 +254,6 @@ priv fn make_layout(c: Composer, cols: u64) -> Layout {
     }
     let sp = spans[cr]
     Layout { spans, row: cr, col: cell_scan(s, sp.start, target, 0, false) }
-}
-
-@overflow(wrap)
-priv fn moved(mut c: Composer, to: u64) -> Done {
-    if to == c.cursor { return .Ignored }
-    c.cursor = to
-    .Edited
-}
-
-@overflow(wrap)
-priv fn backspace(mut c: Composer) -> Done {
-    if c.cursor == 0 { return .Ignored }
-    let p = placeholder_ending_at(c, c.cursor)
-    let start = if p < c.cursor { p } else { prev_char(c.text, c.cursor) }
-    edit(mut c, start, c.cursor, "", 4)
-}
-
-@overflow(wrap)
-priv fn delete_forward(mut c: Composer) -> Done {
-    if c.cursor >= c.text.len() { return .Ignored }
-    let n = placeholder_at(c, c.cursor).1
-    let end = if n > 0 { c.cursor + n } else { next_char(c.text, c.cursor) }
-    edit(mut c, c.cursor, end, "", 5)
 }
 
 @overflow(wrap)
@@ -382,10 +330,12 @@ priv fn insert_paste(mut c: Composer, t: str) -> Done {
     if t.len() == 0 { return .Ignored }
     let st = paste_stats(t)
     if st.0 > 8 || st.1 {
+        let id: u64 = 1
+        for p in c.pastes { if !p.is_empty() { id += 1 } }
+        let label = "[Pasted text #$id +${st.0} ${if st.0 == 1 { "line" } else { "lines" }}]"
         c.pastes.push(t.clone())
-        let ph = placeholder_for(c.pastes.len(), st.0)
-        c.placeholders.push(ph.clone())
-        return edit(mut c, c.cursor, c.cursor, ph, 0)
+        c.labels.push(label.clone())
+        return edit(mut c, c.cursor, c.cursor, label, 0)
     }
     edit(mut c, c.cursor, c.cursor, t, 0)
 }
@@ -399,48 +349,25 @@ priv fn kill_to(mut c: Composer, a: u64, b: u64) -> Done {
 }
 
 @overflow(wrap)
-priv fn do_word_delete(mut c: Composer) -> Done {
-    if c.cursor == 0 { return .Ignored }
-    let p = placeholder_ending_at(c, c.cursor)
-    let start = if p < c.cursor { p } else { word_edge(c.text, c.cursor, false) }
-    kill_to(mut c, start, c.cursor)
-}
-
-@overflow(wrap)
-priv fn do_word_delete_forward(mut c: Composer) -> Done {
-    if c.cursor >= c.text.len() { return .Ignored }
-    let n = placeholder_at(c, c.cursor).1
-    let end = if n > 0 { c.cursor + n } else { word_edge(c.text, c.cursor, true) }
-    kill_to(mut c, c.cursor, end)
-}
-
-@overflow(wrap)
 priv fn transpose(mut c: Composer) -> Done {
     let s = c.text
-    if s.len() < 2 || c.cursor == 0 { return .Ignored }
-    let a: u64 = 0
-    let mid: u64 = 0
-    let b_end: u64 = 0
-    if c.cursor >= s.len() {
-        mid = prev_char(s, s.len())
-        a = prev_char(s, mid)
-        if a == mid { return .Ignored }
-        b_end = s.len()
-    } else {
-        a = prev_char(s, c.cursor)
-        mid = c.cursor
-        b_end = next_char(s, mid)
-        if a == mid || b_end == mid { return .Ignored }
-    }
-    let t: str = ""
-    t.push(s[mid..b_end])
-    t.push(s[a..mid])
-    edit(mut c, a, b_end, t, 0)
+    let mid = if c.cursor >= s.len() { prev_char(s, s.len()) } else { c.cursor }
+    let from = prev_char(s, mid)
+    let end = next_char(s, mid)
+    if from == mid || end == mid { return .Ignored }
+    edit(mut c, from, end, "${s[mid..end]}${s[from..mid]}", 0)
+}
+
+/// From now on `label` stands for a file.
+pub fn Composer.know(mut c: Composer, label: str) {
+    if c.labels.contains(label) { return }
+    c.labels.push(label.clone())
+    c.pastes.push("")
 }
 
 /// Puts the label of an attached file at the cursor.
 pub fn Composer.attach(mut c: Composer, label: str) {
-    if !c.labels.contains(label) { c.labels.push(label.clone()) }
+    c.know(label)
     let _ = edit(mut c, c.cursor, c.cursor, "$label ", 0)
 }
 
@@ -466,23 +393,17 @@ pub fn Composer.key(mut c: Composer, k: app.keys.Key) -> Done {
             }
             return .Ignored
         }
-        .Backspace => return backspace(mut c),
-        .Delete => return delete_forward(mut c),
+        .Backspace => return edit(mut c, before(c, false), c.cursor, "", 4),
+        .Delete => return edit(mut c, c.cursor, after(c, false), "", 5),
         .Left | .ShiftLeft => to = prev_char(c.text, c.cursor),
         .Right | .ShiftRight => to = next_char(c.text, c.cursor),
         .Up | .ShiftUp | .CtrlUp => return history_up(mut c),
         .Down | .ShiftDown | .CtrlDown => return history_down(mut c),
-        .WordLeft | .CtrlLeft => {
-            let p = placeholder_ending_at(c, c.cursor)
-            to = if p < c.cursor { p } else { word_edge(c.text, c.cursor, false) }
-        }
-        .WordRight | .CtrlRight => {
-            let n = placeholder_at(c, c.cursor).1
-            to = if n > 0 { c.cursor + n } else { word_edge(c.text, c.cursor, true) }
-        }
-        .DeleteWord => return do_word_delete(mut c),
-        .DeleteWordForward => return do_word_delete_forward(mut c),
-        .Redo => return do_redo(mut c),
+        .WordLeft | .CtrlLeft => to = before(c, true),
+        .WordRight | .CtrlRight => to = after(c, true),
+        .DeleteWord => return kill_to(mut c, before(c, true), c.cursor),
+        .DeleteWordForward => return kill_to(mut c, c.cursor, after(c, true)),
+        .Redo => return shift_snap(mut c, true),
         .Home => to = line_edge(c.text, c.cursor, false),
         .End => to = line_edge(c.text, c.cursor, true),
         .Ctrl(ch) => {
@@ -491,12 +412,12 @@ pub fn Composer.key(mut c: Composer, k: app.keys.Key) -> Done {
                 'e' => to = line_edge(c.text, c.cursor, true),
                 'b' => to = prev_char(c.text, c.cursor),
                 'f' => to = next_char(c.text, c.cursor),
-                'd' => return delete_forward(mut c),
-                'h' => return backspace(mut c),
-                'w' => return do_word_delete(mut c),
+                'd' => return edit(mut c, c.cursor, after(c, false), "", 5),
+                'h' => return edit(mut c, before(c, false), c.cursor, "", 4),
+                'w' => return kill_to(mut c, before(c, true), c.cursor),
                 'p' => return history_up(mut c),
                 'n' => return history_down(mut c),
-                'z' => return do_undo(mut c),
+                'z' => return shift_snap(mut c, false),
                 't' => return transpose(mut c),
                 'k' => return kill_to(mut c, c.cursor, line_edge(c.text, c.cursor, true)),
                 'u' => return kill_to(mut c, line_edge(c.text, c.cursor, false), c.cursor),
@@ -510,43 +431,35 @@ pub fn Composer.key(mut c: Composer, k: app.keys.Key) -> Done {
         }
         _ => return .Ignored,
     }
-    if to != c.cursor { c.undo_group = 0 }
-    moved(mut c, to)
+    if to == c.cursor { return .Ignored }
+    c.undo_group = 0
+    c.cursor = to
+    .Edited
 }
 
-/// Returns the text with pastes expanded, clears the box and adds it to the history.
-@overflow(wrap)
 /// The text with every paste in full.
+@overflow(wrap)
 pub fn Composer.full(c: Composer) -> str {
-    let s = c.text
     let out: str = ""
     let i: u64 = 0
-    while i < s.len() {
-        let ph = placeholder_at(c, i)
-        if ph.1 > 0 {
-            if ph.0 > 0 { out.push(c.pastes[ph.0 - 1]) } else { out.push(s[i..i + ph.1]) }
-            i += ph.1
+    while i < c.text.len() {
+        let (which, n) = label_at(c, i)
+        if n > 0 && !c.pastes[which].is_empty() {
+            out.push(c.pastes[which])
         } else {
-            let nx = next_char(s, i)
-            out.push(s[i..nx])
-            i = nx
+            if n == 0 { n = char_len(c.text, i) }
+            out.push(c.text[i..i + n])
         }
+        i += n
     }
     out
 }
 
+/// Clears the box, adds what was in it to the history and returns it with pastes in full.
+@overflow(wrap)
 pub fn Composer.take(mut c: Composer) -> str {
     let out = c.full()
-    c.text = ""
-    c.cursor = 0
-    c.pastes.clear()
-    c.placeholders.clear()
-    c.undo.clear()
-    c.redo.clear()
-    c.undo_group = 0
-    c.hist_at = 0
-    c.draft = ""
-    c.draft_cursor = 0
+    c.set("")
     let last_repeat = c.history.len() > 0 && c.history[c.history.len() - 1] == out
     if out.len() > 0 && !last_repeat {
         c.history.push(out.clone())
@@ -571,68 +484,30 @@ pub fn Composer.set(mut c: Composer, text: str) {
     c.cursor = c.text.len()
     c.hist_at = 0
     c.draft = ""
-    c.pastes.clear()
-    c.placeholders.clear()
+    c.draft_cursor = 0
     c.undo.clear()
     c.redo.clear()
     c.undo_group = 0
-}
-
-@overflow(wrap)
-priv fn view_clean(s: str) -> str {
-    let bytes: [u8] = s
-    let n: u64 = bytes.len
-    let out = std.bytes.Bytes.with_capacity(n)
-    let i: u64 = 0
-    while i < n {
-        let c = bytes[i]
-        if c < 0x20 || c == 0x7f {
-            i += 1
-        } else if c == 0xc2 && i + 1 < n && bytes[i + 1] >= 0x80 && bytes[i + 1] <= 0x9f {
-            i += 2
-        } else {
-            out.push_byte(c)
-            i += 1
-        }
-    }
-    out.into_str_lossy()
+    // Files may come back with a prompt of the history, pastes stand there in full.
+    let files: Vec<str> = []
+    for i in 0..c.labels.len() { if c.pastes[i].is_empty() { files.push(c.labels[i].clone()) } }
+    c.pastes.clear()
+    for _ in files { c.pastes.push("") }
+    c.labels = files
 }
 
 /// Rows with the rail "┃ " and the cursor position inside them. At most `max_rows` rows, scrolled to the cursor.
 @overflow(wrap)
 pub fn Composer.view(c: Composer, cols: u64, max_rows: u64) -> View {
-    let rail: str = app.style.paint(app.style.BRIGHT, RAIL)
-    rail.push(" ")
-    if c.text.len() == 0 && c.placeholder.len() > 0 && max_rows > 0 {
-        let row = rail.clone()
-        row.push(app.style.paint(app.style.DIM, view_clean(c.placeholder)))
-        return View { rows: [row], row: 0, col: if cols > 2 { 2 } else { cols } }
-    }
     let lay = make_layout(c, cols)
-    let total = lay.spans.len()
-    let raw_col = 2 + lay.col
-    let col = if raw_col > cols { cols } else { raw_col }
-    if max_rows == 0 {
-        return View { rows: [], row: 0, col }
-    }
-    let first: u64 = if lay.row + 1 > max_rows { lay.row + 1 - max_rows } else { 0 }
-    let cap = if first > 0 && max_rows >= 2 { max_rows - 1 } else { max_rows }
-    if first > 0 && max_rows >= 2 && lay.row + 1 > cap { first = lay.row + 1 - cap }
-    let hidden = first
-    let shown = hidden > 0 && max_rows >= 2
-    let last = if total - first < cap { total } else { first + cap }
+    let up = lay.row >= max_rows && max_rows > 1
+    let cap = if up { max_rows - 1 } else { max_rows }
+    let first = (lay.row + 1).saturating_sub(cap)
     let rows: Vec<str> = []
-    if shown {
-        rows.push(app.style.paint(app.style.DIM, "↑ ${hidden} more"))
+    if up { rows.push(app.style.paint(app.style.DIM, "↑ $first more")) }
+    for i in first..std.num.min(lay.spans.len(), first + cap) {
+        let sp = lay.spans[i]
+        rows.push("${app.style.paint(app.style.BRIGHT, RAIL)} ${app.text.clean(c.text[sp.start..sp.end], "")}")
     }
-    let idx = first
-    while idx < last {
-        let sp = lay.spans[idx]
-        let row = rail.clone()
-        if sp.end > sp.start { row.push(view_clean(c.text[sp.start..sp.end])) }
-        rows.push(row)
-        idx += 1
-    }
-    let top = if shown { 1 } else { 0 }
-    View { rows, row: lay.row - first + top, col }
+    View { rows, row: lay.row - first + (if up { 1 } else { 0 }), col: std.num.min(cols, 2 + lay.col) }
 }
