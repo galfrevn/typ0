@@ -18,7 +18,7 @@ extern char **environ;
 extern int32_t mcp_timeout_ms_internal(void);
 extern void mcp_tick_internal(void);
 
-#define PROC_SLOTS 16
+#define PROC_SLOTS 512
 #define PROC_GRACE_MS 200
 #define PROC_KILL_MS 300
 #define PROC_RETIRED 128
@@ -35,6 +35,7 @@ typedef struct {
 } Retired;
 
 static Slot g_slots[PROC_SLOTS];
+static int g_top;  // slots from here on were never used
 static Retired g_retired[PROC_RETIRED];
 
 static void proc_slot_reset(Slot *s) { memset(s, 0, sizeof(*s)); s->fd = -1; s->pid = -1; }
@@ -46,7 +47,7 @@ static int proc_status(int st) {
 static int proc_group_alive(pid_t pid) { return pid > 0 && (kill(-pid, 0) == 0 || errno == EPERM); }
 
 static void proc_shutdown(void) {
-    for (int i = 0; i < PROC_SLOTS; i++) if (g_slots[i].used && g_slots[i].pid > 0) kill(-g_slots[i].pid, SIGKILL);
+    for (int i = 0; i < g_top; i++) if (g_slots[i].used && g_slots[i].pid > 0) kill(-g_slots[i].pid, SIGKILL);
     for (int i = 0; i < PROC_RETIRED; i++) if (g_retired[i].pid > 0) kill(-g_retired[i].pid, SIGKILL);
 }
 
@@ -73,7 +74,7 @@ static void proc_advance(void) {
             if (p < 0 && errno == EINTR) continue;
             break;
         }
-        for (int i = 0; i < PROC_SLOTS; i++) {
+        for (int i = 0; i < g_top; i++) {
             Slot *s = &g_slots[i];
             if (!s->used || s->reaped || s->pid != p) continue;
             s->reaped = 1;
@@ -82,7 +83,7 @@ static void proc_advance(void) {
             break;
         }
     }
-    for (int i = 0; i < PROC_SLOTS; i++) {
+    for (int i = 0; i < g_top; i++) {
         Slot *s = &g_slots[i];
         if (!s->used) continue;
         if (s->killed && !s->kill_done) {
@@ -110,7 +111,7 @@ static void proc_due(uint64_t *best, int *has, uint64_t due) {
 int32_t sys_proc_timeout_ms(void) {
     uint64_t now = sys_now_ms(), best = 0;
     int has = 0;
-    for (int i = 0; i < PROC_SLOTS; i++) {
+    for (int i = 0; i < g_top; i++) {
         Slot *s = &g_slots[i];
         if (!s->used) continue;
         if (s->killed && !s->kill_done) proc_due(&best, &has, s->kill_ms);
@@ -384,6 +385,7 @@ int32_t sys_proc_spawn(const uint8_t *cmd, size_t cmd_len, const uint8_t *cwd, s
     cmdz = NULL; cwdz = NULL; envp = NULL;
     if (rc != 0 || pid <= 0) goto fail;
     Slot *s = &g_slots[slot];
+    if (slot >= g_top) g_top = slot + 1;
     proc_slot_reset(s);
     s->used = 1;
     s->fd = rfd;
@@ -455,7 +457,7 @@ void sys_proc_close(int32_t h) {
 int32_t sys_proc_fds(int32_t *fds, int32_t cap) {
     proc_advance();
     int32_t n = 0;
-    for (int i = 0; i < PROC_SLOTS && n < cap; i++) {
+    for (int i = 0; i < g_top && n < cap; i++) {
         Slot *s = &g_slots[i];
         if (s->used && s->fd >= 0 && !s->eof) fds[n++] = s->fd;
     }

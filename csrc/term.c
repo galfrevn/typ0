@@ -27,7 +27,7 @@
 
 extern char **environ;
 
-#define MAX_PROC_FDS 64
+#define MAX_PROC_FDS 512
 #define MAX_MCP_FDS 32
 
 static int32_t g_mcp_watch = 0;
@@ -109,6 +109,12 @@ static void set_handler(int sig, void (*fn)(int), int flags) {
     (void)sigaction(sig, &sa, NULL);
 }
 
+void sys_term_watch(void) {
+    static const uint8_t wake[] = {SIGWINCH, SIGTERM, SIGHUP, SIGINT};
+    set_handler(SIGPIPE, SIG_IGN, 0);
+    for (size_t i = 0; i < sizeof(wake); i++) set_handler(wake[i], on_wake_signal, 0);
+}
+
 void sys_watch_children(void) {
     if (!g_children) set_handler(SIGCHLD, on_wake_signal, SA_NOCLDSTOP);
     g_children = 1;
@@ -161,11 +167,10 @@ int32_t sys_term_raw(void) {
 
 uint32_t sys_term_size(void) {
     struct winsize ws;
-    if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) != 0 || ws.ws_col == 0 || ws.ws_row == 0) {
-        if (ioctl(STDIN_FILENO, TIOCGWINSZ, &ws) != 0 || ws.ws_col == 0 || ws.ws_row == 0)
-            return (80u << 16) | 24u;
-    }
-    return ((uint32_t)ws.ws_col << 16) | (uint32_t)ws.ws_row;
+    static const uint8_t fds[] = {STDOUT_FILENO, STDIN_FILENO, STDERR_FILENO};
+    for (size_t i = 0; i < sizeof(fds); i++)
+        if (ioctl(fds[i], TIOCGWINSZ, &ws) == 0 && ws.ws_col && ws.ws_row) return ((uint32_t)ws.ws_col << 16) | (uint32_t)ws.ws_row;
+    return (80u << 16) | 24u;
 }
 
 int32_t sys_is_tty(int32_t fd) { return isatty(fd) == 1; }

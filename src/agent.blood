@@ -98,6 +98,8 @@ pub struct Agent {
     pub started_ms: u64 = 0
     /// Context window of the current model, 0 when unknown.
     pub context: u64 = 0
+    /// Every write and edit asks first, also those that the mode allows: others may work on the same file.
+    pub gate_writes: bool = false
 
     net_h: i32 = -1
     job: Job = .None
@@ -951,13 +953,17 @@ priv fn agent_approval_key(call: app.types.ToolCall) -> str {
     call.name.clone()
 }
 
+priv fn agent_gated(a: Agent, name: str) -> bool {
+    a.gate_writes && (name == "write" || name == "edit")
+}
+
 priv fn agent_may_run(mut a: Agent, pos: u64, call: app.types.ToolCall) -> bool needs { std.sys.Fs, std.sys.Env } {
     if pos >= a.calls.len() { return false }
     if call.name == "ask_user" { a.calls[pos].approved = true; return true }
     if a.calls[pos].approved { return true }
     let key = agent_approval_key(call.clone())
     let gate = agent_gate_call(call)
-    let ok = a.session_allowed.contains(key) || app.permit.check(a.cfg.mode, gate, a.cwd) == .Run
+    let ok = !agent_gated(a, call.name) && (a.session_allowed.contains(key) || app.permit.check(a.cfg.mode, gate, a.cwd) == .Run)
     if ok {
         a.calls[pos].approved = true
     }
@@ -1520,8 +1526,8 @@ priv fn agent_script_advance(mut a: Agent, mut out: Vec<Event>) needs { app.sys.
         if !a.script_approved {
             let key = agent_approval_key(call.clone())
             let gate = agent_gate_call(call.clone())
-            let allowed = call.name == "ask_user" || a.session_allowed.contains(key) ||
-                app.permit.check(a.cfg.mode, gate.clone(), a.cwd) == .Run
+            let allowed = call.name == "ask_user" || !agent_gated(a, call.name) && (a.session_allowed.contains(key) ||
+                app.permit.check(a.cfg.mode, gate.clone(), a.cwd) == .Run)
             if !allowed {
                 a.script_approval = true
                 a.approval_pos = a.script_outer.to_i64()

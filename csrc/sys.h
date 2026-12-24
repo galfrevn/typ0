@@ -10,6 +10,7 @@ int32_t sys_term_raw(void);      // raw mode, installs the signal handlers; 0 ok
 void sys_term_exit(const uint8_t *text, size_t len, int32_t code);  // cooked mode again, the last text, and the end
 uint32_t sys_term_size(void);    // cols << 16 | rows, 80x24 when unknown
 int32_t sys_is_tty(int32_t fd);  // 1 or 0
+void sys_term_watch(void);       // without raw mode: signals that end a program end sys_wait instead
 void sys_watch_children(void);   // call before the first child: from then on sys_wait asks for them, and SIGCHLD ends it
 // Blocks until something is ready or timeout_ms passes (-1 = forever). Returns a bit set of SYS_EV_*.
 uint32_t sys_wait(int32_t timeout_ms);
@@ -47,6 +48,10 @@ int32_t sys_proc_fds(int32_t *fds, int32_t cap);  // open read ends, used by sys
 void sys_proc_tick(void);            // reaps, escalates kills, finalizes grace
 int32_t sys_proc_timeout_ms(void);   // ms until next proc timer, -1 when none
 void sys_mcp_watch(int32_t delta);   // number of MCP calls waiting on server fds
+
+// ---- fleet.c: for many agents at once
+void sys_fleet_room(int32_t agents);  // enough file descriptors for that many
+int32_t sys_clone(const uint8_t *from, size_t from_len, const uint8_t *to, size_t to_len);  // copy-on-write copy of a folder, -1 when this system has none
 
 // ---- search.c: parallel literal prefilter for the grep tool
 // rels is NUL-separated paths relative to root; hits is filled with 1 per rel. 0 ok, -1 fallback.
