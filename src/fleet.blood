@@ -62,14 +62,17 @@ priv struct Worker {
     /// The file it wants to change while another agent works on it.
     want: str = ""
     want_ms: u64 = 0
+    /// It writes the whole file.
+    whole: bool = false
     /// The gateway refused its last request.
     refused: bool = false
 }
 
-/// A file that an agent changes. It keeps it until its line is done.
+/// A file that agents change. `holder` keeps it until its line is done.
 priv struct Held {
     path: str
-    holder: u64
+    holder: Option<u64>
+    last: u64
 }
 
 priv struct Fleet {
@@ -797,7 +800,9 @@ priv fn dismiss(mut f: Fleet, i: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env
     f.team[i].agent.jobs_stop_all()
     if f.team[i].shell >= 0 { app.sys.C.proc_close(f.team[i].shell) }
     let item = f.team[i].item
-    f.files.retain { h => h.holder != item }
+    for h in mut f.files {
+        if h.last == item { h.holder = .None }
+    }
     for run in f.run { run.drop(item) }
     f.team[i] = Worker { agent: app.agent.Agent.new(f.cfg.clone(), f.cwd, "") }
 }
@@ -894,33 +899,34 @@ priv fn ask_file(mut f: Fleet, i: u64, call: app.types.ToolCall, now: u64) needs
     }
     let path = app.files.resolve(app.json.text_at(call.args, "path") ?? "", f.cwd)
     f.team[i].want = std.sys.Fs.resolve(path) ?? path
+    f.team[i].whole = call.name == "write"
     f.team[i].want_ms = now
     grant(mut f, i, now)
 }
 
-/// What others have written in the meantime the agent hears from the file tools.
+/// The file tools tell the agent what others changed in a file that it knows; one that it does not know it must read first.
 priv fn grant(mut f: Fleet, i: u64, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     let me = f.team[i].item
-    let path = std.mem.take(mut f.team[i].want)
-    let holder = holder_of(f, path)
-    if holder is .Some(other) && other != me {
-        if !waits_for(f, other, me) {
-            f.team[i].want = path
-            return
+    let path = f.team[i].want.clone()
+    let at = f.files.find_index({ h => h.path == path }) ?? f.files.len()
+    let refusal = ""
+    if at < f.files.len() && f.files[at].last != me {
+        if f.files[at].holder is .Some(other) {
+            if !waits_for(f, other, me) { return }
+            refusal = "Another agent works on this file and waits for one of yours. Leave this file as it is, and say in your answer what it needs."
+        } else if f.team[i].whole && !f.team[i].agent.undo.knows(path) {
+            refusal = "Another agent has written this file in the meantime. Read it, then make your change and keep its text."
         }
-        f.team[i].agent.refuse("Another agent works on this file and waits for one of yours. Leave this file as it is, and say in your answer what it needs.", "")
-    } else {
-        if holder is .None { f.files.push(Held { path: path, holder: me }) }
-        f.team[i].agent.answer(0)
     }
+    f.team[i].want = ""
     f.team[i].until += now - f.team[i].want_ms
-}
-
-priv fn holder_of(f: Fleet, path: str) -> Option<u64> {
-    for h in f.files {
-        if h.path == path { return .Some(h.holder) }
+    if !refusal.is_empty() {
+        f.team[i].agent.refuse(refusal, "")
+        return
     }
-    .None
+    let held = Held { path: path, holder: .Some(me), last: me }
+    if at < f.files.len() { f.files[at] = held } else { f.files.push(held) }
+    f.team[i].agent.answer(0)
 }
 
 /// Whether `item` waits for a file of `me`, directly or through others.
@@ -929,7 +935,10 @@ priv fn waits_for(f: Fleet, item: u64, me: u64) -> bool {
     for _ in 0..f.team.len() {
         let next: Option<u64> = .None
         for w in f.team {
-            if w.item == at && !w.want.is_empty() { next = holder_of(f, w.want) }
+            if w.item != at || w.want.is_empty() { continue }
+            for h in f.files {
+                if h.path == w.want { next = h.holder }
+            }
         }
         let .Some(holder) = next else { return false }
         if holder == me { return true }
