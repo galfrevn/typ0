@@ -162,8 +162,7 @@ int32_t sys_file_date(const uint8_t *path, size_t len, uint64_t ns) {
 
 int64_t sys_run(const uint8_t *argv, size_t argv_len, const uint8_t *env, size_t env_len, const uint8_t *input, size_t input_len,
                 uint8_t *out, size_t cap, uint32_t ms) {
-    static char words[131072];
-    char *args[64], *vars[512];
+    char words[16384], *args[64], *vars[512];
     size_t na = 0, nv = 0, got = 0;
     int in[2], back[2], status = 0;
     pid_t pid = -1;
