@@ -100,8 +100,9 @@ static void on_fault(int sig, siginfo_t *info, void *context) {
     const _STRUCT_MCONTEXT64 *cpu = ((const ucontext_t *)context)->uc_mcontext;
     uint64_t at = cpu->__es.__far - (uint64_t)image, pc = cpu->__ss.__pc;
     uint32_t i = block_of(at), kind = cpu->__es.__esr >> 26;
-    /* When the unpacking itself gets at something that is not there, that is a mistake in here. */
-    if (kind == 0x24 && ((uint64_t)&pack - pc < 0x4000 || (uint64_t)image + pack.mixer - pc < 0x2000)) fail();
+    /* When the unpacking itself gets at something that is not there, that is a mistake in here: waiting for its own block it would hang. The mixer
+       takes 0x1600 bytes. */
+    if (kind == 0x24 && ((uint64_t)&pack - pc < 0x4000 || pc - (uint64_t)image - pack.mixer < 0x1600)) fail();
 #ifdef RECORD
     if (record_hit(at, context)) return;
 #endif
