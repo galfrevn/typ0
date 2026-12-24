@@ -204,7 +204,6 @@ pub struct Agent {
     /// Totals of the turn that ended last.
     pub ended: app.types.Usage = app.types.Usage {}
     saved: u64 = 0
-    session_synced: bool = false
     /// Keys of `app.permit.grant`.
     session_allowed: Vec<str> = []
     box: app.sandbox.Box = app.sandbox.Box {}
@@ -556,8 +555,10 @@ priv fn agent_prepare_turn(mut a: Agent) needs { app.sys.C, std.sys.Fs, std.sys.
         a.msgs.push(sys)
         std.Vec.append_move(mut a.msgs, move old)
         a.rules = app.rules.start(a.cwd)
+        // What is here before the first prompt came from the file.
+        a.saved = a.msgs.len()
+        if a.saved > 1 { a.undo.recall(a.msgs, app.session.saved_at(a.session), a.cwd) }
     } else { a.rules.refresh() }
-    if !a.session_synced && a.msgs.len() > 1 { a.undo.recall(a.msgs, app.session.saved_at(a.session), a.cwd) }
     a.step = 0
     a.limit = .None
     a.used = app.types.Usage {}
@@ -570,16 +571,6 @@ priv fn agent_prepare_turn(mut a: Agent) needs { app.sys.C, std.sys.Fs, std.sys.
 }
 
 priv fn agent_save_new(mut a: Agent) needs { std.sys.Fs, std.sys.Env } {
-    if !a.session_synced {
-        a.session_synced = true
-        if a.session.len() > 0 && a.saved == 0 {
-            let existing: Vec<app.types.Msg> = app.session.load(a.session) ?? []
-            if existing.len() <= a.msgs.len() {
-                a.saved = existing.len()
-                if a.msgs.len() > 0u64 && a.msgs[0].role == .System { a.saved += 1u64 }
-            }
-        }
-    }
     if a.msgs.len() <= a.saved { return }
     if a.session.is_empty() || !a.save {
         a.saved = a.msgs.len()
@@ -1017,7 +1008,7 @@ priv fn agent_model_output(r: app.types.ToolResult) -> str {
     let out = "${r.output[0..from]} (+${r.added} -${r.removed})"
     // A syntax warning comes after the diff, and no line of a diff starts with a letter.
     let end = r.output.len() - (if r.output.ends_with("\n") { 1 } else { 0 })
-    let last: view str = r.output[(std.text.rfind(r.output[0..end], "\n") ?? 0) + 1..end]
+    let last: view str = r.output[(r.output[0..end].rfind("\n") ?? 0) + 1..end]
     if last.len() > 0 && last.byte(0) != '+' && last.byte(0) != '-' && last.byte(0) != ' ' && last.byte(0) != '@' && last.byte(0) != '\\' {
         out.push("\n")
         out.push(last)
@@ -1060,7 +1051,8 @@ priv fn agent_interrupted_result(call: app.types.ToolCall) -> app.types.ToolResu
 priv fn agent_declined_result(mut a: Agent, call: app.types.ToolCall) -> app.types.ToolResult {
     let output = std.mem.take(mut a.refusal)
     let words = std.mem.take(mut a.refusal_words)
-    let label = "Declined ${call.name}"
+    let command = app.json.text_at(call.args, "command") ?? ""
+    let label = "Declined ${if command.is_empty() { call.name.clone() } else { app.shell.one_line(command) }}"
     if !words.is_empty() { label.push(": $words") }
     agent_failed(agent_act_of(call.name), if output.is_empty() { "The user declined this call" } else { output }, label)
 }
@@ -1940,9 +1932,8 @@ priv fn agent_begin_bash(mut a: Agent, call: app.types.ToolCall, slot: u64, para
     }
     let timeout = if spec.timeout_ms == 0 { DEFAULT_BASH_TIMEOUT_MS } else { spec.timeout_ms }
     let p = agent_place(mut a, call)
-    let line = if p.keys { app.shell.without_hooks(spec.command) } else { spec.command.clone() }
     let named: Vec<app.checkpoint.Named> = if app.shell.read_only(spec.command) { [] } else { app.checkpoint.named(spec.command, a.cwd) }
-    let h = app.sys.C.proc_spawn_in(line, a.cwd, app.sandbox.Box.fence(a.box, p.kind))
+    let h = app.sys.C.proc_spawn_in(spec.command, a.cwd, app.sandbox.Box.fence(a.box, p.kind))
     // It may have made a repository, whose settings the next command must not reach.
     if p.keys { a.box = app.sandbox.Box {} }
     if h < 0 {

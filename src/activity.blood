@@ -123,21 +123,20 @@ pub fn tool_group(results: Vec<app.types.ToolResult>, running: bool, cols: u64) 
 
 /// Running, pending and finished calls of the current step, one row per call. `output` is the end of what the first running command has printed.
 pub fn live_group(calls: Vec<app.types.ToolCall>, begun: Vec<app.types.ToolCall>, results: Vec<app.types.ToolResult>, output: str, skip_id: str, cols: u64) -> Vec<str> {
-    if cols == 0 { return [] }
+    let open = [c.clone() for c in calls if c.id != skip_id && !results.any({ r => r.id == c.id })]
+    let n = results.len() + open.len()
+    if cols == 0 || calls.is_empty() { return [] }
     let rows: Vec<str> = [""]
-    let n: u64 = 0
-    let shown = if calls.len() > 6 { 5u64 } else { calls.len() }
+    let shown = if n > 6 { 5u64 } else { n }
     let told = false
-    for c in calls {
-        if !skip_id.is_empty() && c.id == skip_id { continue }
-        n += 1
-        if n > shown { continue }
-        let last = n == shown && calls.len() <= 6
-        if n <= results.len() {
-            rows.push(branch(results[n - 1].label, last, cols))
-            rows.append_move(activity_extra(results[n - 1], cols, 12))
+    for i in 0..shown {
+        let last = i + 1 == n
+        if i < results.len() {
+            rows.push(branch(results[i].label, last, cols))
+            rows.append_move(activity_extra(results[i], cols, 12))
             continue
         }
+        let c = open[i - results.len()]
         let live = false
         for b in begun { if b.id == c.id { live = true } }
         rows.push(branch("${app.tools.doing(c)}${if live { "" } else { " · waiting" }}", last, cols))
@@ -184,7 +183,7 @@ pub fn turn_summary(results: Vec<app.types.ToolResult>, elapsed_ms: u64, u: app.
             }
             added = std.u64.saturating_add(added, r.added)
             removed = std.u64.saturating_add(removed, r.removed)
-            if r.act == .Run {
+            if r.act == .Run && !r.label.starts_with("Declined ") {
                 commands = std.u64.saturating_add(commands, 1)
             }
         }

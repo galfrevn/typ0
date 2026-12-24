@@ -76,7 +76,7 @@ pub fn note(id: str, cwd: str, model: str, spent: u64) needs { std.sys.Fs, std.s
 /// What `note` wrote last.
 pub fn noted(id: str) -> (str, u64) needs { std.sys.Fs, std.sys.Env } {
     let text = std.sys.Fs.read_text(file_path(id) ?? return ("", 0)) ?? return ("", 0)
-    let from = std.text.rfind(text, "\n$NOTE") ?? return ("", 0)
+    let from = text.rfind("\n$NOTE") ?? return ("", 0)
     let line = text[from + 1..text.find_from("\n", from + 1) ?? text.len()].clone()
     (app.json.text_at(line, "model") ?? "", app.json.num_at(line, "spent") ?? 0)
 }
@@ -228,7 +228,7 @@ pub fn fork(id: str, keep_msgs: u64, now_ms: u64) -> Option<str> needs { std.sys
     let header_end: u64 = find_nl(data, 0)
     let pos: u64 = if header_end < n { header_end + 1u64 } else { n }
     // What a summary replaced is not part of the conversation.
-    if (try std.text.rfind(std.text.from_utf8_lossy(data), RESTART)) is .Ok(last) { pos = last + RESTART.len() }
+    if (try std.text.from_utf8_lossy(data).rfind(RESTART)) is .Ok(last) { pos = last + RESTART.len() }
     let nid: str = new_id(now_ms)
     let path: str = std.path.join(dir, file_name(nid))
     if std.sys.Fs.exists(path) ?? true { return .None }
@@ -610,7 +610,7 @@ pub fn row_of(r: app.types.ToolResult) -> str {
     if !r.path.is_empty() { app.record.text(mut out, "path", r.path) }
     if r.ok && r.act == .Write {
         // The model got no diff back, so the message does not have it.
-        let end = if r.output.len() > ROW_DIFF { std.text.rfind(r.output[0..r.output.floor_char_boundary(ROW_DIFF)], "\n") ?? 0 } else { r.output.len() }
+        let end = if r.output.len() > ROW_DIFF { r.output[0..r.output.floor_char_boundary(ROW_DIFF)].rfind("\n") ?? 0 } else { r.output.len() }
         app.record.text(mut out, "diff", r.output[0..end])
     }
     out.push_byte('}')
@@ -620,7 +620,7 @@ pub fn row_of(r: app.types.ToolResult) -> str {
 /// The result of a call as the transcript shows it; sessions of earlier versions kept no row.
 pub fn result_of(m: app.types.Msg, call: app.types.ToolCall, act: app.types.Act) -> app.types.ToolResult {
     let command = app.json.text_at(call.args, "command") ?? ""
-    let label = app.json.text_at(m.row, "label") ?? return app.types.ToolResult { ok: true, output: m.text.clone(), act: act, label: app.tools.doing(call), tool: call.name.clone(), command: command }
+    let label = app.json.text_at(m.row, "label") ?? return app.types.ToolResult { ok: true, output: m.text.clone(), act: act, label: done(app.tools.doing(call)), tool: call.name.clone(), command: command }
     let kind = app.json.num_at(m.row, "act") ?? 7
     let found: app.types.Act = .Other
     for a in ACTS { if act_number(a) == kind { found = a } }
@@ -635,6 +635,19 @@ pub fn result_of(m: app.types.Msg, call: app.types.ToolCall, act: app.types.Act)
         tool: call.name.clone()
         command: command
     }
+}
+
+/// "Running ls" as "Ran ls".
+priv fn done(doing: str) -> str {
+    let end = doing.find("ing") ?? return doing.clone()
+    let verb = match doing[0..end].clone() {
+        "Runn" => "Ran",
+        "Read" => "Read",
+        "Writ" => "Wrote",
+        "Find" => "Found",
+        other => "${other}ed",
+    }
+    "$verb${doing[end + 3..]}"
 }
 
 priv const ACTS: [app.types.Act; 7] = [.Read, .Write, .Edit, .Run, .Search, .List, .Fetch]

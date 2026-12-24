@@ -244,7 +244,8 @@ static void run_job(Job *j, CURL **kept) {
         OPT(HTTP_VERSION, (long)CURL_HTTP_VERSION_2TLS);
         OPT(PROTOCOLS, (long)(CURLPROTO_HTTP | CURLPROTO_HTTPS)); OPT(REDIR_PROTOCOLS, (long)(CURLPROTO_HTTP | CURLPROTO_HTTPS));
         if (get) {
-            OPT(FOLLOWLOCATION, 1L); OPT(MAXREDIRS, 5L); OPT(ACCEPT_ENCODING, "gzip"); OPT(HEADERFUNCTION, header_cb); OPT(HEADERDATA, j);
+            // Only the fetch tool, whose first header is this one. libcurl would repeat a key in a header like x-api-key to any host.
+            OPT(FOLLOWLOCATION, (long)(strncmp(j->hdr, "User-Agent:", 11) == 0)); OPT(MAXREDIRS, 5L); OPT(ACCEPT_ENCODING, "gzip"); OPT(HEADERFUNCTION, header_cb); OPT(HEADERDATA, j);
             rc = OPT(FORBID_REUSE, 1L);
         } else if (j->fd >= 0) {
             OPT(POST, 1L); OPT(POSTFIELDS, j->worker->body); OPT(POSTFIELDSIZE_LARGE, (curl_off_t)j->body_len);
