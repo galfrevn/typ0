@@ -22,17 +22,22 @@ if [ -z "$llvm" ]; then
     blood build --release --opt z --lto full -o "$out"
 else
     plain=(-regalloc=basic -enable-misched=false -disable-machine-licm -disable-machine-cse -phi-elim-split-all-critical-edges)
+    passes='internalize,default<O2>,lto<O2>,mergefunc,globaldce'
     if [ "$(uname -s)" = Darwin ]; then
         cc=cc
         target=(--target=arm64-apple-macosx15.0 -mcpu=apple-m1 -mno-outline)
         link=(-Wl,-dead_strip -Wl,-no_data_const -Wl,-no_function_starts)
         order=-Wl,-order_file,
+        # Two words for a text instead of its address are more code. On Linux they save the relocation of a constant text, which is as much.
+        passes="$("$llvm/opt" -passes="$passes" -print-pipeline-passes -disable-output /dev/null | sed 's/,argpromotion//g; s/argpromotion,//g')"
     else
         cc="$llvm/clang"
         target=(-ffunction-sections -fdata-sections -fPIE -fno-ident)
         link=(-pie "--ld-path=$llvm/ld.lld" -Wl,--gc-sections -Wl,--icf=all -Wl,-O2 -Wl,-s -Wl,-z,norelro -Wl,--build-id=none
             -Wl,--no-warn-symbol-ordering -lm -ldl -pthread)
         order=-Wl,--symbol-ordering-file,
+        # ARM64 addresses in one instruction and a nop pack worse than all of them in two.
+        [ "$(uname -m)" = x86_64 ] || link+=(-Wl,--no-relax)
     fi
     if [ "$(uname -m)" = x86_64 ]; then plain+=(-x86-cmov-converter=false -disable-x86-lea-opt); else plain+=(-homogeneous-prolog-epilog -frame-helper-size-threshold=6); fi
     codegen=(-mllvm -disable-lsr -mllvm -enable-machine-outliner=never)
@@ -52,10 +57,11 @@ else
     "$work/shrink2" std "$work/linked.ll" "$work/all.ll"
     tool shrink early "$work/all.ll" "$work/early.ll"
     "$llvm/opt" -internalize-public-api-list=main -disable-licm-promotion -inline-threshold=0 \
-        -passes='internalize,default<O2>,lto<O2>,mergefunc,globaldce' "$work/early.ll" -S -o "$work/opt.ll"
+        -passes="$passes" "$work/early.ll" -S -o "$work/opt.ll"
     tool shrink late "$work/opt.ll" "$work/late.ll"
     "$llvm/opt" -passes='function(simplifycfg,dce,adce,simplifycfg),mergefunc,globaldce,function(instnamer)' "$work/late.ll" -S -o "$work/named.ll"
-    "$work/shrink2" slots "$work/named.ll" "$work/small.ll"
+    "$work/shrink2" slots "$work/named.ll" "$work/slots.ll"
+    "$work/shrink2" calls "$work/slots.ll" "$work/small.ll"
     "$llvm/clang" "${target[@]}" -Oz -Wno-override-module "${codegen[@]}" -S "$work/small.ll" -o "$work/small.s"
     if [ "$(uname -m)" = x86_64 ]; then
         # LLVM makes small constants with a push and a pop, which are shorter than a mov. As two instructions they pack worse.
