@@ -5,10 +5,14 @@ priv const MAX_FILE_BYTES: u64 = 10_485_760
 priv const BINARY_PROBE: u64 = 8192
 priv const LINE_LIMIT: u64 = 300
 priv const MAX_MATCHES: u64 = 200
+priv const MAX_ENTRIES: u64 = 500
+priv const MAX_GLOBS: u64 = 256
 priv const MAX_OUTPUT: u64 = 40_960
 priv const GITIGNORE_BYTES: u64 = 1_048_576
 priv const ALPHABET_SIZE: u64 = 256
 priv const QUANT_LIMIT: u64 = 1_000_000
+priv const MAX_PATTERN: u64 = 1000
+priv const MAX_OPS: u64 = 4096
 priv const STEP_FILES: u64 = 2048
 priv const GREP_CONTEXT_MAX: u64 = 5
 priv const GREP_OUTPUT_CAP: u64 = 1024
@@ -21,11 +25,6 @@ priv const OP_MATCH: u8 = 5
 priv const OP_BOL: u8 = 6
 priv const OP_EOL: u8 = 7
 priv const OP_WORDB: u8 = 8
-
-priv struct GlobScratch {
-    a: Vec<u8> = []
-    b: Vec<u8> = []
-}
 
 priv struct IgnoreRule {
     pattern: str
@@ -52,7 +51,6 @@ pub struct Walk {
     abs: std.bytes.Bytes = std.bytes.Bytes.new()
     frames: Vec<WalkFrame> = []
     rules: Vec<IgnoreRule> = []
-    scratch: GlobScratch = GlobScratch { }
     started: bool = false
     done: bool = false
 }
@@ -73,6 +71,8 @@ pub fn Walk.len(w: Walk) -> u64 {
         w.offs.len() - 1u64
     }
 }
+
+pub fn Walk.done(w: Walk) -> bool { w.done }
 
 pub fn Walk.path(w: Walk, i: u64) -> str {
     if i >= Walk.len(w) {
@@ -167,7 +167,7 @@ pub fn Walk.step(mut w: Walk, budget_files: u64) -> bool needs { std.sys.Fs } {
                 w.dir.push_byte('/')
             }
             w.dir.push_str(name)
-            if rules && is_ignored(w.rules, w.dir.view_of(), name, dir, mut w.scratch) {
+            if rules && is_ignored(w.rules, w.dir.view_of(), name, dir) {
                 w.dir.truncate(mark)
                 continue
             }
@@ -200,6 +200,7 @@ pub fn Walk.step(mut w: Walk, budget_files: u64) -> bool needs { std.sys.Fs } {
                     load_gitignore(as, w.dir.to_str() ?? "", mut w.rules)
                 }
                 child = sub
+                got += 8
                 cmark = mark
                 camark = abs_mark
                 down = true
@@ -264,16 +265,6 @@ priv fn display_path(root: str, rel: str, cwd: str) -> str {
         }
     }
     abs
-}
-
-priv fn has_glob_meta(p: [u8], a: u64, b: u64) -> bool {
-    for i in a..b {
-        let c: u8 = p[i]
-        if c == '*' || c == '?' || c == '[' || c == '\\' {
-            return true
-        }
-    }
-    false
 }
 
 priv fn unit_end(p: [u8], pi: u64) -> u64 {
@@ -343,91 +334,56 @@ priv fn unit_match(p: [u8], pi: u64, nx: u64, c: u8) -> bool {
     c == k
 }
 
-priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
-    if a.len() != b.len() {
-        return false
-    }
-    for i in 0..a.len() {
-        if a[i] != b[i] {
-            return false
-        }
-    }
-    true
-}
-
-priv fn glob_match(p: [u8], t: [u8], mut sc: GlobScratch) -> bool {
-    let pl: u64 = p.len()
-    let tl: u64 = t.len()
-    if !has_glob_meta(p, 0u64, pl) {
-        return pl == tl && bytes_eq(p, t)
-    }
-    if pl >= 2u64 && p[0] == '*' && p[1] == '.' && !has_glob_meta(p, 1u64, pl) {
-        return tl >= pl - 1u64 && bytes_eq(p[1..pl], t[tl - (pl - 1u64)..tl])
-    }
-    sc.a.resize_u8(tl + 1u64, 0u8)
-    sc.b.resize_u8(tl + 1u64, 0u8)
-    for j in 0..=tl {
-        sc.a[j] = 0u8
-        sc.b[j] = 0u8
-    }
-    sc.a[0u64] = 1u8
-    let pi: u64 = 0u64
-    while pi < pl {
-        let c: u8 = p[pi]
-        if c == '*' {
-            let dbl: bool = pi + 1u64 < pl && p[pi + 1u64] == '*'
-            let zok: bool = dbl && pi + 2u64 < pl && p[pi + 2u64] == '/'
-            let nx: u64 = if dbl {
-                if zok {
-                    pi + 3u64
-                } else {
-                    pi + 2u64
-                }
+/// "*" stays in its folder, "**" does not, and "**/" stands for any number of folders, also none.
+priv fn glob_match(p: [u8], t: [u8]) -> bool {
+    let pi: u64 = 0
+    let ti: u64 = 0
+    // Where the last "*" and the last "**" end in the pattern, and up to where they reach in the text.
+    let star: Option<u64> = .None
+    let star_to: u64 = 0
+    let deep: Option<u64> = .None
+    let deep_to: u64 = 0
+    let folders = false
+    loop {
+        if pi < p.len() && p[pi] == '*' {
+            pi += 1
+            if pi < p.len() && p[pi] == '*' {
+                pi += 1
+                folders = pi < p.len() && p[pi] == '/'
+                if folders { pi += 1 }
+                star = .None
+                deep = .Some(pi)
+                deep_to = ti
             } else {
-                pi + 1u64
+                star = .Some(pi)
+                star_to = ti
             }
-            if zok {
-                let seen: bool = false
-                for j in 0..=tl {
-                    let z: u8 = sc.a[j]
-                    sc.b[j] = if z == 1u8 || (j > 0u64 && t[j - 1u64] == '/' && seen) {
-                        1u8
-                    } else {
-                        0u8
-                    }
-                    if z == 1u8 {
-                        seen = true
-                    }
-                }
-            } else {
-                sc.b[0u64] = sc.a[0u64]
-                for j in 1..=tl {
-                    let pr: u8 = sc.b[j - 1u64]
-                    let cur: u8 = sc.a[j]
-                    let ok: bool = cur == 1u8 || pr == 1u8 && (dbl || t[j - 1u64] != '/')
-                    sc.b[j] = if ok {
-                        1u8
-                    } else {
-                        0u8
-                    }
-                }
-            }
-            pi = nx
-        } else {
-            let nx: u64 = unit_end(p, pi)
-            sc.b[0u64] = 0u8
-            for j in 1..=tl {
-                sc.b[j] = if sc.a[j - 1u64] == 1u8 && unit_match(p, pi, nx, t[j - 1u64]) {
-                    1u8
-                } else {
-                    0u8
-                }
-            }
-            pi = nx
+            continue
         }
-        std.mem.swap(mut sc.a, mut sc.b)
+        if ti == t.len() { return pi == p.len() }
+        if pi < p.len() {
+            let next = unit_end(p, pi)
+            if unit_match(p, pi, next, t[ti]) {
+                pi = next
+                ti += 1
+                continue
+            }
+        }
+        // The last star takes one more.
+        if star is .Some(back) && t[star_to] != '/' {
+            star_to += 1
+            ti = star_to
+            pi = back
+            continue
+        }
+        let .Some(back) = deep else { return false }
+        star = .None
+        while folders && deep_to < t.len() && t[deep_to] != '/' { deep_to += 1 }
+        if deep_to >= t.len() { return false }
+        deep_to += 1
+        ti = deep_to
+        pi = back
     }
-    sc.a[tl] == 1u8
 }
 
 priv fn add_ignore_line(line: str, base: str, mut rules: Vec<IgnoreRule>) {
@@ -473,13 +429,13 @@ priv fn load_gitignore(abs_dir: str, base: str, mut rules: Vec<IgnoreRule>) need
     }
 }
 
-priv fn rule_matches(r: IgnoreRule, full: [u8], name: [u8], mut sc: GlobScratch) -> bool {
+priv fn rule_matches(r: IgnoreRule, full: [u8], name: [u8]) -> bool {
     if !r.anchored {
-        return glob_match(r.pattern, name, mut sc)
+        return glob_match(r.pattern, name)
     }
     let bl: u64 = r.base.len()
     if bl == 0u64 {
-        return glob_match(r.pattern, full, mut sc)
+        return glob_match(r.pattern, full)
     }
     if full.len() <= bl || full[bl] != '/' {
         return false
@@ -489,16 +445,16 @@ priv fn rule_matches(r: IgnoreRule, full: [u8], name: [u8], mut sc: GlobScratch)
             return false
         }
     }
-    glob_match(r.pattern, full[bl + 1u64..], mut sc)
+    glob_match(r.pattern, full[bl + 1u64..])
 }
 
-priv fn is_ignored(rules: Vec<IgnoreRule>, full: [u8], name: [u8], is_dir: bool, mut sc: GlobScratch) -> bool {
+priv fn is_ignored(rules: Vec<IgnoreRule>, full: [u8], name: [u8], is_dir: bool) -> bool {
     let out: bool = false
     for r in rules {
         if r.dir_only && !is_dir {
             continue
         }
-        if rule_matches(r, full, name, mut sc) {
+        if rule_matches(r, full, name) {
             out = !r.negated
         }
     }
@@ -530,7 +486,8 @@ priv struct Regex {
     has_lit: bool = false
     plain: bool = false
     icase: bool = false
-    bad: bool = false
+    /// What of the pattern this engine cannot do, "" when it can do all.
+    odd: str = ""
 }
 
 @derive(Copy)
@@ -540,6 +497,10 @@ priv struct Quant {
     max: u64 = 0
     next: u64 = 0
 }
+
+/// \d, \w and \s, then the names of [[:name:]], each with its ranges.
+priv const SET_NAMES: [str; 10] = ["digit", "word", "space", "alpha", "alnum", "lower", "upper", "punct", "xdigit", "blank"]
+priv const SET_RANGES: [str; 10] = ["09", "09AZaz__", "\t\r  ", "AZaz", "09AZaz", "az", "AZ", "!/:@[`{~", "09AFaf", "\t\t  "]
 
 @inline(always) priv fn fold_byte(b: u8) -> u8 {
     if b >= 'A' && b <= 'Z' {
@@ -561,48 +522,39 @@ priv fn class_has(s: ClassSet, b: u8) -> bool {
 
 priv fn class_add_fold(mut s: ClassSet, b: u8, fold: bool) {
     class_add(mut s, b)
-    if fold && b >= 'A' && b <= 'Z' {
-        class_add(mut s, b + 32u8)
-    }
-    if fold && b >= 'a' && b <= 'z' {
-        class_add(mut s, b - 32u8)
-    }
+    if fold && is_word_byte(b) && fold_byte(b) >= 'a' && b != '_' { class_add(mut s, b ^ 32) }
 }
 
-priv fn shorthand_hit(k: u8, b: u8) -> bool {
-    if k == 0u8 {
-        return b >= '0' && b <= '9'
-    }
-    if k == 1u8 {
-        return (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '_'
-    }
-    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 11u8 || b == 12u8
-}
-
-priv fn add_shorthand(mut s: ClassSet, d: u8, fold: bool) -> bool {
-    let lo: u8 = fold_byte(d)
-    let k: u8 = if lo == 'd' {
-        0u8
-    } else if lo == 'w' {
-        1u8
-    } else if lo == 's' {
-        2u8
-    } else {
-        255u8
-    }
-    if k == 255u8 {
-        return false
-    }
-    let up: bool = d >= 'A' && d <= 'Z'
+priv fn add_named(mut s: ClassSet, which: u64, negated: bool, fold: bool) {
+    let r = SET_RANGES[which]
     for v in 0..ALPHABET_SIZE {
         let b: u8 = v.to_u8()
-        let m: bool = shorthand_hit(k, b)
-        if m != up {
-            class_add_fold(mut s, b, fold)
+        let inside = false
+        for k in 0..r.len() / 2 {
+            if b >= r.byte(k * 2) && b <= r.byte(k * 2 + 1) { inside = true }
         }
+        if inside != negated { class_add_fold(mut s, b, fold) }
     }
+}
+
+/// Adds what \d, \w, \s, \D, \W or \S stands for; false when `d` is none of them.
+priv fn add_shorthand(mut s: ClassSet, d: u8, fold: bool) -> bool {
+    let lo = fold_byte(d)
+    if lo != 'd' && lo != 'w' && lo != 's' { return false }
+    add_named(mut s, if lo == 'd' { 0 } else if lo == 'w' { 1 } else { 2 }, d != lo, fold)
     true
 }
+
+/// The byte that \n, \t, \r or an escaped sign means. Other letters and digits mean something this engine does not know.
+priv fn escaped(d: u8, mut re: Regex) -> u8 {
+    if d == 'n' { return '\n' }
+    if d == 't' { return '\t' }
+    if d == 'r' { return '\r' }
+    if is_word_byte(d) && d != '_' { re.odd = "\\${one(d)}" }
+    d
+}
+
+priv fn one(b: u8) -> str { std.text.from_utf8_lossy([b]) }
 
 priv fn emit(mut re: Regex, op: u8, a: u64, b: u64) {
     re.ops.push(Inst {
@@ -616,6 +568,7 @@ priv fn patch_b(mut re: Regex, at: u64, b: u64) {
     }
 }
 
+/// Behind the bracket that closes the class at `at`; past the end of `p` when none does.
 priv fn scan_class_end(p: [u8], at: u64) -> u64 {
     let pl: u64 = p.len()
     let i: u64 = at + 1u64
@@ -626,18 +579,28 @@ priv fn scan_class_end(p: [u8], at: u64) -> u64 {
         i += 1u64
     }
     while i < pl {
-        if p[i] == '\\' && i + 1u64 < pl {
+        if p[i] == '\\' {
             i += 2u64
-            continue
-        }
-        if p[i] == ']' {
+        } else if posix_end(p, i) > i {
+            i = posix_end(p, i)
+        } else if p[i] == ']' {
             return i + 1u64
+        } else {
+            i += 1u64
         }
-        i += 1u64
     }
-    pl
+    pl + 1
 }
 
+/// Behind the [:name:] at `at`, or `at` when there is none.
+priv fn posix_end(p: [u8], at: u64) -> u64 {
+    if at + 1 >= p.len() || p[at] != '[' || p[at + 1] != ':' { return at }
+    let i = at + 2
+    while i < p.len() && p[i] >= 'a' && p[i] <= 'z' { i += 1 }
+    if i + 1 < p.len() && p[i] == ':' && p[i + 1] == ']' { i + 2 } else { at }
+}
+
+/// Behind the atom at `at`; past the end of `p` when it is not closed.
 priv fn atom_end(p: [u8], at: u64) -> u64 {
     let pl: u64 = p.len()
     if at >= pl {
@@ -654,134 +617,91 @@ priv fn atom_end(p: [u8], at: u64) -> u64 {
         return at + 1u64
     }
     let i: u64 = at + 1u64
-    let d: u64 = 1u64
-    while i < pl && d > 0u64 {
-        let x: u8 = p[i]
-        if x == '\\' && i + 1u64 < pl {
-            i += 2u64
-            continue
-        }
-        if x == '[' {
-            i = scan_class_end(p, i)
-            continue
-        }
-        if x == '(' {
-            d += 1u64
-        }
-        if x == ')' {
-            d -= 1u64
-        }
-        i += 1u64
+    while i < pl {
+        if p[i] == ')' { return i + 1 }
+        i = atom_end(p, i)
     }
-    i
+    pl + 1
 }
 
+priv fn number(p: [u8], mut at: u64) -> u64 {
+    let n: u64 = 0
+    while at < p.len() && p[at] >= '0' && p[at] <= '9' {
+        n = std.num.min(n * 10 + (p[at] - '0').to_u64(), QUANT_LIMIT)
+        at += 1
+    }
+    n
+}
+
+/// The quantifier at `at`, with the "?" that makes it lazy.
 priv fn quant_at(p: [u8], at: u64) -> Quant {
-    let pl: u64 = p.len()
-    if at >= pl {
-        return Quant { }
-    }
+    if at >= p.len() { return Quant { } }
     let c: u8 = p[at]
-    if c == '*' {
-        return Quant {
-            ok: true, min: 0u64, max: std.u64.MAX, next: at + 1u64
+    let i = at + 1
+    let min: u64 = if c == '+' { 1 } else { 0 }
+    let max: u64 = if c == '?' { 1 } else { std.u64.MAX }
+    if c == '{' {
+        min = number(p, mut i)
+        if i == at + 1 || i >= p.len() { return Quant { } }
+        max = min
+        if p[i] == ',' {
+            i += 1
+            let from = i
+            max = number(p, mut i)
+            if i == from { max = std.u64.MAX }
         }
-    }
-    if c == '+' {
-        return Quant {
-            ok: true, min: 1u64, max: std.u64.MAX, next: at + 1u64
-        }
-    }
-    if c == '?' {
-        return Quant {
-            ok: true, min: 0u64, max: 1u64, next: at + 1u64
-        }
-    }
-    if c != '{' {
+        if i >= p.len() || p[i] != '}' || max < min { return Quant { } }
+        i += 1
+    } else if c != '*' && c != '+' && c != '?' {
         return Quant { }
     }
-    let i: u64 = at + 1u64
-    let m: u64 = 0u64
-    let ds: u64 = 0u64
-    while i < pl && p[i] >= '0' && p[i] <= '9' {
-        if m <= QUANT_LIMIT {
-            m = m * 10u64 + (p[i] - '0').to_u64()
-        }
-        ds += 1u64
-        i += 1u64
-    }
-    if ds == 0u64 || i >= pl {
-        return Quant { }
-    }
-    if p[i] == '}' {
-        return Quant {
-            ok: true, min: m, max: m, next: i + 1u64
-        }
-    }
-    if p[i] != ',' {
-        return Quant { }
-    }
-    i += 1u64
-    if i < pl && p[i] == '}' {
-        return Quant {
-            ok: true, min: m, max: std.u64.MAX, next: i + 1u64
-        }
-    }
-    let n: u64 = 0u64
-    let nd: u64 = 0u64
-    while i < pl && p[i] >= '0' && p[i] <= '9' {
-        if n <= QUANT_LIMIT {
-            n = n * 10u64 + (p[i] - '0').to_u64()
-        }
-        nd += 1u64
-        i += 1u64
-    }
-    if nd == 0u64 || i >= pl || p[i] != '}' {
-        return Quant { }
-    }
-    if n < m {
-        return Quant {
-            ok: true, min: 0u64, max: 0u64, next: i + 1u64
-        }
-    }
-    Quant {
-        ok: true, min: m, max: n, next: i + 1u64
-    }
+    if i < p.len() && p[i] == '?' { i += 1 }
+    Quant { ok: true, min: min, max: max, next: i }
 }
 
 priv fn compile_class(p: [u8], from: u64, to: u64, mut re: Regex) {
-    let class_end: u64 = to
-    if class_end > from + 1u64 && p[class_end - 1u64] == ']' {
-        class_end -= 1u64
-    }
+    let end = to - 1
     let i: u64 = from + 1u64
-    let neg: bool = i < class_end && p[i] == '^'
+    let neg: bool = p[i] == '^'
     if neg {
         i += 1u64
     }
     let set: ClassSet = ClassSet { }
-    while i < class_end {
-        if p[i] == '\\' && i + 1u64 < class_end && add_shorthand(mut set, p[i + 1u64], re.icase) {
-            i += 2u64
+    while i < end {
+        let after = posix_end(p, i)
+        if after > i {
+            let name = std.text.from_utf8_lossy(p[i + 2..after - 2])
+            let known = false
+            for k in 0..SET_NAMES.len() {
+                if SET_NAMES[k] == name {
+                    add_named(mut set, k, false, re.icase)
+                    known = true
+                }
+            }
+            if !known { re.odd = "[:$name:]" }
+            i = after
             continue
         }
         let lo: u8 = p[i]
-        if lo == '\\' && i + 1u64 < class_end {
+        if lo == '\\' && i + 1u64 < end {
             i += 1u64
-            lo = p[i]
-        }
-        if i + 2u64 < class_end && p[i + 1u64] == '-' {
-            let hi: u8 = p[i + 2u64]
-            if lo <= hi {
-                for v in lo.to_u64()..=hi.to_u64() {
-                    class_add_fold(mut set, v.to_u8(), re.icase)
-                }
+            if add_shorthand(mut set, p[i], re.icase) {
+                i += 1u64
+                continue
             }
-            i += 3u64
-        } else {
-            class_add_fold(mut set, lo, re.icase)
-            i += 1u64
+            lo = escaped(p[i], mut re)
         }
+        let hi = lo
+        if i + 2u64 < end && p[i + 1u64] == '-' {
+            i += 2u64
+            hi = p[i]
+            if hi == '\\' && i + 1u64 < end {
+                i += 1u64
+                hi = escaped(p[i], mut re)
+            }
+        }
+        for v in lo.to_u64()..hi.to_u64() + 1 { class_add_fold(mut set, v.to_u8(), re.icase) }
+        i += 1u64
     }
     if neg {
         for k in 0..4u64 {
@@ -792,23 +712,44 @@ priv fn compile_class(p: [u8], from: u64, to: u64, mut re: Regex) {
     emit(mut re, OP_CLASS, re.sets.len() - 1u64, 0u64)
 }
 
+/// Behind what may follow "(?" in front of a group: flags, a colon or a name. At `from` when it is something else, such as a look-around.
+priv fn group_start(p: [u8], from: u64) -> u64 {
+    let i = from
+    if i < p.len() && p[i] == 'P' { i += 1 }
+    if i + 1 < p.len() && p[i] == '<' && is_word_byte(p[i + 1]) {
+        while i < p.len() && p[i] != '>' { i += 1 }
+        return i + 1
+    }
+    while i < p.len() && p[i] >= 'a' && p[i] <= 'z' { i += 1 }
+    if i == p.len() { i } else if p[i] == ':' { i + 1 } else { from }
+}
+
 priv fn compile_atom(p: [u8], from: u64, to: u64, mut re: Regex) {
-    if from >= to {
+    if to > p.len() {
+        re.odd = "${one(p[from])} without its other half"
+        return
+    }
+    if re.ops.len() > MAX_OPS { re.odd = "so many repetitions" }
+    if from >= to || !re.odd.is_empty() {
         return
     }
     let c: u8 = p[from]
     if c == '(' {
-        if from + 2u64 > to {
-            re.bad = true
+        let inner: [u8] = p[from + 1..to - 1]
+        if inner.is_empty() {
+            // "main()" means the brackets.
+            emit(mut re, OP_CHAR, 40, 0u64)
+            emit(mut re, OP_CHAR, 41, 0u64)
             return
         }
-        let start: u64 = from + 1u64
-        let end: u64 = to - 1u64
-        if start + 1u64 < end && p[start] == '?' && p[start + 1u64] == ':' {
-            start += 2u64
-        }
-        let inner: [u8] = p[start..end]
         let i: u64 = 0u64
+        if inner[0] == '?' {
+            i = group_start(inner, 1)
+            if i == 1 {
+                re.odd = "(?${if inner.len() > 1 { one(inner[1]) } else { "" }}"
+                return
+            }
+        }
         compile_alt(inner, mut i, mut re)
         return
     }
@@ -830,29 +771,17 @@ priv fn compile_atom(p: [u8], from: u64, to: u64, mut re: Regex) {
     }
     if c == '\\' && from + 1u64 < to {
         let d: u8 = p[from + 1u64]
-        let lo: u8 = fold_byte(d)
-        if d == 'b' {
-            emit(mut re, OP_WORDB, 0u64, 0u64)
+        if d == 'b' || d == 'B' {
+            emit(mut re, OP_WORDB, if d == 'B' { 1 } else { 0 }, 0u64)
             return
         }
-        if lo == 'd' || lo == 'w' || lo == 's' {
-            let set: ClassSet = ClassSet { }
-            add_shorthand(mut set, d, re.icase)
+        let set: ClassSet = ClassSet { }
+        if add_shorthand(mut set, d, re.icase) {
             re.sets.push(set)
             emit(mut re, OP_CLASS, re.sets.len() - 1u64, 0u64)
             return
         }
-        let lit: u8 = if d == 'n' {
-            '\n'
-        } else if d == 't' {
-            '\t'
-        } else if d == 'r' {
-            '\r'
-        } else {
-            d
-        }
-        emit(mut re, OP_CHAR, lit.to_u64(), 0u64)
-        return
+        c = escaped(d, mut re)
     }
     emit(mut re, OP_CHAR, c.to_u64(), 0u64)
 }
@@ -861,21 +790,15 @@ priv fn compile_piece(p: [u8], mut at: u64, mut re: Regex) {
     let from: u64 = at
     let ae: u64 = atom_end(p, at)
     let q: Quant = quant_at(p, ae)
-    if q.ok && q.next < p.len() && p[q.next] == '?' {
-        q.next += 1u64
-    }
     if !q.ok {
         compile_atom(p, from, ae, mut re)
         at = ae
         return
     }
-    if q.min > 512u64 || (q.max != std.u64.MAX && q.max > 512u64) {
-        re.bad = true
-        at = q.next
-        return
-    }
+    at = q.next
     for i in 0..q.min {
         compile_atom(p, from, ae, mut re)
+        if !re.odd.is_empty() { return }
     }
     if q.max == std.u64.MAX {
         let sp: u64 = re.ops.len()
@@ -890,211 +813,125 @@ priv fn compile_piece(p: [u8], mut at: u64, mut re: Regex) {
             emit(mut re, OP_SPLIT, sp + 1u64, 0u64)
             sps.push(sp)
             compile_atom(p, from, ae, mut re)
+            if !re.odd.is_empty() { return }
         }
         for sp in sps {
             patch_b(mut re, sp, re.ops.len())
         }
     }
-    at = q.next
 }
 
+/// Whether a "|" outside of brackets follows.
 priv fn has_alt(p: [u8], at: u64) -> bool {
-    let pl: u64 = p.len()
     let i: u64 = at
-    let d: u64 = 0u64
-    while i < pl {
-        let c: u8 = p[i]
-        if c == '\\' && i + 1u64 < pl {
-            i += 2u64
-            continue
-        }
-        if c == '[' {
-            i = scan_class_end(p, i)
-            continue
-        }
-        if c == '(' {
-            d += 1u64
-        }
-        if c == ')' && d > 0u64 {
-            d -= 1u64
-        }
-        if c == '|' && d == 0u64 {
-            return true
-        }
-        i += 1u64
+    while i < p.len() {
+        if p[i] == '|' { return true }
+        i = atom_end(p, i)
     }
     false
 }
 
-priv fn compile_cat(p: [u8], mut at: u64, mut re: Regex) {
-    let pl: u64 = p.len()
-    while at < pl && p[at] != '|' && p[at] != ')' {
-        let before: u64 = at
-        compile_piece(p, mut at, mut re)
-        if at == before {
-            at += 1u64
-        }
-    }
-}
-
 priv fn compile_alt(p: [u8], mut at: u64, mut re: Regex) {
-    let pl: u64 = p.len()
-    if !has_alt(p, at) {
-        compile_cat(p, mut at, mut re)
-        return
-    }
-    let jumps: Vec<u64> = Vec.new<u64>()
-    let sp: u64 = re.ops.len()
-    emit(mut re, OP_SPLIT, sp + 1u64, 0u64)
-    let cur: u64 = sp
+    let jumps: Vec<u64> = []
     loop {
-        compile_cat(p, mut at, mut re)
-        if at < pl && p[at] == '|' {
-            at += 1u64
-            let j: u64 = re.ops.len()
-            emit(mut re, OP_JUMP, 0u64, 0u64)
-            jumps.push(j)
-            if has_alt(p, at) {
-                let ns: u64 = re.ops.len()
-                emit(mut re, OP_SPLIT, ns + 1u64, 0u64)
-                patch_b(mut re, cur, ns)
-                cur = ns
-            } else {
-                patch_b(mut re, cur, re.ops.len())
-                cur = u64.MAX
-            }
-        } else {
-            if cur != u64.MAX {
-                patch_b(mut re, cur, re.ops.len())
-            }
-            break
-        }
+        let split = re.ops.len()
+        let more = has_alt(p, at)
+        if more { emit(mut re, OP_SPLIT, split + 1, 0u64) }
+        while at < p.len() && p[at] != '|' && p[at] != ')' { compile_piece(p, mut at, mut re) }
+        if !more || at >= p.len() || p[at] != '|' { break }
+        at += 1
+        jumps.push(re.ops.len())
+        emit(mut re, OP_JUMP, 0u64, 0u64)
+        patch_b(mut re, split, re.ops.len())
     }
-    let end: u64 = re.ops.len()
-    for j in jumps {
-        re.ops[j].a = end
-    }
+    for j in jumps { re.ops[j].a = re.ops.len() }
 }
 
-priv fn lit_flush(mut best_len: u64, mut cur: std.bytes.Bytes, mut best: std.bytes.Bytes) {
-    let n: u64 = cur.len()
-    if n > best_len {
-        best_len = n
-        best.clear()
-        best.push_bytes(cur.view_of())
-    }
-    cur.clear()
-}
-
-priv fn required_literal(p: [u8], icase: bool, mut re: Regex) {
-    let pl: u64 = p.len()
-    for i in 0..pl {
-        if p[i] == '(' || p[i] == '|' {
-            return
-        }
-    }
-    let bl: u64 = 0u64
-    let cur: std.bytes.Bytes = std.bytes.Bytes.with_capacity(pl)
-    let best: std.bytes.Bytes = std.bytes.Bytes.with_capacity(pl)
+/// The longest text that every match holds, for the quick look at a file.
+priv fn required_literal(p: [u8], mut re: Regex) {
+    if has_alt(p, 0) { return }
+    let cur: std.bytes.Bytes = std.bytes.Bytes.with_capacity(p.len())
+    let best: std.bytes.Bytes = std.bytes.Bytes.new()
     let i: u64 = 0u64
-    while i < pl {
-        let c: u8 = p[i]
-        if c == '\\' && i + 1u64 < pl {
-            let d: u8 = p[i + 1u64]
-            let lo: u8 = fold_byte(d)
-            if d == 'b' || lo == 'd' || lo == 'w' || lo == 's' {
-                lit_flush(mut bl, mut cur, mut best)
-            } else {
-                cur.push_byte(if d == 'n' {
-                    '\n'
-                } else if d == 't' {
-                    '\t'
-                } else if d == 'r' {
-                    '\r'
-                } else {
-                    d
-                })
+    while i <= p.len() {
+        let next = p.len() + 1
+        let flush = true
+        if i < p.len() {
+            let end = atom_end(p, i)
+            let q = quant_at(p, end)
+            let c = p[i]
+            let sign = c == '.' || c == '^' || c == '$' || c == '[' || (c == '(' && end != i + 2)
+            if c == '\\' && i + 1 < p.len() {
+                c = p[i + 1]
+                let lo = fold_byte(c)
+                sign = lo == 'b' || lo == 'd' || lo == 'w' || lo == 's'
+                if !sign { c = escaped(c, mut re) }
             }
-            i += 2u64
-            continue
-        }
-        if c == '*' || c == '?' {
-            if cur.len() > 0u64 {
-                cur.truncate(cur.len() - 1u64)
+            next = if q.ok { q.next } else { end }
+            flush = q.ok || sign
+            if !sign && (!q.ok || q.min > 0) {
+                cur.push_byte(if re.icase { fold_byte(c) } else { c })
+                if c == '(' && p[i] == '(' { cur.push_byte(')') }
             }
-            lit_flush(mut bl, mut cur, mut best)
-            i += 1u64
-            continue
         }
-        if c == '+' {
-            lit_flush(mut bl, mut cur, mut best)
-            i += 1u64
-            continue
+        if flush {
+            if cur.len() > best.len() { std.mem.swap(mut cur, mut best) }
+            cur.clear()
         }
-        if c == '[' {
-            lit_flush(mut bl, mut cur, mut best)
-            i = scan_class_end(p, i)
-            continue
-        }
-        if c == '{' {
-            let q: Quant = quant_at(p, i)
-            if q.ok {
-                if q.min == 0u64 && cur.len() > 0u64 {
-                    cur.truncate(cur.len() - 1u64)
-                }
-                lit_flush(mut bl, mut cur, mut best)
-                i = q.next
-            } else {
-                lit_flush(mut bl, mut cur, mut best)
-                i += 1u64
-            }
-            continue
-        }
-        if c == '.' || c == ']' || c == '^' || c == '$' || c == '}' {
-            lit_flush(mut bl, mut cur, mut best)
-        } else {
-            cur.push_byte(c)
-        }
-        i += 1u64
+        i = next
     }
-    lit_flush(mut bl, mut cur, mut best)
-    if bl == 0u64 {
-        return
+    re.has_lit = best.len() > 0
+    re.literal = std.bytes.Bytes.into_vec(move best)
+}
+
+/// Whether "(?i)" or "(?i:" stands in the pattern: then all of it ignores case.
+priv fn asks_icase(p: [u8]) -> bool {
+    for i in 0..p.len() {
+        if p[i] != '(' || i + 1 >= p.len() || p[i + 1] != '?' { continue }
+        let j = i + 2
+        while j < p.len() && p[j] >= 'a' && p[j] <= 'z' {
+            if p[j] == 'i' { return true }
+            j += 1
+        }
     }
-    for b in best.view_of() {
-        re.literal.push_byte(if icase {
-            fold_byte(b)
-        } else {
-            b
-        })
-    }
-    re.has_lit = true
+    false
 }
 
 priv fn compile_regex(pat: str, icase: bool) -> Regex {
-    let re: Regex = Regex {
-        icase: icase
+    let whole: [u8] = pat
+    let re: Regex = Regex { icase: icase || asks_icase(whole) }
+    let p: [u8] = if pat.starts_with("(?i)") { whole[4..] } else { whole }
+    if p.len() > MAX_PATTERN {
+        re.odd = "more than $MAX_PATTERN characters"
+        return re
     }
-    let p: [u8] = pat
     let at: u64 = 0u64
     compile_alt(p, mut at, mut re)
+    if at < p.len() && re.odd.is_empty() { re.odd = ") without its other half" }
     emit(mut re, OP_MATCH, 0u64, 0u64)
-    if re.ops.len() > 4096u64 {
-        re.bad = true
-    }
-    if !re.bad {
-        required_literal(p, icase, mut re)
-        if re.has_lit && re.literal.len() + 1u64 == re.ops.len() {
-            let plain: bool = true
-            for i in 0..re.ops.len() - 1u64 {
-                if re.ops[i].op != OP_CHAR {
-                    plain = false
-                }
-            }
-            re.plain = plain
-        }
+    if !re.odd.is_empty() { return re }
+    required_literal(p, mut re)
+    re.plain = re.literal.len() + 1u64 == re.ops.len()
+    for op in re.ops {
+        if op.op != OP_CHAR && op.op != OP_MATCH { re.plain = false }
     }
     re
+}
+
+/// Finds the text of the pattern itself.
+priv fn plain_regex(pat: str, icase: bool) -> Regex {
+    let text = std.bytes.of_str(pat)
+    if icase { for b in mut text { b = fold_byte(b) } }
+    Regex { icase: icase, literal: text, has_lit: true, plain: true }
+}
+
+/// The pattern as grep without -E reads it, where \| \< and \> are signs. The same pattern when that changes nothing.
+priv fn as_basic(pat: str, odd: bool) -> str {
+    let text = pat.clone()
+    if !pat.contains("\\|\\|") && !pat.starts_with("\\|") && !pat.ends_with("\\|") { text = text.replace("\\|", "|") }
+    text = text.replace("\\<", "\\b").replace("\\>", "\\b")
+    if (odd || text != pat) && !compile_regex(text, false).odd.is_empty() { text = text.replace("(", "\\(").replace(")", "\\)") }
+    text
 }
 
 priv struct Vm {
@@ -1138,7 +975,7 @@ priv fn add_thread(re: Regex, pc: u64, pos: u64, line: [u8], mut out: Vec<u64>, 
         } else if ins.op == OP_WORDB {
             let before: bool = pos > 0u64 && is_word_byte(line[pos - 1u64])
             let after: bool = pos < line.len() && is_word_byte(line[pos])
-            if before != after {
+            if (before != after) == (ins.a == 0) {
                 pending.push(p + 1u64)
             }
         } else if ins.op == OP_MATCH {
@@ -1150,9 +987,6 @@ priv fn add_thread(re: Regex, pc: u64, pos: u64, line: [u8], mut out: Vec<u64>, 
 }
 
 priv fn vm_match(re: Regex, line: [u8], mut vm: Vm) -> bool {
-    if re.bad {
-        return false
-    }
     while vm.seen.len() < re.ops.len() {
         vm.seen.push(0u64)
     }
@@ -1258,20 +1092,16 @@ priv fn find_ci(hay: [u8], from: u64, to: u64, nd: [u8]) -> u64 {
     to
 }
 
+/// Where the literal of `re` is in `text`, or the length of `text`.
+priv fn lit_at(re: Regex, text: [u8]) -> u64 {
+    let lb: [u8] = re.literal.view_of()
+    if re.icase { find_ci(text, 0u64, text.len(), lb) } else { find_lit(text, 0u64, text.len(), lb) }
+}
+
 priv fn line_matches(re: Regex, line: [u8], mut vm: Vm) -> bool {
     if re.has_lit {
-        let lb: [u8] = re.literal.view_of()
-        let hit: u64 = if re.icase {
-            find_ci(line, 0u64, line.len(), lb)
-        } else {
-            find_lit(line, 0u64, line.len(), lb)
-        }
-        if hit >= line.len() {
-            return false
-        }
-        if re.plain {
-            return true
-        }
+        if lit_at(re, line) >= line.len() { return false }
+        if re.plain { return true }
     }
     vm_match(re, line, mut vm)
 }
@@ -1287,404 +1117,297 @@ priv fn base_name(s: str) -> str {
     s.clone()
 }
 
-priv fn path_matches(pat: str, rel: str, mut sc: GlobScratch) -> bool {
+priv fn path_matches(pat: str, rel: str) -> bool {
     if pat.contains("/") {
-        return glob_match(pat, rel, mut sc)
+        return glob_match(pat, rel)
     }
-    glob_match(pat, base_name(rel), mut sc)
+    glob_match(pat, base_name(rel))
 }
 
-priv fn grep_row(mut out: std.bytes.Bytes, disp: str, lineno: u64, data: [u8], from: u64, to: u64, ctx: bool, mut trunc: bool) -> bool {
-    let n: u64 = if to - from > LINE_LIMIT {
-        LINE_LIMIT
-    } else {
-        to - from
+/// What a glob argument asks for: "a,b", "a b" and "{a,b}" are several patterns, and "!a" leaves out.
+priv struct Globs { take: Vec<str> = [], leave: Vec<str> = [] }
+
+priv fn parse_globs(text: str, cwd: str) -> Globs {
+    let g = Globs { }
+    let todo: Vec<str> = [text.replace(" *", ",*").replace(" !", ",!")]
+    let made: u64 = 0
+    while (try todo.pop()).ok() is .Some(t) {
+        made += 1
+        if made > MAX_GLOBS { break }
+        let split = false
+        let depth: u64 = 0
+        let open: u64 = 0
+        let cuts: Vec<u64> = []
+        for i in 0..t.len() {
+            let c = t.byte(i)
+            if c == '{' {
+                if depth == 0 { open = i }
+                depth += 1
+            } else if c == ',' && depth == 0 {
+                todo.push(t[i + 1..].clone())
+                todo.push(t[..i].clone())
+                split = true
+                break
+            } else if c == ',' && depth == 1 {
+                cuts.push(i)
+            } else if c == '}' && depth > 0 {
+                depth -= 1
+                if depth > 0 || cuts.is_empty() { continue }
+                cuts.push(i)
+                let from = open + 1
+                for cut in cuts {
+                    todo.push("${t[..open]}${t[from..cut]}${t[i + 1..]}")
+                    from = cut + 1
+                }
+                split = true
+                break
+            }
+        }
+        if split { continue }
+        let one = t.trim()
+        let leave = one.starts_with("!")
+        if leave { one = one[1..].clone() }
+        if one.starts_with("./") { one = one[2..].clone() }
+        if one.starts_with("$cwd/") { one = one[cwd.len() + 1..].clone() }
+        if one.is_empty() { continue }
+        // A folder stands for what is in it.
+        let both: Vec<str> = if one.contains("*") { [one] } else { [one.clone(), if one.ends_with("/") { "$one**" } else { "$one/**" }] }
+        if leave { g.leave.append_move(move both) } else { g.take.append_move(move both) }
     }
-    if out.len() + disp.len() + n + 24u64 > MAX_OUTPUT - 128u64 {
-        trunc = true
-        return false
-    }
-    out.push_str(disp)
-    out.push_byte(if ctx {
-        '-'
-    } else {
-        ':'
-    })
-    out.push_u64(lineno)
-    out.push_byte(if ctx {
-        '-'
-    } else {
-        ':'
-    })
-    out.push_bytes(data[from..from + n])
-    out.push_byte('\n')
-    true
+    g
 }
 
-priv fn grep_file(abs: str, disp: str, re: Regex, ctx: u64, maxn: u64, mut out: std.bytes.Bytes, mut shown: u64, mut trunc: bool, mut vm: Vm, mut starts: Vec<u64>, mut ends: Vec<u64>, mut hits: Vec<u64>, mut buf: std.bytes.Bytes) needs { std.sys.Fs } {
-    buf.clear()
+/// `rel` is the path in the searched folder, `shown` the path in the workspace.
+priv fn Globs.fit(g: Globs, rel: str, shown: str) -> bool {
+    let hit = g.take.is_empty()
+    for p in g.take { hit = hit || path_matches(p, rel) || path_matches(p, shown) }
+    for p in g.leave { hit = hit && !path_matches(p, rel) && !path_matches(p, shown) }
+    hit
+}
+
+/// "1 match", "2 matches"
+pub fn counted(n: u64, one: str, many: str) -> str { "$n ${if n == 1 { one } else { many }}" }
+
+priv fn no_search(act: app.types.Act, output: str) -> app.types.ToolResult {
+    app.types.ToolResult { ok: false, output: output.clone(), act: act, label: "${if act == .List { "List" } else { "Search" }} failed" }
+}
+
+/// One search on its way through the files.
+priv struct Grep {
+    ctx: u64
+    max: u64
+    out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(GREP_OUTPUT_CAP)
+    shown: u64 = 0
+    /// There is more than fits.
+    cut: bool = false
+    vm: Vm = Vm { }
+    buf: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+priv fn grep_row(mut g: Grep, disp: str, lineno: u64, from: u64, to: u64, mark: u8) {
+    let n: u64 = std.num.min(to - from, LINE_LIMIT)
+    if g.out.len() + disp.len() + n + 24u64 > MAX_OUTPUT - 128u64 {
+        g.cut = true
+        return
+    }
+    g.out.push_str(disp)
+    g.out.push_byte(mark)
+    g.out.push_u64(lineno)
+    g.out.push_byte(mark)
+    g.out.push_bytes(g.buf.view_range(from, from + n))
+    g.out.push_byte('\n')
+}
+
+priv fn grep_file(mut g: Grep, re: Regex, abs: str, disp: str) needs { std.sys.Fs } {
+    g.buf.clear()
     try {
-        std.sys.Fs.read_into(abs, mut buf)?
+        std.sys.Fs.read_into(abs, mut g.buf)?
     } catch {
         std.sys.IoError {
             ..
         } => return
     }
-    if buf.len() > MAX_FILE_BYTES {
+    let size = g.buf.len()
+    let probe: u64 = std.num.min(size, BINARY_PROBE)
+    if size > MAX_FILE_BYTES || std.bytes.find_byte(g.buf.view_of(), 0u64, probe, 0u8) < probe {
         return
     }
-    let data: [u8] = buf.view_of()
-    let probe: u64 = if data.len() < BINARY_PROBE {
-        data.len()
-    } else {
-        BINARY_PROBE
-    }
-    if std.bytes.find_byte(data, 0u64, probe, 0u8) < probe {
-        return
-    }
-    if re.has_lit {
-        let lb: [u8] = re.literal.view_of()
-        let hit: u64 = if re.icase {
-            find_ci(data, 0u64, data.len(), lb)
-        } else {
-            find_lit(data, 0u64, data.len(), lb)
+    if re.has_lit && lit_at(re, g.buf.view_of()) >= size { return }
+    let at: u64 = 0u64
+    let lineno: u64 = 0u64
+    // Behind the last line that was shown, and how many lines still belong to it.
+    let done: u64 = 0u64
+    let after: u64 = 0u64
+    while at < size && !g.cut {
+        let s: u64 = at
+        let e: u64 = std.bytes.next_line(g.buf.view_of(), mut at)
+        lineno += 1u64
+        if !line_matches(re, g.buf.view_range(s, e), mut g.vm) {
+            if after > 0 {
+                grep_row(mut g, disp, lineno, s, e, '-')
+                after -= 1
+                done = at
+            }
+            continue
         }
-        if hit >= data.len() {
+        if g.shown >= g.max {
+            g.cut = true
             return
         }
-    }
-    if ctx == 0u64 {
-        let at: u64 = 0u64
-        let lineno: u64 = 0u64
-        while at < data.len() {
-            let s: u64 = at
-            let e: u64 = std.bytes.next_line(data, mut at)
-            lineno += 1u64
-            if !line_matches(re, data[s..e], mut vm) {
-                continue
-            }
-            if shown >= maxn {
-                trunc = true
-                return
-            }
-            if !grep_row(mut out, disp, lineno, data, s, e, false, mut trunc) {
-                return
-            }
-            shown += 1u64
+        let back = s
+        let lines: u64 = 0
+        while lines < g.ctx && back > done {
+            back -= 1
+            while back > done && g.buf.byte(back - 1) != '\n' { back -= 1 }
+            lines += 1
         }
-        return
-    }
-    starts.clear()
-    ends.clear()
-    let at: u64 = 0u64
-    while at < data.len() {
-        let s: u64 = at
-        let e: u64 = std.bytes.next_line(data, mut at)
-        starts.push(s)
-        ends.push(e)
-    }
-    let cnt: u64 = starts.len()
-    hits.clear()
-    let room: u64 = std.u64.saturating_sub(maxn, shown)
-    let more: bool = false
-    for li in 0..cnt {
-        if !line_matches(re, data[starts[li]..ends[li]], mut vm) {
-            continue
+        while back < s {
+            let from = back
+            let to = std.bytes.next_line(g.buf.view_of(), mut back)
+            grep_row(mut g, disp, lineno - lines, from, to, '-')
+            lines -= 1
         }
-        if hits.len() >= room {
-            trunc = true
-            more = true
-            break
-        }
-        hits.push(li)
-    }
-    let next: u64 = 0u64
-    let have: bool = false
-    let hitp: u64 = 0u64
-    for hi in 0..hits.len() {
-        let center: u64 = hits[hi]
-        let lo: u64 = if center < ctx {
-            0u64
-        } else {
-            center - ctx
-        }
-        let hi_end: u64 = std.num.min(cnt, center + ctx + 1u64)
-        let begin: u64 = if have && next > lo {
-            next
-        } else {
-            lo
-        }
-        if begin >= hi_end {
-            continue
-        }
-        for k in begin..hi_end {
-            while hitp < hits.len() && hits[hitp] < k {
-                hitp += 1u64
-            }
-            let is_hit: bool = hitp < hits.len() && hits[hitp] == k
-            if is_hit {
-                hitp += 1u64
-            }
-            if !grep_row(mut out, disp, k + 1u64, data, starts[k], ends[k], !is_hit, mut trunc) {
-                return
-            }
-        }
-        next = hi_end
-        have = true
-    }
-    shown += hits.len()
-    if more {
-        return
+        grep_row(mut g, disp, lineno, s, e, ':')
+        g.shown += 1u64
+        after = g.ctx
+        done = at
     }
 }
 
 pub fn grep(args: str, cwd: str) -> app.types.ToolResult needs { std.sys.Fs, std.sys.Env, app.sys.C } {
     let pat: str = app.json.text_at(args, "pattern") ?? ""
-    if pat.is_empty() {
-        return app.types.ToolResult {
-            ok: false, output: "grep needs a pattern", act: .Search, label: "Search failed"
-        }
-    }
+    if pat.is_empty() { return no_search(.Search, "grep needs a pattern") }
     let icase: bool = app.json.bool_at(args, "ignore_case") ?? false
     let filt: str = app.json.text_at(args, "glob") ?? ""
-    // "!x" leaves out what matches x
-    let skip = filt.starts_with("!")
-    if skip { filt = filt[1..].clone() }
+    let globs = parse_globs(filt, cwd)
     let root: str = resolve_path(app.json.text_at(args, "path") ?? "", cwd)
-    let c0: u64 = app.json.num_at(args, "context") ?? 0u64
-    let ctx: u64 = if c0 > GREP_CONTEXT_MAX {
-        GREP_CONTEXT_MAX
-    } else {
-        c0
+    let max = app.json.num_at(args, "max") ?? MAX_MATCHES
+    let g = Grep {
+        ctx: std.num.min(app.json.num_at(args, "context") ?? 0u64, GREP_CONTEXT_MAX),
+        max: if max == 0 { MAX_MATCHES } else { std.num.min(max, MAX_MATCHES) },
     }
-    let m0: u64 = app.json.num_at(args, "max") ?? MAX_MATCHES
-    let maxn: u64 = if m0 == 0u64 || m0 > MAX_MATCHES {
-        MAX_MATCHES
-    } else {
-        m0
-    }
-    let st: std.sys.Stat = try {
-        std.sys.Fs.stat(root)?
-    } catch {
-        std.sys.IoError {
-            ..
-        } => return app.types.ToolResult {
-            ok: false, output: "grep: path not found: $root", act: .Search, label: "Search failed"
-        }
-    }
-    let re: Regex = compile_regex(pat, icase)
-    if re.bad {
-        return app.types.ToolResult {
-            ok: false, output: "grep: pattern is invalid or too complex: $pat", act: .Search, label: "Search failed"
-        }
-    }
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(GREP_OUTPUT_CAP)
-    let shown: u64 = 0u64
-    let trunc: bool = false
-    let vm: Vm = Vm { }
-    let starts: Vec<u64> = Vec.new<u64>()
-    let ends: Vec<u64> = Vec.new<u64>()
-    let match_lines: Vec<u64> = Vec.new<u64>()
-    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
-    let sc: GlobScratch = GlobScratch { }
+    let st = std.sys.Fs.stat(root) ?? return no_search(.Search, "grep: path not found: $root")
+    let files: Vec<str> = []
     if st.kind is .Dir {
-        let walk = Walk.new(root, 0)
-        while !Walk.step(mut walk, 2048) {}
-        let count = Walk.len(walk)
-        // A literal pattern: C marks the files that hold it, on a few threads, and only those are searched here.
-        let hits = std.bytes.Bytes.zeroed(count)
-        let marked = false
-        if !icase && re.has_lit && re.literal.len() > 0 && count > 0 {
-            let names = std.bytes.Bytes.with_capacity(walk.buf.len() + count)
-            let paths: [u8] = walk.buf.view_of()
-            for i in 0..count {
-                names.push_bytes(paths[walk.offs[i]..walk.offs[i + 1]])
-                names.push_byte(0)
-            }
-            let marks: [u8] = hits.slice_mut(0, count)
-            marked = app.sys.C.grep_scan(root, names.view_of(), re.literal.view_of(), 0, mut marks) == 0
-        }
-        for i in 0..count {
-            if marked && hits.byte(i) == 0 { continue }
-            let rel = Walk.path(walk, i)
-            if rel.is_empty() || (!filt.is_empty() && path_matches(filt, rel, mut sc) == skip) { continue }
-            grep_file(std.path.join(root, rel), display_path(root, rel, cwd), re, ctx, maxn, mut out, mut shown, mut trunc, mut vm, mut starts, mut ends, mut match_lines, mut buf)
+        for rel in move collect_files(root, 0u64) {
+            if filt.is_empty() || globs.fit(rel, display_path(root, rel, cwd)) { files.push(rel) }
         }
     } else if st.kind is .File {
-        if filt.is_empty() || path_matches(filt, base_name(root), mut sc) != skip {
-            grep_file(root, display_path(root, "", cwd), re, ctx, maxn, mut out, mut shown, mut trunc, mut vm, mut starts, mut ends, mut match_lines, mut buf)
-        }
+        // The folder of a file that was named is not searched, so a glob has nothing to choose.
+        files.push("")
     } else {
-        return app.types.ToolResult {
-            ok: false, output: "grep: not a regular file or folder: $root", act: .Search, label: "Search failed"
+        return no_search(.Search, "grep: not a regular file or folder: $root")
+    }
+    let label = "Searched for $pat"
+    if files.is_empty() {
+        let why = if filt.is_empty() { "$root has no files" } else { "No file matches the glob $filt, so nothing was searched" }
+        return app.types.ToolResult { ok: true, output: why, act: .Search, label: label }
+    }
+
+    // When no line matches, the pattern may be meant in another way.
+    let res: Vec<Regex> = [compile_regex(pat, icase)]
+    let how: Vec<str> = [""]
+    let odd = res[0].odd.clone()
+    let basic = as_basic(pat, !odd.is_empty())
+    if basic != pat {
+        res.push(compile_regex(basic, icase))
+        how.push("No line matches this pattern as it is written, but these match $basic\n")
+    }
+    if !res[0].plain {
+        res.push(plain_regex(pat, icase))
+        how.push("No line matches this pattern, but these have it as plain text\n")
+    }
+    for i in 0..res.len() {
+        if !res[i].odd.is_empty() { continue }
+        g.out.clear()
+        g.out.push_str(how[i])
+        grep_files(mut g, res[i], root, files, cwd)
+        if g.shown > 0 { break }
+    }
+    if g.shown == 0 {
+        if !odd.is_empty() {
+            return no_search(.Search, "grep: nothing was found, but this pattern has $odd, which grep does not know. It knows . [] [^] () | * + ? {2,3} ^ $$ \\b \\w \\d \\s [[:alpha:]] (?i). Search again with these.")
         }
+        g.out.clear()
+        g.out.push_str("No matches for $pat")
     }
-    if shown == 0u64 {
-        out.push_str("No matches for ")
-        out.push_str(pat)
-    }
-    if trunc {
-        out.push_str("\n... more matches omitted (limit: ")
-        out.push_u64(maxn)
-        out.push_str(" matches or 40 KB)\n")
-    }
+    if g.cut { g.out.push_str("\n... more matches omitted (limit: ${g.max} matches or 40 KB)\n") }
     app.types.ToolResult {
-        ok: true, output: out.into_str_lossy(), act: .Search, label: "Searched for ${pat} · ${shown} matches"
+        ok: true, output: g.out.into_str_lossy(), act: .Search, label: "$label · ${counted(g.shown, "match", "matches")}"
     }
 }
 
-priv struct GlobHit {
-    rel: str = ""
-    mtime: i64 = 0
+priv fn grep_files(mut g: Grep, re: Regex, root: str, files: Vec<str>, cwd: str) needs { std.sys.Fs, app.sys.C } {
+    // C marks the files that hold the literal, on a few threads, and only those are searched here.
+    let hits = std.bytes.Bytes.zeroed(files.len())
+    let marked = false
+    if re.has_lit && !files[0].is_empty() {
+        let names = std.bytes.Bytes.new()
+        for rel in files {
+            names.push_str(rel)
+            names.push_byte(0)
+        }
+        let marks: [u8] = hits.slice_mut(0, files.len())
+        marked = app.sys.C.grep_scan(root, names.view_of(), re.literal.view_of(), if re.icase { 1 } else { 0 }, mut marks) == 0
+    }
+    for i in 0..files.len() {
+        if g.cut { return }
+        if marked && hits.byte(i) == 0 { continue }
+        grep_file(mut g, re, if files[i].is_empty() { root.clone() } else { std.path.join(root, files[i]) }, display_path(root, files[i], cwd))
+    }
 }
 
 pub fn glob(args: str, cwd: str) -> app.types.ToolResult needs { std.sys.Fs, std.sys.Env } {
     let pat: str = app.json.text_at(args, "pattern") ?? ""
-    if pat.is_empty() {
-        return app.types.ToolResult {
-            ok: false, output: "glob needs a pattern", act: .Search, label: "Glob failed"
-        }
-    }
+    if pat.is_empty() { return no_search(.Search, "glob needs a pattern") }
     let root: str = resolve_path(app.json.text_at(args, "path") ?? "", cwd)
-    let st: std.sys.Stat = try {
-        std.sys.Fs.stat(root)?
-    } catch {
-        std.sys.IoError {
-            ..
-        } => return app.types.ToolResult {
-            ok: false, output: "glob: path not found: $root", act: .Search, label: "Glob failed"
-        }
+    let st = std.sys.Fs.stat(root) ?? return no_search(.Search, "glob: path not found: $root")
+    if !(st.kind is .Dir) { return no_search(.Search, "glob: not a folder: $root") }
+    let globs = parse_globs(pat, cwd)
+    let hits: Vec<(i64, str)> = []
+    for rel in collect_files(root, 0u64) {
+        let shown = display_path(root, rel, cwd)
+        if !globs.fit(rel, shown) { continue }
+        if (try std.sys.Fs.stat(std.path.join(root, rel))) is .Ok(fs) { hits.push((fs.modified.ns, shown)) }
     }
-    let hits: Vec<GlobHit> = Vec.new<GlobHit>()
-    let sc: GlobScratch = GlobScratch { }
-    if st.kind is .Dir {
-        for rel in collect_files(root, 0u64) {
-            if !path_matches(pat, rel, mut sc) {
-                continue
-            }
-            let fs: std.sys.Stat = try {
-                std.sys.Fs.stat(std.path.join(root, rel))?
-            } catch {
-                std.sys.IoError {
-                    ..
-                } => continue
-            }
-            hits.push(GlobHit {
-                rel: rel.clone(), mtime: fs.modified.ns
-            })
-        }
-    } else if st.kind is .File {
-        if path_matches(pat, base_name(root), mut sc) {
-            hits.push(GlobHit {
-                rel: "", mtime: st.modified.ns
-            })
-        }
-    } else {
-        return app.types.ToolResult {
-            ok: false, output: "glob: not a regular file or folder: $root", act: .Search, label: "Glob failed"
-        }
-    }
-    hits.sort_by(| a: GlobHit, b: GlobHit | -> std.Ordering {
-        if a.mtime > b.mtime {
-            .Less
-        } else if a.mtime<b.mtime {
-            .Greater
-        } else {
-            a.rel.cmp(b.rel)
-        }
-    })
+    // The latest change first.
+    hits.sort_by { a, b => if a.0 != b.0 { b.0.cmp(a.0) } else { a.1.cmp(b.1) } }
     let total: u64 = hits.len()
-    let shown: u64 = if total > MAX_MATCHES {
-        MAX_MATCHES
-    } else {
-        total
-    }
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512)
-    for i in 0..shown {
-        out.push_str(if st.kind is .File {
-            display_path(root, "", cwd)
-        } else {
-            display_path(root, hits[i].rel, cwd)
-        })
+    for i in 0..std.num.min(total, MAX_MATCHES) {
+        out.push_str(hits[i].1)
         out.push_byte('\n')
     }
-    if total > MAX_MATCHES {
-        out.push_str("... ")
-        out.push_u64(total - MAX_MATCHES)
-        out.push_str(" more files omitted (limit: 200)\n")
-    }
-    if total == 0u64 {
-        out.push_str("No files match ")
-        out.push_str(pat)
-    }
+    if total > MAX_MATCHES { out.push_str("... ${total - MAX_MATCHES} more files omitted (limit: 200)\n") }
+    if total == 0u64 { out.push_str("No files match $pat") }
     app.types.ToolResult {
-        ok: true, output: out.into_str_lossy(), act: .Search, label: "Matched ${pat} · ${shown} files"
+        ok: true, output: out.into_str_lossy(), act: .Search, label: "Matched $pat · ${counted(total, "file", "files")}"
     }
 }
 
 pub fn list(args: str, cwd: str) -> app.types.ToolResult needs { std.sys.Fs, std.sys.Env } {
     let root: str = resolve_path(app.json.text_at(args, "path") ?? "", cwd)
-    let st: std.sys.Stat = try {
-        std.sys.Fs.stat(root)?
-    } catch {
-        std.sys.IoError {
-            ..
-        } => return app.types.ToolResult {
-            ok: false, output: "list: path not found: $root", act: .List, label: "List failed"
-        }
-    }
-    if !(st.kind is .Dir) {
-        return app.types.ToolResult {
-            ok: false, output: "list: not a folder: $root", act: .List, label: "List failed"
-        }
-    }
-    let entries: Vec<std.sys.DirEntry> = try {
-        std.sys.Fs.list(root)?
-    } catch {
-        std.sys.IoError {
-            ..
-        } => return app.types.ToolResult {
-            ok: false, output: "list: cannot list $root", act: .List, label: "List failed"
-        }
-    }
+    let st = std.sys.Fs.stat(root) ?? return no_search(.List, "list: path not found: $root")
+    if !(st.kind is .Dir) { return no_search(.List, "list: not a folder: $root") }
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(root) ?? return no_search(.List, "list: cannot list $root")
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512)
     let total: u64 = entries.len()
-    let shown: u64 = if total > 500u64 {
-        500u64
-    } else {
-        total
-    }
-    for i in 0..shown {
+    for i in 0..std.num.min(total, MAX_ENTRIES) {
         let e: std.sys.DirEntry = entries[i]
         out.push_str(e.name)
         if e.kind is .Dir {
             out.push_byte('/')
         } else if e.kind is .File {
-            let fs: std.sys.Stat = try {
-                std.sys.Fs.stat(std.path.join(root, e.name))?
-            } catch {
-                std.sys.IoError {
-                    ..
-                } => st
-            }
-            out.push_str("  ")
-            out.push_u64(fs.len)
+            if (try std.sys.Fs.stat(std.path.join(root, e.name))) is .Ok(fs) { out.push_str("  ${fs.len}") }
         } else if e.kind is .Symlink {
             out.push_byte('@')
         }
         out.push_byte('\n')
     }
-    if total > 500u64 {
-        out.push_str("... ")
-        out.push_u64(total - 500u64)
-        out.push_str(" more entries omitted (limit: 500)\n")
-    }
-    if total == 0u64 {
-        out.push_str("(empty)\n")
-    }
-    let disp: str = display_path(root, "", cwd)
+    if total > MAX_ENTRIES { out.push_str("... ${total - MAX_ENTRIES} more entries omitted (limit: 500)\n") }
+    if total == 0u64 { out.push_str("(empty)\n") }
     app.types.ToolResult {
-        ok: true, output: out.into_str_lossy(), act: .List, label: "Listed ${disp} · ${shown} entries"
+        ok: true, output: out.into_str_lossy(), act: .List, label: "Listed ${display_path(root, "", cwd)} · ${counted(total, "entry", "entries")}"
     }
 }
 
@@ -1697,211 +1420,87 @@ pub fn index(cwd: str, cap: u64) -> Vec<str> needs { std.sys.Fs } {
     Walk.paths(w)
 }
 
+/// A match in a list, and how good it is.
 @derive(Copy)
-priv struct FuzzyHit {
-    idx: u64 = 0
-    score: i64 = 0
-    len: u64 = 0
+pub struct Hit { pub at: u64 = 0, pub score: u64 = 0 }
+
+/// Real words come before letters that only stand in the right order.
+pub const WHOLE: u64 = 1000
+
+priv fn starts_word(s: [u8], at: u64) -> bool {
+    if at == 0 { return true }
+    let before = s[at - 1]
+    !is_word_byte(before) || before == '_' || (before >= 'a' && s[at] >= 'A' && s[at] <= 'Z')
 }
 
-priv fn fname_start_of(s: [u8]) -> u64 {
-    let i: u64 = s.len()
-    while i > 0u64 {
-        i -= 1u64
-        if s[i] == '/' {
-            return i + 1u64
-        }
+/// How well `name` fits the lower case `word`, 0 when it does not.
+priv fn word_score(name: [u8], word: [u8]) -> u64 {
+    let base = name.len()
+    while base > 0 && name[base - 1] != '/' { base -= 1 }
+    let best: u64 = 0
+    let at = find_ci(name, 0, name.len(), word)
+    while at < name.len() {
+        let end = at + word.len()
+        let score = WHOLE
+        if at == 0 || name[at - 1] == '/' { score += 300 } else if starts_word(name, at) { score += 200 }
+        if end == name.len() || name[end] == '/' || name[end] == '.' { score += 60 }
+        if end > base { score += 150 }
+        if name[0] == '.' { score -= 100 }
+        best = std.num.max(best, score)
+        at = find_ci(name, at + 1, name.len(), word)
     }
-    0u64
+    if best > 0 { return best }
+    let found: u64 = 0
+    let last: u64 = 0
+    let score: u64 = 100
+    for i in 0..name.len() {
+        if found == word.len() { break }
+        if fold_byte(name[i]) != word[found] { continue }
+        if starts_word(name, i) { score += 20 } else if found > 0 && last + 1 == i { score += 10 }
+        last = i
+        found += 1
+    }
+    if found == word.len() { score } else { 0 }
 }
 
-priv fn fuzzy_scan(s: [u8], q: [u8], start: u64, bonus: i64, mut score: i64) -> bool {
-    let qi: u64 = 0u64
-    let ql: u64 = q.len()
-    let sl: u64 = s.len()
-    let pos: u64 = start
-    let prev: u64 = std.u64.MAX
-    while pos < sl {
-        let raw: u8 = s[pos]
-        if fold_byte(raw) == q[qi] {
-            let add: i64 = 10i64 + bonus
-            if prev != std.u64.MAX && pos == prev + 1u64 {
-                add += 6i64
-            }
-            if pos == 0u64 {
-                add += 14i64
-            } else {
-                let pr: u8 = s[pos - 1u64]
-                if pr == '/' || pr == '_' || pr == '-' || pr == '.' || pr == ' ' {
-                    add += 14i64
-                }
-                if pr >= 'a' && pr <= 'z' && raw >= 'A' && raw <= 'Z' {
-                    add += 10i64
-                }
-            }
-            if prev != std.u64.MAX && pos > prev + 1u64 {
-                let gap: u64 = pos - prev - 1u64
-                add -= if gap > 8u64 {
-                    8i64
-                } else {
-                    gap.to_i64()
-                }
-            }
-            score += add
-            prev = pos
-            qi += 1u64
-            if qi == ql {
-                return true
-            }
-        }
-        pos += 1u64
+/// How well `name` fits all words of the lower case `query`, 0 when it does not.
+pub fn score(name: [u8], query: str) -> u64 {
+    let least = WHOLE * 2
+    for word in query.split(" ") {
+        if !word.is_empty() { least = std.num.min(least, word_score(name, word)) }
     }
-    false
+    least
 }
 
-priv fn fuzzy_score(s: [u8], q: [u8], mut score: i64) -> bool {
-    let fs: u64 = fname_start_of(s)
-    let sc1: i64 = 0i64
-    if fuzzy_scan(s, q, fs, 16i64, mut sc1) {
-        score = sc1 - (s.len() >> 2u64).to_i64()
-        return true
+/// Keeps the best `cap` hits, best first; hits of letters only go when there are real ones.
+pub fn keep_best(mut hits: Vec<Hit>, h: Hit, cap: u64) {
+    if h.score == 0 { return }
+    let i = hits.len()
+    if i >= cap {
+        if h.score <= hits[i - 1].score { return }
+        i -= 1
+        hits.truncate(i)
     }
-    if fs == 0u64 {
-        return false
-    }
-    let sc2: i64 = 0i64
-    if !fuzzy_scan(s, q, 0u64, 0i64, mut sc2) {
-        return false
-    }
-    score = sc2 - (s.len() >> 2u64).to_i64() - 12i64
-    true
-}
-
-priv fn path_mask(s: [u8]) -> u64 {
-    let m: u64 = 0u64
-    for i in 0..s.len() {
-        let b: u8 = s[i]
-        let f: u8 = if b >= 'A' && b <= 'Z' {
-            b + 32u8
-        } else {
-            b
-        }
-        m |= 1u64 << (f.to_u64() & 63u64)
-    }
-    m
-}
-
-priv fn hit_worse(a: FuzzyHit, b: FuzzyHit) -> bool {
-    if a.score != b.score {
-        return a.score<b.score
-    }
-    if a.len != b.len {
-        return a.len > b.len
-    }
-    a.idx > b.idx
-}
-
-priv fn hit_add(mut h: Vec<FuzzyHit>, x: FuzzyHit, cap: u64) {
-    if h.len() < cap {
-        h.push(x)
-        let i: u64 = h.len() - 1u64
-        while i > 0u64 {
-            let p: u64 = (i - 1u64) >> 1u64
-            if !hit_worse(h[i], h[p]) {
-                break
-            }
-            let t: FuzzyHit = h[i]
-            h[i] = h[p]
-            h[p] = t
-            i = p
-        }
-        return
-    }
-    if !hit_worse(h[0u64], x) {
-        return
-    }
-    h[0u64] = x
-    let i: u64 = 0u64
-    loop {
-        let l: u64 = i * 2u64 + 1u64
-        if l >= h.len() {
-            break
-        }
-        let r: u64 = l + 1u64
-        let c: u64 = if r < h.len() && hit_worse(h[r], h[l]) {
-            r
-        } else {
-            l
-        }
-        if !hit_worse(h[c], h[i]) {
-            break
-        }
-        let t: FuzzyHit = h[c]
-        h[c] = h[i]
-        h[i] = t
-        i = c
+    hits.push(h)
+    while i > 0 && hits[i - 1].score < h.score {
+        hits.swap(i - 1, i)
+        i -= 1
     }
 }
 
-pub fn fuzzy_ref(paths: Vec<str>, query: str, cap: u64) -> Vec<u64> {
-    if cap == 0u64 || paths.is_empty() {
-        return []
+/// The paths that fit `query` best.
+pub fn Walk.find(w: Walk, query: str, cap: u64) -> Vec<str> {
+    let low = std.text.ascii_lower_str(query)
+    let hits: Vec<Hit> = []
+    for i in 0..Walk.len(w) {
+        let path: [u8] = w.buf.view_of()[w.offs[i]..w.offs[i + 1]]
+        let good = score(path, low)
+        // The shorter of two that are as good.
+        if good > 0 { keep_best(mut hits, Hit { at: i, score: good * 4096 - std.num.min(path.len(), 4095) }, cap) }
     }
-    let ql: u64 = query.len()
-    let qv: Vec<u8> = Vec.with_capacity(ql)
-    let qmask: u64 = 0u64
-    for i in 0..ql {
-        let b: u8 = fold_byte(query.byte(i))
-        qv.push_byte(b)
-        qmask |= 1u64 << (b.to_u64() & 63u64)
-    }
-    let q: [u8] = qv.view_of()
-    let hits: Vec<FuzzyHit> = Vec.with_capacity(if cap < 64u64 {
-        cap
-    } else {
-        64u64
-    })
-    for i in 0..paths.len() {
-        let p: view str = paths[i]
-        if ql == 0u64 {
-            hit_add(mut hits, FuzzyHit {
-                idx: i, score: 0i64, len: p.len()
-            },
-            cap)
-            continue
-        }
-        if (path_mask(p) & qmask) != qmask {
-            continue
-        }
-        let score: i64 = 0i64
-        if fuzzy_score(p, q, mut score) {
-            hit_add(mut hits, FuzzyHit {
-                idx: i, score: score, len: p.len()
-            },
-            cap)
-        }
-    }
-    hits.sort_by(| a: FuzzyHit, b: FuzzyHit | -> std.Ordering {
-        if hit_worse(a, b) {
-            .Greater
-        } else if hit_worse(b, a) {
-            .Less
-        } else {
-            .Equal
-        }
-    })
-    let out: Vec<u64> = Vec.with_capacity(hits.len())
+    let out: Vec<str> = []
     for h in hits {
-        out.push(h.idx)
-    }
-    out
-}
-
-pub fn fuzzy(paths: Vec<str>, query: str, cap: u64) -> Vec<str> {
-    let refs: Vec<u64> = fuzzy_ref(paths, query, cap)
-    let out: Vec<str> = Vec.with_capacity(refs.len())
-    for i in refs {
-        out.push(paths[i].clone())
+        if h.score / 4096 + 1 >= WHOLE || hits[0].score / 4096 + 1 < WHOLE { out.push(Walk.path(w, h.at)) }
     }
     out
 }
