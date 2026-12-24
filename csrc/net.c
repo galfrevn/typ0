@@ -5,10 +5,12 @@
 #define _DARWIN_C_SOURCE
 #endif
 #include "sys.h"
+#include <arpa/inet.h>
 #include <curl/curl.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <netinet/in.h>
 #include <pthread.h>
 #ifdef __APPLE__
 #include <pthread/qos.h>
@@ -18,6 +20,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -35,6 +38,7 @@ typedef CURLMcode (*FnMultiWakeup)(CURLM *); typedef CURLMsg *(*FnMultiInfoRead)
 enum { SLOT_FREE = 0, SLOT_QUEUED, SLOT_ACTIVE, SLOT_DONE };
 typedef struct Slot {
     int state, added, is_get, pending_status, saw_location;
+    int redirected, host_check, no_addr_check, last_local, blocked_local;
     int32_t status;
     atomic_int cancel;
     char err[256];
@@ -52,6 +56,7 @@ static int g_thread_started;
 static uint64_t g_wake_seq;
 static atomic_int g_wake_rfd = -1, g_wake_wfd = -1;
 static CURLM *g_multi;
+static int g_prereq_ok, g_opensocket_ok;
 static char g_load_error[256];
 static char *g_warm_pending, *g_warm_url;
 static CURL *g_warm_easy;
@@ -109,6 +114,7 @@ static void release_slot_locked(Slot *s) {
     s->rpos = s->wpos = s->bcap = s->status = 0;
     s->err[0] = '\0'; s->err_len = 0;
     s->is_get = s->pending_status = s->saw_location = 0;
+    s->redirected = s->host_check = s->no_addr_check = s->last_local = s->blocked_local = 0;
     atomic_store(&s->cancel, 0); s->state = SLOT_FREE;
 }
 static int prefix_ci(const char *s, const char *p) {
@@ -120,6 +126,133 @@ static int prefix_ci(const char *s, const char *p) {
     return 1;
 }
 static int valid_url(const char *u) { return u && (prefix_ci(u, "http://") || prefix_ci(u, "https://")); }
+static int ipv4_local(const uint8_t *p) {
+    return p[0] == 0 || p[0] == 127 || p[0] == 10 ||
+        (p[0] == 172 && p[1] >= 16 && p[1] <= 31) ||
+        (p[0] == 192 && p[1] == 168) ||
+        (p[0] == 169 && p[1] == 254) ||
+        (p[0] == 100 && p[1] >= 64 && p[1] <= 127);
+}
+static int ipv6_local(const uint8_t *p) {
+    int zero10 = 1;
+    for (int i = 0; i < 10; i++) if (p[i]) zero10 = 0;
+    if (zero10 && p[10] == 0xff && p[11] == 0xff) return ipv4_local(p + 12);
+    if (zero10 && p[10] == 0 && p[11] == 0) return ipv4_local(p + 12);
+    if ((p[0] & 0xfe) == 0xfc) return 1;
+    if (p[0] == 0xfe && (p[1] & 0xc0) == 0x80) return 1;
+    if (p[0] == 0xfe && (p[1] & 0xc0) == 0xc0) return 1;
+    return 0;
+}
+static int sockaddr_local(const struct sockaddr *sa, socklen_t len) {
+    if (sa->sa_family == AF_INET && len >= (socklen_t)sizeof(struct sockaddr_in)) {
+        const struct sockaddr_in *sin = (const struct sockaddr_in *)sa;
+        return ipv4_local((const uint8_t *)&sin->sin_addr);
+    }
+    if (sa->sa_family == AF_INET6 && len >= (socklen_t)sizeof(struct sockaddr_in6)) {
+        const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)sa;
+        return ipv6_local((const uint8_t *)&sin6->sin6_addr);
+    }
+    return 1;
+}
+static int ip_text_local(const char *ip) {
+    if (!ip || !*ip) return 1;
+    char buf[64];
+    size_t n = 0;
+    while (ip[n] && ip[n] != '%' && n + 1 < sizeof(buf)) { buf[n] = ip[n]; n++; }
+    if (ip[n] && ip[n] != '%') return 1;
+    buf[n] = '\0';
+    uint8_t tmp[16];
+    if (inet_pton(AF_INET, buf, tmp) == 1) return ipv4_local(tmp);
+    if (inet_pton(AF_INET6, buf, tmp) == 1) return ipv6_local(tmp);
+    return 1;
+}
+static size_t authority_host(const char *p, const char *end, char *out, size_t cap) {
+    if (!p || !end || p >= end) return 0;
+    const char *hs = p;
+    for (const char *q = p; q < end; q++) if (*q == '@') hs = q + 1;
+    if (hs >= end) return 0;
+    const char *he = end;
+    if (*hs == '[') {
+        const char *rb = hs + 1;
+        while (rb < end && *rb != ']') rb++;
+        if (rb < end) he = rb + 1;
+    } else {
+        for (const char *q = hs; q < end; q++) if (*q == ':') { he = q; break; }
+    }
+    size_t n = (size_t)(he - hs);
+    if (n == 0 || n >= cap) return 0;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)hs[i];
+        if (c >= 'A' && c <= 'Z') c = (unsigned char)(c - 'A' + 'a');
+        out[i] = (char)c;
+    }
+    out[n] = '\0';
+    return n;
+}
+static size_t url_host_of(const char *u, char *out, size_t cap) {
+    if (!u) return 0;
+    const char *p;
+    if (prefix_ci(u, "http://")) p = u + 7;
+    else if (prefix_ci(u, "https://")) p = u + 8;
+    else return 0;
+    const char *end = p;
+    while (*end && *end != '/' && *end != '?' && *end != '#') end++;
+    return authority_host(p, end, out, cap);
+}
+static int location_host_differs(const char *v, size_t vl, const char *orig_url) {
+    char oh[256], nh[256];
+    if (!url_host_of(orig_url, oh, sizeof(oh))) return 1;
+    if (vl == 0) return 0;
+    const char *end = v + vl, *auth = NULL;
+    if (vl >= 7 && prefix_ci(v, "http://")) auth = v + 7;
+    else if (vl >= 8 && prefix_ci(v, "https://")) auth = v + 8;
+    else if (vl >= 2 && v[0] == '/' && v[1] == '/') auth = v + 2;
+    else {
+        const char *q = v;
+        while (q < end && *q != '/' && *q != '?' && *q != '#' && *q != ':') q++;
+        if (q < end && *q == ':') return 1;
+        return 0;
+    }
+    const char *ae = auth;
+    while (ae < end && *ae != '/' && *ae != '?' && *ae != '#') ae++;
+    if (!authority_host(auth, ae, nh, sizeof(nh))) return 1;
+    return strcmp(oh, nh) != 0;
+}
+static int redirect_status(int code) {
+    return code == 301 || code == 302 || code == 303 || code == 307 || code == 308;
+}
+static int fail_redirect(Slot *s, const char *msg) {
+    pthread_mutex_lock(&g_mu);
+    if (s->state == SLOT_ACTIVE && !atomic_load(&s->cancel)) set_err(s, msg);
+    pthread_mutex_unlock(&g_mu);
+    return 0;
+}
+static curl_socket_t opensocket_cb(void *ud, curlsocktype purpose, struct curl_sockaddr *address) {
+    (void)purpose;
+    Slot *s = (Slot *)ud;
+    int local = sockaddr_local(&address->addr, (socklen_t)address->addrlen);
+    if (s) s->last_local = local;
+    if (s && s->redirected && local) {
+        s->blocked_local = 1;
+        return CURL_SOCKET_BAD;
+    }
+    if (s) s->blocked_local = 0;
+    curl_socket_t fd = socket(address->family, address->socktype, address->protocol);
+    if (fd == CURL_SOCKET_BAD) return CURL_SOCKET_BAD;
+    int fl = fcntl(fd, F_GETFD, 0);
+    if (fl >= 0) fcntl(fd, F_SETFD, fl | FD_CLOEXEC);
+    return fd;
+}
+#if LIBCURL_VERSION_NUM >= 0x075000
+static int prereq_cb(void *ud, char *primary_ip, char *local_ip, int primary_port, int local_port) {
+    (void)local_ip; (void)primary_port; (void)local_port;
+    Slot *s = (Slot *)ud;
+    if (!s || !s->redirected) return CURL_PREREQFUNC_OK;
+    if (!ip_text_local(primary_ip)) return CURL_PREREQFUNC_OK;
+    s->blocked_local = 1;
+    return CURL_PREREQFUNC_ABORT;
+}
+#endif
 static int progress_cb(void *ud, curl_off_t a, curl_off_t b, curl_off_t c, curl_off_t d) {
     (void)a; (void)b; (void)c; (void)d;
     return atomic_load(&((Slot *)ud)->cancel) ? 1 : 0;
@@ -175,18 +308,31 @@ static size_t header_cb(char *buf, size_t size, size_t nitems, void *ud) {
     }
     if ((len == 2 && buf[0] == '\r' && buf[1] == '\n') || (len == 1 && buf[0] == '\n')) {
         int code = s->pending_status, wake = 0;
-        int redirect = code == 301 || code == 302 || code == 303 || code == 307 || code == 308;
+        int redirect = redirect_status(code);
         s->pending_status = 0;
         if (code > 0 && !(code >= 100 && code < 200) && !(s->is_get && redirect && s->saw_location)) {
             pthread_mutex_lock(&g_mu);
             if (s->state == SLOT_ACTIVE && !atomic_load(&s->cancel)) { s->status = code; wake = 1; }
             pthread_mutex_unlock(&g_mu);
+        } else if (s->is_get && redirect && s->saw_location) {
+            s->redirected = 1;
         }
         s->saw_location = 0;
         if (wake) wake_pipe();
         return len;
     }
-    if (len >= 9 && prefix_ci(buf, "location:")) s->saw_location = 1;
+    if (len >= 9 && prefix_ci(buf, "location:")) {
+        s->saw_location = 1;
+        if (s->is_get && redirect_status(s->pending_status) && (s->host_check || s->no_addr_check)) {
+            if (s->no_addr_check) return (size_t)fail_redirect(s, "redirect refused: cannot verify target address");
+            const char *v = buf + 9;
+            size_t vl = len - 9;
+            while (vl && (*v == ' ' || *v == '\t')) { v++; vl--; }
+            while (vl && (v[vl - 1] == '\r' || v[vl - 1] == '\n' || v[vl - 1] == ' ' || v[vl - 1] == '\t')) vl--;
+            if (location_host_differs(v, vl, s->url)) return (size_t)fail_redirect(s, "redirect to another host refused");
+            if (s->last_local) return (size_t)fail_redirect(s, "redirect to local address refused");
+        }
+    }
     return len;
 }
 static int append_header(Slot *s, const char *line) {
@@ -205,6 +351,7 @@ static void set_common(CURL *e) {
 }
 static int start_transfer_locked(Slot *s) {
     s->is_get = s->body_len == 0;
+    s->redirected = s->host_check = s->no_addr_check = s->last_local = s->blocked_local = 0;
     if (!s->url_len || !valid_url(s->url) || strlen(s->url) != s->url_len)
         return fail_transfer(s, "only http and https URLs are supported");
     CURL *e = take_easy();
@@ -230,6 +377,22 @@ static int start_transfer_locked(Slot *s) {
     set_common(e);
     if (s->is_get) {
         OPT(e, HTTPGET, 1L); OPT(e, FOLLOWLOCATION, 1L); OPT(e, MAXREDIRS, 5L); OPT(e, ACCEPT_ENCODING, "gzip");
+        s->host_check = !g_prereq_ok;
+        s->no_addr_check = !g_prereq_ok && !g_opensocket_ok;
+#if LIBCURL_VERSION_NUM >= 0x075000
+        if (g_prereq_ok) {
+            if (OPT(e, PREREQFUNCTION, prereq_cb) != CURLE_OK || OPT(e, PREREQDATA, s) != CURLE_OK) {
+                s->host_check = 1;
+                s->no_addr_check = !g_opensocket_ok;
+            }
+        }
+#endif
+        if (g_opensocket_ok) {
+            if (OPT(e, OPENSOCKETFUNCTION, opensocket_cb) != CURLE_OK || OPT(e, OPENSOCKETDATA, s) != CURLE_OK) {
+                g_opensocket_ok = 0;
+                if (s->host_check) s->no_addr_check = 1;
+            }
+        }
     } else {
         OPT(e, POST, 1L); OPT(e, POSTFIELDS, (char *)s->body);
         OPT(e, POSTFIELDSIZE_LARGE, (curl_off_t)s->body_len); OPT(e, FOLLOWLOCATION, 0L);
@@ -288,7 +451,10 @@ static void drain_info(void) {
             free_request_locked(s, rc == CURLE_OK);
             if ((int)rc != CURLE_OK) {
                 s->status = -1;
-                if (!s->err_len) { const char *m = p_easy_strerror(rc); set_err(s, m ? m : "transport error"); }
+                if (!s->err_len) {
+                    if (s->blocked_local) set_err(s, "redirect to local address refused");
+                    else { const char *m = p_easy_strerror(rc); set_err(s, m ? m : "transport error"); }
+                }
             } else if (s->status == 0 && code > 0) s->status = (int32_t)code;
             s->state = SLOT_DONE; wake = 1;
             break;
@@ -329,6 +495,14 @@ static int load_curl(void) {
 #endif
     if (p_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) {
         snprintf(g_load_error, sizeof(g_load_error), "libcurl could not be initialized"); return 0; }
+    CURL *probe = p_easy_init();
+    if (probe) {
+#if LIBCURL_VERSION_NUM >= 0x075000
+        g_prereq_ok = p_easy_setopt(probe, CURLOPT_PREREQFUNCTION, prereq_cb) == CURLE_OK;
+#endif
+        g_opensocket_ok = p_easy_setopt(probe, CURLOPT_OPENSOCKETFUNCTION, opensocket_cb) == CURLE_OK;
+        p_easy_cleanup(probe);
+    }
     CURLM *m = p_multi_init();
     if (!m) { snprintf(g_load_error, sizeof(g_load_error), "libcurl could not create a multi handle"); return 0; }
     pthread_mutex_lock(&g_mu); g_multi = m; pthread_mutex_unlock(&g_mu);
