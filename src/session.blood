@@ -68,13 +68,34 @@ priv fn lock_store() -> Option<std.os.Fd> needs { std.sys.Fs, std.sys.Env } {
     .None
 }
 
+/// Lines between the messages: a summary took the place of all before it, and what the session uses.
+pub const RESTART: str = "{\"restart\":true}\n"
+priv const NOTE: str = "{\"model\":"
+
+/// `lead` is a line that goes before the messages, or "".
 @overflow(wrap)
-pub fn append(id: str, cwd: str, msgs: [app.types.Msg]) needs { std.sys.Fs, std.sys.Env } {
+pub fn append(id: str, cwd: str, msgs: [app.types.Msg], lead: str) needs { std.sys.Fs, std.sys.Env } {
     if bad_id(id) { return }
     let .Some(lock) = lock_store() else { return }
     defer std.sys.Fs.close_quiet(move lock)
     let dir = sessions_dir() ?? return
-    append_locked(dir, id, cwd, msgs)
+    append_locked(dir, id, cwd, msgs, lead)
+}
+
+/// Remembers the model and what the session has cost, in millionths of a dollar.
+pub fn note(id: str, cwd: str, model: str, spent: u64) needs { std.sys.Fs, std.sys.Env } {
+    let line = std.bytes.Bytes.new()
+    line.push_str(NOTE)
+    app.json.quote(mut line, model)
+    append(id, cwd, [], "${line.into_str_lossy()},\"spent\":$spent}\n")
+}
+
+/// What `note` wrote last.
+pub fn noted(id: str) -> (str, u64) needs { std.sys.Fs, std.sys.Env } {
+    let text = std.sys.Fs.read_text(file_path(id) ?? return ("", 0)) ?? return ("", 0)
+    let from = text.rfind("\n$NOTE") ?? return ("", 0)
+    let line = text[from + 1..text.find_from("\n", from + 1) ?? text.len()].clone()
+    (app.json.text_at(line, "model") ?? "", app.json.num_at(line, "spent") ?? 0)
 }
 
 /// Rewrites the whole log, used after compaction replaces old messages.
@@ -105,7 +126,7 @@ pub fn replace(id: str, cwd: str, msgs: [app.types.Msg]) needs { std.sys.Fs, std
 }
 
 @overflow(wrap)
-priv fn append_locked(dir: str, id: str, cwd: str, msgs: [app.types.Msg]) needs { std.sys.Fs } {
+priv fn append_locked(dir: str, id: str, cwd: str, msgs: [app.types.Msg], lead: str) needs { std.sys.Fs } {
     let path: str = std.path.join(dir, file_name(id))
     let fd: std.os.Fd = try {
         std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.ReadWriteCreate, 384u32)?
@@ -118,9 +139,11 @@ priv fn append_locked(dir: str, id: str, cwd: str, msgs: [app.types.Msg]) needs 
     let body: std.bytes.Bytes = std.bytes.Bytes.new()
     if len == 0u64 {
         let at_ms: u64 = if st.modified.ns <= 0i64 { 0u64 } else { (st.modified.ns / 1000000i64).to_u64() }
+        if msgs.is_empty() { return }
         write_header(mut body, id, cwd, at_ms, title_of(msgs), false)
         push_messages(mut body, msgs)
     } else {
+        body.push_str(lead)
         push_messages(mut body, msgs)
         if body.is_empty() { return }
         let tail: Vec<u8> = try { std.sys.Fs.read_exact_at(fd, len - 1u64, 1u64)? } catch { std.sys.IoError { .. } => return }
@@ -173,7 +196,9 @@ pub fn load(id: str) -> Option<Vec<app.types.Msg>> needs { std.sys.Fs, std.sys.E
             first = false
             continue
         }
-        if !line.is_empty() {
+        if "$line\n" == RESTART {
+            msgs.clear()
+        } else if !line.is_empty() && !line.starts_with(NOTE) {
             if parse_line(line) is .Some(m) {
                 msgs.push(m)
             } else {
@@ -238,6 +263,8 @@ pub fn fork(id: str, keep_msgs: u64, now_ms: u64) -> Option<str> needs { std.sys
     let n: u64 = data.len
     let header_end: u64 = find_nl(data, 0)
     let pos: u64 = if header_end < n { header_end + 1u64 } else { n }
+    // What a summary replaced is not part of the conversation.
+    if std.bytes.rfind(data, RESTART) is .Some(last) { pos = last + RESTART.len() }
     let nid: str = new_id(now_ms)
     let path: str = std.path.join(dir, file_name(nid))
     let bump: u64 = 0u64
@@ -258,7 +285,7 @@ pub fn fork(id: str, keep_msgs: u64, now_ms: u64) -> Option<str> needs { std.sys
         if at > start {
             body.push_bytes(data[start..at])
             body.push_byte('\n')
-            kept = std.u64.saturating_add(kept, 1u64)
+            if !std.bytes.starts_with(data[start..at], NOTE) { kept = std.u64.saturating_add(kept, 1u64) }
         }
         if at < n { at = at + 1u64 }
     }
@@ -284,7 +311,7 @@ pub fn prompts(msgs: Vec<app.types.Msg>) -> Vec<app.menu.Item> {
     while i > 0u64 {
         i = i - 1u64
         if msgs.get_view(i) is .Some(m) {
-            if m.role == app.types.Role.User && !m.text.is_empty() && !m.text.starts_with(app.rules.TAG) {
+            if m.role == app.types.Role.User && !m.text.is_empty() && !m.text.starts_with(app.rules.TAG) && !m.text.starts_with(app.compact.SUMMARY_NOTE) {
                 let idx: str = std.text.with_capacity(20u64)
                 std.text.push_u64(mut idx, i)
                 out.push(app.menu.Item { name: first_line_cut(m.text), about: "", tail: "", value: idx })
