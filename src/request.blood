@@ -33,7 +33,7 @@ pub fn body(mut out: std.bytes.Bytes, msgs: [app.types.Msg], o: Options) needs {
         if i > 0 {
             out.push_byte(',')
         }
-        write_msg(mut out, msgs[i], marks, is_at(last, i), o.echo, o.eyes)
+        write_msg(mut out, msgs[i], marks, is_at(last, i), back_as(o), o.eyes)
     }
     out.push_str("],\"stream\":true")
     if o.dialect != .Bare { out.push_str(",\"stream_options\":{\"include_usage\":true}") }
@@ -53,6 +53,15 @@ pub fn body(mut out: std.bytes.Bytes, msgs: [app.types.Msg], o: Options) needs {
     }
     if o.dialect == .Gateway { out.push_str(",\"providerOptions\":{\"gateway\":{\"caching\":\"auto\"}}") }
     out.push_byte('}')
+}
+
+priv const ECHO: str = "reasoning_content"
+
+/// The field in which the model gets its own reasoning back, "" when the server would refuse it. "sealed" takes only what the vendor sealed.
+priv fn back_as(o: Options) -> str {
+    if o.echo { return ECHO }
+    if o.dialect != .Gateway && o.dialect != .OpenRouter { return "" }
+    if o.model.starts_with("anthropic/") || o.model.starts_with("openai/") || o.model.starts_with("google/") { "sealed" } else { "reasoning" }
 }
 
 /// These models cache only up to a mark; for the others the servers find the common start by themselves.
@@ -109,7 +118,7 @@ priv fn is_at(last: Option<u64>, i: u64) -> bool {
     }
 }
 
-priv fn write_msg(mut out: std.bytes.Bytes, m: app.types.Msg, marks: bool, mark_last: bool, echo: bool, eyes: app.images.Eyes) needs { std.sys.Fs, std.sys.Env } {
+priv fn write_msg(mut out: std.bytes.Bytes, m: app.types.Msg, marks: bool, mark_last: bool, back: str, eyes: app.images.Eyes) needs { std.sys.Fs, std.sys.Env } {
     match m.role {
         .System => {
             out.push_str("{\"role\":\"system\",\"content\":")
@@ -135,8 +144,12 @@ priv fn write_msg(mut out: std.bytes.Bytes, m: app.types.Msg, marks: bool, mark_
             } else {
                 app.json.quote(mut out, m.text)
             }
-            if echo {
-                out.push_str(",\"reasoning_content\":")
+            if back != ECHO && !back.is_empty() && !m.sealed.is_empty() {
+                out.push_str(",\"reasoning_details\":[")
+                out.push_str(m.sealed)
+                out.push_byte(']')
+            } else if back == ECHO || (back == "reasoning" && !m.reasoning.is_empty()) {
+                out.push_str(",\"$back\":")
                 app.json.quote(mut out, m.reasoning)
             }
             if !m.calls.is_empty() {
@@ -187,7 +200,7 @@ priv fn write_content(mut out: std.bytes.Bytes, m: app.types.Msg, parts: bool, m
 priv fn cap_body(msgs: [app.types.Msg], o: Options) -> u64 {
     let n: u64 = 256 + o.model.len() + o.tools.len() + o.effort.len()
     for m in msgs {
-        n += 96 + m.text.len() + m.call_id.len() + (if o.echo { m.reasoning.len() } else { 0 })
+        n += 96 + m.text.len() + m.reasoning.len() + m.sealed.len() + m.call_id.len()
         if m.media.len() > 0 { n += app.images.part_bytes(m) }
         for c in m.calls {
             n += 64 + c.id.len() + c.name.len() + c.args.len()
