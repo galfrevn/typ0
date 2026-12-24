@@ -50,6 +50,8 @@ static volatile sig_atomic_t g_stdin_hup;
 static int g_wake_r = -1;
 static int g_wake_w = -1;
 static atomic_uint g_pending;
+static int g_pipe;
+static int g_out_full;
 static int g_children;  // before the first child there is nothing to ask proc.c and mcp.c
 
 static void term_cook(const void *text, size_t n) {
@@ -159,6 +161,24 @@ int32_t sys_term_raw(void) {
     return 0;
 }
 
+void sys_pipe_open(void) {
+    static const uint8_t wake[] = {SIGTERM, SIGHUP, SIGINT};
+    set_handler(SIGPIPE, SIG_IGN, 0);
+    for (size_t i = 0; i < sizeof(wake); i++) set_handler(wake[i], on_wake_signal, 0);
+    if (!isatty(STDOUT_FILENO)) (void)fcntl(STDOUT_FILENO, F_SETFL, fcntl(STDOUT_FILENO, F_GETFL) | O_NONBLOCK);
+    g_pipe = 1;
+}
+
+int64_t sys_pipe_write(const uint8_t *data, size_t len) {
+    ssize_t n;
+    do n = write(STDOUT_FILENO, data, len);
+    while (n < 0 && errno == EINTR);
+    if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) return -1;
+    if (n < 0) n = 0;
+    g_out_full = (size_t)n < len;
+    return n;
+}
+
 uint32_t sys_term_size(void) {
     struct winsize ws;
     if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) != 0 || ws.ws_col == 0 || ws.ws_row == 0) {
@@ -185,6 +205,7 @@ uint64_t sys_unix_ms(void) {
 int64_t sys_stdin_read(uint8_t *buf, size_t cap) {
     if (g_stdin_eof) return -1;
     if (buf == NULL || cap == 0) return 0;
+    if (g_pipe && poll(&(struct pollfd){STDIN_FILENO, POLLIN, 0}, 1, 0) == 0) return 0;
     ssize_t n = read(STDIN_FILENO, buf, cap);
     if (n > 0) return (int64_t)n;
     if (n == 0) {
@@ -245,11 +266,13 @@ uint32_t sys_wait(int32_t timeout_ms) {
             if (g_mcp_watch > 0) children += sys_mcp_fds(fds + children, MAX_MCP_FDS);
             child_ms = sys_proc_timeout_ms();
         }
-        struct pollfd p[CHILD + MAX_PROC_FDS + MAX_MCP_FDS];  // poll skips the ones below 0
-        p[IN] = (struct pollfd){g_raw_on && !g_stdin_eof ? STDIN_FILENO : -1, POLLIN, 0};
+        struct pollfd p[CHILD + MAX_PROC_FDS + MAX_MCP_FDS + 1];  // poll skips the ones below 0
+        p[IN] = (struct pollfd){(g_raw_on || g_pipe) && !g_stdin_eof ? STDIN_FILENO : -1, POLLIN, 0};
         p[NET] = (struct pollfd){sys_net_wake_fd(), POLLIN, 0};
         p[WAKE] = (struct pollfd){g_wake_r, POLLIN, 0};
         for (int i = 0; i < children; i++) p[CHILD + i] = (struct pollfd){fds[i], POLLIN, 0};
+
+        p[CHILD + children] = (struct pollfd){STDOUT_FILENO, POLLOUT, 0};
 
         int wait_ms = -1;
         if (timeout_ms >= 0) {
@@ -259,8 +282,8 @@ uint32_t sys_wait(int32_t timeout_ms) {
         if (child_ms >= 0 && (wait_ms < 0 || child_ms < wait_ms)) wait_ms = child_ms;
         if (atomic_load_explicit(&g_pending, memory_order_relaxed)) wait_ms = 0;
 
-        int net = children ? -2 : sys_net_poll(p, wait_ms);
-        int r = net == -2 ? poll(p, (nfds_t)(CHILD + children), wait_ms) : net;
+        int net = children || g_out_full ? -2 : sys_net_poll(p, wait_ms);
+        int r = net == -2 ? poll(p, (nfds_t)(CHILD + children + g_out_full), wait_ms) : net;
         int failed = r < 0 && errno != EINTR;
         uint32_t ev = 0;
         if (r > 0) {
@@ -272,6 +295,10 @@ uint32_t sys_wait(int32_t timeout_ms) {
             if (p[WAKE].revents) drain_wake_pipe();
             for (int i = 0; i < children; i++)
                 if (p[CHILD + i].revents) ev |= SYS_EV_PROC;
+        }
+        if (r > 0 && net == -2 && g_out_full && p[CHILD + children].revents) {
+            g_out_full = 0;
+            ev |= SYS_EV_STDOUT;
         }
         unsigned bits = atomic_exchange_explicit(&g_pending, 0, memory_order_relaxed);
         if ((bits & SIG_CONT) && g_raw_on) (void)tcsetattr(STDIN_FILENO, TCSANOW, &g_raw);
