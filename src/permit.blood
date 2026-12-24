@@ -654,7 +654,7 @@ pub fn describe(call: app.types.ToolCall, ws: str, preview: Vec<str>) -> Panel n
         p.question = "Run this command?"
     } else if name == "job" {
         p.tag = "Background job"
-        p.question = if app.json.bool_at(call.args, "detach") ?? false { "Run this command, and let it go on when ${app.NAME} ends?" } else { "Run this command in the background?" }
+        p.question = if app.json.bool_at(call.args, "detach") ?? false { "Run this command, also after ${app.NAME} ends?" } else { "Run this command in the background?" }
     } else if name == "write" || name == "edit" {
         p.tag = if name == "write" { "Write" } else { "Edit" }
         p.question = "Apply this change?"
@@ -669,10 +669,10 @@ pub fn describe(call: app.types.ToolCall, ws: str, preview: Vec<str>) -> Panel n
         p.question = "Search the web?"
     } else if name == "mcp" {
         p.tag = "MCP"
-        p.question = "Send this to the MCP server?"
+        p.question = if targ(call.args, "tool").is_empty() { "List the tools of the MCP servers?" } else { "Send this to the MCP server?" }
     } else if name == "remember" {
         p.tag = "Memory"
-        p.question = "Remember this in all conversations?"
+        p.question = "Remember this for every session?"
     } else if name == "task" {
         p.tag = "Agents"
         p.question = "Start these agents?"
@@ -721,6 +721,8 @@ priv fn fields_of(args: str, mut out: Vec<str>) {
         let .Some(f) = step.0 else { return }
         at = step.1
         let key = app.json.string_span(bytes, f.key_start, f.key_end) ?? ""
+        // The first path is where the call really goes, the second one what the model wrote.
+        if key == "path" && !out.is_empty() && out[0].starts_with("path: ") { continue }
         let value = app.json.string_span(bytes, f.val_start, f.val_end) ?? std.text.from_utf8_lossy(bytes[f.val_start..f.val_end])
         out.push("${visible(key)}: ${visible(value)}")
     }
@@ -735,22 +737,24 @@ pub fn Panel.rows(p: Panel, cols: u64) -> Vec<str> {
 
 /// `at` is the option under the cursor; at first there is none. The panel takes about `room` rows.
 pub fn Panel.view(p: Panel, at: u64, cols: u64, room: u64) -> Vec<str> {
-    let rows: Vec<str> = [app.style.paint(app.style.RULE, std.text.repeat("─", std.num.min(cols, 400)))]
+    // In a window with few rows the call itself matters more than the air around it.
+    let airy = room >= 8
+    let rows: Vec<str> = if airy { [app.style.paint(app.style.RULE, std.text.repeat("─", std.num.min(cols, 400)))] } else { [] }
     let left = "  \x1b[1m${p.question}\x1b[0m"
     if !p.note.is_empty() { left.push(app.style.paint(app.style.YELLOW, "  ${p.note}")) }
     let used = app.width.cells(left) + app.width.cells(p.tag) + 2
     if used < cols { left.push(std.text.repeat(" ", cols - used)) }
     left.push(" ${app.style.paint(app.style.DIM, p.tag)}")
     rows.push(app.width.fit(left, cols))
-    rows.push("")
+    if airy { rows.push("") }
     let body = p.rows(cols)
-    let most = std.num.max(3u64, room.saturating_sub(9))
+    let most = std.num.max(2u64, room.saturating_sub(9))
     let shown = if body.len() > most { most - 1 } else { body.len() }
     for i in 0..shown { rows.push(body[i].clone()) }
     if shown < body.len() {
         rows.push(app.width.fit(app.style.paint(app.style.YELLOW, "  … ${body.len() - shown} more rows, ctrl+o shows them"), cols))
     }
-    rows.push("")
+    if airy { rows.push("") }
     for i in 0..p.options.len() {
         let row = if i == at { "  ❯ ${app.style.paint(app.style.BOLD, p.options[i])}" } else { "    ${p.options[i]}" }
         rows.push(app.width.fit(row, cols))
@@ -1562,7 +1566,8 @@ priv fn command_risky(cmd: str, workspace: str, depth: u64) -> bool {
             }
         }
         let w = scan_word(cmd, mut i, mut word)
-        if word_risky(w) {
+        // {rm,-rf,src} and {-X,DELETE} become words that no rule sees.
+        if word_risky(w) || (c == '{' && w.len() > 1) {
             return true
         }
         s.argv.push(w)
@@ -2481,11 +2486,8 @@ priv fn gh_risky(argv: [str], from: u64) -> bool {
         return false
     }
     if b_eq(tb, b"auth") {
-        if j + 1 >= n {
-            return false
-        }
-        let nb: [u8] = argv[j + 1]
-        return !b_eq(nb, b"status")
+        // With --show-token it prints the token.
+        return n != j + 2 || !b_eq(argv[j + 1], b"status")
     }
     if j + 1 >= n {
         return !b_eq(tb, b"status")
@@ -2499,9 +2501,6 @@ priv fn gh_risky(argv: [str], from: u64) -> bool {
     }
     if b_eq(sb, b"status") {
         return !in_list(tb, b"pr issue", 0)
-    }
-    if b_eq(sb, b"get") {
-        return !in_list(tb, b"config alias", 0)
     }
     if in_list(sb, b"field-list item-list", 0) {
         return !b_eq(tb, b"project")

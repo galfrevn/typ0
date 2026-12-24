@@ -246,9 +246,12 @@ priv fn Scan.skip(mut s: Scan) {
 
 priv fn Scan.str(mut s: Scan) -> str {
     let from: u64 = s.at
-    let out: str = std.json.get_str(s.src, mut s.at) catch { std.json.Bad { .. } => "" }
-    if s.at <= from || s.at > s.src.len() { s.give_up() }
-    out
+    let .Some(end) = app.json.skip_string(s.src, from) else {
+        s.give_up()
+        return ""
+    }
+    s.at = end
+    app.json.string_span(s.src, from, end) ?? ""
 }
 
 priv fn Scan.value_str(mut s: Scan) -> str {
@@ -752,11 +755,7 @@ pub fn error_text(who: str, status: i32, body: [u8]) -> str {
 
 /// The text of a server on one line, without control characters.
 pub fn plain(text: str) -> str {
-    let out: str = std.text.with_capacity(text.len())
-    for c in text.chars() {
-        if c < 0x20 || (c >= 0x7f && c < 0xa0) { out.push(" ") } else { std.text.push_char(mut out, c) }
-    }
-    out
+    app.text.clean(text, " ")
 }
 
 /// Waiting does not help with these, unlike with a rate limit.

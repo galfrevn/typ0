@@ -28,7 +28,8 @@ priv struct Server {
     /// The headers; or the command and its arguments up to `split` and then the environment, each with a zero byte after it.
     data: std.bytes.Bytes = std.bytes.Bytes.new()
     split: u64 = 0
-    project: bool = false
+    /// As the project's .mcp.json has it, for the user to judge; "" for a server that needs no trust.
+    shown: str = ""
     http: bool = false
     /// Which protocol it speaks: 0 not known yet, 1 MODERN, 2 LEGACY.
     era: u64 = 0
@@ -185,10 +186,7 @@ priv fn mcp_raw_at(text: str, key: str) -> view str from { text } {
 priv fn mcp_text_at(text: str, key: str) -> str { app.json.text_at(text, key) ?? "" }
 
 priv fn mcp_dec(raw: str) -> Option<str> {
-    let b: [u8] = raw
-    let at: u64 = 0
-    let r: Option<str> = try { .Some(std.json.get_str(b, mut at)?) } catch { std.json.Bad { .. } => .None }
-    r
+    app.json.string_span(raw, 0, raw.len())
 }
 
 priv fn mcp_expand_to(mut out: std.bytes.Bytes, s: str) needs { std.sys.Env } {
@@ -256,7 +254,7 @@ priv fn mcp_find_server(h: Hub, name: str) -> Option<u64> {
 /// Adds a server as mcp.json describes it, in place of one with the same name. `project`: it needs the user's trust before it starts.
 pub fn Hub.add(mut h: Hub, name: str, st: view str, project: bool) needs { std.sys.Env } {
     if !mcp_name_ok(name) || !app.json.is_object(st) { return }
-    let s: Server = Server { name: name.clone(), project: project }
+    let s: Server = Server { name: name.clone(), shown: if project { st.to_owned() } else { "" } }
     if app.json.text_at(st, "url") is .Some(uv) {
         let out: std.bytes.Bytes = std.bytes.Bytes.new()
         mcp_expand_to(mut out, uv)
@@ -399,27 +397,10 @@ pub fn Hub.stop(mut h: Hub) needs { app.sys.C } {
     mcp_clear(mut h)
 }
 
-pub fn Hub.untrusted(h: Hub) -> Vec<str> needs { app.sys.C } {
+/// Everything that decides what the project's servers do: a harmless command can get a variable that makes it run something else.
+pub fn Hub.untrusted(h: Hub) -> Vec<str> {
     let out: Vec<str> = []
-    for i in 0..h.servers.len() {
-        if !h.servers[i].project { continue }
-        if h.servers[i].http {
-            out.push(h.servers[i].url.clone())
-        } else {
-            let sp = h.servers[i].split
-            let v: [u8] = h.servers[i].data.view_of()
-            let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(sp)
-            for j in 0..sp {
-                let c: u8 = v[j]
-                if c != 0 {
-                    bbyt(mut b, c)
-                } else if j + 1 < sp && v[j + 1] != 0 {
-                    bbyt(mut b, ' ')
-                }
-            }
-            out.push(std.bytes.Bytes.into_str_lossy(move b))
-        }
-    }
+    for s in h.servers { if !s.shown.is_empty() { out.push("${s.name}: ${s.shown}") } }
     out
 }
 
