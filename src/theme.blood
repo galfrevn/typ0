@@ -100,6 +100,38 @@ pub fn find(name: str) -> Option<u64> {
     .None
 }
 
+/// Copies `src` to `out` without its colors; bold and underlined text stay.
+@overflow(wrap)
+pub fn uncolor(src: [u8], mut out: std.bytes.Bytes) {
+    let n: u64 = src.len()
+    let at: u64 = 0
+    while at < n {
+        let esc = std.bytes.find_byte(src, at, n, 0x1b)
+        out.push_bytes(src[at..esc])
+        if esc >= n { return }
+        let end = esc + 2
+        while end < n && src[end] >= 0x20 && src[end] <= 0x3f { end += 1 }
+        if end >= n || src[esc + 1] != '[' || src[end] != 'm' {
+            out.push_byte(0x1b)
+            at = esc + 1
+            continue
+        }
+        at = end + 1
+        let kept = ""
+        let skip: u64 = 0
+        for part in std.text.from_utf8_lossy(src[esc + 2..end]).split(";") {
+            let code = std.text.parse_u64(part) ?? 0
+            if skip == 9 { skip = if code == 5 { 1 } else { 3 }; continue }
+            if skip > 0 { skip -= 1; continue }
+            if code == 38 || code == 48 { skip = 9; continue }
+            if code >= 30 && code <= 107 { continue }
+            if !kept.is_empty() { kept.push(";") }
+            kept.push(part)
+        }
+        if !kept.is_empty() || end == esc + 2 { out.push_str("\x1b[${kept}m") }
+    }
+}
+
 /// Copies `src` to `out`, recoloring the known foreground codes inside SGR sequences.
 @overflow(wrap)
 pub fn recolor(i: u64, src: [u8], mut out: std.bytes.Bytes) {
