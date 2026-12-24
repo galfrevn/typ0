@@ -26,11 +26,19 @@ From the shell:
 
 ```sh
 git diff | typ0 ask "what could break here?"
-typ0 commit                                             # writes the message for what is staged
-typ0 pr                                                 # writes the pull request, creates it after a yes
-ls src/*.py | typ0 each "add type hints to {}"          # one agent per line
-typ0 race -n 3 --check "npm test" "fix the login bug"   # the first try that passes wins
-typ0 doctor                                             # says what is wrong, and how to fix it
+
+# writes the message for what is staged; writes the pull request of the branch
+typ0 commit
+typ0 pr
+
+# one agent per line
+ls src/*.py | typ0 each "add type hints to {}"
+
+# several tries, the first that passes wins
+typ0 race -n 3 --check "npm test" "fix the login bug"
+
+# says what is wrong, and how to fix it
+typ0 doctor
 ```
 
 ## What it does
