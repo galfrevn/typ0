@@ -305,6 +305,13 @@ priv fn update(mut c: Client, x: Session, kind: str) {
 
 priv fn end(mut c: Client) { put(mut c, "}}}\n") }
 
+/// Starts an update of a call, or shows a new one; the text goes on inside the string of its id.
+@inline(never)
+priv fn update_call(mut c: Client, x: Session, kind: str, number: u64) {
+    update(mut c, x, kind)
+    put_number(mut c, ",\"toolCallId\":\"call_", number)
+}
+
 /// Starts a request to the editor about the session, which then waits for the answer; "}}" closes it.
 @overflow(wrap)
 priv fn ask(mut c: Client, mut x: Session, wait: Wait, method: str) {
@@ -998,14 +1005,12 @@ priv fn find_open(x: Session, id: str) -> Option<u64> {
 @overflow(wrap)
 priv fn begin_call(mut c: Client, mut x: Session, call: app.types.ToolCall, status: str) needs { std.sys.Env } {
     if find_open(x, call.id) is .Some(at) {
-        update(mut c, x, "tool_call_update")
-        put_number(mut c, ",\"toolCallId\":\"call_", x.open[at].number)
+        update_call(mut c, x, "tool_call_update", x.open[at].number)
         put_text(mut c, "\",\"status\":", status)
     } else {
         x.calls += 1
         let path = path_of(x, call)
-        update(mut c, x, "tool_call")
-        put_number(mut c, ",\"toolCallId\":\"call_", x.calls)
+        update_call(mut c, x, "tool_call", x.calls)
         put_call(mut c, call, path, status)
         x.open.push(Open { id: call.id.clone(), number: x.calls, name: call.name.clone(), path: path })
     }
@@ -1032,8 +1037,7 @@ priv fn show_running(mut c: Client, mut x: Session) needs { app.sys.C } {
         text.push_bytes(x.agent.proc_jobs[j].output.head.view_of())
         text.push_bytes(x.agent.proc_jobs[j].output.tail.view_of())
         text.consume(std.u64.saturating_sub(size, SHOW_BYTES))
-        update(mut c, x, "tool_call_update")
-        put_number(mut c, ",\"toolCallId\":\"call_", x.open[at].number)
+        update_call(mut c, x, "tool_call_update", x.open[at].number)
         put(mut c, "\"")
         put_output(mut c, "bash", text.into_str_lossy())
         end(mut c)
@@ -1045,8 +1049,7 @@ priv fn finish_call(mut c: Client, mut x: Session, at: u64, ok: bool, title: str
     x.open[at].id = ""
     let name = x.open[at].name.clone()
     let path = x.open[at].path.clone()
-    update(mut c, x, "tool_call_update")
-    put_number(mut c, ",\"toolCallId\":\"call_", x.open[at].number)
+    update_call(mut c, x, "tool_call_update", x.open[at].number)
     put(mut c, if ok { "\",\"status\":\"completed\"" } else { "\",\"status\":\"failed\"" })
     if name != "bash" && !title.is_empty() { put_plain(mut c, ",\"title\":", title) }
     if output.contains("\n@@ -") && kind_of(name) == "edit" {
@@ -1075,7 +1078,8 @@ priv fn put_output(mut c: Client, name: str, output: str) {
 
 /// `old` and `new` are JSON.
 priv fn put_diff(mut c: Client, first: bool, path: str, old: str, new: str) {
-    put_text(mut c, if first { "{\"type\":\"diff\",\"path\":" } else { ",{\"type\":\"diff\",\"path\":" }, path)
+    if !first { put(mut c, ",") }
+    put_text(mut c, "{\"type\":\"diff\",\"path\":", path)
     put(mut c, ",\"oldText\":")
     put(mut c, old)
     put(mut c, ",\"newText\":")
@@ -1097,16 +1101,16 @@ priv fn put_hunks(mut c: Client, path: str, output: str) -> u64 {
     let first = true
     let line: u64 = 0
     let changed = false
-    let pos = (output.find("\n@@ -") ?? return 0) + 1
-    while pos <= output.len() {
-        let end = output.find_from("\n", pos) ?? output.len()
-        let row: view str = output[pos..end]
+    let from = output.find("\n@@ -") ?? return 0
+    let hunks: str = output[from + 1..].clone()
+    for row in hunks.split("\n") {
         let mark: u8 = if row.is_empty() { 0 } else { row.byte(0) }
         if mark == ' ' || mark == '+' || mark == '-' {
             if mark != ' ' { changed = true }
             if !changed { line += 1 }
-            if mark != '+' { old.push(row[1..]); old.push("\n") }
-            if mark != '-' { new.push(row[1..]); new.push("\n") }
+            let text = "${row[1..]}\n"
+            if mark != '+' { old.push(text) }
+            if mark != '-' { new.push(text) }
         } else if mark == '\\' {
             // No newline at the end of the file.
             if old.ends_with("\n") { old = old[0..old.len() - 1].clone() }
@@ -1124,7 +1128,6 @@ priv fn put_hunks(mut c: Client, path: str, output: str) -> u64 {
                 line = number(row[from..row.find_from(",", from) ?? (row.find_from(" ", from) ?? from)]) ?? 1
             }
         }
-        pos = end + 1
     }
     line
 }
@@ -1259,8 +1262,7 @@ priv fn replay(mut c: Client, mut x: Session) needs { std.sys.Env } {
             let output = if at < msgs.len() && msgs[at].role == .Tool { msgs[at].text.clone() } else { "" }
             if call.name == "write" && raw(call.args, "content").starts_with("\"") {
                 // The model does not see the diff of a file it wrote, so none is saved.
-                update(mut c, x, "tool_call_update")
-                put_number(mut c, ",\"toolCallId\":\"call_", x.calls)
+                update_call(mut c, x, "tool_call_update", x.calls)
                 put(mut c, "\",\"content\":[")
                 put_diff(mut c, true, path_of(x, call), "null", raw(call.args, "content"))
                 put(mut c, "]")
