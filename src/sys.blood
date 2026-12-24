@@ -6,6 +6,7 @@ pub const EV_NET: u32 = 2
 pub const EV_PROC: u32 = 4
 pub const EV_RESIZE: u32 = 8
 pub const EV_QUIT: u32 = 16
+pub const EV_STDOUT: u32 = 32
 
 pub extern service C {
     fn term_raw() -> i32 = "sys_term_raw";
@@ -13,11 +14,19 @@ pub extern service C {
     fn term_exit(text: [u8], code: i32) = "sys_term_exit";
     /// Runs a shell command, ended by a zero byte, that takes over the terminal. Its exit code.
     fn term_run(cmd: [u8]) -> i32 = "sys_term_run";
+    /// From now on Ctrl+C ends a `wait` with EV_QUIT, not the program.
+    fn watch_quit() = "sys_watch_quit";
     fn term_size() -> u32 = "sys_term_size";
     fn is_tty(fd: i32) -> i32 = "sys_is_tty";
     fn wait(timeout_ms: i32) -> u32 = "sys_wait";
     fn stdin_read(mut out: [u8]) -> i64 = "sys_stdin_read";
+    /// 1 when standard input has something to read, or has ended, within `timeout_ms`.
+    fn stdin_ready(timeout_ms: i32) -> i32 = "sys_stdin_ready";
     fn stdout_write(data: [u8]) -> i32 = "sys_stdout_write";
+    /// Another program talks over stdin and stdout: `wait` watches both, and `pipe_write` never blocks.
+    fn pipe_open() = "sys_pipe_open";
+    /// Bytes written, 0 when the reader is behind, -1 when it is gone.
+    fn pipe_write(data: [u8]) -> i64 = "sys_pipe_write";
     fn now_ms() -> u64 = "sys_now_ms";
     fn unix_ms() -> u64 = "sys_unix_ms";
     fn net_warm(url: [u8]) = "sys_net_warm";
@@ -42,5 +51,18 @@ pub extern service C {
     fn mcp_read(h: i32, mut out: [u8]) -> i64 = "sys_mcp_read";
     fn mcp_close(h: i32) = "sys_mcp_close";
     fn mcp_watch(delta: i32) = "sys_mcp_watch";
-    fn grep_scan(root: [u8], rels: [u8], needle: [u8], icase: i32, mut hits: [u8]) -> i32 = "sys_grep_scan";
+    fn fleet_room(agents: i32) = "sys_fleet_room";
+    fn clone(from: [u8], to: [u8]) -> i32 = "sys_clone";
+    fn grep_scan(root: [u8], rels: [u8], needle: [u8], flags: i32, mut hits: [u8]) -> i32 = "sys_grep_scan";
+    /// These follow no link anywhere in `path`, which must be absolute. `out`: stamp, size, mode, kind (1 file, 2 folder, 3 link), when
+    /// changed, when its entry changed. The stamp stays the same as long as the file does; 0 is no file. The result is an errno.
+    fn file_look(path: [u8], mut out: [u64]) -> i32 = "sys_file_look";
+    /// The number of bytes, or a negative errno.
+    fn file_read(path: [u8], mut out: [u8]) -> i64 = "sys_file_read";
+    /// Puts the whole file in place at once, with its missing folders. -1 when its stamp is not `stamp` any more.
+    fn file_save(path: [u8], data: [u8], mode: u32, stamp: u64) -> i32 = "sys_file_save";
+    /// Removes the file, and the folders it leaves empty whose path is longer than `keep`. A stamp of 0 means any file.
+    fn file_remove(path: [u8], stamp: u64, keep: u64) -> i32 = "sys_file_remove";
+    /// Runs a program to its end, `ms` at most, with nothing on its stderr. Bytes of output, or a negative errno, also when it fails.
+    fn run(argv: [u8], env: [u8], input: [u8], mut out: [u8], ms: u32) -> i64 = "sys_run";
 }

@@ -3,6 +3,7 @@ namespace app.hints
 
 const HM: u64 = 6144
 const HREAD: u64 = 524288
+const SPAN_MAX: u64 = 80
 const HHEAD: str = "[added automatically]\n"
 const HSRC: str = " rs c h cc cpp cxx hpp hh hxx m mm go py js jsx ts tsx mjs cjs java kt rb php cs swift scala sh bash zsh lua pl r sql dart ex exs erl hs ml clj vue svelte blood html css scss "
 const HPY: str = " .py /__init__.py "
@@ -148,7 +149,7 @@ priv fn h_json_path(p: [u8]) -> str {
 }
 
 @overflow(wrap)
-priv fn h_secret(abs: str, base: str) -> bool {
+priv fn h_secret(abs: str, base: str) -> bool needs { std.sys.Fs, std.sys.Env } {
     let rel = h_inside(abs, base)
     let rb: [u8] = rel
     let pb: [u8] = if rel.len() > 0 { rb } else { abs }
@@ -368,7 +369,8 @@ needs { std.sys.Fs, std.sys.Env } {
             if pnum[j] == 0 { continue }
             let r = h_span(text, pnum[j] - 1)
             let (s, e) = r
-            if s == 0 { continue }
+            // More than a screen or two is a table, a class or a whole file, and would not even reach the match.
+            if s == 0 || e - s > SPAN_MAX { continue }
             let dup = false
             for k in 0..nd {
                 if ds[k] == s && de[k] == e { dup = true; break }
@@ -635,6 +637,8 @@ needs { std.sys.Fs, std.sys.Env } {
     let raw = app.json.text_at(args, "path") ?? ""
     if raw.len() == 0 { return "" }
     let abs = app.files.resolve(raw, base)
+    // The first look at a file has said it.
+    for s in seen { if app.files.resolve(s, base) == abs { return "" } }
     if h_secret(abs, base) { return "" }
     let fb = std.bytes.Bytes.new()
     if !h_load(abs, HREAD, mut fb) { return "" }

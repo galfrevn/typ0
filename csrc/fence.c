@@ -282,7 +282,7 @@ const char *fence_wrapper(const struct fence *f) { (void)f; return NULL; }
 
 const char *fence_temp(void) {
     static char var[40];
-    snprintf(var, sizeof var, "TMPDIR=/tmp/typ0-%u", geteuid());
+    snprintf(var, sizeof var, "TMPDIR=/tmp/typ0box-%u", geteuid());
     return own_folder(var + 7) ? var : NULL;
 }
 #endif

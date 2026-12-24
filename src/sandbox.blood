@@ -25,7 +25,7 @@ pub fn parse_level(s: str) -> Option<Level> {
 
 // Folders and files below the home folder. Its entries that start with a dot, and Library, are closed: that is where programs keep keys, sessions
 // and history. Open for reading are the ones that builds need:
-priv const TOOLS: str = ".cargo:.rustup:.npm:.nvm:.bun:.cache:.local/bin:.local/lib:.local/include:.local/share/uv:.local/share/pnpm:.local/share/mise:.local/share/virtualenvs:.local/share/pypoetry:.local/share/pipx:.local/share/fnm:.local/share/cargo:.local/share/gem:.local/share/man:.pyenv:.rbenv:.rvm:.asdf:.mise:.sdkman:.jenv:.volta:.fnm:.deno:.gradle:.m2:.ivy2:.sbt:.nuget:.dotnet:.pub-cache:.gem:.bundle:.cocoapods:.swiftpm:.android:.stack:.cabal:.ghcup:.opam:.elan:.julia:.conda:.conan2:.vcpkg:.moon:.proto:.blood:.yarn:.yarnrc:.node-gyp:.nix-profile:.nix-defexpr:.hex:.mix:.matplotlib:.composer:.gitconfig:.gitignore:.gitignore_global:.gitattributes:.CFUserTextEncoding:.tool-versions:.agents/skills:.claude/skills:.typ0/skills:.config/git:.config/go:.config/pip:.config/pnpm:.config/uv:.config/yarn:.config/mise:.config/nix:Library/Caches:Library/Developer:Library/pnpm:Library/Python:Library/Java:Library/Android:Library/Fonts:Library/org.swift.swiftpm:Library/Application Support/go:Library/Application Support/fnm"
+priv const TOOLS: str = ".cargo:.rustup:.npm:.nvm:.bun:.cache:.local/bin:.local/lib:.local/include:.local/share/uv:.local/share/pnpm:.local/share/mise:.local/share/virtualenvs:.local/share/pypoetry:.local/share/pipx:.local/share/fnm:.local/share/cargo:.local/share/gem:.local/share/man:.pyenv:.rbenv:.rvm:.asdf:.mise:.sdkman:.jenv:.volta:.fnm:.deno:.gradle:.m2:.ivy2:.sbt:.nuget:.dotnet:.pub-cache:.gem:.bundle:.cocoapods:.swiftpm:.android:.stack:.cabal:.ghcup:.opam:.elan:.julia:.conda:.conan2:.vcpkg:.moon:.proto:.blood:.yarn:.yarnrc:.node-gyp:.nix-profile:.nix-defexpr:.hex:.mix:.matplotlib:.composer:.gitconfig:.gitignore:.gitignore_global:.gitattributes:.CFUserTextEncoding:.tool-versions:.agents/skills:.claude/skills:.typ0/skills:.typ0/tmp:.config/git:.config/go:.config/pip:.config/pnpm:.config/uv:.config/yarn:.config/mise:.config/nix:Library/Caches:Library/Developer:Library/pnpm:Library/Python:Library/Java:Library/Android:Library/Fonts:Library/org.swift.swiftpm:Library/Application Support/go:Library/Application Support/fnm"
 // Closed inside them:
 priv const SECRETS: str = ".m2/settings-security.xml:.android/adbkey:.cache/huggingface/token:.cache/huggingface/stored_tokens"
 // Closed too, but as if they were not there: tools give up when they may not read them, and do without them when they are missing.
@@ -109,6 +109,12 @@ pub fn Box.fence(b: Box, kind: Kind) -> str {
         .Work => b.work.clone(),
         .Strict => b.strict.clone(),
     }
+}
+
+/// What to tell the user once, when a command runs: "" unless the sandbox is wanted and does not work.
+pub fn warning(cfg: app.config.Config, cwd: str) -> str needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    if cfg.mode == .Full || cfg.sandbox == .Off || guard(cfg, .Work, cwd) > 0 { return "" }
+    "The sandbox does not work on this system. Commands run as you, and the usual questions stay."
 }
 
 /// For /status and /sandbox.
@@ -288,6 +294,7 @@ priv const BASE: str = r#"(version 1)
 (deny file-read-data (regex "^/dev/ttys"))
 (allow file-read-data file-write-data file-write-times (literal "/dev/null") (literal "/dev/zero") (literal "/dev/tty") (literal "/dev/ptmx") (subpath "/dev/fd") (require-all (regex "^/dev/ttys[0-9]+$") (extension "com.apple.sandbox.pty")))
 (allow file-write* (regex "^/private/var/folders/[^/]+/[^/]+/[TC](/|$)") (subpath "/private/tmp") (subpath "/private/var/tmp"))
+(deny file-write* (regex "^/private/var/folders/[^/]+/[^/]+/T/typ0-"))
 "#
 // Sockets with a path are doors to programs outside. Only databases for tests stay reachable, which listen on ports as well.
 priv const LOCAL: str = r#"(allow network-inbound network-bind (local ip))
@@ -571,7 +578,7 @@ priv fn landlock(mut out: std.bytes.Bytes, p: Plan) needs { std.sys.Fs, std.sys.
     for name in names("/dev") {
         if name.starts_with("nvidia") || name == "dri" || name == "kfd" { entry(mut out, 'w', "/dev/$name") }
     }
-    entry(mut out, 'w', "/tmp/typ0-$uid")
+    entry(mut out, 'w', "/tmp/typ0box-$uid")
     for path in "/tmp:/var/tmp".split(":") { entry(mut out, 'w', path) }
     if p.strict {
         // Nothing takes a right back below a folder, so the workspace opens entry by entry, without its secrets.
@@ -584,7 +591,7 @@ priv fn landlock(mut out: std.bytes.Bytes, p: Plan) needs { std.sys.Fs, std.sys.
     }
     if !p.holds_home { entry(mut out, 'w', p.ws) }
     entry(mut out, 's', p.ws)
-    for path in "/tmp/typ0-$uid:/run/systemd/resolve:/run/nscd:/run/postgresql:/run/mysqld".split(":") { entry(mut out, 's', path) }
+    for path in "/tmp/typ0box-$uid:/run/systemd/resolve:/run/nscd:/run/postgresql:/run/mysqld".split(":") { entry(mut out, 's', path) }
     for dir in p.git {
         entry(mut out, 'w', dir)
         entry(mut out, 'q', dir)

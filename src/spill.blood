@@ -1,0 +1,107 @@
+/// Long texts in files of their own, for the model to read in parts: $TMPDIR/typ0-<uid>/<session>/<name>.txt.
+namespace app.spill
+
+priv const PRIVATE_DIR: u32 = 448
+priv const KEEP_NS: i64 = 172_800_000_000_000
+
+/// Saves `text` and returns the path, or "" when that fails. A name that is taken gets a number.
+pub fn save(session: str, name: str, text: [u8]) -> str needs { std.sys.Fs, std.sys.Env } {
+    for base in bases() {
+        let _ = private_dir(std.path.parent(base) ?? "")
+        let made = private_dir(base)
+        if !made && !is_private(base) { continue }
+        let dir = "$base/${plain_name(session)}"
+        if private_dir(dir) { sweep(base) } else if !is_private(dir) { continue }
+        for n in 1..1000 {
+            let path = if n == 1 { "$dir/${plain_name(name)}.txt" } else { "$dir/${plain_name(name)}-$n.txt" }
+            if std.sys.Fs.exists(path) ?? true { continue }
+            if app.config.write_private(path, text) { return std.sys.Fs.resolve(path) ?? path }
+            break
+        }
+    }
+    ""
+}
+
+/// Whether `path`, followed through its links, is one of the saved texts of this user.
+pub fn owns(path: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    if !path.starts_with("/") { return false }
+    let real = std.sys.Fs.resolve(path) ?? return false
+    for base in bases() {
+        if !is_private(base) { continue }
+        let root = std.sys.Fs.resolve(base) ?? continue
+        if real.starts_with("$root/") { return true }
+    }
+    false
+}
+
+/// Removes the texts of a session that nobody can resume.
+pub fn drop(session: str) needs { std.sys.Fs, std.sys.Env } {
+    for base in bases() {
+        if is_private(base) { remove_folder("$base/${plain_name(session)}") }
+    }
+}
+
+/// The folder of this user, first in the temporary folder, then in ~/.typ0. Root cannot tell its own folders from
+/// others by trying them, so it does not use the shared one.
+priv fn bases() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    let uid = std.os.current_euid() ?? 0
+    if uid != 0 {
+        let tmp = std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp"
+        if tmp.starts_with("/") { out.push(std.path.join(tmp, "${app.NAME}-$uid")) }
+    }
+    if std.sys.home_dir() is .Some(home) { out.push(std.path.join(home, ".${app.NAME}/tmp")) }
+    out
+}
+
+/// True when the folder is new, and so it is ours.
+priv fn private_dir(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.create_dir_mode(path, PRIVATE_DIR)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// A real folder that only its owner may enter, and that lets us in.
+priv fn is_private(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(path) ?? return false
+    st.kind is .Dir && (st.mode & 511) == 448 && (std.sys.Fs.lstat("$path/.") ?? return false).kind is .Dir
+}
+
+priv fn sweep(base: str) needs { std.sys.Fs } {
+    let newest: i64 = 0
+    let old: Vec<(str, i64)> = []
+    let entries = std.sys.Fs.list(base) ?? return
+    for e in entries {
+        let path = "$base/${e.name}"
+        let at = (std.sys.Fs.lstat(path) ?? continue).modified.ns
+        if at > newest { newest = at }
+        old.push((path, at))
+    }
+    for e in old {
+        // The folder made just now tells the time.
+        if newest - e.1 > KEEP_NS { remove_folder(e.0) }
+    }
+}
+
+/// Not Fs.remove_tree, which brings Blood's own allocator into the program; these folders hold only files.
+priv fn remove_folder(path: str) needs { std.sys.Fs } {
+    // Commands can write here. A link in the place of a folder must not lead us to the files of another one.
+    if (std.sys.Fs.lstat(path) ?? return).kind is .Dir {
+        let entries = std.sys.Fs.list(path) ?? return
+        for e in entries { std.sys.Fs.remove("$path/${e.name}") ?? () }
+    }
+    std.sys.Fs.remove(path) ?? ()
+}
+
+priv fn plain_name(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if out.len() == 64 { break }
+        out.push_byte(if std.text.is_ascii_alnum(c) || c == '-' { c } else { '_' })
+    }
+    if out.is_empty() { "none" } else { out }
+}

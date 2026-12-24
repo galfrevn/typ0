@@ -12,6 +12,8 @@ pub struct Composer {
     pub placeholder: str = ""
     /// Full texts of collapsed pastes; `text` shows "[Pasted text #1 +12 lines]".
     pub pastes: Vec<str> = []
+    /// What stands for attached files in `text`, "[Image #1 a.png 640x400]"; the cursor and deletion take one as a whole.
+    pub labels: Vec<str> = []
     priv kill: str = ""
     priv draft_cursor: u64 = 0
     priv placeholders: Vec<str> = []
@@ -195,6 +197,9 @@ priv fn placeholder_for(id: u64, lines: u64) -> str {
 @overflow(wrap)
 priv fn placeholder_at(c: Composer, pos: u64) -> (u64, u64) {
     let s = c.text
+    for label in c.labels {
+        if std.text.matches_at(s, pos, label) { return (0, label.len()) }
+    }
     if !std.text.matches_at(s, pos, "[Pasted text #") { return (0, 0) }
     let id = digits_at(s, pos + 14)
     if id == 0 || id > c.pastes.len() { return (0, 0) }
@@ -433,6 +438,12 @@ priv fn transpose(mut c: Composer) -> Done {
     edit(mut c, a, b_end, t, 0)
 }
 
+/// Puts the label of an attached file at the cursor.
+pub fn Composer.attach(mut c: Composer, label: str) {
+    if !c.labels.contains(label) { c.labels.push(label.clone()) }
+    let _ = edit(mut c, c.cursor, c.cursor, "$label ", 0)
+}
+
 /// Applies one key. Submit leaves the text in place; the caller then calls `take`.
 @overflow(wrap)
 pub fn Composer.key(mut c: Composer, k: app.keys.Key) -> Done {
@@ -505,14 +516,15 @@ pub fn Composer.key(mut c: Composer, k: app.keys.Key) -> Done {
 
 /// Returns the text with pastes expanded, clears the box and adds it to the history.
 @overflow(wrap)
-pub fn Composer.take(mut c: Composer) -> str {
+/// The text with every paste in full.
+pub fn Composer.full(c: Composer) -> str {
     let s = c.text
     let out: str = ""
     let i: u64 = 0
     while i < s.len() {
         let ph = placeholder_at(c, i)
         if ph.1 > 0 {
-            out.push(c.pastes[ph.0 - 1])
+            if ph.0 > 0 { out.push(c.pastes[ph.0 - 1]) } else { out.push(s[i..i + ph.1]) }
             i += ph.1
         } else {
             let nx = next_char(s, i)
@@ -520,6 +532,11 @@ pub fn Composer.take(mut c: Composer) -> str {
             i = nx
         }
     }
+    out
+}
+
+pub fn Composer.take(mut c: Composer) -> str {
+    let out = c.full()
     c.text = ""
     c.cursor = 0
     c.pastes.clear()
@@ -535,6 +552,17 @@ pub fn Composer.take(mut c: Composer) -> str {
         c.history.push(out.clone())
     }
     out
+}
+
+/// Puts `text` on lines of its own above what is being written.
+pub fn Composer.put_before(mut c: Composer, text: str) {
+    if c.text.is_empty() {
+        c.set(text)
+        return
+    }
+    save_undo(mut c, 0)
+    c.text = "$text\n${c.text}"
+    c.cursor += text.len() + 1
 }
 
 @overflow(wrap)

@@ -8,13 +8,17 @@
 int32_t sys_term_run(const uint8_t *cmd, size_t len);  // cmd ends in a zero byte
 int32_t sys_term_raw(void);      // raw mode, installs the signal handlers; 0 ok, -1 not a tty
 void sys_term_exit(const uint8_t *text, size_t len, int32_t code);  // cooked mode again, the last text, and the end
+void sys_watch_quit(void);       // from now on Ctrl+C and the like end a sys_wait with SYS_EV_QUIT and not the program
 uint32_t sys_term_size(void);    // cols << 16 | rows, 80x24 when unknown
 int32_t sys_is_tty(int32_t fd);  // 1 or 0
 void sys_watch_children(void);   // call before the first child: from then on sys_wait asks for them, and SIGCHLD ends it
 // Blocks until something is ready or timeout_ms passes (-1 = forever). Returns a bit set of SYS_EV_*.
 uint32_t sys_wait(int32_t timeout_ms);
 int64_t sys_stdin_read(uint8_t *buf, size_t cap);            // >0 bytes, 0 nothing now, -1 end of input
+int32_t sys_stdin_ready(int32_t timeout_ms);                 // 1 when a read would not block: data, or the end
 int32_t sys_stdout_write(const uint8_t *data, size_t len);   // writes everything, retries EINTR/EAGAIN; 0 ok
+void sys_pipe_open(void);        // another program talks over stdin and stdout; sys_wait watches both
+int64_t sys_pipe_write(const uint8_t *data, size_t len);     // bytes written, 0 when the reader is behind, -1 when it is gone
 uint64_t sys_now_ms(void);       // monotonic
 uint64_t sys_unix_ms(void);      // wall clock
 #define SYS_EV_STDIN 1u
@@ -22,6 +26,7 @@ uint64_t sys_unix_ms(void);      // wall clock
 #define SYS_EV_PROC 4u
 #define SYS_EV_RESIZE 8u
 #define SYS_EV_QUIT 16u
+#define SYS_EV_STDOUT 32u  // after sys_pipe_write could not write everything
 
 // ---- net.c: HTTPS over the system libcurl, loaded with dlopen in background threads
 void sys_net_warm(const uint8_t *url, size_t len);  // returns at once; loads libcurl, and connects to the host unless the URL is empty
@@ -36,6 +41,7 @@ int32_t sys_net_wake_fd(void);   // used by sys_wait; -1 until started
 struct pollfd;
 int32_t sys_net_poll(struct pollfd *p, int32_t ms);  // poll for sys_wait's first three in one cheaper call, -2 when it cannot
 void sys_net_wake_drain(void);
+int sys_spare_low(int fd);  // the same file under a high number when many are open
 
 // ---- proc.c: shell commands in their own process group, stdout and stderr merged
 int32_t sys_proc_spawn(const uint8_t *cmd, size_t cmd_len, const uint8_t *cwd, size_t cwd_len);  // handle or -1
@@ -59,9 +65,22 @@ void sys_mcp_watch(int32_t delta);   // number of MCP calls waiting on server fd
 void sys_fence_warm(const uint8_t *fence, size_t len);      // prepares it in the background, once
 int32_t sys_fence_ready(const uint8_t *fence, size_t len);  // 0 the system cannot enforce it, 1 all but p, q and h, 2 all of it
 
+// ---- fleet.c: for many agents at once
+void sys_fleet_room(int32_t agents);  // enough file descriptors for that many
+int32_t sys_clone(const uint8_t *from, size_t from_len, const uint8_t *to, size_t to_len);  // copy-on-write copy of a folder, -1 when this system has none
+
 // ---- search.c: parallel literal prefilter for the grep tool
 // rels is NUL-separated paths relative to root; hits is filled with 1 per rel. 0 ok, -1 fallback.
+// flags: 1 ignores the case of ASCII letters in the files, the needle has small ones; 2 reads files over 10 MB too.
 int32_t sys_grep_scan(const uint8_t *root, size_t root_len, const uint8_t *rels, size_t rels_len,
-                      const uint8_t *needle, size_t needle_len, int32_t icase,
+                      const uint8_t *needle, size_t needle_len, int32_t flags,
                       uint8_t *hits, size_t hits_len);
+
+// ---- files.c: files by their real path, without following any link
+int32_t sys_file_look(const uint8_t *path, size_t len, uint64_t *out, size_t cap);
+int64_t sys_file_read(const uint8_t *path, size_t len, uint8_t *buf, size_t cap);
+int32_t sys_file_save(const uint8_t *path, size_t len, const uint8_t *data, size_t size, uint32_t mode, uint64_t stamp);
+int32_t sys_file_remove(const uint8_t *path, size_t len, uint64_t stamp, size_t keep);
+int64_t sys_run(const uint8_t *argv, size_t argv_len, const uint8_t *env, size_t env_len, const uint8_t *input, size_t input_len,
+                uint8_t *out, size_t cap, uint32_t ms);  // argv and env: parts that end in a zero byte
 #endif
