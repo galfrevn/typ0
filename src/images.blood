@@ -240,10 +240,8 @@ pub fn forget(mut msgs: Vec<app.types.Msg>, cold: bool) {
 
 priv fn sent_bytes(m: app.types.Media) -> u64 { if m.fit == 2 { std.num.min(m.size, 2 * FIT_BYTES) } else { m.size } }
 
-/// After a provider said no: leaves out the pictures it has not seen before. False when that cannot be the reason, unless the caller is `sure`.
-pub fn refused(mut msgs: Vec<app.types.Msg>, why: str, sure: bool) -> bool {
-    let text = std.text.ascii_lower_str(why)
-    if !sure && !(text.contains("image") || text.contains("media") || text.contains("pdf") || text.contains("document") || text.contains("too large")) { return false }
+/// After a provider said no: leaves out the pictures it has not seen before. False when there are none.
+pub fn refused(mut msgs: Vec<app.types.Msg>, why: str) -> bool {
     let any = false
     let line: view str = why[0..why.floor_char_boundary(std.num.min(why.len(), 200))]
     for m in mut msgs {
@@ -600,8 +598,10 @@ priv fn hex(c: u8) -> u64 { if c <= '9' { (c - '0').to_u64() & 15 } else { ((c |
 /// A name that says picture or PDF; what the file is, `open` finds out.
 pub fn looks_right(path: str) -> bool {
     let dot = path.rfind(".") ?? return false
-    let low = std.text.ascii_lower_str(path[dot..].clone())
-    low == ".png" || low == ".jpg" || low == ".jpeg" || low == ".gif" || low == ".webp" || low == ".pdf"
+    // The letters after the last dot, small ones, as a number.
+    let ending: u64 = 0
+    for i in dot + 1..std.num.min(path.len(), dot + 7) { ending = ending << 8 | (path.byte(i) | 32).to_u64() }
+    ending == 0x706e67 || ending == 0x6a7067 || ending == 0x6a706567 || ending == 0x676966 || ending == 0x77656270 || ending == 0x706466
 }
 
 /// The files of a paste that names pictures and PDFs by full path and holds nothing else: what a terminal sends for a file dragged into it.

@@ -1,209 +1,218 @@
 /// Command line arguments.
 namespace app.cli
 
-pub enum Action { Tui, Ask, Help, Version, Login, Models, Sessions, Bad(str) }
+pub enum Action { Tui, Ask, Commit, Help, Version, Login, Models, Sessions, Bad(str) }
 
 pub struct Args {
-    pub action: Action
+    pub action: Action = .Tui
     pub prompt: str = ""
     pub model: str = ""
     pub effort: str = ""
     pub mode: Option<app.types.Mode> = .None
     pub resume: str = ""
     pub last: bool = false
+    /// -r without a session: the user chooses one, and `prompt` is what to look for.
+    pub pick: bool = false
     pub json: bool = false
     pub images: Vec<str> = []
+    /// One JSON object per event, and the result as the last one.
+    pub stream: bool = false
+    pub save: bool = true
+    pub schema: str = ""
+    /// Limits of `ask`, 0 for none; the cost in millionths of a dollar.
+    pub max_steps: u64 = 0
+    pub max_cost: u64 = 0
+    pub max_ms: u64 = 0
+    /// A "-" after the prompt: standard input counts, however long it takes to come.
+    pub wait_input: bool = false
+    pub yes: bool = false
+    pub hook: str = ""
 }
 
-@overflow(wrap)
+priv const HELP: str = r#"usage:
+  [options] [prompt]      start interactive; send the prompt if given
+  ask [prompt...]         run one request; piped text joins the prompt as data
+  commit                  commit what is staged with a message in the style of the history
+  login [key]             save the gateway API key
+  models                  list available models
+  sessions                list saved sessions
+
+options:
+  -m, --model <id>        model to use
+  -e, --effort <level>    low, medium or high
+      --mode <mode>       auto, ask or full
+      --full-access       same as --mode full
+  -c, --continue          continue the last session
+  -r, --resume [id]       continue the session with this id, or "last", or choose one
+  -i, --image <file>      attach a picture or PDF; repeat it for more
+  -h, --help              show this help and exit
+  -v, -V, --version       print the version and exit
+      --                  end options; later words are prompt text
+
+options of ask:
+      --json              print one JSON object with the answer, tool calls, files, usage and cost
+      --json-stream       print events as JSON lines while it works; the last line is that object
+      --schema <file>     the answer must be JSON that fits this JSON Schema
+      --max-steps <n>     stop after n requests to the model
+      --max-cost <usd>    stop once this much is spent, like 0.10
+      --max-time <time>   stop after this time, like 90s, 10m or 1h
+      --no-save           do not keep the conversation
+
+options of commit:
+  -y, --yes               commit without asking
+      --hook <file>       write the message into file; for .git/hooks/prepare-commit-msg:
+                          exec typ0 commit --hook "$@"
+
+exit codes: 0 done, 1 failed, 2 wrong usage, 3 --max-steps, 4 --max-cost, 5 --max-time,
+6 the answer does not fit --schema, 130 interrupted.
+
+A prompt is one or more words; quote it to keep it together. ask reads standard input when it
+is piped; without a prompt that text is the prompt. A last word "-" waits for slow input.
+NO_COLOR turns colors off.
+"#
+
+pub fn help_text() -> str { HELP.clone() }
+
+priv const NAMES: [str; 28] = [
+    "-h", "--help", "-v", "-V", "--version", "--full-access", "-c", "--continue", "--json", "--json-stream", "--no-save", "-y", "--yes",
+    "-r", "--resume", "-m", "--model", "-e", "--effort", "--mode", "--schema", "--max-steps", "--max-cost", "--max-time", "-i", "--image", "--hook", "--",
+]
+/// From here on an option takes a value; for --resume it may be missing.
+priv const RESUME: u64 = 13
+priv const VALUES: u64 = 15
+
+priv const COMMANDS: [str; 6] = ["ask", "commit", "login", "models", "sessions", "help"]
+
 pub fn parse(argv: Vec<str>) -> Args {
-    let command: u8 = 0
-    let first_done = false
-    let options_done = false
+    let a = Args {}
     let words: Vec<str> = []
-    let model = ""
-    let effort = ""
-    let mode: Option<app.types.Mode> = .None
-    let resume = ""
-    let last = false
-    let as_json = false
-    let images: Vec<str> = []
-    let action: Action = .Tui
-    let done = false
+    let command = ""
+    let ask_only = ""
+    let options = true
     let i: u64 = 0
     while i < argv.len() {
         let arg = argv[i]
-        if !options_done && arg.len() >= 2 && arg.starts_with("-") {
-            if arg == "--" {
-                options_done = true
-            } else {
-                let eq: u64 = arg.find("=") ?? 0
-                let has_inline = arg.starts_with("--") && eq > 0
-                let name: view str = if has_inline { arg[0..eq] } else { arg }
-                let inline: view str = if has_inline { arg[eq + 1..] } else { "" }
-                let kind: u8 = 0
-                if name == "-h" || name == "--help" { kind = 1 }
-                else if name == "-v" || name == "-V" || name == "--version" { kind = 2 }
-                else if name == "--full-access" { kind = 3 }
-                else if name == "-c" || name == "--continue" { kind = 4 }
-                else if name == "--json" { kind = 5 }
-                else if name == "-m" || name == "--model" { kind = 6 }
-                else if name == "-e" || name == "--effort" { kind = 7 }
-                else if name == "--mode" { kind = 8 }
-                else if name == "-r" || name == "--resume" { kind = 9 }
-                else if name == "-i" || name == "--image" { kind = 10 }
-                if kind == 0 {
-                    action = .Bad(bad_suggest(name, closest(name)))
-                    done = true
-                    break
-                }
-                if kind <= 5 {
-                    if has_inline {
-                        action = .Bad(bad_msg(name, " does not take a value"))
-                        done = true
-                        break
-                    }
-                    if kind == 1 {
-                        action = .Help
-                        done = true
-                        break
-                    }
-                    if kind == 2 {
-                        action = .Version
-                        done = true
-                        break
-                    }
-                    if kind == 3 {
-                        mode = .Some(app.types.Mode.Full)
-                    } else if kind == 4 {
-                        last = true
-                    } else if kind == 5 {
-                        as_json = true
-                    }
-                } else {
-                    let value: view str = ""
-                    if has_inline {
-                        value = inline
-                    } else if i + 1 < argv.len() {
-                        i += 1
-                        value = argv[i]
-                    } else {
-                        action = .Bad(bad_msg(name, " needs a value"))
-                        done = true
-                        break
-                    }
-                    if kind == 6 {
-                        model = value.to_owned()
-                    } else if kind == 7 {
-                        if !(value == "low" || value == "medium" || value == "high") {
-                            action = .Bad(bad_msg3(name, " must be low, medium or high, not ", value))
-                            done = true
-                            break
-                        }
-                        effort = value.to_owned()
-                    } else if kind == 8 {
-                        if value == "auto" {
-                            mode = .Some(app.types.Mode.Auto)
-                        } else if value == "ask" {
-                            mode = .Some(app.types.Mode.Ask)
-                        } else if value == "full" {
-                            mode = .Some(app.types.Mode.Full)
-                        } else {
-                            action = .Bad(bad_msg3(name, " must be auto, ask or full, not ", value))
-                            done = true
-                            break
-                        }
-                    } else if kind == 10 {
-                        images.push(value.to_owned())
-                    } else {
-                        resume = value.to_owned()
-                    }
-                }
-            }
-        } else if !first_done && !options_done && command == 0 {
-            first_done = true
-            if arg == "ask" {
-                command = 1
-            } else if arg == "login" {
-                command = 2
-            } else if arg == "models" {
-                command = 3
-            } else if arg == "sessions" {
-                command = 4
-            } else {
-                words.push(arg.clone())
-            }
-        } else {
-            if command == 3 || command == 4 {
-                action = .Bad(bad_msg("unexpected argument ", arg))
-                done = true
-                break
-            }
-            words.push(arg.clone())
-        }
         i += 1
-    }
-    if done { return Args { action: action } }
-    let prompt = ""
-    for i in 0..words.len() {
-        if i > 0 { prompt.push(" ") }
-        prompt.push(words[i])
-    }
-    if command == 1 {
-        action = .Ask
-        if words.len() == 1 && words[0] == "-" {
-            prompt = ""
+        if !options || arg.len() < 2 || !arg.starts_with("-") {
+            if words.is_empty() && command.is_empty() && options && closest(arg, COMMANDS) == arg { command = arg.clone() } else { words.push(arg.clone()) }
+            continue
         }
-    } else if command == 2 {
-        action = .Login
-    } else if command == 3 {
-        action = .Models
-    } else if command == 4 {
-        action = .Sessions
+        if arg == "--" {
+            options = false
+            continue
+        }
+        let eq = if arg.starts_with("--") { arg.find("=") ?? arg.len() } else { arg.len() }
+        let name: str = arg[0..eq].clone()
+        let at: u64 = 0
+        while at < NAMES.len() && NAMES[at] != name { at += 1 }
+        if at == NAMES.len() { return bad("unknown option $name (did you mean ${closest(name, NAMES)}?)") }
+        let value = ""
+        let given = eq < arg.len()
+        if given {
+            if at < RESUME { return bad("$name does not take a value") }
+            value = arg[eq + 1..].clone()
+        } else if at >= RESUME && i < argv.len() && (at >= VALUES || is_session(argv[i])) {
+            given = true
+            value = argv[i].clone()
+            i += 1
+        }
+        if at >= VALUES && !given { return bad("$name needs a value") }
+        if at == 0 || at == 1 { return Args { action: .Help } }
+        if at <= 4 { return Args { action: .Version } }
+        if (at >= 8 && at <= 10) || (at >= 20 && at <= 23) { ask_only = name.clone() }
+        let why = set(mut a, name, value, given)
+        if !why.is_empty() { return bad("$name $why") }
     }
-    Args {
-        action: action
-        prompt: prompt
-        model: model
-        effort: effort
-        mode: mode
-        resume: resume
-        last: last
-        json: as_json
-        images: images
+    if command == "help" { return Args { action: .Help } }
+    a.action = if command == "ask" { .Ask } else if command == "commit" { .Commit } else if command == "login" { .Login }
+        else if command == "models" { .Models } else if command == "sessions" { .Sessions } else { .Tui }
+    if !(a.action is .Ask) && !ask_only.is_empty() { return bad("$ask_only only works with ask") }
+    if a.action is .Ask {
+        if a.pick { return bad("--resume needs a session id or \"last\" here") }
+        if !words.is_empty() && words[words.len() - 1] == "-" {
+            a.wait_input = true
+            words.truncate(words.len() - 1)
+        }
     }
+    if (a.action is .Models || a.action is .Sessions) && !words.is_empty() { return bad("unexpected argument ${words[0]}") }
+    if a.action is .Tui && options && words.len() == 1 && !a.pick {
+        let near = closest(words[0], COMMANDS)
+        if words[0].len() > 3 && distance(words[0], near) <= 2 {
+            return bad("no command ${words[0]} (did you mean $near? As a prompt: -- ${words[0]})")
+        }
+    }
+    a.prompt = std.text.join(words, " ")
+    a
 }
 
-pub fn help_text() -> str {
-    "usage:\n  [options] [prompt]      start interactive; send the prompt if given\n  ask [prompt...]         run one request; no prompt or \"-\" reads stdin\n  login [key]             save the gateway API key\n  models                  list available models\n  sessions                list saved sessions\n\noptions:\n  -m, --model <id>        model to use\n  -e, --effort <level>    low, medium or high\n      --mode <mode>       auto, ask or full\n      --full-access       same as --mode full\n  -c, --continue          continue the last session\n  -r, --resume <id>       continue the session with this id\n  -i, --image <file>      attach a picture or PDF; repeat it for more\n      --json              print machine-readable output\n  -h, --help              show this help and exit\n  -v, -V, --version       print the version and exit\n      --                  end options; later words are prompt text\n\nA prompt is one or more words; quote it to keep it together.\nOption values may follow the option (--model id) or use = (--model=id).\n"
+/// Takes an option in; the answer says what is wrong with its value, or "".
+priv fn set(mut a: Args, name: str, value: str, given: bool) -> str {
+    if name == "--full-access" { a.mode = .Some(.Full) }
+    else if name == "-c" || name == "--continue" { a.last = true }
+    else if name == "--json" { a.json = true }
+    else if name == "--json-stream" { a.stream = true }
+    else if name == "--no-save" { a.save = false }
+    else if name == "-y" || name == "--yes" { a.yes = true }
+    else if name == "-m" || name == "--model" { a.model = value.clone() }
+    else if name == "--schema" { a.schema = value.clone() }
+    else if name == "-i" || name == "--image" { a.images.push(value.clone()) }
+    else if name == "--hook" { a.hook = value.clone() }
+    else if name == "-r" || name == "--resume" {
+        if value == "last" { a.last = true } else if given { a.resume = value.clone() } else { a.pick = true }
+    } else if name == "-e" || name == "--effort" {
+        if value != "low" && value != "medium" && value != "high" { return "must be low, medium or high, not $value" }
+        a.effort = value.clone()
+    } else if name == "--mode" {
+        a.mode = if value == "auto" { .Some(.Auto) } else if value == "ask" { .Some(.Ask) } else if value == "full" { .Some(.Full) }
+            else { return "must be auto, ask or full, not $value" }
+    } else if name == "--max-steps" {
+        a.max_steps = std.text.parse_u64(value) ?? 0
+        if a.max_steps == 0 { return "needs a number of steps, not $value" }
+    } else if name == "--max-cost" {
+        a.max_cost = dollars(value)
+        if a.max_cost == 0 { return "needs dollars, like 0.10, not $value" }
+    } else {
+        a.max_ms = duration(value)
+        if a.max_ms == 0 { return "needs a time, like 90s, 10m or 1h, not $value" }
+    }
+    ""
 }
 
-@overflow(wrap)
-priv fn bad_msg(a: str, b: str) -> str {
-    let why = std.text.with_capacity(a.len() + b.len())
-    why.push(a)
-    why.push(b)
-    why
+priv fn bad(move why: str) -> Args { Args { action: .Bad(why) } }
+
+/// "last", or 12 letters and digits as `app.session.new_id` makes them.
+priv fn is_session(s: str) -> bool {
+    if s == "last" { return true }
+    if s.len() != 12 { return false }
+    for i in 0..12 {
+        if !std.text.is_ascii_alnum(s.byte(i)) { return false }
+    }
+    // A word of a search has no digits.
+    for i in 0..12 {
+        if s.byte(i) <= '9' { return true }
+    }
+    false
 }
 
-@overflow(wrap)
-priv fn bad_msg3(a: str, b: str, c: str) -> str {
-    let why = std.text.with_capacity(a.len() + b.len() + c.len())
-    why.push(a)
-    why.push(b)
-    why.push(c)
-    why
+/// "0.10" or "$0.10" in millionths of a dollar, 0 when it is not an amount.
+priv fn dollars(s: str) -> u64 {
+    let digits: str = if s.starts_with("$") { s[1..].clone() } else { s.clone() }
+    let dot = digits.find(".") ?? digits.len()
+    let whole = if dot == 0 { 0 } else { std.text.parse_u64(digits[0..dot]) ?? return 0 }
+    let part = if dot + 1 < digits.len() { digits[dot + 1..].clone() } else { "" }
+    if part.len() > 6 || whole > 1_000_000 { return 0 }
+    while part.len() < 6 { part.push("0") }
+    whole * 1_000_000 + (std.text.parse_u64(part) ?? return 0)
 }
 
-@overflow(wrap)
-priv fn bad_suggest(name: str, near: str) -> str {
-    let why = std.text.with_capacity(name.len() + near.len() + 32)
-    why.push("unknown option ")
-    why.push(name)
-    why.push(" (did you mean ")
-    why.push(near)
-    why.push("?)")
-    why
+/// Milliseconds, 0 when it is not a time.
+priv fn duration(s: str) -> u64 {
+    let n = s.len()
+    if n == 0 { return 0 }
+    let unit = s.byte(n - 1)
+    let each: u64 = if unit == 'm' { 60 } else if unit == 'h' { 3600 } else { 1 }
+    let count = std.text.parse_u64(if unit == 's' || each > 1 { s[0..n - 1].clone() } else { s.clone() }) ?? return 0
+    if count > 1_000_000 { 0 } else { count * each * 1000 }
 }
 
 @overflow(wrap)
@@ -232,23 +241,10 @@ priv fn distance(a: str, b: str) -> u64 {
     prev[lb]
 }
 
-@overflow(wrap)
-priv fn closest(name: str) -> str {
-    let options = [
-        "--help", "--version", "--model", "--effort", "--mode",
-        "--full-access", "--continue", "--resume", "--json", "--image",
-        "-h", "-v", "-V", "-m", "-e", "-c", "-r", "-i",
-    ]
-    let best = 0
-    let best_d = distance(name, options[0])
-    let i: u64 = 1
-    while i < options.len() {
-        let d = distance(name, options[i])
-        if d < best_d {
-            best = i
-            best_d = d
-        }
-        i += 1
+priv fn closest(name: str, options: [str]) -> str {
+    let best: u64 = 0
+    for i in 1..options.len() {
+        if distance(name, options[i]) < distance(name, options[best]) { best = i }
     }
     options[best].clone()
 }

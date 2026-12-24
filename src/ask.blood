@@ -4,6 +4,32 @@ namespace app.ask
 priv const DEFAULT_BASE: str = "https://ai-gateway.vercel.sh/v1"
 priv const NOT_APPROVED: str = "Not run: this call needs the user's approval, and nobody is here to give it. Reach the goal in a way that needs none, or say in your answer what is left to do."
 
+priv const FAILED: u8 = 1
+priv const USAGE: u8 = 2
+priv const MAX_STEPS: u8 = 3
+priv const MAX_COST: u8 = 4
+priv const MAX_TIME: u8 = 5
+priv const NO_FIT: u8 = 6
+priv const INTERRUPTED: u8 = 130
+/// How often the model may try again when its answer does not fit the schema.
+priv const REPAIRS: u64 = 2
+
+/// What the whole run did; the agent counts per turn.
+priv struct Report {
+    code: u8 = 0
+    error: str = ""
+    session: str = ""
+    model: str = ""
+    answer: str = ""
+    /// The answer as JSON, with --schema.
+    value: str = ""
+    steps: u64 = 0
+    used: app.types.Usage = app.types.Usage {}
+    meter: app.agent.Meter = app.agent.Meter {}
+    results: Vec<app.types.ToolResult> = []
+    duration: u64 = 0
+}
+
 pub fn run(args: app.cli.Args, move cfg: app.config.Config, cwd: str) -> u8
 needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     if !args.model.is_empty() { cfg.model = args.model.clone() }
@@ -14,17 +40,29 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     }
     if cfg.key.is_empty() && cfg.base == DEFAULT_BASE {
         std.sys.Stdio.eprintln("no key. Run `login` or set AI_GATEWAY_API_KEY")
-        return 1
+        return FAILED
     }
-    let prompt = collect_prompt(args.prompt)
+    let schema = ""
+    if !args.schema.is_empty() {
+        schema = std.sys.Fs.read_text(args.schema) ?? {
+            std.sys.Stdio.eprintln("could not read ${args.schema}")
+            return USAGE
+        }
+        let why = app.schema.problem(schema)
+        if !why.is_empty() {
+            std.sys.Stdio.eprintln("${args.schema}: $why")
+            return USAGE
+        }
+    }
     let resuming = args.last || !args.resume.is_empty()
     let sid = resolve_session(args, cwd)
     if resuming && sid.is_empty() {
         std.sys.Stdio.eprintln("no saved conversations in this folder")
-        return 1
+        return FAILED
     }
-    let start_ms = app.sys.C.now_ms()
+    let model = cfg.model.clone()
     let agent = app.agent.Agent.new(move cfg, cwd, sid.clone())
+    agent.save = args.save
     if resuming {
         match app.session.load(sid) {
             .Some(loaded) => {
@@ -33,88 +71,194 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
             }
             .None => {
                 std.sys.Stdio.eprintln("no such conversation: $sid")
-                return 1
+                return FAILED
             }
         }
     }
     // libcurl loads while the request is put together.
     app.sys.C.net_warm("")
-    let text = app.images.mentions(prompt, cwd, mut agent.pics)
+    // Before the piped text joins: that names no files.
+    let asked = app.images.mentions(args.prompt, cwd, mut agent.pics)
     for path in args.images {
         match app.images.attach(mut agent.pics, app.files.resolve(path, cwd)) {
-            .Ok(label) => { text.push("\n$label") }
+            .Ok(label) => { asked = if asked.is_empty() { label } else { "$asked\n$label" } }
             .Err(why) => {
                 std.sys.Stdio.eprintln(why)
-                return 1
+                return USAGE
             }
         }
     }
-    agent.submit(text)
+    let prompt = match app.input.prompt(asked, args.wait_input, sid) {
+        .Ok(text) => text,
+        .Err(why) => {
+            std.sys.Stdio.eprintln(why)
+            return USAGE
+        },
+    }
+    if !schema.is_empty() {
+        prompt = "$prompt\n\nYour final answer must be one JSON value that fits this JSON Schema and nothing else, no other words and no code fence:\n$schema"
+    }
+    app.sys.C.watch_quit()
+    let start_ms = app.sys.C.now_ms()
+    let deadline = if args.max_ms > 0 { std.u64.saturating_add(start_ms, args.max_ms) } else { std.u64.MAX }
+    if args.max_steps > 0 { agent.max_steps = args.max_steps }
+    agent.max_cost = args.max_cost
+    let r = Report { session: sid.clone(), model: model }
+    if args.stream { event("start", [("session_id", sid.clone()), ("model", r.model.clone()), ("cwd", cwd.clone())]) }
+    agent.submit(prompt)
     let events: Vec<app.agent.Event> = []
     let out = std.bytes.Bytes.new()
     let pending: Vec<app.types.ToolResult> = []
-    let steps: u64 = 0
-    let ok = true
+    let repairs: u64 = 0
     let finished = false
-    let stderr_tty = std.sys.Stdio.is_tty(2)
+    let styled = std.sys.Stdio.is_tty(2) && app.style.colors()
     while !finished {
-        let ev = app.sys.C.wait(app.agent.Agent.timeout_ms(agent))
-        if (ev & app.sys.EV_QUIT) != 0 {
+        let now = app.sys.C.now_ms()
+        let over_cost = args.max_cost > 0 && agent.phase == .Tools && std.u64.saturating_add(r.used.cost, agent.used.cost) >= args.max_cost
+        if now >= deadline || over_cost {
+            r.code = if over_cost { MAX_COST } else { MAX_TIME }
+            r.error = if over_cost { "Stopped at the cost limit, ${app.activity.cost_text(std.u64.saturating_add(r.used.cost, agent.used.cost))} spent" } else { "Stopped after ${args.max_ms / 1000} seconds" }
             agent.cancel()
-            agent.jobs_stop_all()
-            if !args.json { write_out(std.text.from_utf8_lossy(out.view_of())) }
-            return 130
+            break
+        }
+        let left = if deadline == std.u64.MAX { -1 } else { std.num.min(deadline - now, 1_000_000_000).to_i32() }
+        let wait = agent.timeout_ms()
+        let ev = app.sys.C.wait(if wait < 0 || (left >= 0 && left < wait) { left } else { wait })
+        if (ev & app.sys.EV_QUIT) != 0 {
+            r.code = INTERRUPTED
+            r.error = "Interrupted"
+            agent.cancel()
+            break
         }
         if agent.jobs_count() > 0 {
-            let notes = agent.poll_jobs()
-            if notes.len() > 0 {
-                let nb = std.bytes.Bytes.with_capacity(64)
-                for n in notes {
-                    nb.push_str(n)
-                    nb.push_byte('\n')
-                }
-                flush_step(mut nb, stderr_tty)
-            }
+            for note in agent.poll_jobs() { progress(note, styled) }
         }
         agent.poll(mut events)
         let evs = std.mem.take(mut events)
+        let spoken = ""
         for e in move evs {
+            if !spoken.is_empty() && !(e is .Text(_)) {
+                event("text", [("text", spoken)])
+                spoken = ""
+            }
             match e {
-                .Text(t) => { out.push_str(t) }
-                .TextEnd => { steps += 1 }
-                .CallDone(r) => { pending.push(r) }
-                .StepEnd => {
-                    flush_pending(mut pending, agent.msgs, mut out, stderr_tty)
+                .Text(t) => {
+                    if args.stream { spoken.push(t) }
+                    out.push_str(t)
                 }
+                .TextEnd => { r.steps += 1 }
+                .CallBegan(call) => {
+                    if args.stream { event("tool_start", [("tool", call.name.clone()), ("label", app.tools.doing(call))]) }
+                }
+                .CallDone(done) => {
+                    if args.stream { result_event(done) }
+                    pending.push(done)
+                }
+                .StepEnd => { flush_pending(mut pending, agent.msgs, mut out, styled) }
                 .NeedApproval(_) => { agent.refuse(NOT_APPROVED, "") }
                 .Question(_) => {
-                    let r = app.types.ToolResult { ok: false, output: "No person can answer ask_user here. Decide what to do yourself and continue.", act: .Other, label: "No user to ask" }
-                    agent.question_done(move r)
+                    let none = app.types.ToolResult { ok: false, output: "No person can answer ask_user here. Decide what to do yourself and continue.", act: .Other, label: "No user to ask" }
+                    agent.question_done(move none)
                 }
                 .TurnEnd => { finished = true }
                 .Failed(why) => {
-                    ok = false
-                    if !why.is_empty() { std.sys.Stdio.eprintln("error: $why") }
+                    r.code = match agent.limit {
+                        .None => FAILED,
+                        .Steps => MAX_STEPS,
+                        .Cost => MAX_COST,
+                    }
+                    r.error = if why.is_empty() { "Failed" } else { why }
                 }
                 .Reasoning(_) => {}
-                .CallBegan(_) => {}
                 .Compacted => {}
                 .Joined(_) => {}
             }
         }
+        if !spoken.is_empty() { event("text", [("text", spoken)]) }
+        if !finished || r.code != 0 || schema.is_empty() { continue }
+        r.value = app.schema.extract(std.text.from_utf8_lossy(out.view_of()))
+        let why = if r.value.is_empty() { "it is not one JSON value" } else { app.schema.check(schema, r.value) }
+        if why.is_empty() { continue }
+        r.value = ""
+        let steps_left = std.u64.saturating_sub(agent.max_steps, r.steps)
+        if repairs == REPAIRS || (args.max_steps > 0 && steps_left == 0) {
+            r.code = NO_FIT
+            r.error = "The answer does not fit the schema: $why"
+            continue
+        }
+        repairs += 1
+        progress("the answer does not fit the schema ($why), asking again", styled)
+        count_turn(mut r, agent)
+        out.clear()
+        if args.max_steps > 0 { agent.max_steps = steps_left }
+        if args.max_cost > 0 { agent.max_cost = std.num.max(1u64, std.u64.saturating_sub(args.max_cost, r.used.cost)) }
+        agent.submit("Your answer does not fit the JSON Schema: $why. Answer again with the corrected JSON value only.")
+        finished = false
     }
     agent.jobs_stop_all()
-    let now = app.sys.C.now_ms()
-    let duration = if now >= start_ms { now - start_ms } else { 0 }
-    let final_text = std.text.from_utf8_lossy(out.view_of())
-    if args.json {
-        let obj = json_result(sid, final_text, ok, steps, agent.used, agent.meter, agent.results, duration)
-        write_out(obj)
+    count_turn(mut r, agent)
+    if !args.save { app.spill.drop(sid) }
+    r.duration = std.u64.saturating_sub(app.sys.C.now_ms(), start_ms)
+    r.answer = std.text.from_utf8_lossy(out.view_of())
+    if !r.error.is_empty() { std.sys.Stdio.eprintln("error: ${r.error}") }
+    if args.max_cost > 0 && r.used.output > 0 && r.used.cost == 0 {
+        std.sys.Stdio.eprintln("this server reports no cost, so --max-cost had no effect")
+    }
+    if args.json || args.stream {
+        write_out(json_result(r))
         write_out("\n")
     } else {
-        write_out(final_text)
+        // With a schema, standard output gets an answer that fits, or nothing.
+        let text = if schema.is_empty() { r.answer } else { r.value }
+        write_out(text)
+        if !text.is_empty() && !text.ends_with("\n") { write_out("\n") }
     }
-    if ok { 0 } else { 1 }
+    r.code
+}
+
+priv fn count_turn(mut r: Report, a: app.agent.Agent) {
+    r.used.input += a.used.input
+    r.used.output += a.used.output
+    r.used.cached += a.used.cached
+    r.used.cost += a.used.cost
+    r.meter.missed += a.meter.missed
+    r.meter.calls += a.meter.calls
+    r.meter.failed += a.meter.failed
+    r.meter.edits += a.meter.edits
+    r.meter.first_try += a.meter.first_try
+    for x in a.results { r.results.push(x.clone()) }
+}
+
+/// One line of --json-stream.
+priv fn event(kind: str, values: [(str, str)]) needs { app.sys.C } {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"type\":\"$kind\"")
+    for v in values {
+        out.push_str(",\"${v.0}\":")
+        app.json.quote(mut out, v.1)
+    }
+    out.push_str("}\n")
+    let _ = app.sys.C.stdout_write(out.view_of())
+}
+
+priv fn result_event(r: app.types.ToolResult) needs { app.sys.C } {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"type\":\"tool_end\",")
+    push_result(mut out, r)
+    out.push_str("}\n")
+    let _ = app.sys.C.stdout_write(out.view_of())
+}
+
+priv fn push_result(mut out: std.bytes.Bytes, r: app.types.ToolResult) {
+    out.push_str("\"tool\":")
+    app.json.quote(mut out, r.tool)
+    out.push_str(",\"ok\":${r.ok},\"label\":")
+    app.json.quote(mut out, unstyled(r.label))
+    if !r.path.is_empty() {
+        out.push_str(",\"path\":")
+        app.json.quote(mut out, r.path)
+        out.push_str(",\"added\":${r.added},\"removed\":${r.removed}")
+    }
 }
 
 priv fn flush_pending(
@@ -167,17 +311,6 @@ priv fn print_result(r: app.types.ToolResult, styled: bool) needs { std.sys.Stdi
     call_line(r.label, r.ok, styled)
 }
 
-priv fn collect_prompt(arg: str) -> str needs { std.sys.Stdio } {
-    if !arg.is_empty() && arg != "-" { return arg.clone() }
-    read_stdin()
-}
-
-priv fn read_stdin() -> str needs { std.sys.Stdio } {
-    let buf = std.bytes.Bytes.new()
-    while (std.sys.Stdio.read_in(mut buf) ?? 0) > 0 {}
-    std.text.from_utf8_lossy(buf.view_of())
-}
-
 priv fn resolve_session(args: app.cli.Args, cwd: str) -> str
 needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     if !args.resume.is_empty() { return args.resume.clone() }
@@ -215,8 +348,13 @@ priv fn call_line(label: str, ok: bool, styled: bool) needs { std.sys.Stdio } {
         std.sys.Stdio.eprintln(app.style.paint(style, label))
         return
     }
-    let raw: [u8] = label
-    let out = std.bytes.Bytes.with_capacity(raw.len + 1)
+    std.sys.Stdio.eprintln(unstyled(label))
+}
+
+/// `text` without its colors.
+priv fn unstyled(text: str) -> str {
+    let raw: [u8] = text
+    let out = std.bytes.Bytes.with_capacity(raw.len)
     let i: u64 = 0
     while i < raw.len {
         let b: u8 = raw[i]
@@ -232,8 +370,11 @@ priv fn call_line(label: str, ok: bool, styled: bool) needs { std.sys.Stdio } {
             i += 1
         }
     }
-    out.push_byte('\n')
-    std.sys.Stdio.write_err_bytes(out.view_of()) ?? ()
+    out.into_str_lossy()
+}
+
+priv fn progress(text: str, styled: bool) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(if styled { app.style.paint(app.style.DIM, text) } else { text })
 }
 
 priv fn decline_line(name: view str) needs { std.sys.Stdio } {
@@ -254,58 +395,39 @@ priv fn push_rate(mut out: std.bytes.Bytes, part: u64, whole: u64) {
     out.push_u64(digits)
 }
 
-priv fn json_result(
-    sid: str,
-    final_text: str,
-    ok: bool,
-    steps: u64,
-    used: app.types.Usage,
-    meter: app.agent.Meter,
-    results: Vec<app.types.ToolResult>,
-    duration: u64,
-) -> str {
-    let out = std.bytes.Bytes.new()
-    out.push_str("{\"session_id\":")
-    app.json.quote(mut out, sid)
+priv fn json_result(r: Report) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024)
+    out.push_str("{\"type\":\"result\",\"session_id\":")
+    app.json.quote(mut out, r.session)
+    out.push_str(",\"model\":")
+    app.json.quote(mut out, r.model)
     out.push_str(",\"final_output\":")
-    app.json.quote(mut out, final_text)
-    out.push_str(",\"ok\":")
-    if ok { out.push_str("true") } else { out.push_str("false") }
-    out.push_str(",\"steps\":")
-    out.push_u64(steps)
-    out.push_str(",\"usage\":{\"input\":")
-    out.push_u64(used.input)
-    out.push_str(",\"output\":")
-    out.push_u64(used.output)
-    out.push_str(",\"cached\":")
-    out.push_u64(used.cached)
-    out.push_str(",\"cost\":")
-    out.push_u64(used.cost)
-    out.push_str("},\"cache\":{\"hit_rate\":")
-    push_rate(mut out, used.cached, used.input)
-    out.push_str(",\"missed\":")
-    out.push_u64(meter.missed)
-    out.push_str("},\"calls\":{\"total\":")
-    out.push_u64(meter.calls)
-    out.push_str(",\"failed\":")
-    out.push_u64(meter.failed)
-    out.push_str("},\"edits\":{\"total\":")
-    out.push_u64(meter.edits)
-    out.push_str(",\"first_try\":")
-    out.push_u64(meter.first_try)
-    out.push_str("},\"files_changed\":[")
-    let paths: Vec<str> = []
-    for r in results {
-        if !r.path.is_empty() && !paths.contains(r.path) {
-            paths.push(r.path.clone())
-        }
+    app.json.quote(mut out, r.answer)
+    if !r.value.is_empty() { out.push_str(",\"value\":${r.value.replace("\n", " ")}") }
+    out.push_str(",\"ok\":${r.code == 0},\"exit_code\":${r.code}")
+    if !r.error.is_empty() {
+        out.push_str(",\"error\":")
+        app.json.quote(mut out, r.error)
     }
+    out.push_str(",\"steps\":${r.steps},\"usage\":{\"input\":${r.used.input},\"output\":${r.used.output},\"cached\":${r.used.cached},\"cost\":${r.used.cost}}")
+    // The same cost in dollars, for people.
+    let part = "${r.used.cost % 1_000_000}"
+    out.push_str(",\"cost_usd\":${r.used.cost / 1_000_000}.${std.text.repeat("0", 6 - part.len())}$part,\"cache\":{\"hit_rate\":")
+    push_rate(mut out, r.used.cached, r.used.input)
+    out.push_str(",\"missed\":${r.meter.missed}},\"calls\":{\"total\":${r.meter.calls},\"failed\":${r.meter.failed}},\"edits\":{\"total\":${r.meter.edits},\"first_try\":${r.meter.first_try}},\"tool_calls\":[")
+    let paths: Vec<str> = []
+    for i in 0..r.results.len() {
+        out.push_str(if i > 0 { ",{" } else { "{" })
+        push_result(mut out, r.results[i])
+        out.push_byte('}')
+        let path = r.results[i].path
+        if !path.is_empty() && !paths.contains(path) { paths.push(path.clone()) }
+    }
+    out.push_str("],\"files_changed\":[")
     for i in 0..paths.len() {
-        if i > 0 { out.push_str(",") }
+        if i > 0 { out.push_byte(',') }
         app.json.quote(mut out, paths[i])
     }
-    out.push_str("],\"duration_ms\":")
-    out.push_u64(duration)
-    out.push_str("}")
-    std.text.from_utf8_lossy(out.view_of())
+    out.push_str("],\"duration_ms\":${r.duration}}")
+    out.into_str_lossy()
 }

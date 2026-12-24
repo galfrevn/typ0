@@ -8,12 +8,14 @@
 int32_t sys_term_run(const uint8_t *cmd, size_t len);  // cmd ends in a zero byte
 int32_t sys_term_raw(void);      // raw mode, installs the signal handlers; 0 ok, -1 not a tty
 void sys_term_exit(const uint8_t *text, size_t len, int32_t code);  // cooked mode again, the last text, and the end
+void sys_watch_quit(void);       // from now on Ctrl+C and the like end a sys_wait with SYS_EV_QUIT and not the program
 uint32_t sys_term_size(void);    // cols << 16 | rows, 80x24 when unknown
 int32_t sys_is_tty(int32_t fd);  // 1 or 0
 void sys_watch_children(void);   // call before the first child: from then on sys_wait asks for them, and SIGCHLD ends it
 // Blocks until something is ready or timeout_ms passes (-1 = forever). Returns a bit set of SYS_EV_*.
 uint32_t sys_wait(int32_t timeout_ms);
 int64_t sys_stdin_read(uint8_t *buf, size_t cap);            // >0 bytes, 0 nothing now, -1 end of input
+int32_t sys_stdin_ready(int32_t timeout_ms);                 // 1 when a read would not block: data, or the end
 int32_t sys_stdout_write(const uint8_t *data, size_t len);   // writes everything, retries EINTR/EAGAIN; 0 ok
 uint64_t sys_now_ms(void);       // monotonic
 uint64_t sys_unix_ms(void);      // wall clock
