@@ -113,6 +113,7 @@ priv struct App {
     warned_context: bool = false
     /// Whose key `login` waits for, with a space after it; "" for the gateway.
     login_name: str = ""
+    check: app.login.Check = app.login.Check {}
     credits_h: i32 = -1
     credits_buf: std.bytes.Bytes = std.bytes.Bytes.new()
     theme: u64 = 0
@@ -1601,7 +1602,28 @@ priv fn app_apply_key(mut ui: App, text: str, now: u64) needs { std.sys.Fs, std.
     }
 }
 
-priv fn app_finish_login(mut ui: App, now: u64) needs { std.sys.Fs, std.sys.Env } {
+/// A key for the gateway is saved once the gateway has accepted it.
+priv fn app_check_key(mut ui: App, text: str, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    if text.contains(" ") {
+        app_apply_key(mut ui, text, now)
+        return
+    }
+    ui.check.stop()
+    ui.check = app.login.start(ui.a.cfg.base, text)
+    app_stick_note(mut ui, "Checking the key")
+}
+
+@inline(never)
+priv fn app_poll_key(mut ui: App, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    let key = ui.check.key.clone()
+    let .Some(v) = ui.check.poll() else { return }
+    app_clear_note(mut ui)
+    if v.keep { app_apply_key(mut ui, key, now) }
+    if v.good { app_flash_note(mut ui, v.text.clone(), now) } else { app_notice_block(mut ui, v.text, true) }
+    ui.paint_dirty = true
+}
+
+priv fn app_finish_login(mut ui: App, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     let raw = ui.comp.take()
     let key = raw.trim()
     ui.login = false
@@ -1611,7 +1633,7 @@ priv fn app_finish_login(mut ui: App, now: u64) needs { std.sys.Fs, std.sys.Env 
         ui.paint_dirty = true
         return
     }
-    app_apply_key(mut ui, "${ui.login_name}$key", now)
+    app_check_key(mut ui, "${ui.login_name}$key", now)
     ui.paint_dirty = true
 }
 
@@ -1722,7 +1744,7 @@ priv fn app_cmd_login(mut ui: App, is_login: bool, rest: str, now: u64) needs { 
     if is_login {
         let name = rest.trim()
         if !name.is_empty() && !app.providers.is_name(ui.a.cfg, name) {
-            app_apply_key(mut ui, name, now)
+            app_check_key(mut ui, name, now)
         } else {
             ui.login_name = if name.is_empty() { "" } else { "$name " }
             ui.login = true
@@ -2882,7 +2904,8 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
         if !ui.quit && ui.pending_eof {
             ui.quit = true
         }
-        if args.once && !ui.login {
+        if ui.check.busy() { app_poll_key(mut ui, now2) }
+        if args.once && !ui.login && !ui.check.busy() {
             if ui.login_name.is_empty() && ui.a.cfg.key.is_empty() { ui.exit_code = 1 }
             ui.quit = true
         }
@@ -2912,6 +2935,7 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
         ui.diff_h = -1
     }
     ui.catalog.stop()
+    ui.check.stop()
     if ui.clip_h >= 0 {
         app.sys.C.proc_kill(ui.clip_h)
         app.sys.C.proc_close(ui.clip_h)

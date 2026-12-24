@@ -1,0 +1,46 @@
+/// Asks the gateway about a key before it is saved.
+namespace app.login
+
+const LONGEST_MS: u64 = 10000
+
+pub struct Check { pub key: str = "", handle: i32 = -1, body: std.bytes.Bytes = std.bytes.Bytes.new(), until: u64 = 0 }
+
+pub struct Verdict { pub keep: bool = true, pub good: bool = true, pub text: str = "API key saved" }
+
+pub fn start(base: str, key: str) -> Check needs { app.sys.C } {
+    Check {
+        key: key.clone(), handle: app.sys.C.net_open("$base/credits", app.request.headers(key), ""),
+        until: std.u64.saturating_add(app.sys.C.now_ms(), LONGEST_MS),
+    }
+}
+
+/// None while the answer is on its way. Only a clear no throws the key away.
+pub fn Check.poll(mut c: Check) -> Option<Verdict> needs { app.sys.C } {
+    let status = if c.handle < 0 { -1 } else { app.sys.C.net_status(c.handle) }
+    let late = app.sys.C.now_ms() >= c.until
+    if status == 200 && !late {
+        let buf: [u8; 4096] = [0; 4096]
+        loop {
+            let n = app.sys.C.net_read(c.handle, mut buf)
+            if n < 0 { break }
+            if n == 0 { return .None }
+            if c.body.len() < 65536 { c.body.push_bytes(buf[0..n.to_u64()]) }
+        }
+    } else if status == 0 && !late { return .None }
+    c.stop()
+    c.key = ""
+    if status == 401 || status == 403 {
+        return .Some(Verdict { keep: false, good: false, text: "The gateway did not accept this key, so it is not saved. Make one at https://vercel.com/ai-gateway" })
+    }
+    if status <= 0 || late { return .Some(Verdict { good: false, text: "API key saved, but the gateway did not answer, so it is not checked" }) }
+    let left = app.credits.text(c.body.view_of())
+    if left.starts_with("$$0.00") { return .Some(Verdict { good: false, text: "API key saved, but it has no credits left. Add some at https://vercel.com/ai-gateway" }) }
+    .Some(if left.is_empty() { Verdict {} } else { Verdict { text: "API key saved · $left" } })
+}
+
+pub fn Check.busy(c: Check) -> bool { !c.key.is_empty() }
+
+pub fn Check.stop(mut c: Check) needs { app.sys.C } {
+    if c.handle >= 0 { app.sys.C.net_close(c.handle) }
+    c.handle = -1
+}

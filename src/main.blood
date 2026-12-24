@@ -18,7 +18,7 @@ pub fn main() -> u8 {
                 let cfg = app.config.load()
                 if args.prompt.is_empty() || app.providers.is_name(cfg, args.prompt) {
                     app.tui.run(args, cfg, cwd())
-                } else if app.providers.save_key(cfg, args.prompt) is .Some(_) { say("Key saved.\n"); 0 } else { std.sys.Stdio.eprintln("$NAME: could not save the key"); 1 }
+                } else { app_login(cfg, args.prompt) }
             }
             .Models => app_list_models(app.config.load()),
             .Sessions => app_list_sessions(),
@@ -62,6 +62,20 @@ priv fn app_list_models(cfg: app.config.Config) -> u8 needs { app.sys.C, std.sys
     }
     let _ = app.sys.C.stdout_write(out)
     if catalog.models.is_empty() { 1 } else { 0 }
+}
+
+@inline(never)
+priv fn app_login(cfg: app.config.Config, text: str) -> u8 needs { app.sys.C, std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let v = app.login.Verdict {}
+    if !text.contains(" ") {
+        let check = app.login.start(cfg.base, text)
+        while check.busy() {
+            if check.poll() is .Some(answer) { v = answer } else { let _ = app.sys.C.wait(500) }
+        }
+    }
+    if v.keep && app.providers.save_key(cfg, text) is .None { v = app.login.Verdict { keep: false, good: false, text: "could not save the key" } }
+    if v.good { say("${v.text}\n") } else { std.sys.Stdio.eprintln("$NAME: ${v.text}") }
+    if v.keep { 0 } else { 1 }
 }
 
 @inline(never)
