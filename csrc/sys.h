@@ -74,7 +74,7 @@ int32_t sys_clone(const uint8_t *from, size_t from_len, const uint8_t *to, size_
 int32_t sys_hold(const uint8_t *path, size_t len);  // locks a file until this program ends; -1 when another one has it
 // Deletes the folder `name` in `runs`, in a process of its own that may outlive this one.
 void sys_remove_run(const uint8_t *runs, size_t runs_len, const uint8_t *name, size_t name_len);
-void sys_forget_typed(void);  // what was typed before a question is no answer to it
+void sys_question(int32_t open);  // 1 before a question on the terminal, 0 after it; what was typed before is no answer to it
 
 // ---- search.c: parallel literal prefilter for the grep tool
 // rels is NUL-separated paths relative to root; hits is filled with 1 per rel. 0 ok, -1 fallback.
