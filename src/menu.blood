@@ -15,76 +15,28 @@ pub struct Menu {
     pub moved: bool = false
 }
 
-priv fn lower_byte(b: u8) -> u8 {
-    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
-}
-
-priv fn same_prefix(name: str, filter: str) -> bool {
-    if filter.len() > name.len() { return false }
-    for i in 0..filter.len() {
-        if lower_byte(name.byte(i)) != lower_byte(filter.byte(i)) { return false }
-    }
-    true
-}
-
-priv fn subseq_first(name: str, filter: str) -> Option<u64> {
-    let fi: u64 = 0
-    let i: u64 = 0
-    let first: u64 = 0
-    while i < name.len() && fi < filter.len() {
-        if lower_byte(name.byte(i)) == lower_byte(filter.byte(fi)) {
-            if fi == 0 { first = i }
-            fi += 1
-        }
-        i += 1
-    }
-    if fi == filter.len() { .Some(first) } else { .None }
-}
-
-priv fn is_word_byte(b: u8) -> bool {
-    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
-}
-
-priv fn is_word_start(name: str, at: u64) -> bool {
-    if at == 0 { return true }
-    !is_word_byte(name.byte(at - 1))
-}
-
 /// Indexes into `items` that match `filter`, best first.
 pub fn Menu.matches(m: Menu) -> Vec<u64> {
-    let out = Vec.new<u64>()
-    if m.filter.is_empty() {
-        for i in 0..m.items.len() { out.push(i) }
-        return out
+    let hits: Vec<app.search.Hit> = []
+    let low = std.text.ascii_lower_str(m.filter)
+    for i in 0..m.items.len() {
+        app.search.keep_best(mut hits, app.search.Hit { at: i, score: app.search.score(m.items[i].name, low) }, m.items.len())
     }
-    let n = m.items.len()
-    for bucket in 0..3 {
-        for i in 0..n {
-            let name = m.items[i].name
-            if subseq_first(name, m.filter) is .Some(first) {
-                let b = if same_prefix(name, m.filter) {
-                    0
-                } else if is_word_start(name, first) {
-                    1
-                } else {
-                    2
-                }
-                if b == bucket { out.push(i) }
-            }
-        }
-    }
-    out
+    // Letters that only stand in the right order count when nothing else does.
+    [h.at for h in hits if h.score >= app.search.WHOLE || hits[0].score < app.search.WHOLE]
 }
 
-priv fn window_start(top: u64, at: u64, n: u64, rows: u64) -> u64 {
-    let cap: u64 = if n <= rows { n } else if rows > 1 { rows - 1 } else { 1 }
-    if cap == 0 || n <= cap { return 0 }
-    let max_start = n - cap
-    let start = if top > max_start { max_start } else { top }
-    if at < start { start = at }
-    if at >= start + cap { start = at - cap + 1 }
-    if start > max_start { start = max_start }
-    start
+/// The matches on screen, from the first to behind the last. "↑ 3 more" and "↓ 3 more" take a row each.
+priv fn window(top: u64, at: u64, n: u64, rows: u64) -> (u64, u64) {
+    if n <= rows { return (0, n) }
+    let start = std.num.min(top, std.num.min(at, n - rows + 1))
+    loop {
+        let room = rows
+        if rows > 2 && start > 0 { room -= 1 }
+        if rows > 2 && start + room < n { room -= 1 }
+        if at < start + room { return (start, std.num.min(n, start + room)) }
+        start += 1
+    }
 }
 
 /// Moves the selection by `by` (negative is up), wrapping at the ends.
@@ -97,19 +49,24 @@ pub fn Menu.step(mut m: Menu, by: i64) {
     }
     if by != 0 { m.moved = true }
     let nn = n.to_i64()
-    let cur = (m.at % n).to_i64()
-    let shift = by % nn
-    let next = cur + shift
-    if next < 0 { next += nn }
-    if next >= nn { next -= nn }
-    m.at = next.to_u64()
-    m.top = window_start(m.top, m.at, n, m.rows)
+    m.at = (((m.at % n).to_i64() + by % nn + nn) % nn).to_u64()
+    m.top = window(m.top, m.at, n, m.rows).0
 }
 
 pub fn Menu.set_filter(mut m: Menu, text: str) {
     m.filter = text.clone()
     m.at = 0
     m.top = 0
+}
+
+/// Another list; the selection stays on its item.
+pub fn Menu.refill(mut m: Menu, move items: Vec<Item>) {
+    let was = if m.at > 0 && m.selected() is .Some(item) { item.value } else { "" }
+    m.items = items
+    let ms = m.matches()
+    m.at = 0
+    for i in 0..ms.len() { if !was.is_empty() && m.items[ms[i]].value == was { m.at = i } }
+    m.step(0)
 }
 
 pub fn Menu.selected(m: Menu) -> Option<Item> {
@@ -152,71 +109,23 @@ priv fn styled_line(mut out: Vec<str>, style: str, text: str, cols: u64) {
 }
 
 /// A fixed `rows` list block, so the view height does not move while filtering.
-priv fn item_rows(m: Menu, ms: Vec<u64>, cols: u64, mut out: Vec<str>) {
-    let rows = m.rows
-    if rows == 0 { return }
-    if ms.is_empty() {
-        styled_line(mut out, app.style.DIM, "  no matches", cols)
-        for _ in 1..rows { out.push("") }
-        return
-    }
+priv fn item_rows(m: Menu, cols: u64, mut out: Vec<str>) {
+    let ms = m.matches()
     let n = ms.len()
+    let full = out.len() + m.rows
+    if n == 0 { styled_line(mut out, app.style.DIM, "  no matches", cols) }
     let sel = if m.at < n { m.at } else { 0 }
-
     let name_w: u64 = 0
     let about_w: u64 = 0
-    for k in 0..n {
-        let item = m.items[ms[k]]
-        let nw = app.width.cells(item.name)
-        if nw > name_w { name_w = nw }
-        let aw = app.width.cells(item.about)
-        if aw > about_w { about_w = aw }
+    for k in ms {
+        name_w = std.num.max(name_w, app.width.cells(m.items[k].name))
+        about_w = std.num.max(about_w, app.width.cells(m.items[k].about))
     }
-
-    if n <= rows {
-        for k in 0..n {
-            item_line(m, ms[k], k == sel, name_w, about_w, cols, mut out)
-        }
-        for _ in n..rows { out.push("") }
-        return
-    }
-
-    let at = ms[sel]
-    let cap: u64 = if rows > 1 { rows - 1 } else { 1 }
-    let start = window_start(m.top, at, n, rows)
-    let up = start > 0
-    let down = start + cap < n
-    if rows >= 3 && up && down {
-        if cap > 1 { cap -= 1 }
-        if at >= start + cap { start = at - cap + 1 }
-        if at < start { start = at }
-        up = start > 0
-        down = start + cap < n
-    }
-    if rows == 2 && up && down { down = false }
-
-    let used: u64 = 0
-    if up {
-        let more: str = "  ↑ ${start} more"
-        styled_line(mut out, app.style.DIM, more, cols)
-        used += 1
-    }
-    let end = if start + cap > n { n } else { start + cap }
-    for k in start..end {
-        let sel_k = ms[sel]
-        item_line(m, ms[k], sel_k == ms[k], name_w, about_w, cols, mut out)
-        used += 1
-    }
-    let below = n - end
-    if down && below > 0 {
-        let more: str = "  ↓ ${below} more"
-        styled_line(mut out, app.style.DIM, more, cols)
-        used += 1
-    }
-    while used < rows {
-        out.push("")
-        used += 1
-    }
+    let (start, end) = window(m.top, sel, n, m.rows)
+    if start > 0 && m.rows > 2 { styled_line(mut out, app.style.DIM, "  ↑ $start more", cols) }
+    for k in start..end { item_line(m, ms[k], k == sel, name_w, about_w, cols, mut out) }
+    if end < n && m.rows > 2 { styled_line(mut out, app.style.DIM, "  ↓ ${n - end} more", cols) }
+    while out.len() < full { out.push("") }
 }
 
 priv fn item_line(m: Menu, idx: u64, selected: bool, name_w: u64, about_w: u64, cols: u64, mut out: Vec<str>) {
@@ -242,10 +151,10 @@ pub fn Menu.view(m: Menu, cols: u64) -> Vec<str> {
     let out = Vec.new<str>()
     let rule_text = std.text.repeat("─", cols)
     styled_line(mut out, app.style.RULE, rule_text, cols)
-    styled_line(mut out, app.style.DIM, m.title, cols)
+    // Typing filters; where the text is not in the input box, it stands here.
+    styled_line(mut out, app.style.DIM, if m.filter.is_empty() || m.filter.starts_with("/") { m.title } else { "${m.title}   ${m.filter}" }, cols)
     out.push("")
-    let ms = m.matches()
-    item_rows(m, ms, cols, mut out)
+    item_rows(m, cols, mut out)
     styled_line(mut out, app.style.RULE, rule_text, cols)
     styled_line(mut out, app.style.DIM, m.hint, cols)
     out
