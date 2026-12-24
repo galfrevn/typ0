@@ -1,7 +1,7 @@
 /// The agent loop as a state machine: no blocking calls, driven by `poll` after each `app.sys.C.wait`.
 namespace app.agent
 
-@derive(Copy, Eq) pub enum Phase { Idle, Waiting, Streaming, Tools, Approval, Question, Compacting }
+@derive(Copy, Eq) pub enum Phase { Idle, Waiting, Streaming, Tools, Approval, Question, Editor, Compacting }
 
 /// What changed since the last poll, for the TUI and for `ask`.
 pub enum Event {
@@ -149,6 +149,9 @@ pub struct Agent {
     approval_pos: i64 = -1
     ask_pos: i64 = -1
     ask_result: Option<app.types.ToolResult> = .None
+    /// The result of a change that the editor has yet to save.
+    held: Option<app.types.ToolResult> = .None
+    editor_asked: bool = false
     after_compact: AfterCompact = .Idle
     cancel_pending: bool = false
     fail_key: str = ""
@@ -227,6 +230,7 @@ pub fn Agent.poll(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, std.sys.
         .Tools => agent_poll_tools(mut a, mut out),
         .Approval => {}
         .Question => {}
+        .Editor => {}
         .Compacting => agent_poll_net(mut a, mut out),
     }
 }
@@ -271,6 +275,18 @@ pub fn Agent.question_done(mut a: Agent, move r: app.types.ToolResult) {
     a.phase = .Tools
 }
 
+/// In the phase `Editor`: the text of `undo.editor.path`, or that `undo.editor.unsaved` is saved. Without `ok`, `text` says why not.
+pub fn Agent.editor_answer(mut a: Agent, ok: bool, text: str) {
+    if a.phase != .Editor { return }
+    a.phase = .Tools
+    if std.mem.take(mut a.undo.editor.unsaved) is .None {
+        // What the editor cannot read may still be on disk.
+        if ok { a.undo.editor.text = .Some(text.clone()) }
+    } else if !ok {
+        a.held = .Some(agent_failed(.Edit, "The editor could not save ${a.undo.editor.path}: $text", "Not saved"))
+    }
+}
+
 /// Stops the stream or the command. The conversation stays valid.
 pub fn Agent.cancel(mut a: Agent) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     if a.phase == .Idle && !a.cancel_pending && a.net_h < 0 &&
@@ -296,7 +312,7 @@ pub fn Agent.cancel(mut a: Agent) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     }
     a.task_pos = -1
     a.task_used = app.types.Usage {}
-    if phase == .Tools || phase == .Approval || phase == .Question {
+    if phase == .Tools || phase == .Approval || phase == .Question || phase == .Editor {
         agent_interrupt_calls(mut a)
     } else if phase == .Streaming || phase == .Waiting {
         if a.job == .Chat {
@@ -570,6 +586,10 @@ priv fn agent_reset_attempt(mut a: Agent) {
     a.mcp_approval = false
     a.ask_pos = -1
     a.ask_result = .None
+    a.held = .None
+    a.editor_asked = false
+    a.undo.editor.text = .None
+    a.undo.editor.unsaved = .None
 }
 
 priv fn agent_schedule_retry(mut a: Agent) -> bool needs { app.sys.C } {
@@ -975,6 +995,7 @@ priv fn agent_record_result(mut a: Agent, pos: u64, mut r: app.types.ToolResult,
 needs { std.sys.Fs, std.sys.Env } {
     if pos >= a.calls.len() { return }
     let call = agent_call_of(a.calls[pos])
+    r.id = call.id.clone()
     agent_began(mut a, pos, call, mut out)
     agent_measure(mut a, call, r)
     agent_note_failure(mut a, call.name, call.args, mut r)
@@ -1162,7 +1183,7 @@ priv fn agent_complete_open_calls(mut a: Agent, mut out: Vec<Event>) needs { app
         let ready = a.calls[i].complete && !a.calls[i].done && !a.calls[i].begun && !a.calls[i].declined
         if ready {
             let call = agent_call_of(a.calls[i])
-            if agent_is_early(call.name) && agent_may_run(mut a, i, call) {
+            if agent_is_early(call.name) && !(call.name == "read" && a.undo.editor.reads) && agent_may_run(mut a, i, call) {
                 let r = app.tools.run(call, a.cwd, mut a.undo)
                 agent_record_result(mut a, i, mut r, mut out)
             }
@@ -1426,6 +1447,7 @@ priv fn agent_script_next(mut a: Agent) -> Option<app.types.ToolCall> {
 }
 
 priv fn agent_script_deliver(mut a: Agent, mut r: app.types.ToolResult, mut out: Vec<Event>) {
+    r.id = a.script_call.id.clone()
     let call = a.script_call.clone()
     r.tool = call.name.clone()
     agent_measure(mut a, call, r)
@@ -1468,6 +1490,11 @@ priv fn agent_script_advance(mut a: Agent, mut out: Vec<Event>) needs { app.sys.
     while going {
         if a.script is .None { return }
         if a.script_inflight || a.script_approval { return }
+        if std.mem.take(mut a.held) is .Some(saved) {
+            let r = saved
+            agent_script_deliver(mut a, mut r, mut out)
+            continue
+        }
         if !a.script_has {
             let nxt = agent_script_next(mut a)
             let .Some(call) = nxt else {
@@ -1506,7 +1533,9 @@ priv fn agent_script_advance(mut a: Agent, mut out: Vec<Event>) needs { app.sys.
             a.script_inflight = true
             return
         }
+        if agent_ask_editor(mut a, call) { return }
         let r = agent_run_now(mut a, call)
+        if agent_hold(mut a, r) { return }
         agent_script_deliver(mut a, mut r, mut out)
     }
 }
@@ -1526,6 +1555,10 @@ priv fn agent_poll_tools(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, s
         if a.script is .Some(_) {
             agent_script_advance(mut a, mut out)
             if a.script is .Some(_) { return }
+        }
+        if std.mem.take(mut a.held) is .Some(saved) {
+            let r = saved
+            agent_record_result(mut a, a.tool_cursor, mut r, mut out)
         }
         if a.mcp_pos >= 0 || a.task_pos >= 0 { break }
         if a.tool_cursor >= a.calls.len() { break }
@@ -1568,7 +1601,10 @@ priv fn agent_poll_tools(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, s
             agent_start_ask(mut a, pos, call, mut out)
             if a.phase == .Question { return }
         } else {
+            if a.undo.editor.reads || a.undo.editor.writes { agent_began(mut a, pos, call, mut out) }
+            if agent_ask_editor(mut a, call) { return }
             let r = agent_run_now(mut a, call)
+            if agent_hold(mut a, r) { return }
             agent_record_result(mut a, pos, mut r, mut out)
         }
         a.tool_cursor += 1
@@ -1719,9 +1755,32 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     false
 }
 
+/// Asks the editor for the file that `call` works on. False when there is nothing to wait for.
+@inline(never)
+priv fn agent_ask_editor(mut a: Agent, call: app.types.ToolCall) -> bool needs { std.sys.Env } {
+    let change = call.name == "write" || call.name == "edit"
+    if a.editor_asked || !a.undo.editor.reads || !(call.name == "read" || (change && a.undo.editor.writes)) { return false }
+    let path = app.json.text_at(call.args, "path") ?? ""
+    if path.is_empty() { return false }
+    a.undo.editor.path = app.files.resolve(path, a.cwd)
+    a.editor_asked = true
+    a.phase = .Editor
+    true
+}
+
+/// Keeps the result of a change until the editor has saved it. False when it saves nothing.
+priv fn agent_hold(mut a: Agent, r: app.types.ToolResult) -> bool {
+    if a.undo.editor.unsaved is .None { return false }
+    a.held = .Some(r.clone())
+    a.phase = .Editor
+    true
+}
+
 /// Runs a call that ends at once.
 @inline(never)
 priv fn agent_run_now(mut a: Agent, call: app.types.ToolCall) -> app.types.ToolResult needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    a.editor_asked = false
+    defer a.undo.editor.text = .None
     if call.name != "job" { return app.tools.run(call, a.cwd, mut a.undo) }
     if (app.json.text_at(call.args, "action") ?? "") == "start" {
         return app.monitor.Jobs.start(mut a.jobs, call.args, a.cwd.clone())
