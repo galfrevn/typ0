@@ -119,7 +119,7 @@ static const char *events_of(const char *text) {
 }
 
 /* The model calls two tools, and answers once their results are back. */
-static void reply(FILE *client, const char *body, int page, int known) {
+static void reply(FILE *client, const char *body, int page, int known, int head) {
     const char *kind = page ? "text/html" : "application/json", *content = page ? PAGE : models;
     if (!known || (*body && refusal)) {
         const char *why = known ? refusal : "401 Unauthorized\r\n\r\n{\"error\":{\"message\":\"Authentication failed.\"}}";
@@ -133,6 +133,8 @@ static void reply(FILE *client, const char *body, int page, int known) {
         content = strstr(body, TOOL_RESULT) || strstr(body, "was cut off") ? last_reply : first_reply;
     }
     fprintf(client, "HTTP/1.1 200 OK\r\ncontent-type: %s\r\ncontent-length: %zu\r\n\r\n", kind, strlen(content));
+    /* typ0 opens its connection with a HEAD. A body after it would be read as the answer to the prompt that follows. */
+    if (head) content = "";
     for (const char *next; *content; content = next) {
         const char *end = strstr(content, "\n\n");
         next = end ? end + 2 : content + strlen(content);
@@ -146,9 +148,10 @@ static void *serve(void *arg) {
     FILE *in = fdopen((int)(long)arg, "r"), *out = fdopen(dup((int)(long)arg), "w");
     char line[4096], path[128] = "", *body = calloc(1, sizeof last_request);
     size_t length = 0;
-    int page = 0, open = 0, known = 0;
+    int page = 0, open = 0, known = 0, head = 0;
     while (fgets(line, sizeof line, in)) {
         if (!strncmp(line, "GET ", 4)) page = !strncmp(line + 4, "/page", 5);
+        if (strstr(line, " HTTP/1.1")) head = !strncmp(line, "HEAD ", 5);
         if (strstr(line, " HTTP/1.1")) snprintf(path, sizeof path, "%s", strchr(line, '/')), path[strcspn(path, " ")] = 0;
         if (!strncasecmp(line, "authorization: Bearer ", 22) && strlen(keys_sent) + sizeof path + strlen(line) < sizeof keys_sent) sprintf(keys_sent + strlen(keys_sent), "%s %s", path, line + 22);
         if (strstr(line, " HTTP/1.1")) open = page || strstr(line, "/models"), known = 0;
@@ -158,7 +161,7 @@ static void *serve(void *arg) {
         if (length >= sizeof last_request || fread(body, 1, length, in) != length) break;
         body[length] = 0;
         if (length) strcpy(last_request, body);
-        reply(out, body, page, open || known || !wanted_key);
+        reply(out, body, page, open || known || !wanted_key, head);
         length = 0;
     }
     fclose(in);
