@@ -402,7 +402,9 @@ priv fn parse_delta(
     loop {
         let .Some(k) = s.next_key() else { break }
         if key_is(src, k.0, k.1, "content") {
+            let from = s.at
             let text: str = s.value_str()
+            if from < s.at && src[from] == '[' { parse_parts(src, from, s.at, mut out) }
             if text.len() > 0 {
                 if d.loose { split_text(mut d, text, mut out) } else { out.push(.Text(text)) }
             }
@@ -419,6 +421,18 @@ priv fn parse_delta(
             parse_tool_calls(mut s, src, mut d, mut out)
         } else {
             s.skip()
+        }
+    }
+}
+
+/// Mistral's text and thoughts: [{"type":"thinking","thinking":[{"type":"text","text":"…"}]},{"type":"text","text":"…"}].
+priv fn parse_parts(src: [u8], from: u64, to: u64, mut out: Vec<app.types.StreamEvent>) {
+    for item in app.json.array_items(src, from, to) ?? [] {
+        let one = std.text.from_utf8_lossy(src[item.0..item.1])
+        if app.json.text_at(one, "text") is .Some(text) { out.push(.Text(text)) }
+        let thoughts = app.json.raw_at(one, "thinking")
+        for part in app.json.array_items(thoughts, 0, thoughts.len()) ?? [] {
+            out.push(.Reasoning(app.json.text_at(thoughts[part.0..part.1], "text") ?? ""))
         }
     }
 }
@@ -602,6 +616,11 @@ priv fn parse_tool_call(
                     }
                 }
             } else { s.skip() }
+        } else if key_is(src, k.0, k.1, "extra_content") {
+            // Google refuses the next step without the signature of its thoughts.
+            let from = s.at
+            s.skip()
+            if from < s.at && !s.bad { out.push(.Sealed { signed: false, fields: "\"extra_content\":${std.text.from_utf8_lossy(src[from..s.at])}" }) }
         } else {
             s.skip()
         }
@@ -748,6 +767,8 @@ priv fn parse_stream_error(mut s: Scan, src: [u8], mut out: Vec<app.types.Stream
 /// Readable text for a non-200 answer of `who`: status and the provider's message.
 pub fn error_text(who: str, status: i32, body: [u8]) -> str {
     let detail: str = plain(error_detail(body))
+    // Google and xAI say so of a wrong key.
+    let status = if status == 400 && detail.contains("API key") { 401 } else { status }
     let lead: str = if status == 429 && no_credit(detail) { "Out of credits" } else { status_lead(who, status) }
     let out = if detail.is_empty() { lead } else { "$lead: $detail" }
     // The gateway's own words often have a better link.
