@@ -107,12 +107,28 @@ pub fn Undo.recall(mut u: Undo, msgs: Vec<app.types.Msg>, at: u64, cwd: str) nee
 pub fn Undo.not_saved(mut u: Undo) { u.seen = std.mem.take(mut u.editor.known) }
 
 /// Around a command: what it changes in a git repository can be taken back too.
-pub fn Undo.before(mut u: Undo, command: str, cwd: str) needs { app.sys.C, std.sys.Fs, std.sys.Env } { u.watch.before(mut u.log, command, cwd) }
+pub fn Undo.before(mut u: Undo, command: str, cwd: str) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    u.watch.wide = u.is_wide(command)
+    u.watch.before(mut u.log, command, cwd)
+}
 
 /// Once the command has ended: at the latest before anything else may change files. Costs nothing when that is done already.
 pub fn Undo.after(mut u: Undo) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     u.watch.after(mut u.log)
     if !u.named.is_empty() { u.log.compare(std.mem.take(mut u.named)) }
+}
+
+/// Whether a command can delete or overwrite much, so that the look before and after it may take longer.
+pub fn Undo.is_wide(u: Undo, command: str) -> bool { !u.log.session.is_empty() && !app.shell.read_only(command) && app.permit.destroys(command) }
+
+/// Whether the look after such a command is still to come.
+pub fn Undo.owes_look(u: Undo) -> bool { u.watch.open && u.watch.wide }
+
+/// Before a question about such a command: "" when /undo could take it back.
+pub fn Undo.try_look(mut u: Undo, command: str, cwd: str) -> str needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    u.before(command, cwd)
+    u.watch.open = false
+    u.notice()
 }
 
 /// What the user should know about it, once.

@@ -1,7 +1,7 @@
 /// Command line arguments.
 namespace app.cli
 
-pub enum Action { Tui, Ask, Fleet, Commit, Pr, Help, Version, Login, Models, Sessions, Acp, Upgrade, Bad(str) }
+pub enum Action { Tui, Ask, Fleet, Commit, Pr, Help, Version, Login, Models, Sessions, Acp, Upgrade, Doctor, Bad(str) }
 
 pub struct Args {
     pub action: Action = .Tui
@@ -54,6 +54,7 @@ priv const HELP: str = r#"usage:
   models                  list available models
   sessions                list saved sessions
   upgrade                 replace this program with the newest release
+  doctor [--json]         check that everything works here
   acp                     serve an editor over the Agent Client Protocol
 
 options:
@@ -105,7 +106,7 @@ priv const VALUES: u64 = 18
 /// Which commands know the option: 'k' ask, 'f' each and race, 'b' both, ' ' the others too.
 priv const KNOWN_BY: str = "          kkbff            kkbbffffff "
 
-priv const COMMANDS: [str; 12] = ["ask", "each", "race", "commit", "pr", "login", "models", "sessions", "acp", "upgrade", "help", "version"]
+priv const COMMANDS: [str; 13] = ["ask", "each", "race", "commit", "pr", "login", "models", "sessions", "acp", "upgrade", "doctor", "help", "version"]
 
 pub fn parse(argv: Vec<str>) -> Args {
     let a = Args {}
@@ -157,10 +158,10 @@ pub fn parse(argv: Vec<str>) -> Args {
     if command == "version" { return Args { action: .Version } }
     a.race = command == "race"
     a.action = if command == "ask" { .Ask } else if command == "each" || a.race { .Fleet } else if command == "commit" { .Commit } else if command == "pr" { .Pr } else if command == "login" { .Login }
-        else if command == "models" { .Models } else if command == "sessions" { .Sessions } else if command == "acp" { .Acp } else if command == "upgrade" { .Upgrade } else { .Tui }
+        else if command == "models" { .Models } else if command == "sessions" { .Sessions } else if command == "acp" { .Acp } else if command == "upgrade" { .Upgrade } else if command == "doctor" { .Doctor } else { .Tui }
     if by == 'k' && !(a.action is .Ask) { return bad("$only only works with ask") }
     if by == 'f' && !(a.action is .Fleet) { return bad("$only only works with each and race") }
-    if by == 'b' && !(a.action is .Ask) && !(a.action is .Fleet) { return bad("$only only works with ask, each and race") }
+    if by == 'b' && !(a.action is .Ask) && !(a.action is .Fleet) && !(a.action is .Doctor && a.json) { return bad("$only only works with ask, each and race") }
     if a.action is .Fleet && (a.pick || !a.resume.is_empty() || !a.images.is_empty()) { return bad("$command knows neither --resume nor --image; -c goes on with a run") }
     if a.action is .Ask {
         if a.pick { return bad("--resume needs a session id or \"last\" here") }
@@ -171,7 +172,7 @@ pub fn parse(argv: Vec<str>) -> Args {
     }
     // An editor starts its own command line with "login" at the end.
     if a.action is .Acp && words.len() == 1 && words[0] == "login" { return Args { action: .Login, once: true } }
-    if (a.action is .Acp || a.action is .Upgrade || a.action is .Models || a.action is .Sessions) && !words.is_empty() { return bad("unexpected argument ${words[0]}") }
+    if (a.action is .Acp || a.action is .Upgrade || a.action is .Models || a.action is .Sessions || a.action is .Doctor) && !words.is_empty() { return bad("unexpected argument ${words[0]}") }
     if a.action is .Tui && options && words.len() == 1 && !a.pick {
         let near = closest(words[0], COMMANDS)
         if words[0].len() > 3 && distance(words[0], near) <= words[0].len() / 5 {

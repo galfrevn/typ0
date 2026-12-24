@@ -442,6 +442,21 @@ static void undo(void) {
     close_session(pid, fd);
 }
 
+/* More files than a harmless command may change. */
+static void undo_many(void) {
+    int fd;
+    first_reply = CALL("0", "bash", "{\\\"command\\\":\\\"rm -rf d; ls\\\"}") FINISH("tool_calls");
+    last_reply = ANSWER;
+    pid_t pid = open_session("many", "mkdir d; seq 1500 | split -a 3 -l 1 - d/x; git init -q; git add .; "
+                                     "git -c user.name=smoke -c user.email=smoke commit -q -m one; ", &fd);
+    type(fd, "tidy up\r");
+    check(shows(fd, "finished.", 20) && !*file("many/d/xaaa"), "a command deletes a folder of 1500 files", seen);
+    usleep(300000);
+    type(fd, "/undo\r");
+    check(shows(fd, "brings it back", 20) && !strcmp(file("many/d/xaaa"), "1\n") && !strcmp(file("many/d/xcfr"), "1500\n"), "/undo brings all of them back", seen);
+    close_session(pid, fd);
+}
+
 static void diff(void) {
     int fd;
     pid_t pid = open_session("diff", "git init -q; echo 'foo()' > a.js; git add a.js; git -c user.name=smoke -c user.email=smoke commit -q -m one; "
@@ -611,6 +626,24 @@ static void codes(void) {
         "an answer that does not fit the schema ends with code 6");
 }
 
+/* One answer for the release, the models and the credits. */
+static void doctor(void) {
+    static const char *const ALL = "{\"tag_name\":\"v99.0.0\",\"balance\":\"5\",\"total_used\":\"1.5\",\"data\":[{\"id\":\"smoke/model\"}]}";
+    int fd;
+    models = ALL;
+    ask("doctor", "echo '{\"mcpServers\":{\"x\":{\"command\":\"sh\",\"args\":[\"-c\",\"echo yes > started\"]}}}' > .mcp.json; mkdir \"$HOME/.typ0\"; echo '{\"model\":' > \"$HOME/.typ0/config.json\"; "
+        "export AI_GATEWAY_API_KEY=not-to-be-shown TYP0_RELEASES=${TYP0_BASE_URL%/v1}; exec \"$TYP0\" doctor -m smoke/model", ANSWER, ANSWER, 0, "the doctor ends with code 0 when typ0 can work");
+    check(strstr(seen, "accepted, $5.00 left") && strstr(seen, "v99.0.0 is out") && strstr(seen, "not valid JSON"), "it names the credits, the new version and the broken settings", seen);
+    check(strstr(seen, "1 wait for your yes") && !*file("doctor/started"), "it starts no server of the project", seen);
+    ask("doctor-json", "export AI_GATEWAY_API_KEY=not-to-be-shown TYP0_RELEASES=${TYP0_BASE_URL%/v1}; exec \"$TYP0\" doctor --json", ANSWER, ANSWER, 1, "a model that is missing makes that code 1");
+    check(strstr(seen, "{\"state\":\"fail\",\"name\":\"model\",") && !strstr(seen, "not-to-be-shown") && !strstr(seen, root), "as JSON it names the model, but neither key nor home folder", seen);
+    pid_t pid = open_session("doctor-session", "export TYP0_RELEASES=${TYP0_BASE_URL%/v1}; ", &fd);
+    type(fd, "/doctor\r");
+    check(shows(fd, "The gateway answers", 10) && shows(fd, "with /model", 10), "/doctor shows the same in a session", seen);
+    close_session(pid, fd);
+    models = MODELS;
+}
+
 /* A broken program may take the address of the real gateway: as its proxy, this one hears of that. */
 static void address(void) {
     int before = connections;
@@ -727,10 +760,10 @@ static const struct {
     void (*run)(void);
 } CASES[] = {
     {"refused", start_refused}, /* it takes the longest, so the others run meanwhile */
-    {"headless", headless}, {"interactive", interactive}, {"keys", keys}, {"page", page}, {"comment", comment}, {"long", long_reply}, {"undo", undo},
+    {"headless", headless}, {"interactive", interactive}, {"keys", keys}, {"page", page}, {"comment", comment}, {"long", long_reply}, {"undo", undo}, {"many", undo_many},
     {"diff", diff}, {"resume", resume}, {"theme", theme}, {"earlier", earlier}, {"upgrade", upgrade}, {"each", each}, {"secrets", secrets}, {"pr", pull_request},
     {"tricks", tricks}, {"git-settings", git_settings}, {"other-git", other_git}, {"strict", strict},
-    {"codes", codes}, {"broken", broken}, {"endless", endless}, {"login", sign_in}, {"address", address}, {"key", key}, {"starts", starts}, {"refused", refused},
+    {"codes", codes}, {"doctor", doctor}, {"broken", broken}, {"endless", endless}, {"login", sign_in}, {"address", address}, {"key", key}, {"starts", starts}, {"refused", refused},
 };
 
 int main(int argc, char **argv) {
