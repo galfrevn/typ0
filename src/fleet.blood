@@ -94,8 +94,9 @@ priv struct Fleet {
     pauses: u64 = 0
     turn: u64 = 0
     gap: u64 = 0
-    /// Why nothing more starts.
+    /// Why nothing more starts, and the exit code for it.
     stop: str = ""
+    code: u8 = 0
     last_error: str = ""
     same_errors: u64 = 0
     journal: str = ""
@@ -134,7 +135,7 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     let input = std.sys.Stdio.read_all_bytes(64 * 1024 * 1024) ?? std.bytes.Bytes.new()
     read_items(mut f, std.text.from_utf8_lossy(input.view_of()))
     open_journal(mut f)
-    f.live = std.sys.Stdio.is_tty(2)
+    f.live = std.sys.Stdio.is_tty(2) && app.style.colors()
     f.results = f.o.json || !std.sys.Stdio.is_tty(1)
     f.system = app.prompt.system(f.cwd, f.cfg.model)
     f.system.push("\n# One of many\n\nYou are one of several agents that work in this folder at the same time, each on one item of a list. Change only what your item needs. Do not format, build or repair other files, and run no git command that changes files, the index or history. Nobody can answer questions. End with one short sentence about the result.\n")
@@ -163,7 +164,7 @@ In the prompt and the check {} stands for the line, {/} for its file name, {.} f
   -m, -e, --mode, --full-access  as for ask
 
 Results go to standard output as JSON lines, progress to standard error.
-Exit code: 0 all lines done, 1 some failed, 2 wrong usage, 3 stopped at a limit, 130 interrupted.
+Exit codes: 0 all lines done, 1 some failed, 2 wrong usage, 4 --max-cost, 5 --max-time, 130 interrupted.
 "
 }
 
@@ -231,15 +232,15 @@ priv fn set_option(mut o: Options, mut cfg: app.config.Config, name: str, value:
         return value == "0" || number > 0
     }
     if name == "--max-cost" {
-        o.max_cost = micros(value)
+        o.max_cost = app.cli.dollars(value)
         return o.max_cost > 0
     }
     if name == "--max-time" {
-        o.max_ms = millis(value)
+        o.max_ms = app.cli.duration(value)
         return o.max_ms > 0
     }
     if name == "--timeout" {
-        o.agent_ms = millis(value)
+        o.agent_ms = app.cli.duration(value)
         return o.agent_ms > 0
     }
     if name == "--check" {
@@ -259,37 +260,6 @@ priv fn set_option(mut o: Options, mut cfg: app.config.Config, name: str, value:
         return false
     }
     !value.is_empty()
-}
-
-/// "1.50" or "$1.50" in millionths, 0 when it is something else.
-priv fn micros(s: str) -> u64 {
-    let total: u64 = 0
-    let unit: u64 = 1_000_000
-    let dot = false
-    let from: u64 = if s.starts_with("$") { 1 } else { 0 }
-    for i in from..s.len() {
-        let c = s.byte(i)
-        if c == '.' && !dot {
-            dot = true
-            continue
-        }
-        if c < '0' || c > '9' || total > 1_000_000_000_000 { return 0 }
-        let digit = (c - '0').to_u64()
-        if dot {
-            unit /= 10
-            total += digit * unit
-        } else {
-            total = total * 10 + digit * 1_000_000
-        }
-    }
-    total
-}
-
-/// "90", "90s", "15m" or "2h" in milliseconds, 0 when it is something else.
-priv fn millis(s: str) -> u64 {
-    let unit: u64 = if s.ends_with("h") { 3_600_000 } else if s.ends_with("m") { 60_000 } else { 1000 }
-    let n = if s.ends_with("h") || s.ends_with("m") || s.ends_with("s") { s.len() - 1 } else { s.len() }
-    std.u64.saturating_mul(std.text.parse_u64(s[0..n]) ?? 0, unit)
 }
 
 // ---- lines
@@ -444,7 +414,7 @@ priv fn write_journal(mut f: Fleet, item: str, ok: bool) needs { std.sys.Fs } {
 
 priv fn work(mut f: Fleet) -> u8 needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     let agents = std.num.min(f.o.jobs, f.items.len())
-    app.sys.C.term_watch()
+    app.sys.C.watch_quit()
     app.sys.C.fleet_room(agents.to_i32())
     f.started = app.sys.C.now_ms()
     measure_screen(mut f)
@@ -475,7 +445,7 @@ priv fn work(mut f: Fleet) -> u8 needs { app.sys.C, std.sys.Fs, std.sys.Env, std
     for i in 0..agents { dismiss(mut f, i) }
     summary(mut f, interrupted)
     if interrupted { return 130 }
-    if !f.stop.is_empty() { return 3 }
+    if f.code > 0 { return f.code }
     if f.bad > 0 { 1 } else { 0 }
 }
 
@@ -520,9 +490,16 @@ priv fn pause_ms(f: Fleet, now: u64) -> i32 needs { app.sys.C } {
 
 priv fn check_limits(mut f: Fleet, now: u64) {
     if !f.stop.is_empty() { return }
-    if f.o.max_cost > 0 && cost_now(f) >= f.o.max_cost { f.stop = "Stopped at the cost limit" }
-    if f.o.max_ms > 0 && now >= f.started + f.o.max_ms { f.stop = "Stopped at the time limit" }
-    if f.good == 0 && f.same_errors >= 3 { f.stop = "Stopped, because every agent fails" }
+    if f.o.max_cost > 0 && cost_now(f) >= f.o.max_cost {
+        f.stop = "Stopped at the cost limit"
+        f.code = 4
+    } else if f.o.max_ms > 0 && now >= f.started + f.o.max_ms {
+        f.stop = "Stopped at the time limit"
+        f.code = 5
+    } else if f.good == 0 && f.same_errors >= 3 {
+        f.stop = "Stopped, because every agent fails"
+        f.code = 1
+    }
     if f.stop.is_empty() { return }
     for i in 0..f.team.len() { f.team[i].until = 0 }
 }
@@ -682,7 +659,10 @@ priv fn finish(mut f: Fleet, i: u64, ok: bool, now: u64) needs { app.sys.C, std.
     if f.results {
         let row = result_json(f, f.team[i], ok, now)
         // Whoever read the results has gone.
-        if app.sys.C.stdout_write(row) != 0 { f.stop = "Stopped, because nobody reads the results" }
+        if app.sys.C.stdout_write(row) != 0 {
+            f.stop = "Stopped, because nobody reads the results"
+            f.code = 1
+        }
     }
     let line = done_line(f, f.team[i], ok, now)
     dismiss(mut f, i)
@@ -762,7 +742,7 @@ priv fn note_read(mut f: Fleet, item: u64, path: str) {
 priv fn ask_file(mut f: Fleet, i: u64, call: app.types.ToolCall, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     let change = call.name == "write" || call.name == "edit"
     if !change || app.permit.check(f.cfg.mode, call, f.cwd) != .Run {
-        f.team[i].agent.answer(2)
+        f.team[i].agent.refuse(app.ask.NOT_APPROVED, "")
         return
     }
     f.team[i].want = real_path(call.args, f.cwd)
