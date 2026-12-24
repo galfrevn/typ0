@@ -442,6 +442,21 @@ static void undo(void) {
     close_session(pid, fd);
 }
 
+/* More files than a harmless command may change. */
+static void undo_many(void) {
+    int fd;
+    first_reply = CALL("0", "bash", "{\\\"command\\\":\\\"rm -rf d; ls\\\"}") FINISH("tool_calls");
+    last_reply = ANSWER;
+    pid_t pid = open_session("many", "mkdir d; seq 1500 | split -a 3 -l 1 - d/x; git init -q; git add .; "
+                                     "git -c user.name=smoke -c user.email=smoke commit -q -m one; ", &fd);
+    type(fd, "tidy up\r");
+    check(shows(fd, "finished.", 20) && !*file("many/d/xaaa"), "a command deletes a folder of 1500 files", seen);
+    usleep(300000);
+    type(fd, "/undo\r");
+    check(shows(fd, "brings it back", 20) && !strcmp(file("many/d/xaaa"), "1\n") && !strcmp(file("many/d/xcfr"), "1500\n"), "/undo brings all of them back", seen);
+    close_session(pid, fd);
+}
+
 static void diff(void) {
     int fd;
     pid_t pid = open_session("diff", "git init -q; echo 'foo()' > a.js; git add a.js; git -c user.name=smoke -c user.email=smoke commit -q -m one; "
@@ -725,7 +740,7 @@ static const struct {
     void (*run)(void);
 } CASES[] = {
     {"refused", start_refused}, /* it takes the longest, so the others run meanwhile */
-    {"headless", headless}, {"interactive", interactive}, {"keys", keys}, {"page", page}, {"comment", comment}, {"long", long_reply}, {"undo", undo},
+    {"headless", headless}, {"interactive", interactive}, {"keys", keys}, {"page", page}, {"comment", comment}, {"long", long_reply}, {"undo", undo}, {"many", undo_many},
     {"diff", diff}, {"resume", resume}, {"theme", theme}, {"earlier", earlier}, {"upgrade", upgrade}, {"each", each}, {"secrets", secrets}, {"tricks", tricks},
     {"git-settings", git_settings}, {"other-git", other_git}, {"strict", strict},
     {"codes", codes}, {"doctor", doctor}, {"broken", broken}, {"endless", endless}, {"login", sign_in}, {"address", address}, {"key", key}, {"starts", starts}, {"refused", refused},
