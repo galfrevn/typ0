@@ -131,8 +131,16 @@ priv fn early(ir: str) -> str fails { Missing } {
     out
 }
 
+/// A function with more lines than this stays one, even when only one place calls it: inlined it makes the frame of its caller larger, and
+/// code that reaches far into a frame packs worse than the call.
+const LONG: u64 = 500
+
 priv fn push_function(mut out: str, header: str, body: str) {
-    out.push(header.replace(" align 64 {", " {"))
+    let start = header.replace(" align 64 {", " {")
+    let attributes = std.text.rfind(start, " #") ?? start.len() - 3
+    out.push(start[0..attributes])
+    if std.text.count(body, "\n") > LONG && !start.contains(" noinline ") { out.push(" noinline") }
+    out.push(start[attributes..])
     if move stub(header) is .Some(instructions) {
         out.push("  $instructions\n}\n")
     } else {
@@ -374,6 +382,7 @@ priv fn late(ir: str) -> str {
             let edits: Vec<Edit> = []
             skip_tests(body, drops, mut edits)
             if !ir[at..line_end(ir, at)].contains(" @typ0_") { share_views(body, mut views, mut edits) }
+            share_boundaries(body, mut edits)
             push_edited(mut out, body, mut edits)
         } else {
             out.push(ir[at..end])
@@ -381,6 +390,7 @@ priv fn late(ir: str) -> str {
         at = end
     }
     out.push(SHARED_VIEW)
+    out.push(SHARED_BOUNDARY)
     out
 }
 
@@ -443,6 +453,48 @@ const SHARED_VIEW: str = """
     }
 
     """
+
+/// Stops the program unless a text may be cut at this byte: at its end, or where a character starts.
+const SHARED_BOUNDARY: str = """
+
+    define internal preserve_mostcc void @typ0_boundary(ptr readonly captures(none) %p, i64 %at, i64 %len) minsize optsize noinline nounwind {
+      %end = icmp eq i64 %at, %len
+      br i1 %end, label %good, label %look
+    look:
+      %bp = getelementptr inbounds i8, ptr %p, i64 %at
+      %b = load i8, ptr %bp, align 1
+      %inside = icmp slt i8 %b, -64
+      br i1 %inside, label %bad, label %good
+    bad:
+      call void @llvm.trap()
+      unreachable
+    good:
+      ret void
+    }
+
+    """
+
+/// Replaces the tests that a cut in a text is not inside a character by one call. The block that looked at the byte stays, unreachable.
+priv fn share_boundaries(body: str, mut edits: Vec<Edit>) {
+    let at: u64 = 0
+    while move next_match(body, at, body.len(), "  br i1 %uend_*, label %*, label %uchk_*") is .Some(branch) {
+        at = branch.to + 1
+        let good = branch.parts[1]
+        let (from, to) = block(body, 0, "uchk_${branch.parts[2]}")
+        // Others get there too, with values of their own.
+        if body[from..to].contains(" = phi ") { continue }
+        let .Some(leave) = next_match(body, from, to, "  br i1 %uc_*, label %ubad_*, label %*") else { continue }
+        let .Some(compare) = definition(body, "%uc_${leave.parts[0]}", "icmp slt i8 *, -64") else { continue }
+        let .Some(byte) = definition(body, compare.parts[0], "load i8, ptr *, align 1") else { continue }
+        let .Some(end) = definition(body, "%uend_${branch.parts[0]}", "icmp eq i64 *, *") else { continue }
+        // Without a distance it is the first byte of the text, and the cut is at 0.
+        let step = definition(body, byte.parts[0], "getelementptr *i8, ptr *, i64 *")
+        let (text, place) = if step is .Some(s) { (s.parts[1].clone(), s.parts[2].clone()) } else { (byte.parts[0].clone(), "0") }
+        let len = if end.parts[0] == place { end.parts[1] } else if end.parts[1] == place { end.parts[0] } else { continue }
+        if leave.parts[2] != good || byte.from < from || byte.from > to { continue }
+        replace_line(mut edits, branch, "  call preserve_mostcc void @typ0_boundary(ptr $text, i64 $place, i64 $len)\n  br label %$good\n")
+    }
+}
 
 /// Replaces the selects that take apart a str, inline or not, by a call that returns its address and length.
 priv fn share_views(body: str, mut count: u64, mut edits: Vec<Edit>) {
