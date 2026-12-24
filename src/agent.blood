@@ -142,6 +142,8 @@ pub struct Agent {
     pub max_steps: u64 = 200
     pub max_cost: u64 = 0
     pub limit: Limit = .None
+    /// Without tools it is one request and one answer.
+    pub tools: bool = true
     /// False keeps the conversation out of ~/.typ0.
     pub save: bool = true
 
@@ -486,7 +488,7 @@ pub fn Agent.poll_jobs(mut a: Agent) -> Vec<str> needs { app.sys.C } {
     notes
 }
 
-pub fn Agent.jobs_items(a: Agent) -> Vec<app.menu.Item> {
+pub fn Agent.jobs_items(a: Agent) -> Vec<app.menu.Item> needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     let rows = app.monitor.Jobs.rows(a.jobs, 1000u64)
     let items: Vec<app.menu.Item> = []
     for r in rows {
@@ -495,12 +497,18 @@ pub fn Agent.jobs_items(a: Agent) -> Vec<app.menu.Item> {
             items.push(app.menu.Item { name: r.clone(), about: "", tail: "", value: "${id}" })
         }
     }
+    for job in app.detached.running(a.cwd, "") {
+        items.push(app.menu.Item { name: "job ${job.id()} (${app.picker.clean(job.command)})", about: "goes on after the session", value: "${job.id()}" })
+    }
     items
 }
 
-pub fn Agent.job_log(a: Agent, id: u64) -> app.types.ToolResult { app.monitor.Jobs.log(a.jobs, id) }
+pub fn Agent.job_log(a: Agent, id: u64) -> app.types.ToolResult needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    if app.detached.call("read", id, a.cwd) is .Some(r) { r } else { app.monitor.Jobs.log(a.jobs, id) }
+}
 
-pub fn Agent.jobs_stop(mut a: Agent, id: u64) -> bool needs { app.sys.C } {
+pub fn Agent.jobs_stop(mut a: Agent, id: u64) -> bool needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    if app.detached.call("stop", id, a.cwd) is .Some(_) { return true }
     let b = std.bytes.Bytes.with_capacity(40)
     b.push_str("{\"action\":\"stop\",\"id\":")
     b.push_u64(id)
@@ -812,7 +820,7 @@ priv fn agent_open_net(mut a: Agent, job: Job) -> str needs { app.sys.C, std.sys
     if job == .Chat && a.hub.is_empty() {
         a.hub.push(app.mcp.Hub.new(a.cwd))
     }
-    let tools: str = if job == .Compact {
+    let tools: str = if job == .Compact || !a.tools {
         ""
     } else {
         let base = app.tools.schemas(!other || a.cfg.key.len() > 0)
@@ -2203,9 +2211,15 @@ priv fn agent_run_now(mut a: Agent, call: app.types.ToolCall) -> app.types.ToolR
     if call.name != "job" { return app.tools.run(call, a.cwd, mut a.undo) }
     if (app.json.text_at(call.args, "action") ?? "") == "start" {
         let kind = agent_place(mut a, call).kind
-        return app.monitor.Jobs.start(mut a.jobs, call.args, a.cwd.clone(), kind, app.sandbox.Box.fence(a.box, kind))
+        let fence = app.sandbox.Box.fence(a.box, kind)
+        if app.json.bool_at(call.args, "detach") ?? false { return app.detached.start(call.args, a.cwd, a.session, fence) }
+        return app.monitor.Jobs.start(mut a.jobs, call.args, a.cwd.clone(), kind, fence)
     }
-    app.monitor.Jobs.call(mut a.jobs, call.args)
+    let action = app.json.text_at(call.args, "action") ?? ""
+    if app.detached.call(action, app.json.num_at(call.args, "id") ?? 0, a.cwd) is .Some(r) { return r }
+    let r = app.monitor.Jobs.call(mut a.jobs, call.args)
+    if action == "list" { for job in app.detached.running(a.cwd, "") { r.output.push("\njob ${job.id()} (${job.command}) running, goes on after the session") } }
+    r
 }
 
 priv fn agent_job_result(mut a: Agent, slot: u64, mut r: app.types.ToolResult, mut out: Vec<Event>)

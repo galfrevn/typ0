@@ -50,9 +50,9 @@ priv fn message(args: app.cli.Args, move cfg: app.config.Config, cwd: str, hook:
 needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     if !args.model.is_empty() { cfg.model = args.model.clone() } else if cfg.base == app.config.GATEWAY && app.providers.name_of(cfg, cfg.model).is_empty() { cfg.model = MODEL }
     // With a model of the user's own server the diff goes there and nowhere else.
-    let route = app.providers.route(cfg, cfg.model)
-    if !route.problem.is_empty() { return .Err(route.problem.replace("/login", "login").replace("/model", "--model")) }
-    app.sys.C.net_warm("${route.base}/models")
+    let problem = app.providers.route(cfg, cfg.model).problem
+    if !problem.is_empty() { return .Err(problem.replace("/login", "login").replace("/model", "--model")) }
+    app.sys.C.net_warm("")
     let diff = app.command.run("git rev-parse --git-dir >/dev/null && git diff --cached --no-color --no-ext-diff --no-textconv -M -U2", cwd)
     if diff.0 != 0 { return .Err(app.command.first_line(diff.1)) }
     if diff.1.is_empty() { return .Err("nothing is staged; git add what belongs into the commit") }
@@ -60,67 +60,50 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     let history = app.command.run("git log -15 --no-merges --format=%x1e%B 2>/dev/null; echo; printf 'Branch: '; git branch --show-current", cwd).1
     let request = "Recent messages, newest first:\n${plain_history(history)}\n\nThe staged diff:\n${shorten(diff.1, cwd)}"
     for line in request.split("\n") {
-        if line.starts_with("### ") && line.ends_with("$SECRET)") { std.sys.Stdio.eprintln("careful, this may hold secrets: ${line[4..]}") }
+        if line.starts_with("### ") && line.ends_with(SECRET) { std.sys.Stdio.eprintln("careful, this may hold secrets: ${line[4..]}") }
     }
     if !hook && !args.prompt.is_empty() { request = "The user says about this commit: ${args.prompt}\n\n$request" }
-    let answer = ask(route, request, if hook { HOOK_WAIT_MS } else { WAIT_MS })?
+    let answer = ask(cfg, request, cwd, hook)?
     let text = clean(answer)
     if text.is_empty() { .Err("the model gave no message") } else { .Ok(text) }
 }
 
-/// One request without tools.
-priv fn ask(route: app.providers.Route, request: str, limit_ms: u64) -> Result<str, str> needs { app.sys.C, std.sys.Fs, std.sys.Env } {
-    let other = !route.name.is_empty()
-    let msgs: Vec<app.types.Msg> = [app.types.Msg { role: .System, text: RULES.clone() }, app.types.Msg { role: .User, text: request.clone() }]
-    let body = std.bytes.Bytes.new()
-    app.request.body(mut body, msgs, if other {
-        app.request.Options { model: route.model.clone(), dialect: .Bare }
-    } else {
-        app.request.Options { model: route.model.clone(), effort: "low", max_output: 4000 }
-    })
-    let h = app.sys.C.net_open("${route.base}/chat/completions", "${app.request.headers(route.key)}${route.headers}", body.view_of())
-    if h < 0 { return .Err("network error") }
-    let end = app.sys.C.now_ms() + limit_ms
-    let answer = std.bytes.Bytes.new()
-    let error_body = std.bytes.Bytes.new()
+/// One request without tools; the agent brings the provider, retries and errors.
+priv fn ask(move cfg: app.config.Config, request: str, cwd: str, hook: bool) -> Result<str, str> needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    cfg.effort = "low"
+    let a = app.agent.Agent.new(move cfg, cwd, "")
+    a.tools = false
+    a.msgs.push(app.types.Msg { role: .System, text: RULES.clone() })
+    a.submit(request)
+    let answer = ""
     let problem = ""
-    let decoder = app.stream.Decoder.new()
-    decoder.loose = other
-    let buf: [u8; 8192] = [0; 8192]
-    loop {
-        let now = app.sys.C.now_ms()
-        if now >= end { problem = "no answer in ${limit_ms / 1000} seconds"; break }
-        let status = app.sys.C.net_status(h)
-        if status < 0 {
-            let n = app.sys.C.net_error(h, mut buf)
-            problem = if n > 0 { std.text.from_utf8_lossy(buf[0..n.to_u64()]) } else { "network error" }
+    let limit_ms = if hook { HOOK_WAIT_MS } else { WAIT_MS }
+    let end = app.sys.C.now_ms() + limit_ms
+    while a.phase != .Idle {
+        let left = end.saturating_sub(app.sys.C.now_ms()).to_i32()
+        if left == 0 {
+            a.cancel()
+            return .Err("no answer in ${limit_ms / 1000} seconds")
+        }
+        let wait = a.timeout_ms()
+        let _ = app.sys.C.wait(if wait < 0 || wait > left { left } else { wait })
+        let events: Vec<app.agent.Event> = []
+        a.poll(mut events)
+        // git waits: a lost connection is not waited out.
+        if hook && a.has_retry {
+            problem = a.retry_why.clone()
+            a.cancel()
             break
         }
-        let n = if status == 0 { 0 } else { app.sys.C.net_read(h, mut buf) }
-        if n < 0 {
-            if status != 200 { problem = app.stream.error_text(route.who(), status, error_body.view_of()) }
-            break
-        }
-        if n == 0 {
-            let _ = app.sys.C.wait((end - now).to_i32())
-            continue
-        }
-        if status != 200 {
-            error_body.push_bytes(buf[0..n.to_u64()])
-            continue
-        }
-        let events: Vec<app.types.StreamEvent> = []
-        decoder.feed(buf[0..n.to_u64()], mut events)
         for e in move events {
             match e {
-                .Text(t) | .Printed(t) => answer.push_str(t),
+                .Text(t) => answer.push(t),
                 .Failed(why) => { problem = why },
-                _ => {},
+                _ => {}
             }
         }
     }
-    app.sys.C.net_close(h)
-    if problem.is_empty() { .Ok(std.text.from_utf8_lossy(answer.view_of())) } else { .Err(route.redact(app.stream.plain(problem))) }
+    if problem.is_empty() { .Ok(answer) } else { .Err(problem) }
 }
 
 /// The history without trailers, which the model would copy.
@@ -141,74 +124,47 @@ priv fn is_trailer(line: str) -> bool {
     line[0..at].ends_with("-by") || line[0..at].ends_with("-By") || line[0..at].ends_with("-Session")
 }
 
-priv struct Part { name: str, note: str, added: u64 = 0, removed: u64 = 0, hunks: Vec<str> = [] }
-
-/// The diff in fewer words: short headers, no generated files, and a fair share of the room for every file.
-pub fn shorten(diff: str, cwd: str) -> str needs { std.sys.Fs, std.sys.Env } {
-    let parts: Vec<Part> = []
-    let in_hunk = false
-    for line in diff.split("\n") {
-        if line.starts_with("diff --git ") {
-            in_hunk = false
-            parts.push(Part { name: line[(line.rfind(" b/") ?? 8) + 3..].clone(), note: "" })
-            continue
-        }
-        if parts.is_empty() { continue }
-        let k = parts.len() - 1
-        if line.starts_with("@@ ") {
-            in_hunk = true
-            // Only the function name after the numbers says something.
-            parts[k].hunks.push("@@${line[(line.find_from("@@", 3) ?? 0) + 2..]}\n")
-        } else if in_hunk {
-            if line.starts_with("+") { parts[k].added += 1 } else if line.starts_with("-") { parts[k].removed += 1 }
-            let at = parts[k].hunks.len() - 1
-            parts[k].hunks[at].push(line[0..line.floor_char_boundary(LINE_SHOWN)])
-            parts[k].hunks[at].push("\n")
-        } else if line.starts_with("new file") { parts[k].note = ", new" }
-        else if line.starts_with("deleted file") { parts[k].note = ", deleted" }
-        else if line.starts_with("rename from ") { parts[k].note = ", was ${line[12..]}" }
-        else if line.starts_with("Binary files ") { parts[k].note.push(", binary") }
-    }
-    let left = parts.len()
-    for p in mut parts {
-        if is_generated(p.name) {
-            p.hunks.clear()
-            p.note.push(", generated")
-        } else if app.permit.check(.Auto, app.types.ToolCall { id: "", name: "read", args: "{\"path\":${quoted(p.name)}}" }, cwd) == .Ask {
-            p.hunks.clear()
-            p.note.push(SECRET)
-        }
-    }
-    // The share grows by what small files leave over.
-    let share = std.num.min(DIFF_SHOWN / std.num.max(left, 1), FILE_SHOWN)
-    for _ in 0..4 {
-        let spare: u64 = DIFF_SHOWN
-        let long: u64 = 0
-        for p in parts {
-            if size(p) <= share { spare -= std.num.min(spare, size(p)) } else { long += 1 }
-        }
-        if long == 0 { break }
-        share = std.num.max(share, std.num.min(spare / long, FILE_SHOWN))
-    }
+/// The diff in fewer words: no generated files, no secrets, and no file takes more than its share.
+@overflow(wrap)
+priv fn shorten(diff: str, cwd: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let parts = "\n$diff".split("\ndiff --git ")
+    let share = if diff.len() <= DIFF_SHOWN { FILE_SHOWN } else { std.num.clamp(DIFF_SHOWN / parts.len(), 800, FILE_SHOWN) }
     let out = std.text.with_capacity(DIFF_SHOWN)
-    for p in parts {
-        out.push("### ${p.name} (+${p.added} -${p.removed}${p.note})\n")
-        if out.len() > DIFF_SHOWN * 2 { continue }
-        let room = if size(p) <= share { size(p) } else { share / std.num.max(p.hunks.len(), 1) }
-        for h in p.hunks {
-            if h.len() <= room { out.push(h); continue }
-            let cut = h[0..h.floor_char_boundary(room)].rfind("\n") ?? 0
-            if cut > 0 { out.push(h[0..cut + 1]) }
-            out.push("[cut]\n")
+    for part in parts {
+        if part.is_empty() { continue }
+        let title = app.command.first_line(part)
+        let name: str = title[(title.rfind(" b/") ?? 0) + 3..].clone()
+        out.push("### $name")
+        let body = ""
+        let in_hunk = false
+        let added: u64 = 0
+        let removed: u64 = 0
+        for line in part.split("\n") {
+            let first: u8 = if line.is_empty() { 0 } else { line.byte(0) }
+            if first == '@' { in_hunk = true }
+            if in_hunk {
+                if first == '+' { added += 1 }
+                if first == '-' { removed += 1 }
+                if body.len() < share {
+                    body.push(line[0..line.floor_char_boundary(LINE_SHOWN)])
+                    body.push("\n")
+                    if body.len() >= share { body.push("[cut]\n") }
+                }
+            } else if line.starts_with("new file") || line.starts_with("deleted file") || line.starts_with("rename from") || line.starts_with("Binary files") {
+                out.push(", ")
+                out.push(line[0..line.floor_char_boundary(LINE_SHOWN)])
+            }
         }
+        out.push(" (+$added -$removed)")
+        if is_generated(name) { body = "" }
+        else if app.permit.check(.Auto, app.types.ToolCall { id: "", name: "read", args: "{\"path\":${quoted(name)}}" }, cwd) == .Ask {
+            body = ""
+            out.push(SECRET)
+        }
+        out.push("\n")
+        if out.len() < DIFF_SHOWN * 2 { out.push(body) }
     }
     out
-}
-
-priv fn size(p: Part) -> u64 {
-    let n: u64 = 0
-    for h in p.hunks { n += h.len() }
-    n
 }
 
 priv fn quoted(s: str) -> str {
