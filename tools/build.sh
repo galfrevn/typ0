@@ -34,7 +34,7 @@ else
             -Wl,--no-warn-symbol-ordering -lm -ldl -pthread)
         order=-Wl,--symbol-ordering-file,
     fi
-    if [ "$(uname -m)" = x86_64 ]; then plain+=(-x86-cmov-converter=false); else plain+=(-homogeneous-prolog-epilog -frame-helper-size-threshold=6); fi
+    if [ "$(uname -m)" = x86_64 ]; then plain+=(-x86-cmov-converter=false -disable-x86-lea-opt); else plain+=(-homogeneous-prolog-epilog -frame-helper-size-threshold=6); fi
     codegen=(-mllvm -disable-lsr -mllvm -enable-machine-outliner=never)
     for flag in "${plain[@]}"; do codegen+=(-mllvm "$flag"); done
     work="$(mktemp -d)"
@@ -56,7 +56,23 @@ else
     tool shrink late "$work/opt.ll" "$work/late.ll"
     "$llvm/opt" -passes='function(simplifycfg,dce,adce,simplifycfg),mergefunc,globaldce,function(instnamer)' "$work/late.ll" -S -o "$work/named.ll"
     "$work/shrink2" slots "$work/named.ll" "$work/small.ll"
-    "$llvm/clang" "${target[@]}" -Oz -Wno-override-module "${codegen[@]}" -c "$work/small.ll" -o "$work/small.o"
+    "$llvm/clang" "${target[@]}" -Oz -Wno-override-module "${codegen[@]}" -S "$work/small.ll" -o "$work/small.s"
+    if [ "$(uname -m)" = x86_64 ]; then
+        # LLVM makes small constants with a push and a pop, which are shorter than a mov. As two instructions they pack worse.
+        awk '
+            /^\tpushq\t\$-?[0-9]+$/ { push = $0; n = substr($2, 2); next }
+            push && $1 == "popq" && $2 ~ /^%r/ {
+                name = substr($2, 3)
+                half = name ~ /^[0-9]+$/ ? "r" name "d" : "e" name
+                print (n < 0 ? "\tmovq\t$" n ", " $2 : "\tmovl\t$" n ", %" half)
+                push = ""
+                next
+            }
+            push { print push; push = "" }
+            { print }' "$work/small.s" > "$work/movs.s"
+        mv "$work/movs.s" "$work/small.s"
+    fi
+    "$llvm/clang" "${target[@]}" -c "$work/small.s" -o "$work/small.o"
     tool order "$work/small.o" "$work/similar.txt"
     if [ "$(uname -s)" = Darwin ]; then
         tools/pack/hot.sh order "$work/similar.txt" > "$work/order.txt"

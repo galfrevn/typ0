@@ -5,7 +5,6 @@ namespace app.detached
 priv const LOG_SHOWN: u64 = 8192
 /// Apart from the ids of other jobs, which count from 1.
 priv const FIRST_ID: u64 = 1_000_000
-priv const KEEP_MS: u64 = 172_800_000
 
 pub struct Job {
     pub pid: i32
@@ -50,7 +49,6 @@ pub fn running(cwd: str, session: str) -> Vec<Job> needs { app.sys.C, std.sys.Fs
     let dir = app.home.path("jobs")
     let out: Vec<Job> = []
     for e in std.sys.Fs.list(dir) ?? [] {
-        if !e.name.ends_with(".json") { continue }
         let .Some(job) = load("$dir/${e.name}") else { continue }
         if app.sys.C.proc_born(job.pid) != job.born { continue }
         if (cwd.is_empty() || job.cwd == cwd) && (session.is_empty() || job.session == session) { out.push(job) }
@@ -81,7 +79,8 @@ priv fn result(ok: bool, output: str) -> app.types.ToolResult {
 }
 
 priv fn load(path: str) -> Option<Job> needs { std.sys.Fs } {
-    let text = std.sys.Fs.read_text(path) ?? return .None
+    // The logs stand in the same folder.
+    let text = if path.ends_with(".json") { std.sys.Fs.read_text(path) ?? "" } else { "" }
     let field = app.json.num_at(text, "pid") ?? 0
     if field == 0 || field > 2_000_000_000 { return .None }
     .Some(Job {
@@ -101,16 +100,12 @@ priv fn tail(path: str) -> str needs { std.sys.Fs } {
     if from > 0 { "[…]\n$text" } else if text.trim().is_empty() { "(nothing yet)" } else { text }
 }
 
-/// Forgets jobs that ended more than two days ago.
+/// Forgets jobs that have ended.
 priv fn sweep(dir: str) needs { app.sys.C, std.sys.Fs } {
-    let now = app.sys.C.unix_ms()
     for e in std.sys.Fs.list(dir) ?? [] {
-        if !e.name.ends_with(".json") { continue }
-        let path = "$dir/${e.name}"
-        let .Some(job) = load(path) else { continue }
-        let changed = std.sys.Fs.stat(if std.sys.Fs.exists(job.log) ?? false { job.log.clone() } else { path.clone() }) ?? continue
-        if app.sys.C.proc_born(job.pid) == job.born || std.num.max(changed.modified.ns, 0).to_u64() / 1_000_000 + KEEP_MS > now { continue }
+        let .Some(job) = load("$dir/${e.name}") else { continue }
+        if app.sys.C.proc_born(job.pid) == job.born { continue }
         std.sys.Fs.remove(job.log) ?? ()
-        std.sys.Fs.remove(path) ?? ()
+        std.sys.Fs.remove("$dir/${e.name}") ?? ()
     }
 }
