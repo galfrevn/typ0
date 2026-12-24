@@ -23,7 +23,7 @@ static atomic_uint taken;
 /* A helper sleeps on `wanted` until the first fault after the first keys, and then unpacks what a prompt needs. */
 static atomic_uint wanted;
 static atomic_uint mixing; /* the tools come after that, from one helper alone */
-static atomic_uint mixer;  /* one thread at a time, as it needs 2 MB */
+static atomic_uint mixer;  /* one thread at a time, as it needs 1 MB */
 #if defined(__x86_64__)
 #include "x86.h"
 static struct x86_op operations[2048];
@@ -75,16 +75,17 @@ static void unpack_plain(uint32_t i, uint8_t *to, uint32_t size) {
     else if (!unpack_instructions(&model, source(i) + 1, end - at - 1, to, size)) fail();
 }
 
-/* The mixer is a part of the program that unpacks fast. It needs 2 MB, only while it runs. The instructions stay behind it, in memory that
+/* The mixer is a part of the program that unpacks fast. It needs 1 MB, only while it runs. The instructions stay behind it, in memory that
    the caller gives back. */
 static void unpack_mixed(uint32_t i, uint8_t *text, struct mix_work *work, uint8_t **memory, size_t *size) {
     const struct packed_block *b = &pack.blocks[i], *first = &pack.blocks[CONSTANTS + 1];
     uint32_t known = 0;
     for (uint32_t k = pack.learned; k < pack.learned_end; k++) known += pack.blocks[k].words;
+    const uint32_t room = known > b->words ? known : b->words;
     for (uint32_t k = CODE; k < pack.ahead[KEYS]; k++) load(k); /* the mixer is in there */
     for (unsigned now = FREE; !atomic_compare_exchange_strong(&mixer, &now, BUSY); now = FREE)
         if (now == AWAITED || atomic_compare_exchange_strong(&mixer, &now, AWAITED)) sleep_while(&mixer, AWAITED);
-    *size = sizeof(struct mixer) + sizeof(struct mix_list) + (known + b->words + 4) * 5;
+    *size = sizeof(struct mixer) + sizeof(struct mix_list) + (room + 4) * 5;
     *memory = map(*size);
     work->memory = (struct mixer *)*memory;
     work->src = source(i);
@@ -93,7 +94,7 @@ static void unpack_mixed(uint32_t i, uint8_t *text, struct mix_work *work, uint8
         uint32_t *w = work->words = (uint32_t *)(list + 1) + 4;
         work->classes = list->bytes;
         work->classes_end = list->bytes + pack.classes_size;
-        work->class_of = (uint8_t *)(w + known + b->words) + 4;
+        work->class_of = (uint8_t *)(w + room) + 4;
         work->known = known;
         work->n = b->words;
         for (uint32_t k = pack.learned; k < pack.learned_end; w += pack.blocks[k++].words) if (is_code(k)) unpack_plain(k, (uint8_t *)w, pack.blocks[k].words * 4);
@@ -157,7 +158,7 @@ static void unpack(uint32_t i) {
 #endif
         unpack_plain(i, (uint8_t *)work.words, b->words * 4);
     }
-    if (is_code(i)) place_code(i, work.words + work.known, to);
+    if (is_code(i)) place_code(i, work.words, to);
     if (memory) unmap(memory, size);
     if (i >= pack.mixed && atomic_exchange(&mixer, FREE) == AWAITED) wake_all(&mixer);
     /* The constants that it uses, as it may give them to the kernel without looking at them. */
