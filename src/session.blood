@@ -169,16 +169,21 @@ pub fn load(id: str) -> Option<Vec<app.types.Msg>> needs { std.sys.Fs, std.sys.E
     if bad_id(id) { return .None }
     let .Some(path) = file_path(id) else { return .None }
     let bytes: Vec<u8> = std.sys.Fs.read(path) ?? return .None
-    let all: str = std.text.from_utf8_slice(bytes.view_of()) ?? return .None
+    let all: str = std.text.from_utf8_lossy(bytes.view_of())
     let msgs: Vec<app.types.Msg> = []
     let first = true
+    let dirty = false
     for line in std.text.split(all, "\n") {
         if first {
             first = false
             continue
         }
         if !line.is_empty() {
-            if parse_line(line) is .Some(m) { msgs.push(m) }
+            if parse_line(line) is .Some(m) {
+                msgs.push(m)
+            } else {
+                dirty = true
+            }
         }
     }
     loop {
@@ -198,6 +203,7 @@ pub fn load(id: str) -> Option<Vec<app.types.Msg>> needs { std.sys.Fs, std.sys.E
             }
         }
         if kept.len() == calls.len() { break }
+        dirty = true
         if kept.len() == 0u64 {
             msgs.truncate(at)
         } else {
@@ -209,6 +215,11 @@ pub fn load(id: str) -> Option<Vec<app.types.Msg>> needs { std.sys.Fs, std.sys.E
                 std.NotFound { .. } => msgs.truncate(at),
             }
             break
+        }
+    }
+    if dirty {
+        if read_head(path) is .Some(head) {
+            replace(id, head.cwd, msgs)
         }
     }
     .Some(msgs)
