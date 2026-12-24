@@ -1325,10 +1325,19 @@ priv fn app_replay_msgs(mut ui: App) {
     ui.last_results = std.mem.take(mut ui.turn_results)
 }
 
+priv fn app_rules_row(mut ui: App, path: str) {
+    let shown = if path.starts_with("${ui.cwd}/") { path[ui.cwd.len() + 1..].clone() } else { path.clone() }
+    app_notice_block(mut ui, "Read the rules in $shown", false)
+}
+
 /// A user message holds more than the prompt: what "!" commands printed, notes about jobs, the summary of a compaction.
 priv fn app_replay_prompt(mut ui: App, message: str) {
     let cols = ui.scr.cols
     let text = message.clone()
+    if text.starts_with(app.rules.TAG) {
+        app_rules_row(mut ui, app.rules.path_of(text))
+        return
+    }
     if text.starts_with(app.compact.SUMMARY_NOTE) || text.starts_with("Background job update:") {
         app_notice_block(mut ui, if text.starts_with("B") { text } else { "Context compacted" }, false)
         return
@@ -1748,6 +1757,10 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env } {
             } else {
                 app_notice_block(mut ui, "Nothing to rename yet", false)
             }
+        }
+        .Remember => {
+            let r = app.rules.remember(rest)
+            app_notice_block(mut ui, if r.ok { app.style.plain(r.label) } else { r.output }, !r.ok)
         }
         .Export => {
             let path = app.export.write(rest, ui.cwd, ui.a.session, ui.a.msgs)
@@ -2482,6 +2495,7 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env } {
                 ui.queued_notes.drop_front(std.num.min(count, ui.queued_notes.len()))
                 ui.paint_dirty = true
             }
+            .Rules(path) => app_rules_row(mut ui, path),
             .Compacted => {
                 app_notice_block(mut ui, "Context compacted", false)
             }
