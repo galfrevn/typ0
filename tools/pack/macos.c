@@ -46,6 +46,8 @@ static uint8_t *image;
 static protect_fn protect;
 static sigaction_fn set_action;
 static int (*send)(int);
+static pid_t (*process)(void);
+static pid_t owner;
 static atomic_uchar state[MAX_BLOCKS];
 static atomic_uint taken;
 static uint32_t last;
@@ -73,12 +75,21 @@ static void unfilter(uint32_t pc, uint32_t end) {
     }
 }
 
-/* Makes a block ready, or waits until the thread that is at it has done so. Until then no other thread can run or read any of it. */
+/* Makes a block ready, or waits until the thread that is at it has done so. Until then no other thread can run any of it. */
 static void load(uint32_t i) {
-    unsigned char packed = PACKED;
-    if (!atomic_compare_exchange_strong(&state[i], &packed, BUSY)) {
-        while (atomic_load(&state[i]) != READY) __asm__ volatile("yield");
-        return;
+    for (;;) {
+        unsigned char seen = PACKED;
+        if (atomic_compare_exchange_strong(&state[i], &seen, BUSY)) break;
+        if (seen == READY) return;
+        /* A fork copies the blocks that other threads were at, but not the threads: the child starts those over. */
+        if (process() != owner) {
+            owner = process();
+            for (uint32_t k = 0; k < pack.nblocks; k++) {
+                seen = BUSY;
+                atomic_compare_exchange_strong(&state[k], &seen, PACKED);
+            }
+        }
+        __asm__ volatile("yield");
     }
     const struct block *b = &pack.blocks[i];
     uint8_t *p = image + b->at;
@@ -174,6 +185,8 @@ int main(int argc, char **argv, char **envp) {
     protect = CALL(protect_fn, "mprotect");
     set_action = CALL(sigaction_fn, "sigaction");
     send = CALL(int (*)(int), "raise");
+    process = CALL(pid_t (*)(void), "getpid");
+    owner = process();
     image = CALL(void *(*)(void *, size_t, int, int, int, off_t), "mmap")(NULL, pack.size, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (image == MAP_FAILED) return 127;
     protect(image + pack.writable, pack.size - pack.writable, PROT_READ | PROT_WRITE);
