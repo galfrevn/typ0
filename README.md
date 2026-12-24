@@ -35,6 +35,8 @@ The first time, it asks for your key and checks it; `/login` takes another one l
 git diff | typ0 ask "what could break here?"
 typ0 ask --json --max-cost 0.10 "summarize the open TODOs"
 typ0 commit                      # writes the message for what is staged
+typ0 pr                          # writes the pull request of this branch, and creates it after a yes
+typ0 doctor                      # says what is wrong when something does not work
 ```
 
 Many small jobs, or one hard one:
