@@ -407,6 +407,7 @@ pub fn Agent.cancel(mut a: Agent) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     let phase = a.phase
     agent_close_net(mut a)
     agent_kill_jobs(mut a)
+    a.undo.after()
     let cnow = app.sys.C.now_ms()
     if a.hub.len() > 0 {
         if a.mcp_pos >= 0 {
@@ -835,6 +836,7 @@ priv fn agent_start_queued_turn(mut a: Agent, mut out: Vec<Event>) needs { app.s
 priv fn agent_fail_turn(mut a: Agent, mut out: Vec<Event>, msg: str) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     agent_close_net(mut a)
     agent_kill_jobs(mut a)
+    a.undo.after()
     agent_tell_stopped(mut a, mut out)
     let job = a.job
     a.job = .None
@@ -2040,6 +2042,7 @@ priv fn agent_launch(mut a: Agent, slot: u64, call: app.types.ToolCall, parallel
 needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     let failed: Option<app.types.ToolResult> = .None
     if call.name == "bash" {
+        a.undo.before(app.json.text_at(call.args, "command") ?? "", a.cwd)
         match agent_begin_bash(mut a, call, slot, parallel) {
             .Ok(job) => a.proc_jobs.push(move job),
             .Err(r) => { failed = .Some(r) },
@@ -2084,6 +2087,7 @@ priv fn agent_run_now(mut a: Agent, call: app.types.ToolCall) -> app.types.ToolR
     if call.name != "job" { return app.tools.run(call, a.cwd, mut a.undo) }
     if (app.json.text_at(call.args, "action") ?? "") == "start" {
         let kind = agent_place(mut a, call).kind
+        a.undo.log.miss("a background job was started", false)
         let fence = app.sandbox.Box.fence(a.box, kind)
         if app.json.bool_at(call.args, "detach") ?? false { return app.detached.start(call.args, a.cwd, a.session, fence) }
         return app.monitor.Jobs.start(mut a.jobs, call.args, a.cwd.clone(), kind, fence)
@@ -2138,6 +2142,7 @@ priv fn agent_poll_procs(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, s
         if (eof || j.timed_out) && code != -1 {
             app.sys.C.proc_close(h)
             let why = if j.timed_out { "timed out" } else { "" }
+            a.undo.after()
             let kind = j.kind
             let offline = j.offline
             a.undo.log.compare(j.named)
