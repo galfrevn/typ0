@@ -130,8 +130,7 @@ static int mcp_spawn_child(char **argv, char **envp, const char *cwd, int in_r, 
     for (size_t i = 0; i < sizeof sigs / sizeof *sigs; i++) signal(sigs[i], SIG_DFL);
     int null = open("/dev/null", O_WRONLY | O_CLOEXEC);
     if ((*cwd && chdir(cwd) != 0) || null < 0 || dup2(in_r, 0) < 0 || dup2(out_w, 1) < 0 || dup2(null, 2) < 0) _exit(127);
-    (void)envp;
-    execvp(argv[0], argv);
+    execvpe(argv[0], argv, envp);
     _exit(127);
 #endif
 }
