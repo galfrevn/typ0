@@ -37,6 +37,8 @@ priv struct Worker {
     /// The patch, when it stays behind.
     patch: str = ""
     shell: i32 = -1
+    /// Around a check in the project itself.
+    look: app.sandbox.Look = app.sandbox.Look {}
     command: str = ""
     out: app.shell.Output = app.shell.Output.new()
     /// How its last command ended, and what that printed.
@@ -507,7 +509,8 @@ priv fn start(f: Fleet, mut w: Worker, stage: Stage, move command: str) needs { 
     let fence = ""
     if stage != .Preparing && stage != .Applying {
         fence = app.sandbox.fence(f.cfg, .Work, if f.o.isolated { f.run.place(w.item) } else { f.cwd.clone() })
-        if !fence.is_empty() && app.sys.C.fence_ready(fence) == 0 { fence = "" }
+        let guard = if fence.is_empty() { 0 } else { app.sys.C.fence_ready(fence) }
+        if guard == 0 { fence = "" } else if !f.o.isolated { w.look = app.sandbox.look(.Work, f.cwd, guard) }
     }
     w.shell = app.sys.C.proc_spawn_in(command, if stage == .Checking { w.cwd } else { "/" }, fence)
     w.command = command
@@ -625,6 +628,7 @@ priv fn turn_done(mut f: Fleet, mut w: Worker) needs { app.sys.C, std.sys.Fs, st
 priv fn serve_shell(mut f: Fleet, mut w: Worker) needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     if !w.ended(mut f.buf) { return }
     if w.stage == .Checking {
+        w.agent.told.push(w.look.mend(false))
         check_done(mut f, mut w)
         return
     }
@@ -821,6 +825,8 @@ priv fn finish(mut f: Fleet, mut w: Worker, ok: bool) needs { app.sys.C, std.sys
         }
     }
     let line = done_line(f, w, ok)
+    let told = app.ask.safe(w.agent.told.trim())
+    if !told.is_empty() { say(mut f, told) }
     dismiss(mut f, mut w)
     say(mut f, line)
 }
