@@ -164,12 +164,28 @@ priv fn handle(mut s: Server, rid: i32) needs { app.sys.C, std.sys.Fs, std.sys.E
         if app.sys.C.serve_sse(rid) != 1 { respond_error(rid, 500, "could not open the event stream") }
         return
     }
+    if method == "GET" && path == "/api/projects" {
+        list_projects(mut s, rid)
+        return
+    }
+    if method == "POST" && path == "/api/projects" {
+        add_project(mut s, rid)
+        return
+    }
+    if method == "POST" && path == "/api/projects/remove" {
+        remove_project(mut s, rid)
+        return
+    }
+    if method == "GET" && path == "/api/fs" {
+        list_dir(mut s, rid, query)
+        return
+    }
     if method == "GET" && path == "/api/models" {
         models(mut s, rid)
         return
     }
     if method == "GET" && path == "/api/commands" {
-        commands(mut s, rid)
+        commands(mut s, rid, query)
         return
     }
     if method == "GET" && path == "/api/sessions" {
@@ -464,6 +480,244 @@ priv fn is_folder(path: str) -> bool needs { std.sys.Fs } {
     st.kind is .Dir
 }
 
+// ---- projects and folder browsing
+
+priv struct Extra { path: str, ms: u64 }
+
+priv struct Project { path: str, name: str, sessions: u64, last_ms: u64 }
+
+priv fn base_name(path: str) -> str {
+    if path.is_empty() { return "" }
+    let p = path.clone()
+    while p.len() > 1 && p.ends_with("/") { p = p[0..p.len() - 1].clone() }
+    let at = p.rfind("/") ?? 0
+    if at + 1 < p.len() { return p[at + 1..].clone() }
+    p
+}
+
+priv fn projects_file() -> str needs { std.sys.Env } {
+    app.home.path("projects")
+}
+
+priv fn load_extras() -> (Vec<Extra>, Vec<str>) needs { std.sys.Fs, std.sys.Env } {
+    let added: Vec<Extra> = []
+    let hidden: Vec<str> = []
+    let path = projects_file()
+    if !path.is_empty() {
+        let text = std.sys.Fs.read_text(path) ?? ""
+        if !text.is_empty() {
+            for line in text.split("\n") {
+                if line.starts_with("+") {
+                    let tab = line.find("\t") ?? line.len()
+                    if tab > 1 && tab + 1 <= line.len() {
+                        let ms = std.text.parse_u64(line[1..tab]) ?? 0
+                        let p = line[tab + 1..].clone()
+                        if !p.is_empty() { added.push(Extra { path: p, ms: ms }) }
+                    }
+                } else if line.starts_with("-") {
+                    let p = line[1..].clone()
+                    if !p.is_empty() { hidden.push(p) }
+                }
+            }
+        }
+    }
+    (added, hidden)
+}
+
+priv fn save_extras(added: Vec<Extra>, hidden: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let _ = app.home.folder("")
+    let out = std.bytes.Bytes.with_capacity(128)
+    for a in added {
+        out.push_byte('+')
+        out.push_u64(a.ms)
+        out.push_byte('\t')
+        out.push_str(a.path)
+        out.push_byte('\n')
+    }
+    for h in hidden {
+        out.push_byte('-')
+        out.push_str(h)
+        out.push_byte('\n')
+    }
+    app.config.write_private(projects_file(), out.view_of())
+}
+
+priv fn project_path(raw: str, cwd: str) -> Option<str> needs { std.sys.Env } {
+    if raw.is_empty() { return .None }
+    if !(raw.starts_with("/") || raw == "~" || raw.starts_with("~/")) { return .None }
+    let path = app.files.resolve(raw, cwd)
+    if !path.starts_with("/") { return .None }
+    .Some(path)
+}
+
+priv fn list_projects(mut s: Server, rid: i32) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    let (added, hidden) = load_extras()
+    let sessions = app.session.recent("", 1000)
+    let projects: Vec<Project> = []
+    for info in sessions {
+        if hidden.contains(info.cwd) { continue }
+        let found: i64 = -1
+        for i in 0..projects.len() {
+            if projects[i].path == info.cwd { found = i.to_i64(); break }
+        }
+        if found >= 0 {
+            let j = found.to_u64()
+            projects[j].sessions += 1
+            if info.used_ms > projects[j].last_ms { projects[j].last_ms = info.used_ms }
+        } else {
+            projects.push(Project { path: info.cwd.clone(), name: base_name(info.cwd), sessions: 1, last_ms: info.used_ms })
+        }
+    }
+    for ex in added {
+        if hidden.contains(ex.path) { continue }
+        let found: i64 = -1
+        for i in 0..projects.len() {
+            if projects[i].path == ex.path { found = i.to_i64(); break }
+        }
+        if found >= 0 {
+            let j = found.to_u64()
+            if ex.ms > projects[j].last_ms { projects[j].last_ms = ex.ms }
+        } else {
+            projects.push(Project { path: ex.path.clone(), name: base_name(ex.path), sessions: 0, last_ms: ex.ms })
+        }
+    }
+    let sorted: Vec<Project> = [projects[i].clone() for i in app.search.newest_first([p.last_ms for p in projects])]
+    let home = ""
+    if std.sys.home_dir() is .Some(h) { home = h.clone() }
+    let out = app.record.open()
+    app.record.text(mut out, "default", s.cwd)
+    app.record.text(mut out, "home", home)
+    let arr = std.bytes.Bytes.with_capacity(256)
+    arr.push_byte('[')
+    for i in 0..sorted.len() {
+        if i > 0 { arr.push_byte(',') }
+        let item = app.record.open()
+        app.record.text(mut item, "path", sorted[i].path)
+        app.record.text(mut item, "name", sorted[i].name)
+        app.record.number(mut item, "sessions", sorted[i].sessions)
+        app.record.number(mut item, "last_ms", sorted[i].last_ms)
+        item.push_byte('}')
+        arr.push_bytes(item.view_of())
+    }
+    arr.push_byte(']')
+    app.record.raw(mut out, "projects", arr.into_str_lossy())
+    respond_json(rid, 200, mut out)
+}
+
+priv fn add_project(mut s: Server, rid: i32) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    let body = req_body(rid)
+    let raw = (app.json.text_at(body, "path") ?? "").clone()
+    let .Some(path0) = project_path(raw, s.cwd) else {
+        respond_error(rid, 400, "path must be absolute or start with ~")
+        return
+    }
+    let path = app.files.folder(path0)
+    if !is_folder(path) {
+        respond_error(rid, 400, "not a directory")
+        return
+    }
+    let (added, hidden) = load_extras()
+    let next_added: Vec<Extra> = []
+    for a in added { if a.path != path { next_added.push(a.clone()) } }
+    next_added.push(Extra { path: path.clone(), ms: app.sys.C.unix_ms() })
+    let next_hidden: Vec<str> = []
+    for h in hidden { if h != path { next_hidden.push(h.clone()) } }
+    if !save_extras(next_added, next_hidden) {
+        respond_error(rid, 500, "could not save the projects list")
+        return
+    }
+    let out = app.record.open()
+    app.record.text(mut out, "path", path)
+    app.record.text(mut out, "name", base_name(path))
+    respond_json(rid, 201, mut out)
+}
+
+priv fn remove_project(mut s: Server, rid: i32) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    let body = req_body(rid)
+    let raw = (app.json.text_at(body, "path") ?? "").clone()
+    let .Some(path) = project_path(raw, s.cwd) else {
+        respond_error(rid, 400, "path must be absolute or start with ~")
+        return
+    }
+    let (added, hidden) = load_extras()
+    let next_added: Vec<Extra> = []
+    for a in added { if a.path != path { next_added.push(a.clone()) } }
+    let next_hidden: Vec<str> = []
+    for h in hidden { if h != path { next_hidden.push(h.clone()) } }
+    next_hidden.push(path.clone())
+    if !save_extras(next_added, next_hidden) {
+        respond_error(rid, 500, "could not save the projects list")
+        return
+    }
+    let out = app.record.open()
+    app.record.flag(mut out, "ok", true)
+    respond_json(rid, 200, mut out)
+}
+
+priv fn list_dir(mut s: Server, rid: i32, query: str) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    let raw = query_value(query, "path")
+    let with_files = query_value(query, "files") == "1"
+    let path = if raw.is_empty() { app.files.resolve("~", s.cwd) } else {
+        let .Some(p) = project_path(raw, s.cwd) else {
+            respond_error(rid, 400, "path must be absolute or start with ~")
+            return
+        }
+        p
+    }
+    let st = std.sys.Fs.stat(path) ?? return respond_error(rid, 404, "no such directory")
+    let is_dir_path = st.kind is .Dir
+    if !is_dir_path && st.kind is .Symlink {
+        let real = std.sys.Fs.resolve(path) ?? path
+        if (try std.sys.Fs.stat(real)) is .Ok(st2) { if st2.kind is .Dir { is_dir_path = true } }
+    }
+    if !is_dir_path {
+        respond_error(rid, 404, "not a directory")
+        return
+    }
+    let entries = std.sys.Fs.list(path) ?? return respond_error(rid, 404, "cannot list that directory")
+    let dirs: Vec<str> = []
+    let files: Vec<str> = []
+    for e in entries {
+        let is_dir = e.kind is .Dir
+        let is_file = e.kind is .File
+        if e.kind is .Symlink {
+            if (try std.sys.Fs.stat("$path/${e.name}")) is .Ok(st2) {
+                if st2.kind is .Dir { is_dir = true } else { is_file = true }
+            }
+        }
+        if is_dir { if dirs.len() < 1000 { dirs.push(e.name.clone()) } }
+        else if with_files && is_file { if files.len() < 1000 { files.push(e.name.clone()) } }
+    }
+    let parent = ""
+    if path.len() > 1 {
+        let at = path.rfind("/") ?? 0
+        parent = if at == 0 { "/" } else { path[0..at].clone() }
+    }
+    let home = ""
+    if std.sys.home_dir() is .Some(h) { home = h.clone() }
+    let out = app.record.open()
+    app.record.text(mut out, "path", path)
+    app.record.text(mut out, "parent", parent)
+    app.record.text(mut out, "home", home)
+    let darr = std.bytes.Bytes.with_capacity(256)
+    darr.push_byte('[')
+    for i in 0..dirs.len() {
+        if i > 0 { darr.push_byte(',') }
+        app.json.quote(mut darr, dirs[i])
+    }
+    darr.push_byte(']')
+    app.record.raw(mut out, "dirs", darr.into_str_lossy())
+    let farr = std.bytes.Bytes.with_capacity(64)
+    farr.push_byte('[')
+    for i in 0..files.len() {
+        if i > 0 { farr.push_byte(',') }
+        app.json.quote(mut farr, files[i])
+    }
+    farr.push_byte(']')
+    app.record.raw(mut out, "files", farr.into_str_lossy())
+    respond_json(rid, 200, mut out)
+}
+
 // ---- models and commands
 
 priv fn models(mut s: Server, rid: i32) needs { app.sys.C } {
@@ -507,7 +761,13 @@ priv fn put_command(mut list: std.bytes.Bytes, first: bool, name: str, hint: str
     list.push_bytes(one.view_of())
 }
 
-priv fn commands(mut s: Server, rid: i32) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+priv fn commands(mut s: Server, rid: i32, query: str) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    let raw = query_value(query, "cwd")
+    let cwd = s.cwd.clone()
+    if !raw.is_empty() && (raw.starts_with("/") || raw == "~" || raw.starts_with("~/")) {
+        let p = app.files.resolve(raw, s.cwd)
+        if is_folder(p) { cwd = p }
+    }
     let out = app.record.open()
     let list = std.bytes.Bytes.with_capacity(512)
     list.push_byte('[')
@@ -519,7 +779,7 @@ priv fn commands(mut s: Server, rid: i32) needs { app.sys.C, std.sys.Fs, std.sys
     put_command(mut list, false, "init", "", "Create an AGENTS.md for this project", "builtin")
     put_command(mut list, false, "new", "", "Start a new chat", "builtin")
     put_command(mut list, false, "help", "", "List commands and skills", "builtin")
-    for skill in app.skills.items(s.cwd) {
+    for skill in app.skills.items(cwd) {
         put_command(mut list, false, skill.value, "what to do", clean(skill.about), "skill")
     }
     list.push_byte(']')
@@ -557,6 +817,7 @@ priv fn list_sessions(mut s: Server, rid: i32, query: str) needs { app.sys.C, st
     let cwd = query_value(query, "cwd")
     let limit = query_value(query, "limit")
     let cap = if limit.is_empty() { PAGE } else { std.text.parse_u64(limit) ?? PAGE }
+    if cap > 1000 { cap = 1000 }
     let list = app.session.recent(cwd, cap)
     let out = app.record.open()
     let arr = std.bytes.Bytes.with_capacity(256)
