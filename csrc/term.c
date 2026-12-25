@@ -141,6 +141,15 @@ static void drain_wake_pipe(void) {
     while (n > 0 || (n < 0 && errno == EINTR));
 }
 
+void sys_wake(uint32_t bits) {
+    (void)atomic_fetch_or_explicit(&g_pending, bits, memory_order_relaxed);
+    if (g_wake_w >= 0) {
+        char byte = 0;
+        ssize_t n = write(g_wake_w, &byte, 1);
+        (void)n;
+    }
+}
+
 int32_t sys_term_raw(void) {
     static const uint8_t wake[] = {SIGWINCH, SIGTERM, SIGHUP, SIGINT, SIGCONT};
     static const uint8_t fatal[] = {SIGSEGV, SIGQUIT, SIGTRAP, SIGILL, SIGABRT, SIGBUS};
@@ -315,6 +324,7 @@ uint32_t sys_wait(int32_t timeout_ms) {
         if (bits & SIG_RESIZE) ev |= SYS_EV_RESIZE;
         if (bits & SIG_QUIT) ev |= SYS_EV_QUIT;
         if (bits & SIG_CHILD) ev |= SYS_EV_PROC;
+        if (bits & SYS_EV_SERVE) ev |= SYS_EV_SERVE;
         if (r == 0 && ev == 0 && child_ms >= 0) sys_proc_tick();
         if (r == 0 || ev != 0 || failed) return ev;
     }

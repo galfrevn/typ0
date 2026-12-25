@@ -25,7 +25,9 @@ else
     passes='internalize,default<O2>,lto<O2>,mergefunc,globaldce'
     if [ "$(uname -s)" = Darwin ]; then
         cc=cc
+        sdk="${SDKROOT:-$(xcrun --sdk macosx --show-sdk-path 2>/dev/null || true)}"
         target=(--target=arm64-apple-macosx15.0 -mcpu=apple-m1 -mno-outline)
+        if [ -n "$sdk" ] && [ -d "$sdk" ]; then target+=(-isysroot "$sdk"); fi
         link=(-Wl,-dead_strip -Wl,-no_data_const -Wl,-no_function_starts)
         order=-Wl,-order_file,
     else
@@ -53,13 +55,13 @@ else
 
     # The C files go through the optimizer together with Blood's code, all but the assembly of bind.c.
     "$cc" -std=c11 -O2 -D_GNU_SOURCE tools/shrink2.c -o "$work/shrink2"
-    for file in term net wire proc fence mcp search fleet files std; do
+    for file in term net wire proc fence mcp search fleet files serve std; do
         "$llvm/clang" "${target[@]}" -std=c23 -Oz -Icsrc -fno-stack-protector -fno-asynchronous-unwind-tables \
             -Xclang -disable-llvm-passes -S -emit-llvm "csrc/$file.c" -o "$work/$file.ll"
     done
     "$cc" "${target[@]}" -std=c11 -Oz -c csrc/bind.c -o "$work/bind.o"
     blood build --emit ir -o "$work/ir" >/dev/null
-    "$llvm/llvm-link" "$work"/ir/*.ll "$work"/{term,net,wire,proc,fence,mcp,search,fleet,files,std}.ll -S -o "$work/linked.ll" 2>/dev/null
+    "$llvm/llvm-link" "$work"/ir/*.ll "$work"/{term,net,wire,proc,fence,mcp,search,fleet,files,serve,std}.ll -S -o "$work/linked.ll" 2>/dev/null
     "$work/shrink2" std "$work/linked.ll" "$work/all.ll"
     tool shrink early "$work/all.ll" "$work/early.ll"
     "$llvm/opt" -internalize-public-api-list=main -disable-licm-promotion "${optimizer[@]}" \
