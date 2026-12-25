@@ -1,7 +1,7 @@
 /// Command line arguments.
 namespace app.cli
 
-pub enum Action { Tui, Ask, Fleet, Commit, Pr, Help, Version, Login, Models, Sessions, Acp, Upgrade, Doctor, Bad(str) }
+pub enum Action { Tui, Ask, Fleet, Commit, Pr, Help, Version, Login, Models, Sessions, Acp, Serve, Upgrade, Doctor, Bad(str) }
 
 pub struct Args {
     pub action: Action = .Tui
@@ -44,6 +44,11 @@ pub struct Args {
     pub isolated: bool = false
     /// All tries end, and the smallest patch wins.
     pub smallest: bool = false
+    /// Of `serve`: the port, listening beyond loopback, serving the web page, and requiring a token on loopback too.
+    pub port: u64 = 4096
+    pub host: bool = false
+    pub web: bool = false
+    pub token: bool = false
 }
 
 priv const HELP: str = r#"usage:
@@ -62,6 +67,8 @@ priv const HELP: str = r#"usage:
   upgrade                 replace this program with the newest release
   doctor [--json]         check that everything works here
   acp                     serve an editor over the Agent Client Protocol
+  serve                   local HTTP API and event stream for the browser
+                          --web also serves the web UI; --host listens on every interface
 
 options:
   -m, --model <id>        model to use
@@ -84,6 +91,12 @@ options of ask:
       --max-time <time>   stop after this time, like 90s, 10m or 1h
       --no-save           do not keep the conversation
 
+options of serve:
+      --web               serve the web page at / and /s/<id>
+      --port <n>          port to listen on (default 4096)
+      --host              listen on every interface; a token is required
+      --token             require a token on 127.0.0.1 too
+
 options of commit and pr:
   -y, --yes               go on without asking
       --hook <file>       write the message into file; for .git/hooks/prepare-commit-msg:
@@ -101,18 +114,16 @@ NO_COLOR turns colors off.
 
 pub fn help_text() -> str { HELP.replace("usage:", "usage: ${app.NAME} ...") }
 
-priv const NAMES: [str; 40] = [
-    "-h", "--help", "-v", "-V", "--version", "--full-access", "-c", "--continue", "-y", "--yes", "--json-stream", "--no-save", "--json", "--isolated", "--smallest", "--draft",
-    "-r", "--resume", "-m", "--model", "-e", "--effort", "--mode", "-i", "--image", "--hook", "--base", "--url", "--name",
-    "--schema", "--max-steps", "--max-cost", "--max-time", "--check", "--retries", "-j", "--jobs", "-n", "--timeout", "--",
+priv const NAMES: [str; 44] = [
+    "-h", "--help", "-v", "-V", "--version", "--full-access", "-c", "--continue", "-y", "--yes", "--json-stream", "--no-save", "--json", "--isolated", "--smallest", "--draft", "--host", "--web", "--token", "-r", "--resume", "-m", "--model", "-e", "--effort", "--mode", "-i", "--image", "--hook", "--base", "--url", "--name", "--schema", "--max-steps", "--max-cost", "--max-time", "--check", "--retries", "-j", "--jobs", "-n", "--timeout", "--port", "--",
 ]
 /// From here on an option takes a value; for --resume it may be missing.
-priv const RESUME: u64 = 16
-priv const VALUES: u64 = 18
-/// Which commands know the option: 'k' ask, 'f' each and race, 'b' both, 'p' pr, 'l' login, ' ' the others too.
-priv const KNOWN_BY: str = "          kkbffp          pllkkbbffffff "
+priv const RESUME: u64 = 19
+priv const VALUES: u64 = 21
+/// Which commands know the option: 'k' ask, 'f' each and race, 'b' both, 'p' pr, 'l' login, 's' serve, ' ' the others too.
+priv const KNOWN_BY: str = "          kkbffpsss          pllkkbbffffffs "
 
-priv const COMMANDS: [str; 13] = ["ask", "each", "race", "commit", "pr", "login", "models", "sessions", "acp", "upgrade", "doctor", "help", "version"]
+priv const COMMANDS: [str; 14] = ["ask", "each", "race", "commit", "pr", "login", "models", "sessions", "acp", "serve", "upgrade", "doctor", "help", "version"]
 
 pub fn parse(argv: Vec<str>) -> Args {
     let a = Args {}
@@ -164,11 +175,12 @@ pub fn parse(argv: Vec<str>) -> Args {
     if command == "version" { return Args { action: .Version } }
     a.race = command == "race"
     a.action = if command == "ask" { .Ask } else if command == "each" || a.race { .Fleet } else if command == "commit" { .Commit } else if command == "pr" { .Pr } else if command == "login" { .Login }
-        else if command == "models" { .Models } else if command == "sessions" { .Sessions } else if command == "acp" { .Acp } else if command == "upgrade" { .Upgrade } else if command == "doctor" { .Doctor } else { .Tui }
+        else if command == "models" { .Models } else if command == "sessions" { .Sessions } else if command == "acp" { .Acp } else if command == "serve" { .Serve } else if command == "upgrade" { .Upgrade } else if command == "doctor" { .Doctor } else { .Tui }
     if by == 'k' && !(a.action is .Ask) { return bad("$only only works with ask") }
     if by == 'f' && !(a.action is .Fleet) { return bad("$only only works with each and race") }
     if by == 'p' && !(a.action is .Pr) { return bad("$only only works with pr") }
     if by == 'l' && !(a.action is .Login) { return bad("$only only works with login") }
+    if by == 's' && !(a.action is .Serve) { return bad("$only only works with serve") }
     if by == 'b' && !(a.action is .Ask) && !(a.action is .Fleet) && !(a.action is .Doctor && a.json) { return bad("$only only works with ask, each and race") }
     if a.action is .Fleet && (a.pick || !a.resume.is_empty() || !a.images.is_empty()) { return bad("$command knows neither --resume nor --image; -c goes on with a run") }
     if a.action is .Ask {
@@ -180,7 +192,7 @@ pub fn parse(argv: Vec<str>) -> Args {
     }
     // An editor starts its own command line with "login" at the end.
     if a.action is .Acp && words.len() == 1 && words[0] == "login" { return Args { action: .Login, once: true } }
-    if (a.action is .Acp || a.action is .Upgrade || a.action is .Models || a.action is .Sessions || a.action is .Doctor) && !words.is_empty() { return bad("unexpected argument ${words[0]}") }
+    if (a.action is .Acp || a.action is .Serve || a.action is .Upgrade || a.action is .Models || a.action is .Sessions || a.action is .Doctor) && !words.is_empty() { return bad("unexpected argument ${words[0]}") }
     if a.action is .Tui && options && words.len() == 1 && !a.pick {
         let near = closest(words[0], COMMANDS)
         if words[0].len() > 3 && distance(words[0], near) <= words[0].len() / 5 {
@@ -209,6 +221,13 @@ priv fn set(mut a: Args, name: str, value: str, given: bool) -> str {
     else if name == "--draft" { a.draft = true }
     else if name == "--url" { a.url = value.clone() }
     else if name == "--name" { a.name = value.clone() }
+    else if name == "--host" { a.host = true }
+    else if name == "--web" { a.web = true }
+    else if name == "--token" { a.token = true }
+    else if name == "--port" {
+        a.port = std.text.parse_u64(value) ?? 0
+        if a.port == 0 || a.port > 65535 { return "needs a port between 1 and 65535, not $value" }
+    }
     else if name == "-r" || name == "--resume" {
         if value == "last" { a.last = true } else if given { a.resume = value.clone() } else { a.pick = true }
     } else if name == "-e" || name == "--effort" {

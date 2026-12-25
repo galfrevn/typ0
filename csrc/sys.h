@@ -30,6 +30,21 @@ uint64_t sys_unix_ms(void);      // wall clock
 #define SYS_EV_RESIZE 8u
 #define SYS_EV_QUIT 16u
 #define SYS_EV_STDOUT 32u  // after sys_pipe_write could not write everything
+#define SYS_EV_SERVE 64u   // `serve`: a request waits, or there is news for it
+void sys_wake(uint32_t bits);  // from any thread: ends a sys_wait with these bits
+
+// ---- serve.c: the local HTTP and SSE server behind `typ0 serve`
+int32_t sys_serve_start(int32_t port, const uint8_t *host, size_t host_len);  // the port, or -1
+void sys_serve_stop(void);
+int32_t sys_serve_next(void);  // the id of a parsed request, or 0
+int64_t sys_serve_method(int32_t id, uint8_t *out, size_t cap);
+int64_t sys_serve_path(int32_t id, uint8_t *out, size_t cap);
+int64_t sys_serve_header(int32_t id, const uint8_t *name, size_t name_len, uint8_t *out, size_t cap);
+int64_t sys_serve_body_len(int32_t id);
+int64_t sys_serve_body(int32_t id, uint8_t *out, size_t cap);
+void sys_serve_reply(int32_t id, int32_t status, const uint8_t *ctype, size_t ctype_len, const uint8_t *body, size_t body_len);
+int32_t sys_serve_sse(int32_t id);  // 1 when upgraded
+void sys_serve_send(const uint8_t *data, size_t len);  // to every open event stream
 
 // ---- net.c: HTTPS over the system libcurl, loaded with dlopen in background threads
 void sys_net_warm(const uint8_t *url, size_t len);  // returns at once; loads libcurl, and connects to the host unless the URL is empty

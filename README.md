@@ -2,7 +2,7 @@
   <a href="https://typ0.sh"><img src=".github/assets/og.png" alt="typ0: a tiny coding agent written in Blood" width="100%"></a>
 </p>
 
-typ0 is a coding agent for your terminal. It reads your project, edits files, runs commands and checks its work, in one file of under 300 KB. It is written in [Blood](https://blood-lang.org), with a little C where it talks to the system.
+typ0 is a coding agent for your terminal. It reads your project, edits files, runs commands and checks its work, in one file of under 350 KB. It is written in [Blood](https://blood-lang.org), with a little C where it talks to the system.
 
 ## Install
 
@@ -41,6 +41,9 @@ typ0 race -n 3 --check "npm test" "fix the login bug"
 
 # says what is wrong, and how to fix it
 typ0 doctor
+
+# the agent in a browser, on 127.0.0.1:4096; --host listens everywhere and prints a token
+typ0 serve --web
 ```
 
 ## What it does

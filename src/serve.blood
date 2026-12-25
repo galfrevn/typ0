@@ -1,0 +1,1317 @@
+/// `serve`: a local HTTP API and an event stream for the browser, and with --web the page itself.
+namespace app.serve
+
+priv const JSON: str = "application/json; charset=utf-8"
+priv const HTML: str = "text/html; charset=utf-8"
+priv const PAGE: u64 = 80
+priv const OUTPUT_MAX: u64 = 24_000
+priv const KEY_HINT: str = "No API key. Run typ0 login in a terminal, or set AI_GATEWAY_API_KEY."
+
+priv struct Live {
+    agent: app.agent.Agent
+    cwd: str
+    title: str = ""
+    titled: bool = false
+    running: bool = false
+    failed: str = ""
+    cancelled: bool = false
+    compacting: bool = false
+    wait: u64 = 0
+    /// 1 a permission, 2 questions.
+    wait_kind: u8 = 0
+    approval: Option<app.types.ToolCall> = .None
+    question: Option<app.question.Ask> = .None
+    pending_json: str = ""
+    cost: u64 = 0
+}
+
+priv struct Server {
+    cfg: app.config.Config
+    cwd: str
+    web: bool
+    local: bool
+    token: str
+    catalog: app.catalog.Catalog = app.catalog.Catalog {}
+    sessions: Vec<Live> = []
+    next_ask: u64 = 1
+}
+
+@inline(never)
+@overflow(wrap)
+pub fn run(move args: app.cli.Args, move cfg: app.config.Config, cwd: str) -> u8
+needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    if !args.model.is_empty() { cfg.model = args.model.clone() }
+    if !args.effort.is_empty() { cfg.effort = args.effort.clone() }
+    if args.mode is .Some(m) { cfg.mode = m }
+    if cfg.broken { std.sys.Stdio.eprintln(app.config.BROKEN) }
+    let host: str = if args.host { "0.0.0.0" } else { "127.0.0.1" }
+    let port = app.sys.C.serve_start(args.port.to_i32(), host)
+    if port <= 0 {
+        std.sys.Stdio.eprintln("${app.NAME} serve: could not listen on $host:${args.port}")
+        return 1
+    }
+    let token = ""
+    if std.sys.Env.var_non_empty("TYP0_SERVE_TOKEN") is .Some(saved) {
+        token = saved
+    } else if args.host || args.token {
+        token = new_token()
+    }
+    let local = !args.host
+    let base = if local { "http://127.0.0.1:$port/" } else { "http://0.0.0.0:$port/" }
+    std.sys.Stdio.eprintln("${app.NAME} serve: $base")
+    if args.web {
+        let link = if token.is_empty() { base } else { "$base#token=$token" }
+        std.sys.Stdio.eprintln("web: $link")
+    }
+    if !token.is_empty() { std.sys.Stdio.eprintln("token: $token") }
+    let s = Server { cfg: cfg, cwd: cwd.clone(), web: args.web, local: local, token: token }
+    s.catalog.start_all(s.cfg)
+    app.sys.C.watch_quit()
+    let keep = true
+    while keep {
+        handle_requests(mut s)
+        drive_all(mut s)
+        poll_catalog(mut s)
+        let ev = app.sys.C.wait(wait_ms(s))
+        if (ev & app.sys.EV_QUIT) != 0 { keep = false }
+    }
+    s.catalog.stop()
+    for i in 0..s.sessions.len() { s.sessions[i].agent.stop_all() }
+    app.sys.C.serve_stop()
+    0
+}
+
+priv fn new_token() -> str needs { app.sys.C } {
+    let raw: [u8; 16] = [0; 16]
+    app.sys.C.random(mut raw)
+    let out = std.bytes.Bytes.with_capacity(32)
+    for i in 0..16 {
+        let b: u8 = raw[i]
+        out.push_byte(hex_digit(b / 16))
+        out.push_byte(hex_digit(b % 16))
+    }
+    out.into_str_lossy()
+}
+
+priv fn hex_digit(n: u8) -> u8 { if n < 10 { n + '0' } else { n - 10 + 'a' } }
+
+priv fn wait_ms(s: Server) -> i32 needs { app.sys.C } {
+    let left: i64 = -1
+    for i in 0..s.sessions.len() {
+        let t: i64 = s.sessions[i].agent.timeout_ms().to_i64()
+        if t >= 0 && (left < 0 || t < left) { left = t }
+    }
+    let ct = s.catalog.timeout_ms()
+    if ct >= 0 && (left < 0 || ct < left) { left = ct }
+    if left < 0 { -1 } else if left > 2_000_000_000 { 2_000_000_000 } else { left.to_i32() }
+}
+
+// ---- requests
+
+priv fn handle_requests(mut s: Server) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    let going = true
+    while going {
+        let rid = app.sys.C.serve_next()
+        if rid == 0 { return }
+        handle(mut s, rid)
+    }
+}
+
+@overflow(wrap)
+priv fn handle(mut s: Server, rid: i32) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    let method = req_method(rid)
+    let target = req_path(rid)
+    let q = target.find("?") ?? target.len()
+    let path = target[0..q].clone()
+    let query = if q < target.len() { target[q + 1..].clone() } else { "" }
+    let host = req_header(rid, "host")
+    let origin = req_header(rid, "origin")
+    if s.local && !loopback_host(host) {
+        respond_error(rid, 403, "serve only answers requests to localhost")
+        return
+    }
+    if !origin.is_empty() && !same_origin(origin, host) {
+        respond_error(rid, 403, "cross-origin requests are refused")
+        return
+    }
+    if method == "GET" && (path == "/favicon.svg" || path == "/favicon.ico") {
+        if path == "/favicon.ico" { respond_empty(rid, 204) }
+        else { app.sys.C.serve_reply(rid, 200, "image/svg+xml", app.webpage.FAVICON) }
+        return
+    }
+    if method == "GET" && (path == "/" || path.starts_with("/s/")) {
+        if !s.web {
+            respond_text(rid, 200, "typ0 serve is running. Start it with --web for the web page.\n")
+        } else {
+            app.sys.C.serve_reply(rid, 200, HTML, app.webpage.page())
+        }
+        return
+    }
+    if !s.token.is_empty() && !authorized(rid, s.token, query) {
+        respond_error(rid, 401, "unauthorized: open the link with the token, or see the token in the terminal")
+        return
+    }
+    if method == "GET" && path == "/health" {
+        let out = app.record.open()
+        app.record.flag(mut out, "ok", true)
+        app.record.text(mut out, "name", app.NAME)
+        app.record.text(mut out, "version", app.VERSION)
+        app.record.text(mut out, "cwd", s.cwd)
+        respond_json(rid, 200, mut out)
+        return
+    }
+    if method == "GET" && path == "/events" {
+        if app.sys.C.serve_sse(rid) != 1 { respond_error(rid, 500, "could not open the event stream") }
+        return
+    }
+    if method == "GET" && path == "/api/models" {
+        models(mut s, rid)
+        return
+    }
+    if method == "GET" && path == "/api/commands" {
+        commands(mut s, rid)
+        return
+    }
+    if method == "GET" && path == "/api/sessions" {
+        list_sessions(mut s, rid, query)
+        return
+    }
+    if method == "POST" && path == "/api/sessions" {
+        create_session(mut s, rid)
+        return
+    }
+    if path.starts_with("/api/sessions/") {
+        let rest = path[14..]
+        if method == "POST" && rest.ends_with("/prompt") {
+            let id = rest[0..rest.len() - 7].clone()
+            prompt(mut s, rid, id)
+        } else if method == "POST" && rest.ends_with("/cancel") {
+            let id = rest[0..rest.len() - 7].clone()
+            cancel(mut s, rid, id)
+        } else if method == "POST" && rest.ends_with("/config") {
+            let id = rest[0..rest.len() - 7].clone()
+            set_config(mut s, rid, id)
+        } else if method == "GET" && !rest.contains("/") {
+            session_state(mut s, rid, rest.clone())
+        } else {
+            respond_error(rid, 404, "not found")
+        }
+        return
+    }
+    if method == "POST" && path.starts_with("/api/permissions/") {
+        let id = path[17..].clone()
+        answer_permission(mut s, rid, id)
+        return
+    }
+    respond_error(rid, 404, "not found")
+}
+
+priv fn req_method(rid: i32) -> str needs { app.sys.C } {
+    let buf: [u8; 16] = [0; 16]
+    let n = app.sys.C.serve_method(rid, mut buf)
+    if n <= 0 { "" } else { std.text.from_utf8_lossy(buf[0..n.to_u64()]) }
+}
+
+priv fn req_path(rid: i32) -> str needs { app.sys.C } {
+    let buf: Vec<u8> = std.Vec.zeroed_u8(8192)
+    let n = app.sys.C.serve_path(rid, mut buf)
+    if n <= 0 { "" } else { std.text.from_utf8_lossy(buf.view_of()[0..n.to_u64()]) }
+}
+
+priv fn req_header(rid: i32, name: str) -> str needs { app.sys.C } {
+    let buf: Vec<u8> = std.Vec.zeroed_u8(512)
+    let n = app.sys.C.serve_header(rid, name, mut buf)
+    if n <= 0 { "" } else { std.text.from_utf8_lossy(buf.view_of()[0..n.to_u64()]) }
+}
+
+priv fn req_body(rid: i32) -> str needs { app.sys.C } {
+    let n = app.sys.C.serve_body_len(rid)
+    if n <= 0 { return "" }
+    let buf: Vec<u8> = std.Vec.zeroed_u8(n.to_u64())
+    let got = app.sys.C.serve_body(rid, mut buf)
+    if got <= 0 { "" } else { std.text.from_utf8_lossy(buf.view_of()[0..got.to_u64()]) }
+}
+
+priv fn loopback_host(host: str) -> bool {
+    if host.is_empty() { return false }
+    let bare = host.clone()
+    if host.starts_with("[") {
+        let close = host.find("]") ?? host.len()
+        if close > 1 { bare = host[1..close].clone() }
+    } else {
+        let colon = host.find(":") ?? host.len()
+        if colon > 0 && colon < host.len() { bare = host[0..colon].clone() }
+    }
+    let low = bare.lower()
+    low == "127.0.0.1" || low == "localhost" || low == "::1"
+}
+
+priv fn same_origin(origin: str, host: str) -> bool {
+    let at = origin.find("://") ?? return false
+    let rest = origin[at + 3..]
+    if rest == host { return true }
+    if host.is_empty() { return false }
+    rest.lower() == host.lower()
+}
+
+priv fn query_value(query: str, name: str) -> str {
+    for part in query.split("&") {
+        let eq = part.find("=") ?? part.len()
+        let key = part[0..eq]
+        if key == name {
+            if eq >= part.len() { return "" }
+            return percent_decode(part[eq + 1..].clone())
+        }
+    }
+    ""
+}
+
+priv fn percent_decode(s: str) -> str {
+    if !s.contains("%") && !s.contains("+") { return s.clone() }
+    let bytes: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(bytes.len)
+    let i: u64 = 0
+    while i < bytes.len {
+        let b: u8 = bytes[i]
+        if b == '+' {
+            out.push_byte(' ')
+            i += 1
+        } else if b == '%' && i + 2 < bytes.len && hex_val(bytes[i + 1]) is .Some(hi) && hex_val(bytes[i + 2]) is .Some(lo) {
+            out.push_byte(hi * 16 + lo)
+            i += 3
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn hex_val(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10) }
+    .None
+}
+
+priv fn authorized(rid: i32, token: str, query: str) -> bool needs { app.sys.C } {
+    let auth = req_header(rid, "authorization")
+    if auth == "Bearer $token" { return true }
+    query_value(query, "token") == token
+}
+
+// ---- replies
+
+priv fn respond_json(rid: i32, status: i32, mut out: std.bytes.Bytes) needs { app.sys.C } {
+    out.push_byte('}')
+    app.sys.C.serve_reply(rid, status, JSON, out.view_of())
+}
+
+priv fn respond_raw(rid: i32, status: i32, mut out: std.bytes.Bytes) needs { app.sys.C } {
+    app.sys.C.serve_reply(rid, status, JSON, out.view_of())
+}
+
+priv fn respond_empty(rid: i32, status: i32) needs { app.sys.C } {
+    app.sys.C.serve_reply(rid, status, JSON, "")
+}
+
+priv fn respond_text(rid: i32, status: i32, text: str) needs { app.sys.C } {
+    app.sys.C.serve_reply(rid, status, "text/plain; charset=utf-8", text)
+}
+
+priv fn respond_error(rid: i32, status: i32, message: str) needs { app.sys.C } {
+    let out = app.record.open()
+    app.record.text(mut out, "error", message)
+    respond_json(rid, status, mut out)
+}
+
+// ---- helpers
+
+priv fn clean(text: str) -> str {
+    let bytes: [u8] = text
+    let n = bytes.len
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let b: u8 = bytes[i]
+        i += 1
+        if b == 0x1b && i < n && bytes[i] == '[' {
+            i += 1
+            while i < n && (bytes[i] < 0x40 || bytes[i] > 0x7e) { i += 1 }
+            i += 1
+        } else if (b >= ' ' && b != 0x7f) || b == '\n' || b == '\t' {
+            out.push_byte(b)
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn capped(text: str, limit: u64) -> str {
+    if text.len() <= limit { return text.clone() }
+    let end = text.floor_char_boundary(limit)
+    "${text[0..end]}\n… (truncated)"
+}
+
+priv fn put_raw_obj(mut out: std.bytes.Bytes, name: str, text: str) {
+    if app.json.is_object(text) { app.record.raw(mut out, name, text) } else { app.record.text(mut out, name, text) }
+}
+
+priv fn broadcast(mut out: std.bytes.Bytes) needs { app.sys.C } {
+    out.push_byte('}')
+    let frame = std.bytes.Bytes.with_capacity(out.len() + 8)
+    frame.push_str("data: ")
+    frame.push_bytes(out.view_of())
+    frame.push_str("\n\n")
+    app.sys.C.serve_send(frame.view_of())
+}
+
+priv fn emit_notice(sid: str, text: str) needs { app.sys.C } {
+    let out = app.record.open()
+    app.record.text(mut out, "kind", "notice")
+    app.record.text(mut out, "session_id", sid)
+    app.record.text(mut out, "text", clean(text))
+    broadcast(mut out)
+}
+
+priv fn emit_delta(sid: str, channel: str, text: str) needs { app.sys.C } {
+    if text.is_empty() { return }
+    let out = app.record.open()
+    app.record.text(mut out, "kind", "delta")
+    app.record.text(mut out, "session_id", sid)
+    app.record.text(mut out, "channel", channel)
+    app.record.text(mut out, "text", clean(text))
+    broadcast(mut out)
+}
+
+priv fn emit_user(sid: str, text: str) needs { app.sys.C } {
+    let out = app.record.open()
+    app.record.text(mut out, "kind", "user")
+    app.record.text(mut out, "session_id", sid)
+    app.record.text(mut out, "text", clean(text))
+    broadcast(mut out)
+}
+
+priv fn emit_turn(sid: str, event: str, cancelled: bool, error: str) needs { app.sys.C } {
+    let out = app.record.open()
+    app.record.text(mut out, "kind", event)
+    app.record.text(mut out, "session_id", sid)
+    if event == "turn_end" {
+        app.record.flag(mut out, "cancelled", cancelled)
+        if !error.is_empty() { app.record.text(mut out, "error", clean(error)) }
+    }
+    broadcast(mut out)
+}
+
+priv fn emit_title(sid: str, title: str) needs { app.sys.C } {
+    let out = app.record.open()
+    app.record.text(mut out, "kind", "title")
+    app.record.text(mut out, "session_id", sid)
+    app.record.text(mut out, "title", title)
+    broadcast(mut out)
+}
+
+priv fn mode_choice(m: app.types.Mode) -> str {
+    match m {
+        .Auto => "auto",
+        .Ask => "ask",
+        .Full => "full",
+    }
+}
+
+priv fn emit_config(sid: str, cfg: app.config.Config) needs { app.sys.C } {
+    let out = app.record.open()
+    app.record.text(mut out, "kind", "config")
+    app.record.text(mut out, "session_id", sid)
+    app.record.text(mut out, "model", cfg.model)
+    app.record.text(mut out, "effort", cfg.effort)
+    app.record.text(mut out, "mode", mode_choice(cfg.mode))
+    broadcast(mut out)
+}
+
+priv fn emit_pending_done(sid: str, pid: u64) needs { app.sys.C } {
+    let out = app.record.open()
+    app.record.text(mut out, "kind", "pending_done")
+    app.record.text(mut out, "session_id", sid)
+    app.record.number(mut out, "id", pid)
+    broadcast(mut out)
+}
+
+priv fn kind_of_tool(name: str) -> str {
+    if name == "read" || name == "skill" { return "read" }
+    if name == "write" || name == "edit" { return "edit" }
+    if name == "bash" || name == "job" { return "execute" }
+    if name == "grep" || name == "glob" || name == "list" { return "search" }
+    if name == "fetch" || name == "search_web" { return "fetch" }
+    "other"
+}
+
+priv fn problem(cfg: app.config.Config) -> str needs { std.sys.Fs, std.sys.Env } {
+    let why = app.providers.route(cfg, cfg.model).problem
+    if why.is_empty() { why } else if app.providers.name_of(cfg, cfg.model).is_empty() { KEY_HINT.clone() } else { why.replace("/login", "${app.NAME} login") }
+}
+
+priv fn valid_id(id: str) -> bool {
+    if id.len() != 12 { return false }
+    for i in 0..12 {
+        if !std.text.is_ascii_alnum(id.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn is_folder(path: str) -> bool needs { std.sys.Fs } {
+    if !path.starts_with("/") { return false }
+    let st = std.sys.Fs.stat(path) ?? return false
+    st.kind is .Dir
+}
+
+// ---- models and commands
+
+priv fn models(mut s: Server, rid: i32) needs { app.sys.C } {
+    let out = app.record.open()
+    app.record.text(mut out, "current", s.cfg.model)
+    app.record.text(mut out, "effort", s.cfg.effort)
+    app.record.text(mut out, "mode", mode_choice(s.cfg.mode))
+    let list = std.bytes.Bytes.with_capacity(256)
+    list.push_byte('[')
+    let first = true
+    for m in s.catalog.models {
+        if !first { list.push_byte(',') }
+        first = false
+        let item = app.record.open()
+        app.record.text(mut item, "id", m.id)
+        app.record.text(mut item, "name", app.models.short_name(m.id))
+        app.record.number(mut item, "context", m.context)
+        item.push_byte('}')
+        list.push_bytes(item.view_of())
+    }
+    if first {
+        let item = app.record.open()
+        app.record.text(mut item, "id", s.cfg.model)
+        app.record.text(mut item, "name", app.models.short_name(s.cfg.model))
+        item.push_byte('}')
+        list.push_bytes(item.view_of())
+    }
+    list.push_byte(']')
+    app.record.raw(mut out, "models", list.into_str_lossy())
+    respond_json(rid, 200, mut out)
+}
+
+priv fn put_command(mut list: std.bytes.Bytes, first: bool, name: str, hint: str, description: str, source: str) {
+    if !first { list.push_byte(',') }
+    let one = app.record.open()
+    app.record.text(mut one, "name", name)
+    app.record.text(mut one, "description", description)
+    app.record.text(mut one, "argument_hint", hint)
+    app.record.text(mut one, "source", source)
+    one.push_byte('}')
+    list.push_bytes(one.view_of())
+}
+
+priv fn commands(mut s: Server, rid: i32) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    let out = app.record.open()
+    let list = std.bytes.Bytes.with_capacity(512)
+    list.push_byte('[')
+    put_command(mut list, true, "compact", "", "Summarize the conversation to free context", "builtin")
+    put_command(mut list, false, "model", "[id]", "Switch the model for this chat", "builtin")
+    put_command(mut list, false, "effort", "[default|low|medium|high]", "Set how hard the model thinks", "builtin")
+    put_command(mut list, false, "mode", "[auto|ask|full]", "Set when typ0 asks before acting", "builtin")
+    put_command(mut list, false, "status", "", "Show model, thinking, mode and context use", "builtin")
+    put_command(mut list, false, "init", "", "Create an AGENTS.md for this project", "builtin")
+    put_command(mut list, false, "new", "", "Start a new chat", "builtin")
+    put_command(mut list, false, "help", "", "List commands and skills", "builtin")
+    for skill in app.skills.items(s.cwd) {
+        put_command(mut list, false, skill.value, "what to do", clean(skill.about), "skill")
+    }
+    list.push_byte(']')
+    app.record.raw(mut out, "commands", list.into_str_lossy())
+    respond_json(rid, 200, mut out)
+}
+
+// ---- sessions
+
+priv fn find_live(s: Server, id: str) -> Option<u64> {
+    for i in 0..s.sessions.len() {
+        if s.sessions[i].agent.session == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn open_live(mut s: Server, id: str) -> Option<u64> needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    if find_live(s, id) is .Some(i) { return .Some(i) }
+    if !valid_id(id) { return .None }
+    let .Some(info) = app.session.info(id) else { return .None }
+    let agent = app.agent.Agent.new(s.cfg.clone(), info.cwd, id)
+    if app.session.load(id) is .Some(loaded) { agent.msgs = loaded }
+    let (saved_model, spent) = app.session.noted(id)
+    if !saved_model.is_empty() { agent.cfg.model = saved_model }
+    agent.spent = spent
+    agent.hub.push(app.mcp.Hub.new(info.cwd))
+    let live = Live { agent: move agent, cwd: info.cwd, title: info.title.clone(), titled: !info.title.is_empty(), cost: spent }
+    s.sessions.push(live)
+    let at = s.sessions.len() - 1
+    sync_context(mut s, at)
+    .Some(at)
+}
+
+priv fn list_sessions(mut s: Server, rid: i32, query: str) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    let cwd = query_value(query, "cwd")
+    let limit = query_value(query, "limit")
+    let cap = if limit.is_empty() { PAGE } else { std.text.parse_u64(limit) ?? PAGE }
+    let list = app.session.recent(cwd, cap)
+    let out = app.record.open()
+    let arr = std.bytes.Bytes.with_capacity(256)
+    arr.push_byte('[')
+    for i in 0..list.len() {
+        if i > 0 { arr.push_byte(',') }
+        let info = list[i]
+        let item = app.record.open()
+        app.record.text(mut item, "id", info.id)
+        app.record.text(mut item, "title", info.title)
+        app.record.text(mut item, "cwd", info.cwd)
+        app.record.number(mut item, "updated_ms", info.used_ms)
+        let running = find_live(s, info.id) is .Some(at) && s.sessions[at].running
+        app.record.flag(mut item, "running", running)
+        item.push_byte('}')
+        arr.push_bytes(item.view_of())
+    }
+    arr.push_byte(']')
+    app.record.raw(mut out, "sessions", arr.into_str_lossy())
+    respond_json(rid, 200, mut out)
+}
+
+priv fn create_session(mut s: Server, rid: i32) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    let body = req_body(rid)
+    let raw = app.json.text_at(body, "cwd") ?? ""
+    let cwd = if raw.is_empty() { s.cwd.clone() } else { app.files.folder(app.files.resolve(raw, s.cwd)) }
+    if !is_folder(cwd) {
+        respond_error(rid, 400, "cwd must be an existing folder")
+        return
+    }
+    let now = app.sys.C.unix_ms()
+    let sid = app.session.new_id(now)
+    while find_live(s, sid) is .Some(_) {
+        now += 1
+        sid = app.session.new_id(now)
+    }
+    let agent = app.agent.Agent.new(s.cfg.clone(), cwd, sid)
+    agent.hub.push(app.mcp.Hub.new(cwd))
+    s.sessions.push(Live { agent: move agent, cwd: cwd.clone() })
+    let out = app.record.open()
+    app.record.text(mut out, "id", sid)
+    app.record.text(mut out, "cwd", cwd)
+    respond_json(rid, 201, mut out)
+}
+
+@overflow(wrap)
+priv fn session_state(mut s: Server, rid: i32, id: str) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    let .Some(i) = open_live(mut s, id) else {
+        respond_error(rid, 404, "no such session")
+        return
+    }
+    let x = s.sessions[i]
+    let title = live_title(x)
+    let out = app.record.open()
+    app.record.text(mut out, "id", x.agent.session)
+    app.record.text(mut out, "title", title)
+    app.record.text(mut out, "cwd", x.agent.cwd)
+    app.record.flag(mut out, "running", x.running)
+    app.record.text(mut out, "model", x.agent.cfg.model)
+    app.record.text(mut out, "effort", x.agent.cfg.effort)
+    app.record.text(mut out, "mode", app.config.mode_name(x.agent.cfg.mode))
+    app.record.number(mut out, "context", x.agent.context)
+    app.record.number(mut out, "used", app.compact.estimate(x.agent.msgs))
+    app.record.number(mut out, "cost", x.cost + x.agent.used.cost)
+    if !x.pending_json.is_empty() { app.record.raw(mut out, "pending", x.pending_json) }
+    let msgs = messages_json(x)
+    app.record.raw(mut out, "messages", msgs)
+    respond_json(rid, 200, mut out)
+}
+
+priv fn live_title(x: Live) -> str {
+    if !x.title.is_empty() { return x.title.clone() }
+    for m in x.agent.msgs {
+        if m.role == .User {
+            let t = app.session.title_line(m.text)
+            if !t.is_empty() { return t }
+        }
+    }
+    ""
+}
+
+@overflow(wrap)
+priv fn messages_json(x: Live) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024)
+    out.push_byte('[')
+    let first = true
+    for m in x.agent.msgs {
+        if m.role == .System { continue }
+        if !first { out.push_byte(',') }
+        first = false
+        let item = app.record.open()
+        if m.role == .User {
+            app.record.text(mut item, "role", "user")
+            app.record.text(mut item, "text", m.text[app.session.own_from(m.text)..].clone())
+        } else if m.role == .Assistant {
+            app.record.text(mut item, "role", "assistant")
+            app.record.text(mut item, "text", clean(m.text))
+            app.record.text(mut item, "reasoning", clean(m.reasoning))
+            let calls = std.bytes.Bytes.with_capacity(128)
+            calls.push_byte('[')
+            for ci in 0..m.calls.len() {
+                if ci > 0 { calls.push_byte(',') }
+                let call = m.calls[ci]
+                let one = app.record.open()
+                app.record.text(mut one, "id", call.id)
+                app.record.text(mut one, "name", call.name)
+                put_raw_obj(mut one, "args", call.args)
+                one.push_byte('}')
+                calls.push_bytes(one.view_of())
+            }
+            calls.push_byte(']')
+            app.record.raw(mut item, "calls", calls.into_str_lossy())
+        } else {
+            app.record.text(mut item, "role", "tool")
+            app.record.text(mut item, "call_id", m.call_id)
+            app.record.text(mut item, "text", clean(m.text))
+            put_raw_obj(mut item, "row", m.row)
+        }
+        item.push_byte('}')
+        out.push_bytes(item.view_of())
+    }
+    out.push_byte(']')
+    out.into_str_lossy()
+}
+
+priv const INIT_PROMPT: str = "Create an AGENTS.md file in this folder with concise instructions for coding agents: how to build, test and run the project, and the conventions you find."
+
+priv fn slash_parts(text: str) -> Option<(str, str)> {
+    let t = text.trim()
+    if t.len() < 2 || t.byte(0) != '/' || t.byte(1) == '/' || std.text.is_ascii_space(t.byte(1)) { return .None }
+    let end: u64 = 1
+    while end < t.len() && !std.text.is_ascii_space(t.byte(end)) { end += 1 }
+    let name = t[1..end].clone()
+    let args = if end < t.len() { t[end..].trim().clone() } else { "" }
+    .Some((name, args))
+}
+
+priv fn status_text(x: Live) -> str needs { app.sys.C } {
+    let effort = if x.agent.cfg.effort.is_empty() { "default" } else { x.agent.cfg.effort.clone() }
+    let used = app.compact.estimate(x.agent.msgs)
+    let ctx = if x.agent.context > 0 {
+        let pct = used * 100 / x.agent.context
+        "$pct% of ${x.agent.context} tokens"
+    } else {
+        "$used tokens"
+    }
+    "Model: ${x.agent.cfg.model}\nThinking: $effort\nMode: ${app.config.mode_name(x.agent.cfg.mode)}\nContext: $ctx\nCost: ${app.activity.cost_text(x.cost + x.agent.used.cost)}"
+}
+
+priv fn help_text(s: Server) -> str needs { std.sys.Fs, std.sys.Env } {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("Slash commands\n/compact  summarize the conversation to free context\n/model [id]  switch the model for this chat\n/effort [default|low|medium|high]  set how hard the model thinks\n/mode [auto|ask|full]  set when typ0 asks before acting\n/init  create an AGENTS.md for this project\n/status  show model, thinking, mode and context use\n/new  start a new chat\n/help  show this list")
+    let skills = app.skills.items(s.cwd)
+    if skills.len() > 0 {
+        out.push_str("\n\nSkills")
+        for skill in skills {
+            out.push_str("\n/${skill.value}  ${clean(skill.about)}")
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn sync_context(mut s: Server, i: u64) {
+    if s.catalog.models.len() == 0 { return }
+    let model = s.sessions[i].agent.cfg.model.clone()
+    s.sessions[i].agent.context = s.catalog.context_of(model)
+}
+
+priv fn remember_model(x: Live) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    if x.agent.save && !x.agent.session.is_empty() && x.agent.msgs.len() > 0 {
+        app.session.note(x.agent.session, x.agent.cwd, x.agent.cfg.model, x.agent.spent)
+    }
+}
+
+priv fn parse_effort(value: str) -> Option<str> {
+    if value == "" || value == "default" || value == "none" || value == "off" { return .Some("") }
+    if value == "low" || value == "medium" || value == "high" { return .Some(value.clone()) }
+    .None
+}
+
+priv fn parse_mode(value: str) -> Option<app.types.Mode> {
+    if value == "auto" { .Some(.Auto) }
+    else if value == "ask" { .Some(.Ask) }
+    else if value == "full" { .Some(.Full) }
+    else { .None }
+}
+
+@overflow(wrap)
+priv fn set_config(mut s: Server, rid: i32, id: str) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    let .Some(i) = open_live(mut s, id) else {
+        respond_error(rid, 404, "no such session")
+        return
+    }
+    let body = req_body(rid)
+    let next = s.sessions[i].agent.cfg.clone()
+    if app.json.text_at(body, "model") is .Some(model) {
+        if !model.is_empty() { next.model = model.clone() }
+    }
+    if app.json.text_at(body, "effort") is .Some(effort) {
+        if parse_effort(effort) is .Some(ok) { next.effort = ok } else {
+            respond_error(rid, 400, "effort must be default, low, medium or high")
+            return
+        }
+    }
+    if app.json.text_at(body, "mode") is .Some(mode) {
+        if parse_mode(mode) is .Some(ok) { next.mode = ok } else {
+            respond_error(rid, 400, "mode must be auto, ask or full")
+            return
+        }
+    }
+    let why = problem(next)
+    if !why.is_empty() {
+        respond_error(rid, 400, why)
+        return
+    }
+    let model_changed = next.model != s.sessions[i].agent.cfg.model
+    s.sessions[i].agent.cfg = next
+    sync_context(mut s, i)
+    if model_changed { remember_model(s.sessions[i]) }
+    let sid = s.sessions[i].agent.session.clone()
+    let out = app.record.open()
+    app.record.text(mut out, "id", sid)
+    app.record.text(mut out, "model", s.sessions[i].agent.cfg.model)
+    app.record.text(mut out, "effort", s.sessions[i].agent.cfg.effort)
+    app.record.text(mut out, "mode", mode_choice(s.sessions[i].agent.cfg.mode))
+    respond_json(rid, 200, mut out)
+    emit_config(sid, s.sessions[i].agent.cfg)
+}
+
+priv fn local_command(mut s: Server, rid: i32, i: u64, cmd: str, arg: str, shown: str) -> bool
+needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    let sid = s.sessions[i].agent.session.clone()
+    let mut_text = ""
+    let changed = false
+    if cmd == "model" {
+        if arg.is_empty() {
+            mut_text = "Current model: ${s.sessions[i].agent.cfg.model}. Use /model <id> to switch."
+        } else {
+            let next = s.sessions[i].agent.cfg.clone()
+            next.model = arg.clone()
+            let why = problem(next)
+            if !why.is_empty() {
+                respond_error(rid, 400, why)
+                return true
+            }
+            s.sessions[i].agent.cfg = next
+            sync_context(mut s, i)
+            remember_model(s.sessions[i])
+            changed = true
+            mut_text = "Model set to $arg."
+        }
+    } else if cmd == "effort" {
+        if arg.is_empty() {
+            mut_text = "Thinking effort: ${if s.sessions[i].agent.cfg.effort.is_empty() { "default" } else { s.sessions[i].agent.cfg.effort.clone() }}. Use /effort <default|low|medium|high>."
+        } else if parse_effort(arg) is .Some(ok) {
+            s.sessions[i].agent.cfg.effort = ok
+            changed = true
+            mut_text = "Thinking effort: ${if s.sessions[i].agent.cfg.effort.is_empty() { "default" } else { s.sessions[i].agent.cfg.effort.clone() }}."
+        } else {
+            respond_error(rid, 400, "effort must be default, low, medium or high")
+            return true
+        }
+    } else if cmd == "mode" {
+        if arg.is_empty() {
+            mut_text = "Mode: ${app.config.mode_name(s.sessions[i].agent.cfg.mode)}. Use /mode <auto|ask|full>."
+        } else if parse_mode(arg) is .Some(ok) {
+            s.sessions[i].agent.cfg.mode = ok
+            changed = true
+            mut_text = "Mode: ${app.config.mode_name(ok)}."
+        } else {
+            respond_error(rid, 400, "mode must be auto, ask or full")
+            return true
+        }
+    } else if cmd == "status" {
+        mut_text = status_text(s.sessions[i])
+    } else if cmd == "help" {
+        mut_text = help_text(s)
+    } else if cmd == "new" || cmd == "clear" {
+        mut_text = "Start a new chat from the sidebar, or with the New chat button."
+    } else {
+        return false
+    }
+    let out = app.record.open()
+    app.record.text(mut out, "id", sid)
+    app.record.text(mut out, "model", s.sessions[i].agent.cfg.model)
+    app.record.text(mut out, "handled", "command")
+    respond_json(rid, 202, mut out)
+    emit_user(sid, shown)
+    if changed { emit_config(sid.clone(), s.sessions[i].agent.cfg) }
+    emit_notice(sid.clone(), mut_text)
+    emit_turn(sid, "turn_end", false, "")
+    true
+}
+
+@overflow(wrap)
+priv fn prompt(mut s: Server, rid: i32, id: str) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    let .Some(i) = open_live(mut s, id) else {
+        respond_error(rid, 404, "no such session")
+        return
+    }
+    let body = req_body(rid)
+    let shown = (app.json.text_at(body, "text") ?? "").clone()
+    let words0 = shown.trim().clone()
+    if words0.is_empty() {
+        respond_error(rid, 400, "the prompt is empty")
+        return
+    }
+    if s.sessions[i].agent.phase != .Idle {
+        respond_error(rid, 409, "the session is still working")
+        return
+    }
+    let next = s.sessions[i].agent.cfg.clone()
+    let model = app.json.text_at(body, "model") ?? ""
+    if !model.is_empty() { next.model = model.clone() }
+    let effort = app.json.text_at(body, "effort") ?? ""
+    if !effort.is_empty() {
+        if parse_effort(effort) is .Some(ok) { next.effort = ok } else {
+            respond_error(rid, 400, "effort must be default, low, medium or high")
+            return
+        }
+    }
+    let mode = app.json.text_at(body, "mode") ?? ""
+    if !mode.is_empty() {
+        if parse_mode(mode) is .Some(ok) { next.mode = ok } else {
+            respond_error(rid, 400, "mode must be auto, ask or full")
+            return
+        }
+    }
+    let why = problem(next)
+    if !why.is_empty() {
+        respond_error(rid, 400, why)
+        return
+    }
+    let old = s.sessions[i].agent.cfg.clone()
+    let changed = next.model != old.model || next.effort != old.effort || mode_choice(next.mode) != mode_choice(old.mode)
+    let model_changed = next.model != old.model
+    s.sessions[i].agent.cfg = next
+    sync_context(mut s, i)
+    if model_changed { remember_model(s.sessions[i]) }
+    let sid = s.sessions[i].agent.session.clone()
+    if changed { emit_config(sid.clone(), s.sessions[i].agent.cfg) }
+    let slash_name = ""
+    if shown.starts_with("/") {
+        let cmd = slash_parts(shown)
+        if cmd is .Some(pair) {
+            let name = pair.0
+            if local_command(mut s, rid, i, name, pair.1.clone(), shown.clone()) { return }
+            slash_name = name.clone()
+        }
+    }
+    let compact = slash_parts(words0) is .Some(pair) && pair.0 == "compact"
+    let words = words0.clone()
+    let unsupported = false
+    if !compact {
+        let init = slash_parts(words) is .Some(pair) && pair.0 == "init"
+        if init {
+            words = INIT_PROMPT.clone()
+        } else if app.commands.parse(words) is .Some(pair) {
+            if pair.0 is .Unknown(word) {
+                for skill in app.skills.items(s.sessions[i].agent.cwd) {
+                    if skill.value == word {
+                        words = if pair.1.is_empty() { "Use the skill `$word`. " } else { "Use the skill `$word`. ${pair.1}" }
+                    }
+                }
+            } else {
+                unsupported = true
+            }
+        }
+    }
+    if unsupported {
+        let out = app.record.open()
+        app.record.text(mut out, "id", sid)
+        app.record.text(mut out, "model", s.sessions[i].agent.cfg.model)
+        app.record.text(mut out, "handled", "command")
+        respond_json(rid, 202, mut out)
+        emit_user(sid.clone(), shown)
+        emit_notice(sid.clone(), if slash_name.is_empty() { "This slash command is not available in the web session. Use typ0 in a terminal for it." } else { "The /$slash_name command is not available in the web session. Use typ0 in a terminal for it." })
+        emit_turn(sid, "turn_end", false, "")
+        return
+    }
+    let out = app.record.open()
+    app.record.text(mut out, "id", sid)
+    app.record.text(mut out, "model", s.sessions[i].agent.cfg.model)
+    respond_json(rid, 202, mut out)
+    emit_turn(sid, "turn_start", false, "")
+    emit_user(sid, shown)
+    s.sessions[i].running = true
+    s.sessions[i].cancelled = false
+    s.sessions[i].failed = ""
+    if compact {
+        s.sessions[i].compacting = true
+        s.sessions[i].agent.compact()
+        if s.sessions[i].agent.phase == .Idle {
+            s.sessions[i].running = false
+            s.sessions[i].compacting = false
+            emit_notice(sid.clone(), "There is nothing to compact yet.")
+            emit_turn(sid, "turn_end", false, "")
+        }
+        return
+    }
+    s.sessions[i].agent.submit(words)
+}
+
+@overflow(wrap)
+priv fn cancel(mut s: Server, rid: i32, id: str) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    let .Some(i) = open_live(mut s, id) else {
+        respond_error(rid, 404, "no such session")
+        return
+    }
+    let out = app.record.open()
+    app.record.flag(mut out, "ok", true)
+    respond_json(rid, 200, mut out)
+    if s.sessions[i].agent.phase == .Idle && !s.sessions[i].running {
+        return
+    }
+    let was_idle = s.sessions[i].agent.phase == .Idle
+    let sid = s.sessions[i].agent.session.clone()
+    s.sessions[i].cancelled = true
+    s.sessions[i].wait = 0
+    s.sessions[i].wait_kind = 0
+    s.sessions[i].pending_json = ""
+    s.sessions[i].question = .None
+    s.sessions[i].approval = .None
+    s.sessions[i].agent.cancel()
+    if was_idle && s.sessions[i].running { finish_turn(mut s.sessions[i], sid) }
+}
+
+priv fn find_wait(s: Server, id: u64) -> Option<u64> {
+    for i in 0..s.sessions.len() {
+        if s.sessions[i].wait == id && s.sessions[i].wait != 0 { return .Some(i) }
+    }
+    .None
+}
+
+@overflow(wrap)
+priv fn answer_permission(mut s: Server, rid: i32, id: str) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    let pid = std.text.parse_u64(id) ?? 0
+    let .Some(i) = find_wait(s, pid) else {
+        respond_error(rid, 404, "no question or permission waits with that id")
+        return
+    }
+    let body = req_body(rid)
+    let kind = s.sessions[i].wait_kind
+    if kind == 2 {
+        let .Some(q) = std.mem.take(mut s.sessions[i].question) else {
+            respond_error(rid, 409, "the question is already answered")
+            return
+        }
+        let result = question_result(q, body)
+        let sid = s.sessions[i].agent.session.clone()
+        s.sessions[i].wait = 0
+        s.sessions[i].wait_kind = 0
+        s.sessions[i].pending_json = ""
+        let out = app.record.open()
+        app.record.flag(mut out, "ok", true)
+        respond_json(rid, 200, mut out)
+        emit_pending_done(sid, pid)
+        s.sessions[i].agent.question_done(result)
+    } else {
+        let decision = app.json.text_at(body, "decision") ?? "reject"
+        let choice: u64 = if decision == "once" { 0 } else if decision == "always" { 1 } else { 2 }
+        let sid = s.sessions[i].agent.session.clone()
+        s.sessions[i].wait = 0
+        s.sessions[i].wait_kind = 0
+        s.sessions[i].pending_json = ""
+        s.sessions[i].approval = .None
+        let out = app.record.open()
+        app.record.flag(mut out, "ok", true)
+        respond_json(rid, 200, mut out)
+        emit_pending_done(sid, pid)
+        s.sessions[i].agent.answer(choice)
+    }
+}
+
+priv fn question_result(q: app.question.Ask, body: str) -> app.types.ToolResult {
+    let raw_answers = app.json.raw_at(body, "answers")
+    let list = app.json.array_items(raw_answers, 0, raw_answers.len())
+    let spans: Vec<(u64, u64)> = []
+    if list is .Some(v) { spans = v }
+    let out = std.bytes.Bytes.with_capacity(128)
+    let some = false
+    for n in 0..q.question_count {
+        out.push_str("Q: ${q.questions[n]}\nA:")
+        let answer = if n < spans.len() {
+            let span = spans[n]
+            let item = raw_answers[span.0..span.1].clone()
+            app.json.string_span(item, 0, item.len()) ?? ""
+        } else {
+            ""
+        }
+        if !answer.trim().is_empty() {
+            out.push_str(" ${answer.trim()};")
+            some = true
+        }
+        out.push_byte('\n')
+    }
+    app.types.ToolResult {
+        ok: some,
+        output: if some { out.into_str_lossy() } else { "The user did not answer" },
+        act: .Other,
+        label: q.label.clone(),
+    }
+}
+
+// ---- the agent loop
+
+priv fn drive_all(mut s: Server) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    for i in 0..s.sessions.len() {
+        if s.sessions[i].agent.jobs_count() > 0 {
+            let sid = s.sessions[i].agent.session.clone()
+            for note in s.sessions[i].agent.poll_jobs() { emit_notice(sid, note) }
+        }
+        let events: Vec<app.agent.Event> = []
+        s.sessions[i].agent.poll(mut events)
+        for e in move events { handle_event(mut s, i, e) }
+        if s.sessions[i].agent.phase == .Editor && s.sessions[i].wait == 0 {
+            s.sessions[i].agent.editor_answer(false, "No editor is attached to this session")
+            emit_notice(s.sessions[i].agent.session.clone(), "This session has no editor for that file, so the change was refused.")
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn handle_event(mut s: Server, i: u64, e: app.agent.Event) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    let sid = s.sessions[i].agent.session.clone()
+    match e {
+        .Text(t) => emit_delta(sid, "text", t),
+        .Reasoning(t) => emit_delta(sid, "thinking", t),
+        .TextEnd => {
+            let out = app.record.open()
+            app.record.text(mut out, "kind", "text_end")
+            app.record.text(mut out, "session_id", sid)
+            broadcast(mut out)
+        }
+        .CallBegan(call) => {
+            let out = app.record.open()
+            app.record.text(mut out, "kind", "call_start")
+            app.record.text(mut out, "session_id", sid)
+            app.record.text(mut out, "call_id", call.id)
+            app.record.text(mut out, "tool_name", call.name)
+            app.record.text(mut out, "tool_kind", kind_of_tool(call.name))
+            app.record.text(mut out, "title", clean(if call.name == "bash" || call.name == "job" { app.json.text_at(call.args, "command") ?? app.tools.doing(call) } else { app.tools.doing(call) }))
+            put_raw_obj(mut out, "args", call.args)
+            broadcast(mut out)
+        }
+        .CallDone(r) => {
+            let out = app.record.open()
+            app.record.text(mut out, "kind", "call_end")
+            app.record.text(mut out, "session_id", sid)
+            app.record.text(mut out, "call_id", r.id)
+            if !r.tool.is_empty() { app.record.text(mut out, "tool_name", r.tool) }
+            app.record.flag(mut out, "ok", r.ok)
+            app.record.text(mut out, "label", clean(r.label))
+            app.record.text(mut out, "output", clean(capped(r.output, OUTPUT_MAX)))
+            if !r.path.is_empty() { app.record.text(mut out, "path", r.path) }
+            if r.added > 0 { app.record.number(mut out, "added", r.added) }
+            if r.removed > 0 { app.record.number(mut out, "removed", r.removed) }
+            broadcast(mut out)
+        }
+        .StepEnd => emit_usage(s, i),
+        .NeedApproval(call) => {
+            let pid = s.next_ask
+            s.next_ask += 1
+            let json = permission_json(s.sessions[i], call, pid)
+            s.sessions[i].wait = pid
+            s.sessions[i].wait_kind = 1
+            s.sessions[i].approval = .Some(call.clone())
+            s.sessions[i].pending_json = json.clone()
+            let frame = std.bytes.Bytes.with_capacity(json.len() + 8)
+            frame.push_str("data: ")
+            frame.push_str(json)
+            frame.push_str("\n\n")
+            app.sys.C.serve_send(frame.view_of())
+        }
+        .Question(q) => {
+            let pid = s.next_ask
+            s.next_ask += 1
+            let json = question_json(s.sessions[i], q, pid)
+            s.sessions[i].wait = pid
+            s.sessions[i].wait_kind = 2
+            s.sessions[i].pending_json = json.clone()
+            s.sessions[i].question = .Some(q.clone())
+            let frame = std.bytes.Bytes.with_capacity(json.len() + 8)
+            frame.push_str("data: ")
+            frame.push_str(json)
+            frame.push_str("\n\n")
+            app.sys.C.serve_send(frame.view_of())
+        }
+        .Failed(why) => { s.sessions[i].failed = if why.is_empty() { "The turn failed" } else { why.clone() } }
+        .Compacted => {
+            if s.sessions[i].compacting {
+                s.sessions[i].agent.ended = s.sessions[i].agent.used
+                s.sessions[i].compacting = false
+                s.sessions[i].running = false
+                emit_notice(sid.clone(), "Compacted the conversation.")
+                emit_usage(s, i)
+                finish_turn_no_error(mut s.sessions[i], sid)
+            } else {
+                emit_notice(sid, "Compacted the conversation.")
+            }
+        }
+        .Joined(_) => {}
+        .Rules(_) => {}
+        .TurnEnd => {
+            if !s.sessions[i].running { return }
+            finish_turn(mut s.sessions[i], sid)
+        }
+    }
+}
+
+priv fn emit_usage(s: Server, i: u64) needs { app.sys.C } {
+    let x = s.sessions[i]
+    let out = app.record.open()
+    app.record.text(mut out, "kind", "usage")
+    app.record.text(mut out, "session_id", x.agent.session)
+    app.record.number(mut out, "used", app.compact.estimate(x.agent.msgs))
+    app.record.number(mut out, "size", x.agent.context)
+    app.record.number(mut out, "cost", x.cost + x.agent.used.cost)
+    broadcast(mut out)
+}
+
+@overflow(wrap)
+priv fn finish_turn(mut x: Live, sid: str) needs { app.sys.C } {
+    let cancelled = x.cancelled
+    let failed = std.mem.take(mut x.failed)
+    x.running = false
+    x.cancelled = false
+    x.compacting = false
+    x.wait = 0
+    x.wait_kind = 0
+    x.pending_json = ""
+    x.approval = .None
+    x.question = .None
+    x.cost += x.agent.ended.cost
+    if x.agent.phase == .Idle { x.agent.used.cost = 0 }
+    if !x.titled {
+        let t = live_title(x)
+        if !t.is_empty() {
+            x.title = t.clone()
+            x.titled = true
+            emit_title(sid.clone(), t)
+        }
+    }
+    emit_usage_from(x, sid.clone())
+    emit_turn(sid, "turn_end", cancelled, failed)
+}
+
+priv fn finish_turn_no_error(mut x: Live, sid: str) needs { app.sys.C } {
+    x.running = false
+    x.compacting = false
+    x.cancelled = false
+    x.wait = 0
+    x.wait_kind = 0
+    x.pending_json = ""
+    x.approval = .None
+    x.question = .None
+    x.cost += x.agent.ended.cost
+    if x.agent.phase == .Idle { x.agent.used.cost = 0 }
+    if !x.titled {
+        let t = live_title(x)
+        if !t.is_empty() {
+            x.title = t.clone()
+            x.titled = true
+            emit_title(sid.clone(), t)
+        }
+    }
+    emit_turn(sid, "turn_end", false, "")
+}
+
+priv fn emit_usage_from(x: Live, sid: str) needs { app.sys.C } {
+    let out = app.record.open()
+    app.record.text(mut out, "kind", "usage")
+    app.record.text(mut out, "session_id", sid)
+    app.record.number(mut out, "used", app.compact.estimate(x.agent.msgs))
+    app.record.number(mut out, "size", x.agent.context)
+    app.record.number(mut out, "cost", x.cost + x.agent.used.cost)
+    broadcast(mut out)
+}
+
+priv fn permission_json(x: Live, call: app.types.ToolCall, pid: u64) -> str needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    let command = if call.name == "bash" || call.name == "job" { app.json.text_at(call.args, "command") ?? "" } else { "" }
+    let path = app.json.text_at(call.args, "path") ?? ""
+    let diff = ""
+    if call.name == "edit" {
+        let old = app.json.text_at(call.args, "old_text") ?? ""
+        let newt = app.json.text_at(call.args, "new_text") ?? ""
+        if old.is_empty() && newt.is_empty() {
+            let many = app.json.raw_at(call.args, "edits")
+            if !many.is_empty() { diff = many }
+        } else {
+            diff = "Old:\n$old\n\nNew:\n$newt"
+        }
+    } else if call.name == "write" {
+        diff = app.json.text_at(call.args, "content") ?? ""
+    }
+    if diff.len() > 4000 { diff = capped(diff, 4000) }
+    let servers = call.id == "mcp"
+    let always = if servers { "Start these MCP servers of the folder" } else { "Always allow ${app.permit.grant(call, x.agent.cwd).what} in this session" }
+    let out = app.record.open()
+    app.record.text(mut out, "kind", "permission")
+    app.record.text(mut out, "session_id", x.agent.session)
+    app.record.number(mut out, "id", pid)
+    app.record.text(mut out, "tool_id", call.id)
+    app.record.text(mut out, "tool_name", call.name)
+    app.record.text(mut out, "tool_kind", kind_of_tool(call.name))
+    app.record.text(mut out, "title", clean(if command.is_empty() { app.tools.doing(call) } else { command }))
+    if !command.is_empty() { app.record.text(mut out, "command", clean(command)) }
+    if !path.is_empty() { app.record.text(mut out, "path", path) }
+    if !diff.is_empty() { app.record.text(mut out, "detail", clean(diff)) }
+    app.record.text(mut out, "always", always)
+    put_raw_obj(mut out, "args", call.args)
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+priv fn question_json(x: Live, q: app.question.Ask, pid: u64) -> str {
+    let out = app.record.open()
+    app.record.text(mut out, "kind", "question")
+    app.record.text(mut out, "session_id", x.agent.session)
+    app.record.number(mut out, "id", pid)
+    app.record.text(mut out, "label", q.label)
+    let qs = std.bytes.Bytes.with_capacity(256)
+    qs.push_byte('[')
+    for n in 0..q.question_count {
+        if n > 0 { qs.push_byte(',') }
+        let item = app.record.open()
+        app.record.text(mut item, "question", q.questions[n])
+        app.record.flag(mut item, "multi", q.multi[n])
+        let opts = std.bytes.Bytes.with_capacity(128)
+        opts.push_byte('[')
+        let base = q.option_starts[n].to_u64()
+        for k in base..base + q.option_counts[n].to_u64() {
+            if k > base { opts.push_byte(',') }
+            let opt = app.record.open()
+            app.record.text(mut opt, "label", q.option_labels[k])
+            app.record.text(mut opt, "about", q.option_abouts[k])
+            opt.push_byte('}')
+            opts.push_bytes(opt.view_of())
+        }
+        opts.push_byte(']')
+        app.record.raw(mut item, "options", opts.into_str_lossy())
+        item.push_byte('}')
+        qs.push_bytes(item.view_of())
+    }
+    qs.push_byte(']')
+    app.record.raw(mut out, "questions", qs.into_str_lossy())
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+priv fn poll_catalog(mut s: Server) needs { app.sys.C } {
+    if !s.catalog.busy() { return }
+    if !s.catalog.poll(s.cfg) { return }
+    for i in 0..s.sessions.len() { sync_context(mut s, i) }
+    let out = app.record.open()
+    app.record.text(mut out, "kind", "models")
+    broadcast(mut out)
+}
