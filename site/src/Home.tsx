@@ -1,6 +1,6 @@
 import { Fragment, useEffect, useState, type ReactNode } from "react"
 import { BloodMetricVal, BloodStamp, BloodTabSpot, CopyHint, suggestTravel, useCopy } from "./blood/bloodUi"
-import { InkFieldBg } from "./blood/InkFieldBg"
+import { Wave } from "./Wave"
 import { ChartDeck, useSectionKeys } from "./blood/BenchCharts"
 import { Tabs } from "./blood/FeatureSections"
 import { NeoBloodCode, type NeoLineSpec } from "./blood/NeoBloodCode"
@@ -16,7 +16,9 @@ import "./blood/landing.css"
 import "./blood/home-preview.css"
 import "./site.css"
 
-const size = Math.round(data.size.disk.typ0 / 1000), frame = Math.round(data.start.frame.typ0)
+const { agents } = data.comparison
+const project = agents[0]
+const size = (project.size / 1000).toFixed(1)
 
 const starts = {
   terminal: `curl -fsSL ${SITE}/install.sh | sh`,
@@ -47,66 +49,90 @@ function Install() {
     </div></div>
     <Pages index={ways.indexOf(way)} className="ink-pages start-pages">{ways.map(key => <div key={key}>
       <Command way={key}/>
-      <a className="start-github" href={REPO}>GitHub <OutArrow/></a>
-      <span className="start-hosts">macOS on Apple silicon, Linux on x86-64 and arm64</span>
     </div>)}</Pages>
+    <span className="start-hosts">macOS (Apple silicon) · Linux (x86-64, arm64)</span>
   </div>
 }
 
-function Header() {
-  return <header id="top" className="bs-hero">
-    <InkFieldBg/>
+function Header({ choose }: { choose: (tab: Metric) => void }) {
+  return <header className="bs-hero">
     <Masthead/>
-    <h1 className="bs-sr-only">Blood Type 0: typ0, a tiny coding agent for your terminal</h1>
-    <div className="bs-hero-sub">
-      <p className="bs-hero-lead">
-        a <BloodStamp href="#try">tiny</BloodStamp> coding agent for your terminal.<br/>
-        one <BloodStamp href="#scale">{size} KB</BloodStamp> file. first frame in <BloodStamp href="#bench">{frame} ms</BloodStamp>.<br/>
-        written in <a href="https://blood-lang.org">Blood</a>.
-      </p>
-      <p className="hero-warning"><strong>early, v{data.version}.</strong> <code>--mode ask</code> makes it ask before it acts.</p>
-      <Install/>
+    <div className="hero-copy">
+      <p className="hero-kicker"><a href="https://blood-lang.org">Built with Blood</a> · v{data.version}</p>
+      <h1 className="hero-title"><span>A <em>tiny</em></span> coding agent</h1>
+      <div className="hero-actions">
+        <div>
+          <p>Write code, run tests, and review diffs in your terminal. One {size} KB binary, no runtime to install.</p>
+          <a className="try-link" href="#try">Try it in your browser ↓</a>
+        </div>
+        <Install/>
+      </div>
     </div>
+    <Wave>
+      <a href="#bench" onClick={() => choose("size")}><b>{size} KB</b>on disk</a>
+      <a href="#bench" onClick={() => choose("start")}><b>{project.start.toFixed(1)} ms</b>first screen</a>
+      <a href="#bench" onClick={() => choose("memory")}><b>{(project.memory / 1e6).toFixed(2)} MB</b>RSS at 2s</a>
+    </Wave>
   </header>
 }
 
-type Pair = { typ0: number; fx: number }
-type Suite = "size" | "start" | "stream" | "shell" | "memory" | "prompt"
-const ms = (n: number) => ({ n, d: 2, suffix: " ms" })
-const bytes = (n: number) => n < 1e6 ? { n: n / 1000, d: n < 1e5 ? 1 : 0, suffix: " kB" } : { n: n / 1e6, d: 1, suffix: " MB" }
-const suites: { id: Suite; show: (n: number) => { n: number; d: number; suffix: string }; more: string; less: string; rows: [string, Pair][]; text: string }[] = [
-  { id: "size", show: bytes, more: "smaller", less: "larger", rows: [["on disk", data.size.disk], ["download", data.size.download]], text: "smaller than fx." },
-  { id: "start", show: ms, more: "faster", less: "slower", rows: [["first output", data.start.output], ["first frame", data.start.frame], ["quit", data.start.quit], ["--version", data.start.version]], text: "faster to the first output." },
-  { id: "stream", show: ms, more: "faster", less: "slower", rows: [["first word", data.stream.first], ["each word", data.stream.word]], text: "faster from model to screen." },
-  { id: "shell", show: ms, more: "faster", less: "slower", rows: [["one command", data.shell]], text: "less waiting per command." },
-  { id: "memory", show: bytes, more: "less", less: "more", rows: [["idle", data.memory.idle], ["starting", data.memory.start], ["150 steps", data.memory.long]], text: "less memory at rest." },
-  { id: "prompt", show: bytes, more: "smaller", less: "larger", rows: [["first request", data.prompt]], text: "smaller first request." },
-]
-const suiteTabs = suites.map(({ id }) => [id, id] as const)
-const digits = (n: number) => n >= 10 ? 0 : 2
+type Metric = "size" | "start" | "memory"
+const metrics: [Metric, string][] = [["size", "on disk"], ["start", "first screen"], ["memory", "memory"]]
+const columns = { size: "on disk", start: "startup", memory: "memory" }
+const notes = {
+  size: "on disk. We count the native executable alone.",
+  start: "to the first screen, including setup or sign-in.",
+  memory: "of resident memory two seconds after the first screen. Child processes are excluded.",
+}
 
-function Benchmarks() {
-  const [tab, choose] = useState<Suite>("size")
-  const suite = suites.find(s => s.id === tab)!
-  const step = (d: 1 | -1) => choose(old => suites[(suites.findIndex(s => s.id === old) + d + suites.length) % suites.length]!.id)
-  const lead = (s: typeof suite) => s.rows[0]![1].fx / s.rows[0]![1].typ0
-  const rows = suite.rows.map(([label, { typ0, fx }]) => {
-    const wins = typ0 <= fx, n = wins ? fx / typ0 : typ0 / fx
-    return { label, frac: Math.min(1, typ0 / fx), loss: !wins, gain: { n, d: digits(n), suffix: `× ${wins ? suite.more : suite.less}` }, bloodVal: suite.show(typ0), rivalVal: suite.show(fx) }
+function measurement(metric: Metric, n: number) {
+  if (metric === "start") return { n, d: 1, suffix: " ms" }
+  if (n < 1e6) return { n: n / 1000, d: 1, suffix: " KB" }
+  return { n: n / 1e6, d: n < 1e7 ? 2 : 1, suffix: " MB" }
+}
+
+function AllResults() {
+  return <details className="bench-results">
+    <summary>all measurements</summary>
+    <table aria-label="Coding agent benchmarks">
+      <thead><tr><th scope="col">agent</th>{metrics.map(([key]) => <th scope="col" key={key}>{columns[key]}</th>)}</tr></thead>
+      <tbody>{agents.map(agent => <tr key={agent.name}>
+        <th scope="row">{agent.name} <span>v{agent.version}</span></th>
+        {metrics.map(([key]) => {
+          const { n, d, suffix } = measurement(key, agent[key])
+          return <td key={key}>{n.toFixed(d)}{suffix}</td>
+        })}
+      </tr>)}</tbody>
+    </table>
+  </details>
+}
+
+function Benchmarks({ tab, choose }: { tab: Metric; choose: (tab: Metric) => void }) {
+  const index = metrics.findIndex(([key]) => key === tab)
+  const step = (delta: 1 | -1) => choose(metrics[(index + delta + metrics.length) % metrics.length][0])
+  const largest = Math.max(...agents.map(a => a[tab]))
+  const rows = agents.map(agent => {
+    const value = agent[tab], ratio = value / project[tab]
+    return {
+      label: agent.name,
+      icon: agent === project ? "./favicon.svg" : `./agents/${agent.name.toLowerCase().replaceAll(" ", "")}.svg`,
+      frac: value / largest,
+      gain: { n: ratio, d: ratio >= 100 || agent === project ? 0 : ratio < 10 ? 2 : 1, suffix: "×" },
+      bloodVal: measurement(tab, value),
+      rivalVal: { text: agent.version },
+    }
   })
-  return <section id="bench" className="bs-band" aria-label="Benchmarks">
+  return <section id="bench" className="bs-band" aria-label="Coding agent benchmarks">
     <div className="bs-rail">
-      <h2>really light</h2>
-      <div className="bench-headlines">
-        <p><BloodStamp className="speed-stamp"><BloodMetricVal value={{ n: lead(suite), d: digits(lead(suite)), suffix: "×" }}/></BloodStamp> {suite.text}</p>
-        {suites.map(s => <p key={s.id} aria-hidden="true"><BloodStamp className="speed-stamp">{lead(s).toFixed(digits(lead(s)))}×</BloodStamp> {s.text}</p>)}
-      </div>
-      <a className="bs-rail-link" href="./bench.txt">full results <OutArrow/></a>
+      <h2>benchmarks</h2>
+      <p aria-live="polite"><BloodStamp className="bench-stamp"><BloodMetricVal value={rows[0].bloodVal}/></BloodStamp> {notes[tab]}</p>
+      <a className="bs-rail-link" href={`${REPO}/blob/HEAD/site/README.md#benchmarks`}>how we measured <OutArrow/></a>
     </div>
-    <div className="bs-body tool-charts">
-      <ChartDeck bloodName="typ0" maxRows={4} tabs={suiteTabs} tab={tab} onSelect={choose} onStep={step} ariaLabel="Benchmarks"
-        active={{ rows, workloadCol: "", gainCol: "", bloodCol: "typ0", rivalCol: "fx", rivalTitle: "", footLeft: "", detailLabel: "full results", detailHref: "./bench.txt" }}/>
-      <p className="try bench-note">medians, fx {data.fx}, {data.machine}.</p>
+    <div className="bs-body agent-charts">
+      <ChartDeck bloodName="" maxRows={rows.length} tabs={metrics} tab={tab} onSelect={choose} onStep={step} ariaLabel="Benchmark metric"
+        active={{ rows, workloadCol: "agent", gainCol: `vs ${project.name}`, bloodCol: columns[tab], rivalCol: "version", rivalHead: "",
+          rivalTitle: "", footLeft: "lower is better", detailLabel: "raw data", detailHref: "./compare.json" }}/>
+      <AllResults/>
     </div>
   </section>
 }
@@ -169,13 +195,20 @@ function Fits() {
 }
 
 export function Home() {
+  const [tab, choose] = useState<Metric>("size")
   useSectionKeys()
   useEffect(clicks, [])
   useEffect(jumps, [])
   return <div className="blood-root"><SheetInk/>
-    <div className="blood-sheet bs-has-ink bs-full bs-home rd-page">
-      <main className="bs-wide-main"><Header/><Try/><Benchmarks/><Scale/><Loop/><Fits/></main>
-      <Footer/>
+    <div id="top" className="blood-sheet bs-full bs-home rd-page">
+      <aside className="community" aria-label="Community">
+        <svg width="16" height="14" viewBox="0 0 11 9" fill="currentColor" aria-hidden="true">
+          <path d="M1 0h3v1h1v1h1V1h1V0h3v1h1v3h-1v1H9v1H8v1H7v1H6v1H5V8H4V7H3V6H2V5H1V4H0V1h1z"/>
+        </svg>
+        <span>we welcome <a href={`${REPO}#contribute`}>contributors</a> and <a href={`${REPO}#sponsor`}>sponsors</a>.</span>
+      </aside>
+      <main className="bs-wide-main"><Header choose={choose}/><Try/><Benchmarks tab={tab} choose={choose}/><Scale/><Loop/><Fits/></main>
+      <Footer name={project.name} version={data.version}/>
     </div>
   </div>
 }

@@ -116,21 +116,31 @@ export REPAIR_STORE="$HOME/.local/state/repairs/my-parser"
 
 ## Benchmarks
 
+**Six terminal coding agents on one Apple M3 Pro.** The 0.2.1 release fits in 300 KB and showed its first screen in 6.5 ms. For comparison, Codex took 95.6 ms and Claude Code took 104.9 ms.
+
+| Agent | Version | Executable | First screen | RSS after 2 s |
+| --- | --- | ---: | ---: | ---: |
+| **typ0** | **0.2.1** | **299.8 KB** | **6.5 ms** | **2.36 MB** |
+| fx | 0.0.21 | 7.91 MB | 12.9 ms | 26.1 MB |
+| Pi | 1.12.0 | 103.9 MB | 310.7 ms | 117.3 MB |
+| OpenCode | 2.4.5 | 235.8 MB | 1489.7 ms | 241.5 MB |
+| Codex | 0.174.0 | 279.1 MB | 95.6 ms | 80.1 MB |
+| Claude Code | 2.1.358 | 339.7 MB | 104.9 ms | 113.5 MB |
+
+Time and memory are medians of 11 launches per agent on macOS with fresh profiles. Setup and sign-in screens count. We measured the native executable and main process only, excluding extra files and child processes such as OpenCode’s server. No prompts were sent.
+
+[Explore the charts](https://typ0.sh/#bench) · [Reproduce the comparison](site/README.md#benchmarks) · [Raw samples and binary hashes](site/bench/compare.json)
+
+<details>
+<summary>Earlier fx comparison and demo</summary>
+
+The [0.2.0 run against fx](site/bench/results.md) also measured streaming with a local server. Median delay from receiving a word to displaying it was **0.9 ms** versus **14.5 ms** for fx. Peak RSS over one 150-step session was **2.94 MiB** versus **14.41 MiB**. The demo below shows version 0.0.2.
+
 <p align="center">
   <a href=".github/assets/typ0.mp4"><img src=".github/assets/typ0.gif" alt="typ0 0.0.2 next to fx in the benchmarks, then rewriting a small app" width="100%"></a>
 </p>
 
-The demo shows version 0.0.2. The table compares version 0.2.0 with [fx](https://github.com/vercel-labs/fx) 0.0.21 on an Apple M3 Pro. See the [full results](site/bench/results.md) for sample counts, medians and p95 timings.
-
-| | typ0 0.2.0 | fx |
-| --- | ---: | ---: |
-| File on disk | **299 KB** | 7.9 MB |
-| First frame | **4.8 ms** | 7.8 ms |
-| Each streamed word on screen | **0.9 ms** | 14.5 ms |
-| Idle memory (RSS) | **1.95 MiB** | 9.11 MiB |
-| Peak memory over 150 steps (RSS) | **2.94 MiB** | 14.41 MiB |
-
-The timings are medians. Each memory figure comes from one run. The long session used a local HTTP server. TLS added about 1 MB in the macOS measurements. Linux uses the system's libcurl and can use more memory. The streamed word timings measure the delay between receiving a word and showing it on screen.
+</details>
 
 ## Build from source
 

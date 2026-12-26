@@ -155,7 +155,11 @@ export function Try() {
   }, [big])
 
   return <section id="try" className="bs-band bs-band-first" aria-label="Try it">
-    <div className="bs-rail"><h2>try it</h2></div>
+    <div className="bs-rail">
+      <h2>try it</h2>
+      <p>Type <code>/help</code> to see the commands available in this sample project.</p>
+      <p>When running locally, use <code>--mode ask</code> to approve actions first.</p>
+    </div>
     <div className="bs-body">
       <div className="term" ref={box} data-big={big ? "" : undefined} data-state={state}>
         <div className="term-bar">

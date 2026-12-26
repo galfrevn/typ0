@@ -56,6 +56,7 @@ await stub("main.blood", "pub fn main", `
         app.web.seed()
         app.tui.run(app.cli.parse([]), app.config.load(), app.web.PROJECT)
     }`)
+await patch("config.blood", 'pub model: str = "anthropic/claude-sonnet-5.6"', 'pub model: str = "deepseek/deepseek-v4.1-flash-1214"')
 await patch("config.blood", "make_dir_all(path[0..i])", "make_dir_all(path[0..i].clone())")
 await patch("images.blood", "create_dir_mode(dir[0..dir.len() - 7], 448)", "create_dir_mode(dir[0..dir.len() - 7].clone(), 448)")
 
@@ -63,6 +64,7 @@ await patch("images.blood", "create_dir_mode(dir[0..dir.len() - 7], 448)", "crea
 await patch("session.blood", "    append_locked(dir, id, cwd, msgs, lead)\n}", `    append_locked(dir, id, cwd, msgs, lead) && app.sys.C.file_date(std.path.join(dir, file_name(id)), app.sys.C.unix_ms() * 1_000_000) == 0
 }`)
 await patch("tui.blood", "${app.NAME} --resume ", "/resume ")
+await patch("tui.blood", "help_hint: bool = true", "help_hint: bool = false")
 
 // Visitors come to look around: the key is asked for with the first prompt, which waits for it.
 await patch("tui.blood", "        if ui.a.cfg.key.is_empty() && !args.pick { let _ = app_ready(mut ui) }\n", "")

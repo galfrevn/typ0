@@ -1,6 +1,7 @@
 // The page's material, after anomalyco/blood's sheet.tsx: the ink filter, the grain, the lockup, the corner and the footer.
 import { type CSSProperties, type ReactNode, useEffect, useState, useSyncExternalStore } from "react"
 import { isSfxMuted, playSfxIfUnlocked, subscribeSfx, toggleSfxMuted } from "./blood/bloodSfx"
+import { Wave } from "./Wave"
 
 export const SITE = "https://typ0.sh", REPO = "https://github.com/galfrevn/typ0"
 
@@ -76,8 +77,24 @@ export function Lockup() {
 
 function Corner() {
   const muted = useSyncExternalStore(subscribeSfx, isSfxMuted, () => false)
+  const [stars, setStars] = useState<number>()
+  useEffect(() => {
+    const repo = new URL(REPO).pathname
+    fetch(`https://api.github.com/repos${repo}`, { signal: AbortSignal.timeout(5000) })
+      .then(res => res.ok ? res.json() : null)
+      .then(data => {
+        if (Number.isSafeInteger(data?.stargazers_count) && data.stargazers_count >= 0) setStars(data.stargazers_count)
+      })
+      .catch(() => {}) // Keep the repository link when GitHub is unavailable.
+  }, [])
   return <div className="bs-corner">
-    <a className="bs-corner-btn corner-link" href={REPO}>source</a>
+    <a className="bs-corner-btn repo-link" href={REPO}>
+      GitHub
+      <svg width="15" height="15" viewBox="0 0 16 16" aria-hidden="true" fill="currentColor">
+        <path d="M8 0.5 10.3 5.3 15.6 6 11.8 9.7 12.7 15 8 12.5 3.3 15 4.2 9.7.4 6 5.7 5.3Z"/>
+      </svg>
+      {stars !== undefined && <span>{stars.toLocaleString("en-US")}<span className="bs-sr-only"> stars</span></span>}
+    </a>
     <span className="bs-corner-rule" aria-hidden="true"/>
     <button type="button" className="bs-corner-btn" data-muted={muted ? "" : undefined} aria-pressed={!muted}
       aria-label={muted ? "Unmute sound effects" : "Mute sound effects"} title={muted ? "Sound off (click to enable)" : "Sound on (click to mute)"}
@@ -90,12 +107,51 @@ function Corner() {
   </div>
 }
 
-export const Masthead = () => <><Corner/><Lockup/></>
+export const Masthead = () => <nav className="masthead" aria-label="Main">
+  <Lockup/>
+  <a href="#try">try it</a>
+  <a href="#bench">benchmarks</a>
+  <a href="#fits">features</a>
+  <Corner/>
+</nav>
 
-export function Footer() {
-  return <footer className="bs-footer"><div className="bs-copyright"><p className="bs-colophon">
-    <a href={REPO}>source</a> · Apache-2.0
-  </p></div></footer>
+export function Footer({ name, version }: { name: string; version: string }) {
+  return <footer className="site-footer">
+    <Wave text=" git clone git switch -c fix /help /model /diff /undo /redo /compact /fork git status git add git commit git push gh pr create gh pr review gh pr merge ">
+      <a className="to-top" href="#top">
+        <svg width="76" height="72" viewBox="0 0 19 18" shapeRendering="crispEdges" aria-hidden="true">
+          <path fill="#ff4258" d="M7 0h3v2H7zM8 2h1v2H8zM4 4h9v1h2v2h1v6h-2v2H4v-1H2V7h1V5h1z"/>
+          <path fill="#d51a37" d="M3 8h1V6h2V5h7v1h2v1h1v6h-2v2H4v-1H3z"/>
+          <path fill="#890e25" d="M2 12h2v1h10v-1h2v2h-2v1h-1v2h-2v-2H7v2H5v-2H4v-1H2z"/>
+          <path fill="#ff4258" d="M4 17h4v1H4zM11 17h4v1h-4zM0 10h2v3H0zM16 9h2v3h-2zM17 8h2v2h-2z"/>
+          <path fill="#180e12" d="M5 7h10v5H5z"/>
+          <path fill="#fff3e9" d="M7 8h2v3H7zM12 8h2v3h-2z"/>
+        </svg>
+        <span>back to top ↑</span>
+      </a>
+    </Wave>
+    <div className="footer-links">
+      <div className="footer-about">
+        <a className="footer-brand" aria-label={name} href="#top">
+          <Letters part={TYP}/><Letters part={ZERO}/>
+        </a>
+        <p>Made by <a href="https://github.com/galfrevn">@galfrevn</a> and <a href={`${REPO}/graphs/contributors`}>contributors</a>.</p>
+        <p><a href={`${REPO}/releases`}>v{version}</a> · <a href={`${REPO}/blob/HEAD/LICENSE`}>Apache-2.0</a></p>
+      </div>
+      <nav aria-label="Project">
+        <h2>Project</h2>
+        <a href={`${REPO}#quick-start`}>Quick start <OutArrow/></a>
+        <a href={REPO}>Source code <OutArrow/></a>
+        <a href={`${REPO}/releases`}>Releases <OutArrow/></a>
+      </nav>
+      <nav aria-label="Community">
+        <h2>Community</h2>
+        <a href={`${REPO}/issues`}>Report an issue <OutArrow/></a>
+        <a href={`${REPO}#contribute`}>Contribute <OutArrow/></a>
+        <a href={`${REPO}#sponsor`}>Sponsor <OutArrow/></a>
+      </nav>
+    </div>
+  </footer>
 }
 
 /** True once the element has come near the screen. */
