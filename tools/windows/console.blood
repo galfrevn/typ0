@@ -1,0 +1,336 @@
+namespace app.winconsole
+
+pub extern service Terminal {
+    fn handle(id: i32) -> u64 = "GetStdHandle";
+    fn mode(h: u64, @ptr mut v: [u32]) -> i32 = "GetConsoleMode";
+    fn set(h: u64, v: u32) -> i32 = "SetConsoleMode";
+    fn info(h: u64, @ptr mut v: [u16]) -> i32 = "GetConsoleScreenBufferInfo";
+    fn read(h: u64, @ptr mut data: [u32], n: u32, @ptr mut count: [u32]) -> i32 = "ReadConsoleInputW";
+    fn count(h: u64, @ptr mut n: [u32]) -> i32 = "GetNumberOfConsoleInputEvents";
+    fn flush(h: u64) -> i32 = "FlushConsoleInputBuffer";
+}
+
+pub struct Console {
+    pub input: u64 = 0
+    pub sandbox: str = ""
+    priv output: u64 = 0
+    priv imode: u32 = 0
+    priv omode: u32 = 0
+    priv editor: app.composer.Composer = app.composer.Composer.new()
+}
+
+pub fn Console.new() -> Console { Console {} }
+
+pub fn start(model: str) -> Result<Console, str> needs { Terminal, std.sys.Stdio } {
+    let c = Console { input: Terminal.handle(-10), output: Terminal.handle(-11) }
+    let mode: [u32; 1] = [0]
+    if Terminal.mode(c.input, mut mode) == 0 { return .Err("Use ask for piped input") }
+    c.imode = mode[0]
+    if Terminal.mode(c.output, mut mode) == 0 { return .Err("A Windows terminal is required") }
+    c.omode = mode[0]
+    if Terminal.set(c.output, c.omode | 7) == 0 { return .Err("Enable VT output") }
+    // Window events on, Quick Edit and cooked input off.
+    if Terminal.set(c.input, 0x88) == 0 {
+        let _ = Terminal.set(c.output, c.omode)
+        return .Err("Cannot set raw mode")
+    }
+    if !emit("\x1b[${size(c).rows};1H\r\n\x1b[1m${app.NAME}\x1b[0;38;2;138;138;138m v${app.VERSION} · Run /help for commands\x1b[0m\r\n\r\n") {
+        stop(c)
+        return .Err("stdout closed")
+    }
+    .Ok(c)
+}
+
+priv fn emit(s: str) -> bool needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(s) ?? return false
+    true
+}
+
+pub fn stop(c: Console) needs { Terminal, std.sys.Stdio } {
+    if c.input == 0 { return }
+    let _ = emit("\r\x1b[0m\x1b[?25h\x1b[J")
+    let _ = Terminal.set(c.input, c.imode)
+    let _ = Terminal.set(c.output, c.omode)
+}
+
+pub fn busy(c: Console, on: bool) needs { std.sys.Stdio } {
+    if c.input == 0 { return }
+    if !on { let _ = emit("\r\x1b[K"); return }
+    let _ = emit("\r\x1b[?7l\x1b[38;5;160m•\x1b[0m Generating\x1b[38;5;245m · Esc cancel\x1b[0m\x1b[?7h")
+}
+
+pub fn interrupted(c: Console) -> bool needs { Terminal, std.sys.Stdio } {
+    if c.input == 0 { return false }
+    let n: [u32; 1] = [0]
+    if Terminal.count(c.input, mut n) == 0 { return true }
+    if n[0] == 0 { return false }
+    let event: [u32; 320] = [0; 320]
+    if Terminal.read(c.input, mut event, 64, mut n) == 0 || n[0] == 0 || n[0] > 64 { return true }
+    for i in 0..n[0].to_u64() {
+        let at = i * 5
+        if event[at] & 65535 == 1 && event[at + 1] != 0 && (event[at + 3] >> 16 == 3 || event[at + 2] >> 16 == 27) { return true }
+    }
+    false
+}
+
+// Block on input unless a live job could fill its pipe.
+priv fn await_input(c: Console, mut jobs: app.wintools.Jobs) -> bool needs { app.wintools.Native } {
+    while app.wintools.poll(mut jobs) {
+        let result = app.wintools.Native.wait(c.input, 32)
+        if result != 258 { return result == 0 }
+    }
+    true
+}
+
+pub fn approve(mut c: Console, name: str, args: str, mut jobs: app.wintools.Jobs) -> bool needs { Terminal, std.sys.Stdio, app.wintools.Native } {
+    if c.input == 0 { return false }
+    let cmd = if name == "bash" || name == "job" { app.json.text_at(args, "command") ?? "" }
+        else if name == "write" || name == "edit" { app.json.text_at(args, "then") ?? "" }
+        else { "" }
+    let detail = if cmd.is_empty() { "" } else { "\x1b[1mcmd.exe\x1b[0m ${app.permit.visible(cmd)}\r\n" }
+    if !emit("\r\n\x1b[1mAllow ${app.permit.visible(name)}?\x1b[0m\r\n${app.permit.visible(args)}\r\n${detail}F8 allow once · Esc deny\r\n") { return false }
+    // An earlier keystroke or paste must never grant permission.
+    if Terminal.flush(c.input) == 0 { return false }
+    let event: [u32; 5] = [0; 5]
+    let count: [u32; 1] = [0]
+    loop {
+        if !await_input(c, mut jobs) || Terminal.read(c.input, mut event, 1, mut count) == 0 || count[0] != 1 { return false }
+        if event[0] & 65535 != 1 || event[1] == 0 { continue }
+        // VK_F8 once, without a Unicode character or modifier keys.
+        return event[2] == 0x00770001 && event[3] >> 16 == 0 && event[4] & 31 == 0
+    }
+}
+
+priv fn size(c: Console) -> app.screen.Screen needs { Terminal } {
+    let info: [u16; 11] = [0; 11]
+    let cols: u64 = 80
+    let rows: u64 = 24
+    if Terminal.info(c.output, mut info) != 0 {
+        cols = info[7].to_u64().saturating_sub(info[5].to_u64()) + 1
+        rows = info[8].to_u64().saturating_sub(info[6].to_u64()) + 1
+    }
+    // The current line is already ours. Leave the conversation above it in scrollback.
+    app.screen.Screen { cols: std.num.min(cols, 4096), rows, live: [""] }
+}
+
+pub struct Reply {
+    priv md: app.markdown.Live = app.markdown.Live.new()
+    priv screen: app.screen.Screen = app.screen.Screen { cols: 0, rows: 0 }
+    priv next: u64 = 0
+    priv minimum: u64 = 0
+}
+
+pub fn Reply.new() -> Reply { Reply {} }
+
+pub fn Reply.restore(r: Reply) needs { std.sys.Stdio } {
+    if r.screen.cols != 0 { let _ = emit("\r\x1b[J\x1b[0m\x1b[?7h\x1b[?25h") }
+}
+
+pub fn Reply.draw(mut r: Reply, c: Console, text: str, end: bool) -> bool needs { Terminal, app.wintools.Native, std.sys.Stdio } {
+    let now = app.wintools.Native.now()
+    if !end && (now < r.next || text.len() < r.minimum) { return true }
+    let first = r.screen.cols == 0
+    let s = size(c)
+    let out = std.bytes.Bytes.new()
+    if first {
+        r.screen = s
+        out.push_str("\x1b[?7l")
+    } else if r.screen.cols != s.cols || r.screen.rows != s.rows {
+        r.screen.resize(s.cols, s.rows, mut out)
+    }
+    r.md.push(text[r.md.md.len()..])
+    r.md.ended = end
+    let rows = r.md.take(r.screen.cols)
+    let tail = r.md.tail(r.screen.cols)
+    // Bound repaint work even for a single unbroken block.
+    let open = text.len().saturating_sub(std.num.max(r.md.pos, r.md.at))
+    r.minimum = text.len() + if open < 8192 { 1 } else { open / 2 }
+    r.next = now + 25
+    if end {
+        rows.append_move(move tail)
+        rows.push("")
+        tail = [""]
+    }
+    r.screen.paint(app.screen.Frame { commit: rows, live: tail, row: 0, col: 0, hidden: !end }, mut out)
+    if end { out.push_str("\x1b[?7h\x1b[?25h"); r.screen.cols = 0 }
+    emit(out.into_str() ?? return false)
+}
+
+priv const COMMANDS: [str; 6] = ["/help", "/clear", "/model", "/resume", "/session", "/exit"]
+priv const HINTS: [str; 6] = ["show available slash commands", "start a fresh conversation", "show or change the model", "continue the last session", "show current session ID", "exit"]
+
+priv fn paint(mut s: app.screen.Screen, c: Console, status: str, choice: u64, sent: bool) -> bool needs { std.sys.Stdio } {
+    let menu = !sent && choice < COMMANDS.len() && c.editor.text == "/" && s.rows >= COMMANDS.len() + 5
+    let footer: u64 = if menu { COMMANDS.len() + 4 } else if s.rows > 3 { 3 } else { 0 }
+    let v = c.editor.view(s.cols, std.num.min(8, s.rows - footer))
+    let f = app.screen.Frame { commit: [], live: [], row: 0, col: 0 }
+    if sent {
+        f.commit = v.rows
+        f.commit.push("")
+        f.live.push("")
+    } else {
+        f.live = v.rows
+        f.row = v.row
+        f.col = v.col
+        if menu {
+            let line = app.style.paint(app.style.RULE, std.text.repeat("─", s.cols))
+            f.live.push(line.clone())
+            f.live.push(app.style.paint(app.style.DIM, "commands"))
+            for i in 0..COMMANDS.len() {
+                let row = app.width.fit("  ${app.width.pad(COMMANDS[i], 14)}${HINTS[i]}", s.cols)
+                f.live.push(app.style.paint(if i == choice { app.style.SELECTED } else { app.style.DIM }, row))
+            }
+            f.live.push(line)
+            f.live.push(app.style.paint(app.style.DIM, app.width.fit("↑↓ navigate     enter use     esc close", s.cols)))
+        } else if footer > 0 {
+            f.live.push("")
+            f.live.push(app.width.fit(status, s.cols))
+            f.live.push("")
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    s.paint(move f, mut out)
+    if out.is_empty() { return true }
+    emit(out.into_str() ?? return false)
+}
+
+// INPUT_RECORD holds a 16-bit type, padding and a 16-byte event union.
+priv fn special(vk: u32, ch: u32, state: u32) -> Option<app.keys.Key> {
+    let ctrl = state & 12 != 0
+    match vk {
+        8 => .Some(if ctrl { .DeleteWord } else { .Backspace }),
+        9 => .Some(.Tab),
+        13 => .Some(if state & 31 != 0 { .Newline } else { .Enter }),
+        27 => .Some(.Esc),
+        35 => .Some(.End),
+        36 => .Some(.Home),
+        37 => .Some(if ctrl { .WordLeft } else { .Left }),
+        38 => .Some(.Up),
+        39 => .Some(if ctrl { .WordRight } else { .Right }),
+        40 => .Some(.Down),
+        46 => .Some(if ctrl { .DeleteWordForward } else { .Delete }),
+        _ => {
+            if ctrl && state & 3 == 0 && vk >= 65 && vk <= 90 {
+                if vk == 74 { return .Some(.Newline) }
+                if vk == 90 && state & 16 != 0 { return .Some(.Redo) }
+                return .Some(.Ctrl((vk + 32).to_u8()))
+            }
+            if ch == 3 { .Some(.Ctrl('c')) } else if ch == 4 { .Some(.Ctrl('d')) } else { .None }
+        }
+    }
+}
+
+priv fn insert(mut c: Console, mut text: str) {
+    if !text.is_empty() { let _ = c.editor.key(.Text(std.mem.take(mut text))) }
+}
+
+priv const LIMIT: u64 = 131072
+
+priv fn scalar(mut high: u32, ch: u32, mut text: str) {
+    if ch >= 0xd800 && ch < 0xdc00 { high = ch; return }
+    if ch >= 0xdc00 && ch < 0xe000 {
+        if high != 0 { text.push_scalar(0x10000 + (high - 0xd800) * 1024 + (ch - 0xdc00)) }
+    } else if ch >= 32 && ch != 127 { text.push_scalar(ch) }
+    else if ch == 10 || ch == 13 { text.push("\n") }
+    high = 0
+}
+
+pub fn prompt(mut c: Console, label: str, model: str, mode: str, mut jobs: app.wintools.Jobs) -> Option<str> needs { Terminal, std.sys.Stdio, app.wintools.Native } {
+    if c.input == 0 { return .None }
+    let access = if mode == "full" { "${app.style.RED}full access" } else { "${app.style.SOFT}$mode" }
+    let status = "$access${app.style.DIM} · ${app.permit.visible(app.models.short_name(model))}${app.style.RESET}"
+    if !label.is_empty() && !emit("\r\n${app.ask.safe(label)}\r\n") { return .None }
+    let s = size(c)
+    let first: u64 = if label.is_empty() { 0 } else { COMMANDS.len() }
+    let choice = first
+    let high: u32 = 0
+    let batch: [u32; 320] = [0; 320]
+    let count: [u32; 1] = [0]
+    let text = ""
+    let dirty = true
+    if !emit("\x1b[?7l") { return .None }
+    defer { let _ = emit("\x1b[?7h") }
+    loop {
+        if dirty && !paint(mut s, c, status, choice, false) { return .None }
+        dirty = false
+        if !await_input(c, mut jobs) || Terminal.read(c.input, mut batch, 64, mut count) == 0 || count[0] > 64 { return .None }
+        // Wine can report an interrupted read as success with no records.
+        if count[0] == 0 {
+            if c.editor.text.is_empty() { return .None }
+            c.editor.set("")
+            high = 0
+            choice = first
+            dirty = true
+            continue
+        }
+        // Preserve newlines inside a multi-line paste instead of submitting its first line.
+        let last: u64 = 0
+        for i in 0..count[0].to_u64() {
+            if batch[i * 5] & 65535 == 1 && batch[i * 5 + 1] != 0 { last = i }
+        }
+        let paste = false
+        for i in 0..count[0].to_u64() {
+            let at = i * 5
+            let kind = batch[at] & 65535
+            if kind == 4 {
+                if s.at > 0 { let _ = emit("\x1b[${s.at}A") }
+                let _ = emit("\r\x1b[J")
+                s = size(c)
+                dirty = true
+                continue
+            }
+            if kind != 1 || batch[at + 1] == 0 { continue }
+            let vk = batch[at + 2] >> 16
+            let ch = batch[at + 3] >> 16
+            let repeat = std.num.min(batch[at + 2] & 65535, 128u32)
+            if vk == 13 && (i < last || paste) { text.push("\n"); paste = true; continue }
+            let .Some(k) = special(vk, ch, batch[at + 4]) else {
+                for _ in 0..repeat { scalar(mut high, ch, mut text) }
+                continue
+            }
+            dirty = true
+            high = 0
+            insert(mut c, mut text)
+            if c.editor.text.len() > LIMIT { break }
+            if k is .Ctrl('d') && c.editor.text.is_empty() { return .None }
+            if k is .Esc || k is .Ctrl('c') {
+                c.editor.set("")
+                if !label.is_empty() { return .None }
+                choice = first
+                continue
+            }
+            if choice < COMMANDS.len() && c.editor.text == "/" && s.rows >= COMMANDS.len() + 5 {
+                if k is .Down | .Up {
+                    choice = (choice + if k is .Up { COMMANDS.len() - 1 } else { 1 }) % COMMANDS.len()
+                    continue
+                }
+                if k is .Enter | .Tab {
+                    c.editor.set(COMMANDS[choice])
+                    if k is .Tab { continue }
+                }
+            }
+            for _ in 0..repeat {
+                if c.editor.text.len() > LIMIT { break }
+                if c.editor.key(k) is .Submit {
+                    if !paint(mut s, c, status, choice, true) { return .None }
+                    if c.editor.history.len() >= 64 { c.editor.history.drop_front(1) }
+                    return .Some(c.editor.take())
+                }
+            }
+        }
+        if text.len() + c.editor.text.len() > LIMIT {
+            c.editor.set("")
+            text.clear()
+            let _ = Terminal.flush(c.input)
+            let _ = emit("\x07\r\nInput exceeds 128 KiB\r\n")
+            s = size(c)
+            dirty = true
+        } else if !text.is_empty() {
+            // One edit for a burst of console records, even across read boundaries.
+            let n: [u32; 1] = [0]
+            if count[0] == 64 && Terminal.count(c.input, mut n) != 0 && n[0] > 0 { continue }
+            insert(mut c, mut text)
+            dirty = true
+        }
+    }
+}

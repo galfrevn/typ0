@@ -13,6 +13,7 @@
 #include "mcp.h"
 #include <errno.h>
 #include <fcntl.h>
+#include <paths.h>
 #include <poll.h>
 #include <signal.h>
 #include <spawn.h>
@@ -327,7 +328,7 @@ int32_t sys_term_run(const uint8_t *cmd, size_t len) {
     term_restore();
     pid_t pid;
     int st = -1;
-    if (posix_spawn(&pid, "/bin/sh", NULL, NULL, argv, environ) == 0) {
+    if (posix_spawn(&pid, _PATH_BSHELL, NULL, NULL, argv, environ) == 0) {
         while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
     }
     if (raw) (void)sys_term_raw();

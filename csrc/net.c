@@ -1,3 +1,70 @@
+#ifdef _WIN32
+#include <stdint.h>
+#include <stdatomic.h>
+
+typedef void (*Status)(uint64_t, uint64_t, uint32_t, void *, uint32_t);
+extern Status WinHttpSetStatusCallback(uint64_t, Status, uint32_t, uint64_t);
+extern int WinHttpSetOption(uint64_t, uint32_t, void *, uint32_t);
+extern int WinHttpCloseHandle(uint64_t);
+extern int WaitOnAddress(volatile void *, void *, uint64_t, uint32_t);
+extern void WakeByAddressSingle(void *);
+extern uint32_t GetLastError(void);
+extern uint64_t GetTickCount64(void);
+
+enum {
+    HANDLES = 0xc00, CLOSING = 0x800, HEADERS = 0x20000, AVAILABLE = 0x40000,
+    READ_DONE = 0x80000, REQUEST_ERROR = 0x200000, SENT = 0x400000,
+    CONTEXT_VALUE = 45, TIMEOUT = 1460, CLOSED = 2,
+};
+
+// One outstanding operation per request, with a separate slot for nested web calls.
+typedef struct {
+    _Atomic int ready;
+    uint32_t count;
+} Transfer;
+static Transfer transfers[10];
+
+static void status(uint64_t req, uint64_t context, uint32_t kind, void *info, uint32_t size) {
+    (void)req;
+    if (!context || context >= 10) return;
+    Transfer *t = transfers + context;
+    if (kind == AVAILABLE) t->count = *(uint32_t *)info;
+    else if (kind == READ_DONE) t->count = size;
+    else if (kind != SENT && kind != HEADERS && kind != REQUEST_ERROR && kind != CLOSING) return;
+    atomic_store_explicit(&t->ready, kind == CLOSING ? CLOSED : kind == REQUEST_ERROR ? -1 : 1, memory_order_release);
+    WakeByAddressSingle(&t->ready);
+}
+
+int sys_win_watch(uint64_t req, uint64_t slot) {
+    if (!slot || slot >= 10 || !WinHttpSetOption(req, CONTEXT_VALUE, &slot, sizeof slot)) return 0;
+    atomic_store_explicit(&transfers[slot].ready, 0, memory_order_relaxed);
+    Status old = WinHttpSetStatusCallback(req, status, HANDLES | HEADERS | AVAILABLE | READ_DONE | REQUEST_ERROR | SENT, 0);
+    return old != (Status)-1;
+}
+
+int sys_win_poll(uint64_t slot, uint32_t ms) {
+    _Atomic int *ready = &transfers[slot].ready;
+    int pending = 0;
+    if (ms && !WaitOnAddress(ready, &pending, sizeof pending, ms) && GetLastError() != TIMEOUT) return -1;
+    return atomic_exchange_explicit(ready, 0, memory_order_acquire);
+}
+
+uint32_t sys_win_count(uint64_t slot) { return transfers[slot].count; }
+
+int sys_win_close(uint64_t req, uint64_t slot) {
+    // On failure the caller must exit before freeing buffers still held by WinHTTP.
+    _Atomic int *ready = &transfers[slot].ready;
+    if (!WinHttpCloseHandle(req)) return 0;
+    uint64_t start = GetTickCount64();
+    for (int state; (state = atomic_load_explicit(ready, memory_order_acquire)) != CLOSED;) {
+        uint64_t elapsed = GetTickCount64() - start;
+        if (elapsed >= 5000 || !WaitOnAddress(ready, &state, sizeof state, 5000 - (uint32_t)elapsed))
+            return atomic_load_explicit(ready, memory_order_acquire) == CLOSED;
+    }
+    return 1;
+}
+
+#else
 #if defined(__linux__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
 #endif
@@ -113,6 +180,8 @@ int sys_names(void *file, const char *name, void *table) {
 static const char *load_curl_locked(void) {
 #if defined(__APPLE__)
     static const char *const paths[] = {"/usr/lib/libcurl.4.dylib", "libcurl.4.dylib"};
+#elif defined(__ANDROID__)
+    static const char *const paths[] = {"/data/data/com.termux/files/usr/lib/libcurl.so", "libcurl.so"};
 #else
     static const char *const paths[] = {"libcurl.so.4", "libcurl-gnutls.so.4", "libcurl.so"};
 #endif
@@ -598,3 +667,4 @@ void sys_door_answer(const uint8_t *data, size_t len) {
 void sys_random(uint8_t *out, size_t len) {
     if (getentropy(out, len) != 0) _exit(1);
 }
+#endif

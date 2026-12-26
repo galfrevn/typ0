@@ -4,6 +4,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <paths.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -159,7 +160,12 @@ static void proc_close_fd(Slot *s) {
 static const char *proc_shell(void) {
     static const char *cached;
     if (cached) return cached;
-    cached = access("/bin/bash", X_OK) == 0 ? "/bin/bash" : "/bin/sh";
+#if defined(__ANDROID__)
+    const char *bash = "/data/data/com.termux/files/usr/bin/bash";
+#else
+    const char *bash = "/bin/bash";
+#endif
+    cached = access(bash, X_OK) == 0 ? bash : _PATH_BSHELL;
     return cached;
 }
 
