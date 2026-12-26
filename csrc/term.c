@@ -38,6 +38,9 @@ static int g_modes_known;
 static HANDLE g_wake_ev;
 static uint32_t g_last_size;
 static int g_ctrl_on;
+static int g_utf8_on;          // the console code pages are 65001, and the originals below are saved
+static UINT g_orig_out_cp;     // 0 when no console gave one: nothing saved, nothing to put back
+static UINT g_orig_in_cp;
 
 static HANDLE std_in(void) { return GetStdHandle(STD_INPUT_HANDLE); }
 static HANDLE std_out(void) { return GetStdHandle(STD_OUTPUT_HANDLE); }
@@ -64,6 +67,32 @@ static void ctrl_install(void) {
 void sys_watch_children(void) { g_children = 1; }
 void sys_watch_quit(void) { ctrl_install(); }
 
+// All output goes out as raw bytes, so UTF-8 needs the console itself to say 65001: on a legacy code page
+// (CP866 and the like) the box characters would be decoded to something else. Pipes never see the code page,
+// so this changes nothing for a program that reads our stdout. Once only: the originals are saved here, and
+// sys_term_exit puts them back. With no console attached both reads say 0 and nothing is marked done, so a
+// later call may still succeed.
+static void term_utf8_once(void) {
+    if (g_utf8_on) return;
+    UINT out_cp = GetConsoleOutputCP();
+    UINT in_cp = GetConsoleCP();
+    if (!out_cp && !in_cp) return;
+    g_orig_out_cp = out_cp;
+    g_orig_in_cp = in_cp;
+    g_utf8_on = 1;  // done before the sets: a retry must never save 65001 as the original
+    if (out_cp) SetConsoleOutputCP(65001);
+    if (in_cp) SetConsoleCP(65001);
+}
+
+void sys_term_utf8(void) { term_utf8_once(); }
+
+static void term_cp_restore(void) {
+    if (!g_utf8_on) return;
+    g_utf8_on = 0;
+    if (g_orig_out_cp) SetConsoleOutputCP(g_orig_out_cp);
+    if (g_orig_in_cp) SetConsoleCP(g_orig_in_cp);
+}
+
 static void term_cook(const void *text, size_t n) {
     const char *p = (const char *)text;
     if (!g_raw_on) return;
@@ -86,15 +115,17 @@ static void term_restore(void) { term_cook(RESTORE_SEQ, sizeof(RESTORE_SEQ) - 1)
 void sys_term_cooked(void) { term_restore(); }
 
 void sys_term_exit(const uint8_t *text, size_t len, int32_t code) {
-    term_cook(text, len);
+    term_cook(text, len);  // the last text still goes out under 65001
     sys_proc_shutdown();
     sys_mcp_shutdown();
+    term_cp_restore();  // also when term_cook never ran (not raw): the code pages were set all the same
     ExitProcess((UINT)code);
 }
 
 int32_t sys_term_raw(void) {
     HANDLE in = std_in();
     if (!win_handle_is_console(in)) return -1;
+    term_utf8_once();
     DWORD orig;
     if (!GetConsoleMode(in, &orig)) return -1;
     g_orig_mode = orig;
@@ -386,6 +417,8 @@ static void term_restore(void) {
 }
 
 void sys_term_cooked(void) { term_restore(); }
+
+void sys_term_utf8(void) {}
 
 // Not with exit: OpenSSL would clean up while a thread may still load it or use it, and crash.
 void sys_term_exit(const uint8_t *text, size_t len, int32_t code) {

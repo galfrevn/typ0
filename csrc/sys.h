@@ -6,6 +6,7 @@
 
 // ---- term.c: terminal and the one blocking wait of the program
 int32_t sys_term_run(const uint8_t *cmd, size_t len);  // cmd ends in a zero byte
+void sys_term_utf8(void);        // Windows: console code pages to UTF-8 (65001), once; a no-op elsewhere
 int32_t sys_term_raw(void);      // raw mode, installs the signal handlers; 0 ok, -1 not a tty
 void sys_term_cooked(void);      // the terminal as it was, until the next sys_term_raw
 void sys_term_exit(const uint8_t *text, size_t len, int32_t code);  // cooked mode again, the last text, and the end
