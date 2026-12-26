@@ -4,6 +4,11 @@
 #include "fence.h"
 #include "sys.h"
 
+#if defined(_WIN32)
+#include <stddef.h>
+#include <stdlib.h>
+#include <string.h>
+#else
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -16,6 +21,7 @@
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
 
 #define FENCES 4
 #define FENCE_WAIT_MS 1000
@@ -41,11 +47,13 @@ static struct fence g_fences[FENCES];
 static unsigned g_next;
 
 // Makes a folder that is this user's alone; another one's, or a link, is none.
+#if !defined(_WIN32)
 static int own_folder(const char *path) {
     struct stat st;
     mkdir(path, 0700);
     return lstat(path, &st) == 0 && S_ISDIR(st.st_mode) && st.st_uid == geteuid();
 }
+#endif
 
 #if defined(__APPLE__)
 #include <dlfcn.h>
@@ -144,6 +152,15 @@ const char *fence_temp(void) {
     return own_folder(var + 7) ? var : NULL;
 }
 
+#elif defined(_WIN32)
+// Windows has no fence the kernel will hold for a child process here: no profile, no ruleset. fence_of fails, so
+// sys_fence_ready says 0 and sandbox answers honestly that commands run as the user, with the usual questions.
+static void prepare(struct fence *f) { f->state = FAILED; }
+static void finish(struct fence *f) { (void)f; }
+static void discard(struct fence *f) { (void)f; }
+int fence_enter(const struct fence *f) { (void)f; return -1; }
+const char *fence_wrapper(const struct fence *f) { (void)f; return NULL; }
+const char *fence_temp(void) { return NULL; }
 #else
 #include <linux/audit.h>
 #include <linux/filter.h>
@@ -327,6 +344,8 @@ int32_t sys_fence_ready(const uint8_t *text, size_t len) {
     if (!fence_of(text, len)) return 0;
 #if defined(__APPLE__)
     return 2;
+#elif defined(_WIN32)
+    return 0;
 #else
     return g_mounts > 0 ? 2 : 1;
 #endif

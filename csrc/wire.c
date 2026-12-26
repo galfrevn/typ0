@@ -789,3 +789,36 @@ int32_t sys_wire_tick(void) {
     return next <= now ? 0 : (int32_t)(next - now);
 }
 #endif
+
+#if !defined(__APPLE__)
+// No wire of our own away from macOS: every request goes to libcurl, as on Linux. These keep the link whole for
+// a Blood target check (`std.os.macos()`) that a future code path might forget.
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+int32_t sys_wire_on(void) { return 0; }
+int32_t sys_wire_open(const uint8_t *host, size_t len, int32_t port, int32_t how) {
+    (void)host; (void)len; (void)port; (void)how;
+    return -2;
+}
+int32_t sys_wire_state(int32_t h) { (void)h; return -1; }
+int64_t sys_wire_send(int32_t h, const uint8_t *data, size_t len) { (void)h; (void)data; (void)len; return -1; }
+int64_t sys_wire_recv(int32_t h, uint8_t *buf, size_t cap) { (void)h; (void)buf; (void)cap; return -1; }
+int64_t sys_wire_why(int32_t h, uint8_t *buf, size_t cap) {
+    (void)h;
+    const char *why = "no wire on this system";
+    size_t n = strlen(why);
+    if (n > cap) n = cap;
+    if (buf && n) memcpy(buf, why, n);
+    return (int64_t)n;
+}
+void sys_wire_close(int32_t h, int32_t keep) { (void)h; (void)keep; }
+int32_t sys_unzip_ready(void) { return 0; }
+int64_t sys_wire_unzip(int32_t h, const uint8_t *in, size_t n, uint8_t *out, size_t cap) {
+    (void)h; (void)in; (void)n; (void)out; (void)cap;
+    return -1;
+}
+void sys_wire_event(void *of, int fd, int ended) { (void)of; (void)fd; (void)ended; }
+void sys_wire_judged(void *verdict, int status) { (void)verdict; (void)status; }
+int32_t sys_wire_tick(void) { return -1; }
+#endif

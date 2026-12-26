@@ -4,6 +4,18 @@
 #if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
 #define _DARWIN_C_SOURCE
 #endif
+#if defined(_WIN32)
+#include "winport.h"
+#include "curlwin.h"
+#include "sys.h"
+#include <errno.h>
+#include <stddef.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#else
 #include "sys.h"
 #include <curl/curl.h>
 #include <dlfcn.h>
@@ -28,6 +40,17 @@
 #else
 #include <sys/epoll.h>
 #endif
+#endif
+
+#if defined(_WIN32)
+static void net_wsa(void) {
+    static int done;
+    if (done) return;
+    done = 1;
+    WSADATA wsa;
+    WSAStartup(MAKEWORD(2, 2), &wsa);
+}
+#endif
 
 // The way back: what wire.c cannot do goes through libcurl, on Linux everything with TLS. Every request runs in a thread, which writes the response into a pipe that the main thread reads. The pipe carries
 // numbers of four bytes: the HTTP status (above its ten bits the seconds of Retry-After), then the length of each piece followed by its bytes, then 0 at the end. In place of
@@ -43,13 +66,22 @@ typedef struct Conn {
 static Conn *g_conns[CONN_COUNT];  // each is made when it is first needed and then stays
 static int g_events = -1;  // the kqueue or epoll that sys_wait polls
 
+#if defined(_WIN32)
+static void keep_private(int fd) { (void)fd; }  // pipe handles are made non-inheritable
+#else
 static void keep_private(int fd) { fcntl(fd, F_SETFD, FD_CLOEXEC); }
+#endif
 // libcurl on macOS waits with select(), which only knows the numbers below 1024. With many requests they belong to it.
 int sys_spare_low(int fd) {
+#if defined(_WIN32)
+    (void)fd;
+    return fd;  // handles are not small numbers libcurl could wait on with select()
+#else
     int high = fd < 128 ? -1 : fcntl(fd, F_DUPFD_CLOEXEC, 1024);
     if (high < 0) return fd;
     close(fd);
     return high;
+#endif
 }
 static int prefix_ci(const char *s, const char *p) {
     for (; *p; s++, p++) {
@@ -85,7 +117,7 @@ static const char lib_names[] = "curl_global_init\0curl_easy_init\0curl_easy_cle
 typedef struct Worker {
     struct Worker *next;
     struct Job *job;  // NULL while it is free
-    int sock;  // of the connection made last, -1 when that is closed
+    intptr_t sock;  // of the connection made last, -1 when that is closed
     pthread_cond_t wake;
 } Worker;
 typedef struct Job {
@@ -113,6 +145,8 @@ int sys_names(void *file, const char *name, void *table) {
 static const char *load_curl_locked(void) {
 #if defined(__APPLE__)
     static const char *const paths[] = {"/usr/lib/libcurl.4.dylib", "libcurl.4.dylib"};
+#elif defined(_WIN32)
+    static const char *const paths[] = {"libcurl.dll", "libcurl-4.dll"};
 #else
     static const char *const paths[] = {"libcurl.so.4", "libcurl-gnutls.so.4", "libcurl.so"};
 #endif
@@ -121,7 +155,27 @@ static const char *load_curl_locked(void) {
     if (state) return state > 0 ? NULL : error;
     state = -1;
     void *file = NULL;
+#if defined(_WIN32)
+    net_wsa();
+#endif
     for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]) && !file; i++) file = dlopen(paths[i], RTLD_LAZY | RTLD_LOCAL);
+#if defined(_WIN32)
+    if (!file) {
+        // Git for Windows brings a libcurl of its own; what PATH cannot name, its folder can.
+        const char *roots[] = {"ProgramFiles", "ProgramW6432", "LOCALAPPDATA"};
+        const char *tails[] = {"\\Git\\mingw64\\bin\\libcurl-4.dll", "\\Programs\\Git\\mingw64\\bin\\libcurl-4.dll", "\\Git\\ucrt64\\bin\\libcurl-4.dll"};
+        for (size_t ri = 0; ri < 3 && !file; ri++) {
+            char root[MAX_PATH];
+            DWORD n = GetEnvironmentVariableA(roots[ri], root, sizeof root);
+            if (!n || n >= sizeof root) continue;
+            for (size_t ti = 0; ti < 3 && !file; ti++) {
+                char cand[MAX_PATH];
+                if (snprintf(cand, sizeof cand, "%s%s", root, tails[ti]) >= (int)sizeof cand) continue;
+                file = dlopen(cand, RTLD_LAZY | RTLD_LOCAL);
+            }
+        }
+    }
+#endif
     if (!file) { const char *e = dlerror(); snprintf(error, sizeof(error), "libcurl could not be loaded: %s", e ? e : ""); return error; }
     int ok = sys_names(file, lib_names, &lib);
     snprintf(error, sizeof(error), "libcurl could not be initialized");
@@ -209,15 +263,19 @@ static curl_socket_t opensocket_cb(void *ud, curlsocktype purpose, struct curl_s
     if (j->blocked) return CURL_SOCKET_BAD;
     curl_socket_t fd = socket(address->family, address->socktype, address->protocol);
     if (fd == CURL_SOCKET_BAD) return fd;
-    keep_private(fd);
-    pthread_mutex_lock(&g_mu); j->worker->sock = fd; pthread_mutex_unlock(&g_mu);
+    keep_private((int)(intptr_t)fd);
+    pthread_mutex_lock(&g_mu); j->worker->sock = (intptr_t)fd; pthread_mutex_unlock(&g_mu);
     return fd;
 }
 static int closesocket_cb(void *ud, curl_socket_t fd) {
     Worker *w = ud;
     pthread_mutex_lock(&g_mu);
-    if (w->sock == fd) w->sock = -1;
+    if (w->sock == (intptr_t)fd) w->sock = -1;
+#if defined(_WIN32)
+    int r = closesocket(fd) == 0 ? 0 : -1;
+#else
     int r = close(fd);
+#endif
     pthread_mutex_unlock(&g_mu);
     return r;
 }
@@ -321,11 +379,13 @@ static void run_job(Job *j, CURL **kept) {
 static void *lib_thread(void *arg) {
     Worker *w = arg;
     CURL *kept = NULL;
+#if !defined(_WIN32)
     sigset_t all;
     sigfillset(&all);
     // Faults stay open: blocked ones would hang the thread, and the packed program unpacks its code on them.
     sigdelset(&all, SIGSEGV); sigdelset(&all, SIGBUS);
     pthread_sigmask(SIG_SETMASK, &all, NULL);
+#endif
     load_curl();
     pthread_mutex_lock(&g_mu);
     for (;;) {
@@ -409,13 +469,37 @@ void sys_net_warm(const uint8_t *u, size_t n) {
     pthread_mutex_unlock(&g_mu);
 }
 int sys_net_events(void) {
-#ifdef __APPLE__
+#if defined(_WIN32)
+    return 0;  // ready; term.c waits on the connection pipes directly
+#elif defined(__APPLE__)
     if (g_events < 0) g_events = kqueue();
 #else
     if (g_events < 0) g_events = epoll_create1(EPOLL_CLOEXEC);
 #endif
     return g_events;
 }
+
+#if defined(_WIN32)
+// The readable response pipes, for sys_wait's one wait; and what woke: their reader is no longer dry.
+int sys_net_wait_handles(HANDLE *hs, int32_t *slots, int cap) {
+    int n = 0;
+    for (int32_t i = 0; i < CONN_COUNT && n < cap; i++) {
+        Conn *c = g_conns[i];
+        if (!c || !c->used || c->fd < 0 || c->done) continue;
+        HANDLE h = win_handle_of(c->fd);
+        if (h) { hs[n] = h; slots[n] = i; n++; }
+    }
+    return n;
+}
+void sys_net_ready(int32_t slot) {
+    Conn *c = conn_of(slot);
+    if (!c) return;
+    c->dry = 0;
+    HANDLE h = win_handle_of(c->fd);
+    DWORD avail = 0;
+    if (h && !PeekNamedPipe(h, NULL, 0, NULL, &avail, NULL) && GetLastError() == ERROR_BROKEN_PIPE) c->ended = 1;
+}
+#endif
 #ifdef __APPLE__
 // The events of wire.c and the ones here differ in the lowest bit of what they name.
 void sys_net_watch(int fd, void *wire, int once_writable) {
@@ -446,7 +530,9 @@ int32_t sys_net_open(const uint8_t *u, size_t un, const uint8_t *h, size_t hn, c
     memset(c, 0, offsetof(Conn, in));
     if (!lib_start(c, p[1], u, un, h, hn, b, bn)) { close(p[0]); close(p[1]); return -1; }
     c->used = 1; c->fd = p[0];
-#ifdef __APPLE__
+#if defined(_WIN32)
+    // sys_net_wait_handles finds the pipe; nothing to register.
+#elif defined(__APPLE__)
     struct kevent ev;
     EV_SET(&ev, p[0], EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, c);
     kevent(g_events, &ev, 1, NULL, 0, NULL);
@@ -511,12 +597,20 @@ void sys_net_close(int32_t h) {
     if (c->job) {
         atomic_store(&c->job->cancel, 1);
         // libcurl looks at the flag once a second; a dead socket wakes it, and the server learns at once.
+#if defined(_WIN32)
+        if (c->job->worker->sock >= 0) shutdown((SOCKET)(uintptr_t)c->job->worker->sock, SD_BOTH);
+#else
         if (c->job->worker->sock >= 0) shutdown(c->job->worker->sock, SHUT_RDWR);
+#endif
         c->job = NULL;
     }
     pthread_mutex_unlock(&g_mu);
 }
+#if defined(_WIN32)
+int32_t sys_net_wake_fd(void) { return -1; }
+#else
 int32_t sys_net_wake_fd(void) { return g_events; }
+#endif
 #ifdef __APPLE__
 static int take_events(const struct timespec *wait, struct pollfd *p) {
     struct kevent ev[16];
@@ -544,6 +638,9 @@ int32_t sys_net_poll(struct pollfd *p, int32_t ms) {
     return take_events(ms < 0 ? NULL : &t, p);
 }
 void sys_net_wake_drain(void) { take_events(&(struct timespec){0}, NULL); }
+#elif defined(_WIN32)
+int32_t sys_net_poll(struct pollfd *p, int32_t ms) { (void)p; (void)ms; return -2; }
+void sys_net_wake_drain(void) {}
 #else
 int32_t sys_net_poll(struct pollfd *p, int32_t ms) { (void)p; (void)ms; return -2; }
 void sys_net_wake_drain(void) {
@@ -556,6 +653,69 @@ void sys_net_wake_drain(void) {
 }
 #endif
 
+// The door of a sign-in. Browsers open connections that they may never use, so a silent one must not keep the others waiting.
+#if defined(_WIN32)
+static SOCKET g_door_w = INVALID_SOCKET, g_guests_w[8] = {INVALID_SOCKET, INVALID_SOCKET, INVALID_SOCKET, INVALID_SOCKET, INVALID_SOCKET, INVALID_SOCKET, INVALID_SOCKET, INVALID_SOCKET};
+static int g_asking_w = -1;
+
+static void door_nonblock(SOCKET fd) {
+    u_long on = 1;
+    ioctlsocket(fd, FIONBIO, &on);
+}
+
+int32_t sys_door(int32_t open) {
+    net_wsa();
+    struct sockaddr_in at;
+    socklen_t size = sizeof at;
+    for (int i = 0; i < 8; i++) if (g_guests_w[i] != INVALID_SOCKET) closesocket(g_guests_w[i]), g_guests_w[i] = INVALID_SOCKET;
+    if (g_door_w != INVALID_SOCKET) closesocket(g_door_w);
+    g_door_w = INVALID_SOCKET;
+    if (!open) return 0;
+    memset(&at, 0, sizeof at);
+    at.sin_family = AF_INET;
+    at.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    SOCKET fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd == INVALID_SOCKET) return -1;
+    door_nonblock(fd);
+    if (bind(fd, (struct sockaddr *)&at, size) || listen(fd, 8) || getsockname(fd, (struct sockaddr *)&at, &size)) {
+        closesocket(fd);
+        return -1;
+    }
+    g_door_w = fd;
+    return ntohs(at.sin_port);
+}
+
+int64_t sys_door_read(uint8_t *buf, size_t cap) {
+    static unsigned next;
+    for (int i = 0; i < 8; i++) {
+        SOCKET fd;
+        if (g_door_w == INVALID_SOCKET) break;
+        fd = accept(g_door_w, NULL, NULL);
+        if (fd == INVALID_SOCKET) break;
+        door_nonblock(fd);
+        SOCKET *seat = &g_guests_w[next++ % 8];
+        if (*seat != INVALID_SOCKET) closesocket(*seat);
+        *seat = fd;
+    }
+    for (g_asking_w = 0; g_asking_w < 8; g_asking_w++) {
+        if (g_guests_w[g_asking_w] == INVALID_SOCKET) continue;
+        int n = recv(g_guests_w[g_asking_w], (char *)buf, (int)cap, 0);
+        if (n > 0) return n;
+        if (n == 0 || WSAGetLastError() != WSAEWOULDBLOCK) {
+            closesocket(g_guests_w[g_asking_w]);
+            g_guests_w[g_asking_w] = INVALID_SOCKET;
+        }
+    }
+    return 0;
+}
+
+void sys_door_answer(const uint8_t *data, size_t len) {
+    if (g_asking_w < 0 || g_asking_w >= 8 || g_guests_w[g_asking_w] == INVALID_SOCKET) return;
+    send(g_guests_w[g_asking_w], (const char *)data, (int)len, 0);
+    closesocket(g_guests_w[g_asking_w]);
+    g_guests_w[g_asking_w] = INVALID_SOCKET;
+}
+#else
 // The door of a sign-in. Browsers open connections that they may never use, so a silent one must not keep the others waiting.
 static int g_door = -1, g_guests[8] = {-1, -1, -1, -1, -1, -1, -1, -1}, g_asking = -1;
 
@@ -595,6 +755,13 @@ void sys_door_answer(const uint8_t *data, size_t len) {
     g_guests[g_asking] = -1;
 }
 
+#endif
+
 void sys_random(uint8_t *out, size_t len) {
+#if defined(_WIN32)
+    if (getentropy(out, len) != 0) ExitProcess(1);
+#else
     if (getentropy(out, len) != 0) _exit(1);
+#endif
 }
+

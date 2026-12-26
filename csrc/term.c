@@ -1,3 +1,317 @@
+#if defined(_WIN32)
+// The terminal and the one blocking wait of the program, on Windows: console raw mode with virtual-terminal input,
+// a Ctrl handler, and one wait over the handles of stdin, the children, the network pipes and a wake event.
+#include "sys.h"
+#include "winport.h"
+#include "mcp.h"
+#include <errno.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+extern int32_t sys_mcp_fds(int32_t *fds, int32_t cap);
+extern int sys_net_wait_handles(HANDLE *hs, int32_t *slots, int cap);  // net.c: readable response pipes
+extern void sys_net_ready(int32_t slot);
+
+#define MAX_PROC_FDS 512
+#define MAX_MCP_FDS 32
+
+enum { SIG_RESIZE = 1u, SIG_QUIT = 2u, SIG_CHILD = 8u };
+
+static int32_t g_mcp_watch = 0;
+void sys_mcp_watch(int32_t delta) {
+    int32_t next = g_mcp_watch + delta;
+    g_mcp_watch = next < 0 ? 0 : next;
+}
+
+static volatile LONG g_pending;
+static int g_raw_on;
+static int g_pipe;
+static int g_out_full;
+static int g_children;
+static volatile LONG g_stdin_eof;
+static DWORD g_orig_mode;
+static DWORD g_out_mode;
+static int g_modes_known;
+static HANDLE g_wake_ev;
+static uint32_t g_last_size;
+static int g_ctrl_on;
+
+static HANDLE std_in(void) { return GetStdHandle(STD_INPUT_HANDLE); }
+static HANDLE std_out(void) { return GetStdHandle(STD_OUTPUT_HANDLE); }
+
+static void wait_dbg(long a, long b) {
+    FILE *f = fopen("C:\\Users\\Plamen-Omen\\AppData\\Local\\Temp\\typ0wait.log", "a");
+    if (f) { fprintf(f, "enter %ld %ld\n", a, b); fclose(f); }
+}
+static void wake_set(void) {
+    InterlockedOr(&g_pending, 0);
+    if (g_wake_ev) SetEvent(g_wake_ev);
+}
+
+static BOOL WINAPI ctrl_handler(DWORD type) {
+    // Swallowed: sys_wait turns it into EV_QUIT, exactly as unix signals do.
+    InterlockedOr(&g_pending, (LONG)SIG_QUIT);
+    if (g_wake_ev) SetEvent(g_wake_ev);
+    return TRUE;
+}
+
+static void ctrl_install(void) {
+    if (g_ctrl_on) return;
+    g_ctrl_on = 1;
+    if (!g_wake_ev) g_wake_ev = CreateEvent(NULL, TRUE, FALSE, NULL);
+    SetConsoleCtrlHandler(ctrl_handler, TRUE);
+}
+
+void sys_watch_children(void) { g_children = 1; }
+void sys_watch_quit(void) { ctrl_install(); }
+
+static void term_cook(const void *text, size_t n) {
+    const char *p = (const char *)text;
+    if (!g_raw_on) return;
+    if (g_modes_known) {
+        SetConsoleMode(std_in(), g_orig_mode);
+        DWORD mode;
+        if (GetConsoleMode(std_out(), &mode)) SetConsoleMode(std_out(), g_out_mode);
+    }
+    while (n > 0) {
+        ssize_t w = win_write(1, p, n);
+        if (w > 0) { p += w; n -= (size_t)w; }
+        else break;
+    }
+    g_raw_on = 0;
+}
+
+static const char RESTORE_SEQ[] = "\x1b[?2004l\x1b[?25h\x1b[?7h\x1b[<u";
+static void term_restore(void) { term_cook(RESTORE_SEQ, sizeof(RESTORE_SEQ) - 1); }
+
+void sys_term_cooked(void) { term_restore(); }
+
+void sys_term_exit(const uint8_t *text, size_t len, int32_t code) {
+    term_cook(text, len);
+    sys_proc_shutdown();
+    sys_mcp_shutdown();
+    ExitProcess((UINT)code);
+}
+
+int32_t sys_term_raw(void) {
+    HANDLE in = std_in();
+    if (!win_handle_is_console(in)) return -1;
+    DWORD orig;
+    if (!GetConsoleMode(in, &orig)) return -1;
+    g_orig_mode = orig;
+    win_console_capture_mode(orig);
+    DWORD out_mode = 0;
+    HANDLE out = std_out();
+    int out_known = GetConsoleMode(out, &out_mode) != 0;
+    g_out_mode = out_known ? out_mode : 0;
+    g_modes_known = 1;
+    ctrl_install();
+    // Handlers first, as on unix: a Ctrl+C in between would leave the console raw.
+    g_raw_on = 1;
+    DWORD mode = orig & ~(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT | ENABLE_PROCESSED_INPUT | ENABLE_MOUSE_INPUT | ENABLE_QUICK_EDIT_MODE);
+    mode |= ENABLE_VIRTUAL_TERMINAL_INPUT;
+    if (!SetConsoleMode(in, mode)) { g_raw_on = 0; return -1; }
+    if (out_known) SetConsoleMode(out, out_mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+    g_stdin_eof = 0;
+    g_last_size = 0;
+    return 0;
+}
+
+void sys_pipe_open(void) {
+    ctrl_install();
+    g_pipe = 1;
+}
+
+int64_t sys_pipe_write(const uint8_t *data, size_t len) {
+    ssize_t n = win_write_nb(1, data, len);
+    if (n < 0) { g_out_full = 0; return -1; }
+    g_out_full = (size_t)n < len;
+    return n;
+}
+
+uint32_t sys_term_size(void) {
+    const HANDLE hs[3] = {std_out(), std_in(), GetStdHandle(STD_ERROR_HANDLE)};
+    for (int i = 0; i < 3; i++) {
+        CONSOLE_SCREEN_BUFFER_INFO info;
+        if (hs[i] && GetConsoleScreenBufferInfo(hs[i], &info) && info.dwSize.X > 0 && info.dwSize.Y > 0)
+            return ((uint32_t)info.dwSize.X << 16) | (uint32_t)info.dwSize.Y;
+    }
+    return (80u << 16) | 24u;
+}
+
+int32_t sys_is_tty(int32_t fd) { return win_isatty(fd); }
+
+uint64_t sys_now_ms(void) { return (uint64_t)GetTickCount64(); }
+
+uint64_t sys_unix_ms(void) {
+    FILETIME ft;
+    GetSystemTimeAsFileTime(&ft);
+    uint64_t v = ((uint64_t)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
+    const uint64_t EPOCH = 116444736000000000ull;  // 1601 -> 1970 in 100ns units
+    return v > EPOCH ? (v - EPOCH) / 10000u : 0;
+}
+
+int64_t sys_stdin_read(uint8_t *buf, size_t cap) {
+    if (g_stdin_eof) return -1;
+    if (!buf || cap == 0) return 0;
+    ssize_t n = win_read(0, buf, cap);
+    if (n > 0) return (int64_t)n;
+    if (n == 0) {
+        // End of the console buffer (Ctrl+D while cooked, a closed input): unix says the same either way.
+        if (win_isatty(0)) return g_raw_on ? 0 : -1;
+        g_stdin_eof = 1;
+        return -1;
+    }
+    if (errno == EAGAIN || errno == EINTR) return 0;
+    g_stdin_eof = 1;
+    return -1;
+}
+
+int32_t sys_stdout_write(const uint8_t *data, size_t len) {
+    if (len == 0) return 0;
+    if (!data) return -1;
+    return win_write(1, data, len) < 0 ? -1 : 0;
+}
+
+int32_t sys_stdin_ready(int32_t timeout_ms) {
+    HANDLE h = std_in();
+    if (!h) return 0;
+    DWORD folded = WaitForSingleObject(h, timeout_ms < 0 ? INFINITE : (DWORD)timeout_ms);
+    return folded == WAIT_OBJECT_0;
+}
+
+uint32_t sys_wait(int32_t timeout_ms) {
+    wait_dbg(timeout_ms, 0);
+    if (!g_wake_ev) g_wake_ev = CreateEvent(NULL, TRUE, FALSE, NULL);
+    uint64_t deadline = timeout_ms < 0 ? 0 : sys_now_ms() + (uint64_t)timeout_ms;
+    for (;;) {
+        uint32_t ev = 0;
+        if (g_raw_on) {
+            uint32_t size = sys_term_size();
+            if (g_last_size && size != g_last_size) ev |= SYS_EV_RESIZE;
+            g_last_size = size;
+        }
+        LONG bits = InterlockedExchange(&g_pending, 0);
+        if (bits & (LONG)SIG_RESIZE) ev |= SYS_EV_RESIZE;
+        if (bits & (LONG)SIG_QUIT) ev |= SYS_EV_QUIT;
+        if (bits & (LONG)SIG_CHILD) ev |= SYS_EV_PROC;
+        if (g_out_full && win_write_peek(1)) { g_out_full = 0; ev |= SYS_EV_STDOUT; }
+        if (ev) return ev;
+
+        int32_t fds[MAX_PROC_FDS + MAX_MCP_FDS];
+        int children = 0, child_ms = -1;
+        if (g_children) {
+            // The timer first: gathering the fds reaps children, and a child reaped here is due a tick, not a long wait.
+            child_ms = sys_proc_timeout_ms();
+            children = sys_proc_fds(fds, MAX_PROC_FDS);
+            if (g_mcp_watch > 0) children += sys_mcp_fds(fds + children, MAX_MCP_FDS);
+        }
+
+        enum { MAX_WAIT = 64 };
+        HANDLE hs[MAX_WAIT];
+        int tag[MAX_WAIT];  // 0 stdin, 1 wake, 1000+i child i, 2000+slot network
+        int nh = 0;
+        int watch_in = (g_raw_on || g_pipe) && !g_stdin_eof && std_in();
+        if (watch_in && nh < MAX_WAIT) { hs[nh] = std_in(); tag[nh++] = 0; }
+        if (g_wake_ev && nh < MAX_WAIT) { hs[nh] = g_wake_ev; tag[nh++] = 1; }
+        int net_at = nh;
+        HANDLE net_hs[MAX_WAIT];
+        int32_t net_slots[MAX_WAIT];
+        int nnet = sys_net_wait_handles(net_hs, net_slots, MAX_WAIT - nh > 0 ? MAX_WAIT - nh : 0);
+        (void)net_at;
+        for (int i = 0; i < nnet && nh < MAX_WAIT; i++) { hs[nh] = net_hs[i]; tag[nh] = 2000 + net_slots[i]; nh++; }
+        for (int i = 0; i < children && nh < MAX_WAIT; i++) {
+            HANDLE h = win_handle_of(fds[i]);
+            if (h) { hs[nh] = h; tag[nh++] = 1000 + i; }
+        }
+        int crowded = children + nnet + 2 > MAX_WAIT;
+
+        DWORD slice = INFINITE;
+        if (timeout_ms >= 0) {
+            uint64_t now = sys_now_ms();
+            slice = now < deadline ? (DWORD)(deadline - now) : 0;
+        }
+        if (child_ms >= 0 && (slice == INFINITE || (DWORD)child_ms < slice)) slice = (DWORD)child_ms;
+        if (g_raw_on && (slice == INFINITE || slice > 100)) slice = 100;  // resize has no handle: look every 100 ms
+        if (crowded && (slice == INFINITE || slice > 20)) slice = 20;
+        // No SIGCHLD ends this wait: a child that ends while a grandchild holds its pipe still has to be reaped.
+        if (g_children && (slice == INFINITE || slice > 250)) slice = 250;
+
+        int child_due = child_ms >= 0 && slice == (DWORD)child_ms;
+        DWORD r = nh ? WaitForMultipleObjects((DWORD)nh, hs, FALSE, slice) : WAIT_TIMEOUT;
+        if (r == WAIT_TIMEOUT) {
+            if (g_children) sys_proc_tick();
+            // A child timer ran out: hand back so the caller polls its jobs, as a poll timeout does on unix.
+            if (child_due) return 0;
+            if (timeout_ms >= 0 && sys_now_ms() >= deadline) return 0;
+            continue;
+        }
+        if (r < WAIT_OBJECT_0 || r >= WAIT_OBJECT_0 + (DWORD)nh) return 0;  // signalled by the Ctrl handler or broken
+        int hit = (int)(r - WAIT_OBJECT_0);
+        if (tag[hit] == 0) ev |= SYS_EV_STDIN;
+        else if (tag[hit] == 1) { /* pending bits are read at the top */ }
+        else if (tag[hit] >= 2000) { sys_net_ready(tag[hit] - 2000); ev |= SYS_EV_NET; }
+        else ev |= SYS_EV_PROC;
+        if (g_wake_ev) ResetEvent(g_wake_ev);
+        if (ev && tag[hit] != 1) return ev;
+        if (tag[hit] == 1) continue;
+        return ev;
+    }
+}
+
+int32_t sys_term_run(const uint8_t *cmd, size_t len) {
+    if (!len || cmd[len - 1]) return -1;
+    char *line = (char *)malloc(len);
+    if (!line) return -1;
+    memcpy(line, cmd, len - 1);
+    line[len - 1] = 0;
+    int raw = g_raw_on;
+    term_restore();
+    wchar_t *sh = win_find_sh();
+    wchar_t *cmdline;
+    if (sh) {
+        wchar_t *arg = win_wide((const uint8_t *)line, (size_t)-1);
+        char *argv[4] = {NULL, (char *)"-c", line, NULL};
+        argv[0] = win_utf8(sh);
+        cmdline = win_join_words(argv);
+        free(arg);
+        free(argv[0]);
+    } else {
+        wchar_t *arg = win_wide((const uint8_t *)line, (size_t)-1);
+        wchar_t buf[MAX_PATH];
+        if (!GetEnvironmentVariableW(L"ComSpec", buf, MAX_PATH)) wcscpy(buf, L"cmd.exe");
+        size_t need = wcslen(buf) + wcslen(arg ? arg : L"") + 8;
+        cmdline = (wchar_t *)malloc(need * sizeof *cmdline);
+        if (cmdline) { wcscpy(cmdline, buf); wcscat(cmdline, L" /c "); wcscat(cmdline, arg ? arg : L""); }
+        free(arg);
+    }
+    DWORD code = 1;
+    if (cmdline) {
+        STARTUPINFOW si = {sizeof si};
+        PROCESS_INFORMATION pi;
+        si.dwFlags = STARTF_USESTDHANDLES;
+        si.hStdInput = std_in();
+        si.hStdOutput = std_out();
+        si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+        BOOL inherit = TRUE;
+        // CreateProcessW inherits only inheritable handles; console handles are fine either way.
+        if (CreateProcessW(sh, cmdline, NULL, NULL, inherit, 0, NULL, NULL, &si, &pi)) {
+            WaitForSingleObject(pi.hProcess, INFINITE);
+            GetExitCodeProcess(pi.hProcess, &code);
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+        }
+    }
+    free(sh);
+    free(cmdline);
+    free(line);
+    if (raw) (void)sys_term_raw();
+    return (int32_t)code;
+}
+#else
 #if defined(__linux__)
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -333,3 +647,5 @@ int32_t sys_term_run(const uint8_t *cmd, size_t len) {
     if (raw) (void)sys_term_raw();
     return st;
 }
+#endif
+

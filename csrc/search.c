@@ -10,12 +10,21 @@
 
 #include "sys.h"
 
+#if defined(_WIN32)
+#include "winport.h"
+#include <errno.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#else
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#endif
 
 #ifndef O_CLOEXEC
 #define O_CLOEXEC 0
@@ -44,6 +53,9 @@ typedef struct {
     int dir_fd;
     size_t dir_len;
     char dir[256];
+#if defined(_WIN32)
+    const char *root;  // the folder itself, as a path; there are no directory handles to keep open
+#endif
 } ScanArg;
 
 static int search_match(const uint8_t *buf, size_t rlen, const ScanArg *a) {
@@ -83,6 +95,47 @@ static int search_match_any_case(const uint8_t *buf, size_t rlen, const ScanArg 
     return 0;
 }
 
+#if defined(_WIN32)
+static int search_one(ScanArg *a, const char *rel) {
+    char full[SEARCH_PATH_MAX + 1024];
+    if (snprintf(full, sizeof full, "%s/%s", a->root, rel) >= (int)sizeof full) return 0;
+    wchar_t *w = win_wide((const uint8_t *)full, (size_t)-1);
+    if (!w) return 0;
+    HANDLE h = CreateFileW(w, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    free(w);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    uint8_t *buf = a->buf;
+    size_t total = 0;
+    size_t carry = 0;
+    int found = 0;
+    for (;;) {
+        DWORD n = 0;
+        if (!ReadFile(h, buf + carry, SEARCH_BLOCK, &n, NULL)) break;
+        if (n == 0) break;
+        if (total < SEARCH_PROBE) {
+            size_t lim = (size_t)n < SEARCH_PROBE - total ? (size_t)n : SEARCH_PROBE - total;
+            if (memchr(buf + carry, 0, lim)) break;
+        }
+        total += (size_t)n;
+        if (total > SEARCH_FILE_MAX && !(a->flags & 2)) {
+            found = 0;
+            break;
+        }
+        size_t rlen = carry + (size_t)n;
+        if (a->flags & 1 ? search_match_any_case(buf, rlen, a) : search_match(buf, rlen, a)) {
+            found = 1;
+            break;
+        }
+        if ((size_t)n < SEARCH_BLOCK) break;
+        size_t keep = a->nlen - 1u;
+        if (keep > rlen) keep = rlen;
+        if (keep > 0u) memmove(buf, buf + rlen - keep, keep);
+        carry = keep;
+    }
+    CloseHandle(h);
+    return found;
+}
+#else
 static int search_one(ScanArg *a, const char *rel) {
     const char *slash = strrchr(rel, '/');
     int fd;
@@ -136,12 +189,16 @@ static int search_one(ScanArg *a, const char *rel) {
     return found;
 }
 
+#endif
+
 static void *search_worker(void *vp) {
     ScanArg *a = (ScanArg *)vp;
     for (size_t i = a->tid; i < a->count; i += a->nth) {
         a->hits[i] = (uint8_t)search_one(a, (const char *)a->rels[i]);
     }
+#if !defined(_WIN32)
     if (a->dir_fd >= 0 && a->dir_fd != a->root_fd) close(a->dir_fd);
+#endif
     return NULL;
 }
 
@@ -175,9 +232,22 @@ int32_t sys_grep_scan(const uint8_t *root, size_t root_len, const uint8_t *rels,
     size_t stride = SEARCH_BLOCK + needle_len;
     uint8_t *pool = (uint8_t *)malloc(nth * stride);
     if (!pool) { free(rootbuf); free(relv); return -1; }
+#if defined(_WIN32)
+    wchar_t *root_w = win_wide((const uint8_t *)rootbuf, (size_t)-1);
+    DWORD root_attrs = root_w ? GetFileAttributesW(root_w) : INVALID_FILE_ATTRIBUTES;
+    free(root_w);
+    if (root_attrs == INVALID_FILE_ATTRIBUTES || !(root_attrs & FILE_ATTRIBUTE_DIRECTORY)) {
+        free(rootbuf);
+        free(pool);
+        free(relv);
+        return -1;
+    }
+    int root_fd = -2;  // a path, not a handle, names the folder on Windows
+#else
     int root_fd = open(rootbuf, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     free(rootbuf);
     if (root_fd < 0) { free(pool); free(relv); return -1; }
+#endif
 
     uint16_t freq[256] = {0};
     for (size_t i = 0; i < needle_len; i++) freq[needle[i]]++;
@@ -220,6 +290,9 @@ int32_t sys_grep_scan(const uint8_t *root, size_t root_len, const uint8_t *rels,
         a->buf = pool + t * stride;
         a->dir_fd = -1;
         a->dir_len = 0;
+#if defined(_WIN32)
+        a->root = rootbuf;
+#endif
         if (pthread_create(&handles[t], have_attr ? &attr : NULL, search_worker, a) == 0) {
             made[t] = 1;
         } else {
@@ -231,7 +304,11 @@ int32_t sys_grep_scan(const uint8_t *root, size_t root_len, const uint8_t *rels,
         if (made[t]) pthread_join(handles[t], NULL);
     }
     if (have_attr) pthread_attr_destroy(&attr);
+#if defined(_WIN32)
+    free(rootbuf);
+#else
     close(root_fd);
+#endif
     free(pool);
     free(relv);
     return 0;

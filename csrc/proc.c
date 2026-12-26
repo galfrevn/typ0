@@ -1,7 +1,17 @@
+#if defined(__linux__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
+#endif
 #include "fence.h"
 #include "sys.h"
 
+#if defined(_WIN32)
+#include "winport.h"
+#include <errno.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#else
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -17,6 +27,7 @@
 #include <libproc.h>
 #include <spawn.h>
 #endif
+#endif
 
 extern char **environ;
 extern int32_t mcp_timeout_ms_internal(void);
@@ -31,12 +42,46 @@ typedef struct {
     int used, fd, reaped, status, killed, kill_done, eof;
     pid_t pid;
     uint64_t reaped_ms, kill_ms;
+#if defined(_WIN32)
+    HANDLE hproc, hjob;  // the process, and the job object that holds its group
+#endif
 } Slot;
 
 typedef struct {
     pid_t pid;
     uint64_t due;
+#if defined(_WIN32)
+    HANDLE hjob;
+#endif
 } Retired;
+
+#if defined(_WIN32)
+// Set by proc_start_child, read by its caller at once: the last process made, and whether a job holds it.
+static HANDLE g_last_hproc, g_last_hjob;
+static int g_want_job;
+static void proc_dbg(const char *what, long a, long b) {
+    FILE *f = fopen("C:\\Users\\Plamen-Omen\\AppData\\Local\\Temp\\typ0proc.log", "a");
+    if (f) { fprintf(f, "%s %ld %ld\n", what, a, b); fclose(f); }
+}
+static void proc_close_handles(HANDLE *proc, HANDLE *job) {
+    if (job && *job) CloseHandle(*job);
+    if (proc && *proc) CloseHandle(*proc);
+    if (job) *job = NULL;
+    if (proc) *proc = NULL;
+}
+static int proc_job_alive(HANDLE job, HANDLE proc) {
+    if (job) {
+        JOBOBJECT_BASIC_ACCOUNTING_INFORMATION info;
+        if (QueryInformationJobObject(job, JobObjectBasicAccountingInformation, &info, sizeof info, NULL))
+            return info.ActiveProcesses > 0;
+    }
+    return proc && WaitForSingleObject(proc, 0) == WAIT_OBJECT_0 ? 0 : proc != NULL;
+}
+static void proc_signal_soft(pid_t pid) {
+    // The Ctrl+Break a new process group is for. TerminateJobObject is the hard half, after the grace.
+    (void)GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, (DWORD)pid);
+}
+#endif
 
 static Slot g_slots[PROC_SLOTS];
 static int g_top;  // slots from here on were never used
@@ -44,10 +89,45 @@ static Retired g_retired[PROC_RETIRED];
 
 static void proc_slot_reset(Slot *s) { memset(s, 0, sizeof(*s)); s->fd = -1; s->pid = -1; }
 
+#if defined(_WIN32)
+static int proc_status(int st) { return st; }
+#else
 static int proc_status(int st) {
     return WIFEXITED(st) ? WEXITSTATUS(st) : WIFSIGNALED(st) ? 128 + WTERMSIG(st) : 0;
 }
+#endif
 
+#if defined(_WIN32)
+static int proc_group_alive_slot(const Slot *s) { return s->pid > 0 && proc_job_alive(s->hjob, s->hproc); }
+
+void sys_proc_shutdown(void) {
+    for (int i = 0; i < g_top; i++)
+        if (g_slots[i].used && g_slots[i].hjob) TerminateJobObject(g_slots[i].hjob, 1);
+    for (int i = 0; i < PROC_RETIRED; i++)
+        if (g_retired[i].pid > 0 && g_retired[i].hjob) TerminateJobObject(g_retired[i].hjob, 1);
+}
+
+static void proc_retire(Slot *s, uint64_t due) {
+    pid_t pid = s->pid;
+    HANDLE job = s->hjob;
+    s->hjob = NULL;
+    if (!job) return;
+    if (due <= sys_now_ms() || !job) {
+        TerminateJobObject(job, 1);
+        CloseHandle(job);
+        return;
+    }
+    for (int i = 0; i < PROC_RETIRED; i++)
+        if (g_retired[i].pid <= 0) {
+            g_retired[i].pid = pid;
+            g_retired[i].due = due;
+            g_retired[i].hjob = job;
+            return;
+        }
+    TerminateJobObject(job, 1);
+    CloseHandle(job);
+}
+#else
 static int proc_group_alive(pid_t pid) { return pid > 0 && (kill(-pid, 0) == 0 || errno == EPERM); }
 
 void sys_proc_shutdown(void) {
@@ -68,7 +148,41 @@ static void proc_retire(pid_t pid, uint64_t due) {
         }
     kill(-pid, SIGKILL);
 }
+#endif
 
+#if defined(_WIN32)
+static void proc_advance(void) {
+    uint64_t now = sys_now_ms();
+    for (int i = 0; i < g_top; i++) {
+        Slot *s = &g_slots[i];
+        if (!s->used) continue;
+        if (!s->reaped && s->hproc && WaitForSingleObject(s->hproc, 0) == WAIT_OBJECT_0) {
+            proc_dbg("reaped", (long)s->pid, 0);
+            DWORD code = 0;
+            GetExitCodeProcess(s->hproc, &code);
+            s->reaped = 1;
+            s->reaped_ms = now;
+            s->status = (int)code;
+        }
+        if (s->killed && !s->kill_done) {
+            if (!proc_group_alive_slot(s)) s->kill_done = 1;
+            else if (now >= s->kill_ms) {
+                if (s->hjob) TerminateJobObject(s->hjob, 1);
+                s->kill_done = 1;
+            }
+        }
+        if (s->reaped && s->fd >= 0 && now >= s->reaped_ms + PROC_GRACE_MS) {
+            close(s->fd); s->fd = -1; s->eof = 1;
+        }
+    }
+    for (int i = 0; i < PROC_RETIRED; i++) {
+        Retired *r = &g_retired[i];
+        if (r->pid <= 0) continue;
+        if (!proc_job_alive(r->hjob, NULL)) { CloseHandle(r->hjob); r->hjob = NULL; r->pid = 0; }
+        else if (now >= r->due) { TerminateJobObject(r->hjob, 1); CloseHandle(r->hjob); r->hjob = NULL; r->pid = 0; }
+    }
+}
+#else
 static void proc_advance(void) {
     uint64_t now = sys_now_ms();
     for (;;) {
@@ -106,6 +220,8 @@ static void proc_advance(void) {
     }
 }
 
+#endif
+
 void sys_proc_tick(void) { proc_advance(); mcp_tick_internal(); }
 
 static void proc_due(uint64_t *best, int *has, uint64_t due) {
@@ -139,6 +255,10 @@ static Slot *proc_slot(int32_t h) {
 }
 
 static int proc_move_high(int fd) {
+#if defined(_WIN32)
+    (void)fd;
+    return fd;
+#else
     if (fd >= 3) {
         int fl = fcntl(fd, F_GETFD, 0);
         return fl < 0 || fcntl(fd, F_SETFD, fl | FD_CLOEXEC) < 0 ? -1 : fd;
@@ -147,6 +267,7 @@ static int proc_move_high(int fd) {
     if (n < 0) return -1;
     close(fd);
     return n;
+#endif
 }
 
 static void proc_close_fd(Slot *s) {
@@ -159,8 +280,19 @@ static void proc_close_fd(Slot *s) {
 static const char *proc_shell(void) {
     static const char *cached;
     if (cached) return cached;
+#if defined(_WIN32)
+    wchar_t *sh = win_find_sh();
+    if (sh) {
+        cached = win_utf8(sh);
+        free(sh);
+        if (cached) return cached;
+    }
+    cached = "cmd.exe";
+    return cached;
+#else
     cached = access("/bin/bash", X_OK) == 0 ? "/bin/bash" : "/bin/sh";
     return cached;
+#endif
 }
 
 #define PROC_ARGS 32
@@ -169,8 +301,13 @@ static char *g_dargv[PROC_ARGS + 1];
 static const char *g_dpath_name;
 
 static int proc_exec_ok(const char *path) {
+#if defined(_WIN32)
+    (void)path;
+    return 0;
+#else
     struct stat st;
     return stat(path, &st) == 0 && S_ISREG(st.st_mode) && access(path, X_OK) == 0;
+#endif
 }
 
 static int proc_builtin(const char *w) {
@@ -185,6 +322,11 @@ static int proc_builtin(const char *w) {
 }
 
 static int proc_direct(const uint8_t *cmd, size_t n, char **envp) {
+#if defined(_WIN32)
+    (void)cmd; (void)n; (void)envp;
+    return 0;
+}
+#else
     if (!cmd || n == 0 || n >= sizeof g_dcmd) return 0;
     memcpy(g_dcmd, cmd, n);
     g_dcmd[n] = '\0';
@@ -233,6 +375,8 @@ static int proc_direct(const uint8_t *cmd, size_t n, char **envp) {
     }
     return 0;
 }
+
+#endif
 
 static char *proc_dup_bytes(const uint8_t *p, size_t n) {
     if (n == (size_t)-1) return NULL;
@@ -353,6 +497,65 @@ static pid_t proc_start_child(const struct start *s) {
     posix_spawn_file_actions_destroy(&fa);
     posix_spawnattr_destroy(&attr);
     return pid;
+#elif defined(_WIN32)
+    // s->shell is {shell, "-c", line}: Git Bash sh runs the line as written, cmd.exe takes it after /c.
+    g_last_hproc = NULL;
+    g_last_hjob = NULL;
+    wchar_t *shell_w = win_wide((const uint8_t *)s->shell[0], (size_t)-1);
+    wchar_t *line_w = win_wide((const uint8_t *)s->shell[2], (size_t)-1);
+    wchar_t *cmdline = NULL;
+    const wchar_t *exe = NULL;
+    wchar_t comspec[MAX_PATH];
+    if (shell_w && win_is_cmd_shell(shell_w)) {
+        if (!GetEnvironmentVariableW(L"ComSpec", comspec, MAX_PATH)) wcscpy(comspec, L"cmd.exe");
+        size_t need = wcslen(comspec) + 5 + (line_w ? wcslen(line_w) : 0) + 1;
+        cmdline = (wchar_t *)malloc(need * sizeof *cmdline);
+        if (cmdline) {
+            wcscpy(cmdline, comspec);
+            wcscat(cmdline, L" /c ");
+            if (line_w) wcscat(cmdline, line_w);
+        }
+    } else {
+        char *words[4] = {s->shell[0], s->shell[1], s->shell[2], NULL};
+        cmdline = win_join_words(words);
+        exe = shell_w;
+    }
+    wchar_t *envb = NULL;
+    int have_env = s->envp && win_build_env(s->envp, &envb) == 0;
+    wchar_t *cwd_w = s->cwd && s->cwd[0] ? win_wide((const uint8_t *)s->cwd, (size_t)-1) : NULL;
+    HANDLE in = win_nul_handle(0);
+    HANDLE out = win_handle_of(s->out);
+    STARTUPINFOW si = {sizeof si};
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = in;
+    si.hStdOutput = out;
+    si.hStdError = out;
+    PROCESS_INFORMATION pi;
+    BOOL made = cmdline && have_env && in && out
+        && CreateProcessW(exe, cmdline, NULL, NULL, TRUE,
+                          CREATE_NEW_PROCESS_GROUP | CREATE_UNICODE_ENVIRONMENT,
+                          envb, cwd_w, &si, &pi);
+    if (in) CloseHandle(in);
+    free(shell_w);
+    free(line_w);
+    free(cmdline);
+    free(envb);
+    free(cwd_w);
+    if (!made) return -1;
+    CloseHandle(pi.hThread);
+    g_last_hproc = pi.hProcess;
+    if (g_want_job) {
+        HANDLE job = CreateJobObjectW(NULL, NULL);
+        if (job) {
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION info;
+            memset(&info, 0, sizeof info);
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            SetInformationJobObject(job, JobObjectExtendedLimitInformation, &info, sizeof info);
+            if (AssignProcessToJobObject(job, pi.hProcess)) g_last_hjob = job;
+            else CloseHandle(job);
+        }
+    }
+    return (pid_t)pi.dwProcessId;
 #else
     pid_t pid = fork();
     if (pid == 0) {
@@ -406,7 +609,17 @@ static int g_log = -1;
 
 void sys_proc_log(const uint8_t *path, size_t len) {
     char *name = proc_dup_bytes(path, len);
-    if (name) g_log = open(name, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (name) {
+#if defined(_WIN32)
+        wchar_t *w = win_wide((const uint8_t *)name, (size_t)-1);
+        HANDLE h = w ? CreateFileW(w, FILE_APPEND_DATA, FILE_SHARE_READ, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL) : NULL;
+        free(w);
+        g_log = h ? win_register_handle(h, WIN_FILE_W) : -1;
+        if (g_log < 0 && h) CloseHandle(h);
+#else
+        g_log = open(name, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0600);
+#endif
+    }
     free(name);
 }
 
@@ -421,12 +634,21 @@ int32_t sys_proc_spawn_in(const uint8_t *cmd, size_t cmd_len, const uint8_t *cwd
     for (int i = 0; i < PROC_SLOTS; i++)
         if (!g_slots[i].used) { slot = i; break; }
     int pfd[2];
+#if defined(_WIN32)
+    if (slot < 0 || win_pipe(pfd, 1) != 0) return -1;
+#else
     if (slot < 0 || pipe(pfd) != 0) return -1;
+#endif
     int rfd = proc_move_high(pfd[0]), wfd = proc_move_high(pfd[1]);
     if (rfd >= 0) rfd = sys_spare_low(rfd);
     int fl = rfd < 0 || wfd < 0 ? -1 : fcntl(rfd, F_GETFL, 0);
     pid_t pid = -1;
-    if (fl >= 0 && fcntl(rfd, F_SETFL, fl | O_NONBLOCK) == 0) pid = proc_start(cmd, cmd_len, cwd, cwd_len, fence, fence_len, wfd);
+    if (fl >= 0 && fcntl(rfd, F_SETFL, fl | O_NONBLOCK) == 0) {
+#if defined(_WIN32)
+        g_want_job = 1;
+#endif
+        pid = proc_start(cmd, cmd_len, cwd, cwd_len, fence, fence_len, wfd);
+    }
     close(wfd < 0 ? pfd[1] : wfd);
     if (pid <= 0) {
         close(rfd < 0 ? pfd[0] : rfd);
@@ -438,6 +660,12 @@ int32_t sys_proc_spawn_in(const uint8_t *cmd, size_t cmd_len, const uint8_t *cwd
     s->used = 1;
     s->fd = rfd;
     s->pid = pid;
+#if defined(_WIN32)
+    s->hproc = g_last_hproc;
+    s->hjob = g_last_hjob;
+    g_last_hproc = NULL;
+    g_last_hjob = NULL;
+#endif
     if (g_log >= 0) {
         char row[48];
         int n = snprintf(row, sizeof row, "%d %llu\n", (int)pid, (unsigned long long)sys_proc_born(pid));
@@ -452,6 +680,23 @@ int32_t sys_proc_spawn(const uint8_t *cmd, size_t cmd_len, const uint8_t *cwd, s
 
 int32_t sys_proc_detach(const uint8_t *cmd, size_t cmd_len, const uint8_t *cwd, size_t cwd_len, const uint8_t *fence, size_t fence_len,
                         const uint8_t *log, size_t log_len) {
+#if defined(_WIN32)
+    wchar_t *w = win_wide(log, log_len);
+    HANDLE h = w ? CreateFileW(w, FILE_APPEND_DATA, FILE_SHARE_READ, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL) : NULL;
+    free(w);
+    if (!h) return -1;
+    int out = win_register_handle(h, WIN_FILE_W);
+    if (out < 0) { CloseHandle(h); return -1; }
+    sys_watch_children();
+    g_want_job = 0;
+    pid_t pid = proc_start(cmd, cmd_len, cwd, cwd_len, fence, fence_len, out);
+    close(out);
+    if (g_last_hproc) { CloseHandle(g_last_hproc); g_last_hproc = NULL; }
+    return pid;
+}
+#else
+int32_t sys_proc_detach(const uint8_t *cmd, size_t cmd_len, const uint8_t *cwd, size_t cwd_len, const uint8_t *fence, size_t fence_len,
+                        const uint8_t *log, size_t log_len) {
     char *path = proc_dup_bytes(log, log_len);
     int out = path ? open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0600) : -1;
     free(path);
@@ -463,6 +708,20 @@ int32_t sys_proc_detach(const uint8_t *cmd, size_t cmd_len, const uint8_t *cwd, 
     return pid;
 }
 
+#endif
+
+uint64_t sys_proc_born(int32_t pid) {
+#if defined(_WIN32)
+    if (pid <= 0) return 0;
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)pid);
+    if (!h) return 0;
+    FILETIME made;
+    int ok = GetProcessTimes(h, &made, NULL, NULL, NULL);
+    CloseHandle(h);
+    if (!ok) return 0;
+    return (((uint64_t)made.dwHighDateTime << 32) | made.dwLowDateTime) + 1;
+}
+#else
 uint64_t sys_proc_born(int32_t pid) {
     if (pid <= 0) return 0;
 #if defined(__APPLE__)
@@ -491,6 +750,30 @@ uint64_t sys_proc_born(int32_t pid) {
 #endif
 }
 
+#endif
+
+int32_t sys_proc_stop(int32_t pid, uint64_t born) {
+#if defined(_WIN32)
+    static int32_t asked;
+    if (born == 0 || sys_proc_born(pid) != born) return -1;
+    int hard = asked == pid;
+    asked = pid;
+    for (int i = 0; i < g_top; i++)
+        if (g_slots[i].used && g_slots[i].pid == pid && g_slots[i].hjob) {
+            if (hard) return TerminateJobObject(g_slots[i].hjob, 1) ? 0 : -1;
+            proc_signal_soft(pid);
+            return 0;
+        }
+    for (int i = 0; i < PROC_RETIRED; i++)
+        if (g_retired[i].pid == pid && g_retired[i].hjob) {
+            if (hard) return TerminateJobObject(g_retired[i].hjob, 1) ? 0 : -1;
+            proc_signal_soft(pid);
+            return 0;
+        }
+    if (!hard) { proc_signal_soft(pid); return 0; }
+    return win_kill(pid, SIGKILL);
+}
+#else
 int32_t sys_proc_stop(int32_t pid, uint64_t born) {
     static int32_t asked;
     if (born == 0 || sys_proc_born(pid) != born || getpgid(pid) != pid) return -1;
@@ -499,18 +782,21 @@ int32_t sys_proc_stop(int32_t pid, uint64_t born) {
     return kill(-pid, sig);
 }
 
+#endif
+
 int64_t sys_proc_read(int32_t h, uint8_t *buf, size_t cap) {
     Slot *s = proc_slot(h);
     if (!s) return -1;
     proc_advance();
-    if (s->reaped && s->eof) return -1;
-    if (s->eof || !buf || cap == 0) return 0;
+    if (s->reaped && s->eof) { proc_dbg("read-eof", h, s->status); return -1; }
+    if (s->eof || !buf || cap == 0) { proc_dbg("read-zero-state", h, s->reaped); return 0; }
     if (s->fd < 0) return -1;
     ssize_t n = read(s->fd, buf, cap);
     if (n > 0) return (int64_t)n;
     if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) return 0;
     proc_close_fd(s);
     s->eof = 1;
+    proc_dbg("read-end", h, s->reaped);
     return s->reaped ? -1 : 0;
 }
 
@@ -518,6 +804,7 @@ int32_t sys_proc_exit(int32_t h) {
     Slot *s = proc_slot(h);
     if (!s) return -1;
     proc_advance();
+    proc_dbg("exit", h, s->reaped ? s->status : -1);
     return s->reaped ? s->status : -1;
 }
 
@@ -527,11 +814,19 @@ void sys_proc_kill(int32_t h) {
     proc_advance();
     if (s->killed) return;
     s->killed = 1;
+#if defined(_WIN32)
+    if (!proc_group_alive_slot(s)) {
+        s->kill_done = 1;
+        return;
+    }
+    proc_signal_soft(s->pid);
+#else
     if (!proc_group_alive(s->pid)) {
         s->kill_done = 1;
         return;
     }
     kill(-s->pid, SIGTERM);
+#endif
     s->kill_done = 0;
     s->kill_ms = sys_now_ms() + PROC_KILL_MS;
 }
@@ -541,6 +836,20 @@ void sys_proc_close(int32_t h) {
     if (!s) return;
     proc_advance();
     proc_close_fd(s);
+#if defined(_WIN32)
+    if (s->pid > 0) {
+        if (!s->killed && (!s->reaped || proc_group_alive_slot(s))) {
+            proc_signal_soft(s->pid);
+            s->killed = 1;
+            s->kill_ms = sys_now_ms() + PROC_KILL_MS;
+        }
+        if (s->killed && !s->kill_done && proc_group_alive_slot(s)) proc_retire(s, s->kill_ms);
+        else proc_close_handles(&s->hproc, &s->hjob);
+    } else {
+        proc_close_handles(&s->hproc, &s->hjob);
+    }
+    proc_slot_reset(s);
+#else
     pid_t pid = s->pid;
     if (pid > 0) {
         if (!s->killed && (!s->reaped || proc_group_alive(pid))) {
@@ -551,6 +860,7 @@ void sys_proc_close(int32_t h) {
         if (s->killed && !s->kill_done && proc_group_alive(pid)) proc_retire(pid, s->kill_ms);
     }
     proc_slot_reset(s);
+#endif
 }
 
 int32_t sys_proc_fds(int32_t *fds, int32_t cap) {
