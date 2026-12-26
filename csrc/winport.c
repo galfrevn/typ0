@@ -394,6 +394,117 @@ static int file_exists_w(const wchar_t *path) {
     return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
 }
 
+// A copy of an environment variable, sized to what it holds now (the size query counts the NUL).
+// NULL when the variable is unset or empty, or on allocation failure; a variable that grows
+// between the query and the copy is retried a few times instead of being read truncated.
+static wchar_t *win_env_dup(const wchar_t *var) {
+    for (int attempt = 0; attempt < 8; attempt++) {
+        DWORD need = GetEnvironmentVariableW(var, NULL, 0);
+        if (need <= 1) return NULL;
+        wchar_t *buf = (wchar_t *)malloc((size_t)need * sizeof *buf);
+        if (!buf) return NULL;
+        DWORD got = GetEnvironmentVariableW(var, buf, need);
+        if (got > 0 && got < need) return buf;
+        free(buf);
+        if (got == 0) return NULL;
+    }
+    return NULL;
+}
+
+// The one PATHxPATHEXT walk, shared by sys_run (files.c) and the MCP launcher (mcp.c).
+// A name with a path separator is used as it is (no existence check, as before), copied only
+// when it fits `out_count`. A bare name is tried folder by folder - capped at 512 folders and
+// 32 extensions, dir-outer/ext-inner - with each PATHEXT extension in order, unless the name
+// already carries one, in which case only the exact name is tried. One pair of surrounding
+// double quotes is stripped from each PATH entry. An entry (or extension) that would not fit
+// `out` is skipped and the search continues with the rest. From a PATHEXT-generated candidate
+// only .exe/.com/.bat/.cmd count as found - a .PY/.PS1/.VBS hit must not shadow a real
+// executable in a later folder - while an exact-name candidate keeps found semantics whatever
+// its extension. Folders themselves never count. On a hit the full path is in `out` (never
+// written past `out_count`) and *via_cmd, when given, says the hit is a .bat/.cmd to run
+// through cmd. Returns FALSE when nothing was found; callers fall back to the bare name.
+BOOL win_find_on_path(const wchar_t *name, wchar_t *out, size_t out_count, BOOL *via_cmd) {
+    if (via_cmd) *via_cmd = FALSE;
+    if (!name || !*name || !out || out_count == 0) return FALSE;
+    out[0] = L'\0';
+    size_t name_len = wcslen(name);
+    if (wcschr(name, L'\\') || wcschr(name, L'/')) {
+        if (name_len >= out_count) return FALSE;
+        wcscpy(out, name);
+        const wchar_t *base = name;
+        for (const wchar_t *p = name; *p; p++) if (*p == L'\\' || *p == L'/') base = p + 1;
+        const wchar_t *dot = wcsrchr(base, L'.');
+        if (via_cmd && dot && (_wcsicmp(dot, L".bat") == 0 || _wcsicmp(dot, L".cmd") == 0)) *via_cmd = TRUE;
+        return TRUE;
+    }
+    if (name_len >= out_count) return FALSE;
+    const wchar_t *name_dot = wcsrchr(name, L'.');
+    int has_ext = name_dot != NULL;
+
+    wchar_t *pathbuf = win_env_dup(L"PATH");
+    if (!pathbuf) return FALSE;
+    wchar_t *pathext_buf = win_env_dup(L"PATHEXT");
+    const wchar_t *exts_src = pathext_buf && *pathext_buf ? pathext_buf : L".exe;.cmd;.bat;.com";
+    wchar_t *extbuf = (wchar_t *)malloc((wcslen(exts_src) + 1) * sizeof *extbuf);
+    free(pathext_buf);
+    if (!extbuf) { free(pathbuf); return FALSE; }
+    wcscpy(extbuf, exts_src);
+
+    // Both lists split by hand into tables first: two wcstok_s streams interleaved lose their place in this CRT.
+    wchar_t *dirs[512];
+    size_t ndirs = 0;
+    for (wchar_t *p = pathbuf; *p && ndirs < sizeof dirs / sizeof *dirs;) {
+        if (*p == L';') { p++; continue; }
+        wchar_t *dir = p;
+        while (*p && *p != L';') p++;
+        if (*p == L';') *p++ = L'\0';
+        size_t dl = wcslen(dir);
+        if (dl >= 2 && dir[0] == L'"' && dir[dl - 1] == L'"') { dir++; dl -= 2; dir[dl] = L'\0'; }
+        if (dl == 0) continue;
+        dirs[ndirs++] = dir;
+    }
+    wchar_t *ext_list[32];
+    size_t nexts = 0;
+    if (has_ext) {
+        ext_list[nexts++] = L"";
+    } else {
+        for (wchar_t *p = extbuf; *p && nexts < sizeof ext_list / sizeof *ext_list;) {
+            ext_list[nexts++] = p;
+            while (*p && *p != L';') p++;
+            if (*p == L';') *p++ = L'\0';
+        }
+        if (!nexts) ext_list[nexts++] = L".exe";
+    }
+
+    BOOL found = FALSE;
+    for (size_t di = 0; di < ndirs && !found; di++) {
+        for (size_t ei = 0; ei < nexts && !found; ei++) {
+            const wchar_t *ext = ext_list[ei];
+            if (!has_ext
+                && _wcsicmp(ext, L".exe") != 0 && _wcsicmp(ext, L".com") != 0
+                && _wcsicmp(ext, L".bat") != 0 && _wcsicmp(ext, L".cmd") != 0)
+                continue;
+            size_t dl = wcslen(dirs[di]), el = wcslen(ext);
+            if (dl + 1 + name_len + el >= out_count) continue;
+            wcscpy(out, dirs[di]);
+            if (out[dl - 1] != L'\\' && out[dl - 1] != L'/') wcscat(out, L"\\");
+            wcscat(out, name);
+            wcscat(out, ext);
+            if (file_exists_w(out)) {
+                if (via_cmd) {
+                    const wchar_t *dot = has_ext ? name_dot : ext;
+                    *via_cmd = _wcsicmp(dot, L".bat") == 0 || _wcsicmp(dot, L".cmd") == 0;
+                }
+                found = TRUE;
+            }
+        }
+    }
+    if (!found) out[0] = L'\0';
+    free(pathbuf);
+    free(extbuf);
+    return found;
+}
+
 wchar_t *win_find_sh(void) {
     wchar_t env[MAX_PATH];
     if (GetEnvironmentVariableW(L"TYP0_SHELL", env, MAX_PATH) > 0 && file_exists_w(env)) {
@@ -401,24 +512,11 @@ wchar_t *win_find_sh(void) {
         if (out) wcscpy(out, env);
         return out;
     }
-    wchar_t path[32768];
-    DWORD n = GetEnvironmentVariableW(L"PATH", path, 32768);
-    if (n > 0 && n < 32768) {
-        wchar_t *save = NULL;
-        for (wchar_t *dir = wcstok_s(path, L";", &save); dir; dir = wcstok_s(NULL, L";", &save)) {
-            wchar_t cand[MAX_PATH];
-            const wchar_t *exe = L"sh.exe";
-            size_t dl = wcslen(dir);
-            if (dl == 0 || dl + 1 + wcslen(exe) >= MAX_PATH) continue;
-            wcscpy(cand, dir);
-            if (cand[dl - 1] != L'\\' && cand[dl - 1] != L'/') wcscat(cand, L"\\");
-            wcscat(cand, exe);
-            if (file_exists_w(cand)) {
-                wchar_t *out = (wchar_t *)malloc((wcslen(cand) + 1) * sizeof *out);
-                if (out) wcscpy(out, cand);
-                return out;
-            }
-        }
+    wchar_t cand[MAX_PATH];
+    if (win_find_on_path(L"sh.exe", cand, MAX_PATH, NULL)) {
+        wchar_t *out = (wchar_t *)malloc((wcslen(cand) + 1) * sizeof *out);
+        if (out) wcscpy(out, cand);
+        return out;
     }
     const wchar_t *roots[] = {L"ProgramFiles", L"ProgramW6432", L"ProgramFiles(x86)"};
     for (size_t i = 0; i < sizeof roots / sizeof *roots; i++) {

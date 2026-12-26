@@ -1,12 +1,18 @@
 name: windows
 
-# Manual only: a plain (unpacked) native Windows build, for testing the
-# port. This deliberately does not run on push and does not publish a
-# release; the POSIX release pipeline (build.yml/release.yml) is unchanged.
+# A plain (unpacked) native Windows build, for testing the port. This
+# deliberately does not run on push and does not publish a release; the
+# POSIX release pipeline (build.yml/release.yml) is unchanged.
 # There is no Windows packer or sandbox yet, so the artifact is the plain
 # `blood build` output from tools/build.ps1, not a packed binary.
+# This was manual-only (workflow_dispatch) originally; that was replaced
+# with a weekly schedule plus workflow_dispatch because Windows-only code
+# rots between manual dispatches.
 on:
   workflow_dispatch:
+  schedule:
+    # Mondays 06:00 UTC
+    - cron: '0 6 * * 1'
 
 permissions: {}
 
@@ -83,6 +89,21 @@ jobs:
           }
           $models | Out-File -Encoding utf8 models.txt
           Write-Output ("models: {0} lines" -f @($models).Count)
+      - name: Doctor smoke test
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # doctor exits non-zero when a check reports a fail state (e.g.
+          # no API key on a clean runner), so the gate is the git entry
+          # asserted below, not the exit code. A crash emits no such
+          # entry and still fails this step.
+          $doctor = & .\build\typ0.exe doctor --json
+          $doctorText = (@($doctor) -join "`n")
+          Write-Output $doctorText
+          if (-not $doctorText.Contains('"name":"git","text":"found"')) {
+            Write-Output '::error::doctor --json did not report "name":"git","text":"found"'
+            exit 1
+          }
       - name: Name the file
         shell: pwsh
         run: |

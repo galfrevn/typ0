@@ -1,4 +1,4 @@
-/// `upgrade`: runs install.sh of the newest release, and takes it back when the new program does not answer. On Windows it only points at the PowerShell installer.
+/// `upgrade`: runs install.sh of the newest release, and takes it back when the new program does not answer. On Windows there is no release installer, so it only points at building and installing from source.
 namespace app.upgrade
 
 priv const API: str = "https://api.github.com/repos/galfrevn/typ0/releases/latest"
@@ -26,7 +26,7 @@ priv fn install_place() -> str needs { std.sys.Env } {
 
 /// How to install where there is nothing yet.
 priv fn install_hint(place: str) -> str {
-    if std.os.target() is .Windows { "$place does not exist; install with: irm $WEB/latest/download/install.ps1 | iex" }
+    if std.os.target() is .Windows { "$place does not exist; build and install from source: pwsh -File tools\\build.ps1, then pwsh -File tools\\install.ps1" }
     else { "$place does not exist; install with: curl -fsSL $WEB/latest/download/install.sh | sh" }
 }
 
@@ -51,7 +51,7 @@ priv fn not_installed(place: str) -> str needs { std.sys.Fs, std.sys.Env } {
     let st = std.sys.Fs.lstat(own) ?? return install_hint(place)
     if st.kind is .Symlink { return "$own is a link to $real and is not replaced; upgrade where that was built" }
     if real != (std.sys.Fs.resolve(place) ?? "") {
-        if std.os.target() is .Windows { return "the PowerShell installer did not put $own there, so it is not replaced; upgrade it the way it came" }
+        if std.os.target() is .Windows { return "the PowerShell installer (tools\\install.ps1) did not put $own there, so it is not replaced; upgrade it the way it came" }
         return "install.sh did not put $own there, so it is not replaced; upgrade it the way it came"
     }
     ""
@@ -80,9 +80,9 @@ priv fn replace(place: str, mut why: str) -> str needs { app.sys.C, std.sys.Fs, 
     let version: str = tag[1..].clone()
     if number(version) <= number(app.VERSION) { return "${app.NAME} ${app.VERSION} is the newest version" }
     std.sys.Stdio.eprintln("fetching ${app.NAME} $version")
-    // Never pipe to sh on Windows: the PowerShell installer does the upgrade there.
+    // Never pipe to sh on Windows: there is no Windows release installer, so say how to build and install from source.
     if std.os.target() is .Windows {
-        why = "${app.NAME} $version is available; upgrade with the PowerShell installer: irm $web/$tag/install.ps1 | iex"
+        why = "${app.NAME} $version is available; there is no Windows release installer: build with pwsh -File tools\\build.ps1, then install with pwsh -File tools\\install.ps1"
         return ""
     }
     let done = app.command.run("${app.sandbox.path_line(".")}sh -c ${app.command.word(REPLACE)} upgrade ${app.command.word(place)} $web/$tag $version ${app.command.word(https)}", "")

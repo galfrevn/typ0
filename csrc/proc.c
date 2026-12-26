@@ -44,6 +44,7 @@ typedef struct {
     uint64_t reaped_ms, kill_ms;
 #if defined(_WIN32)
     HANDLE hproc, hjob;  // the process, and the job object that holds its group
+    int notified;  // the one due-now for this reap-with-no-fd was already reported; see sys_proc_timeout_ms
 #endif
 } Slot;
 
@@ -158,6 +159,7 @@ static void proc_advance(void) {
             s->reaped = 1;
             s->reaped_ms = now;
             s->status = (int)code;
+            s->notified = 0;
         }
         if (s->killed && !s->kill_done) {
             if (!proc_group_alive_slot(s)) s->kill_done = 1;
@@ -167,7 +169,7 @@ static void proc_advance(void) {
             }
         }
         if (s->reaped && s->fd >= 0 && now >= s->reaped_ms + PROC_GRACE_MS) {
-            close(s->fd); s->fd = -1; s->eof = 1;
+            close(s->fd); s->fd = -1; s->eof = 1; s->notified = 0;
         }
     }
     for (int i = 0; i < PROC_RETIRED; i++) {
@@ -234,9 +236,17 @@ int32_t sys_proc_timeout_ms(void) {
 #if defined(_WIN32)
         // No SIGCHLD ends the wait on exit, and sys_proc_fds drops a slot whose read end closed: without a timer
         // here, a child seen at EOF but not yet reaped (or already reaped with its fd gone) would never wake the
-        // caller to collect proc_read/proc_exit. Due now once reaped; poll briefly for the exit while EOF-led.
-        else if (s->reaped) proc_due(&best, &has, now);
-        else if (s->eof) proc_due(&best, &has, now + 50);
+        // caller to collect proc_read/proc_exit. A reaped slot with no fd is harvestable at once, so it is due now
+        // exactly once (notified, cleared when proc_advance reaps or grace-closes it, and by the slot reset on
+        // close): sys_wait turns that single 0 into a return the caller polls. If the caller does not poll and
+        // close, it must not spin on a 0 slice forever, nor lose the wakeup if its poll comes a loop later, so
+        // after that one report the slot falls back to the same 250 ms cadence as an EOF-led slot still running
+        // (term.c already caps a children slice at 250 ms): bounded wakeups it can still harvest on, never a spin.
+        else if (s->reaped) {
+            if (!s->notified) { s->notified = 1; proc_due(&best, &has, now); }
+            else proc_due(&best, &has, now + 250);
+        }
+        else if (s->eof) proc_due(&best, &has, now + 250);
 #endif
     }
     for (int i = 0; i < PROC_RETIRED; i++)

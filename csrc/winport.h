@@ -60,6 +60,7 @@ int win_set_errno_from(DWORD err);                     // maps a Win32 error ont
 // ---- processes: the shell typ0 runs lines with, and command lines made of quoted words.
 // The sh of Git for Windows or MSYS2 when there is one (typ0's own scripts are sh), else cmd.exe. NULL when it is cmd.
 wchar_t *win_find_sh(void);
+BOOL win_find_on_path(const wchar_t *name, wchar_t *out, size_t out_count, BOOL *via_cmd);  // PATHxPATHEXT search; see winport.c
 int win_is_cmd_shell(const wchar_t *exe);              // the basename is cmd.exe
 wchar_t *win_quote(const wchar_t *word);               // one word for a CreateProcessW command line (malloc'd)
 wchar_t *win_join_words(char *const *words);           // NULL-terminated argv as one command line (malloc'd)

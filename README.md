@@ -7,7 +7,7 @@
 
 <p align="center">
   <a href="LICENSE"><img alt="Apache 2.0 license" src="https://shieldcn.dev/badge/license-Apache_2.0.svg?size=xs&amp;variant=secondary"></a>
-  <a href="#install"><img alt="Linux, macOS and Windows" src="https://shieldcn.dev/badge/platform-Linux%2C_macOS_%26_Windows.svg?size=xs&amp;variant=secondary"></a>
+  <a href="#install"><img alt="Linux, macOS and Windows (Windows: plain/unpacked build, no sandbox, no installer release yet)" src="https://shieldcn.dev/badge/platform-Linux%2C_macOS_%26_Windows_plain_build.svg?size=xs&amp;variant=secondary"></a>
   <a href="https://blood-lang.org"><img alt="Written in Blood" src="https://shieldcn.dev/badge/written_in-Blood.svg?size=xs&amp;variant=secondary"></a>
 </p>
 
@@ -147,11 +147,11 @@ Use the executable in `build/` to try your changes. Your shell may still find an
 
 ### Windows (plain build, no packer yet)
 
-`tools/build.sh` and its self-extracting packer are POSIX-only, so on Windows use the PowerShell equivalent, [tools/build.ps1](tools/build.ps1): a plain `blood build --release --opt z --lto full`, the same flags `build.sh` falls back to without LLVM. You'll need Blood 0.0.23, the toolchain pinned in `package.blood`: download the `windows-x86_64` build from the [Blood releases](https://github.com/anomalyco/blood/releases/tag/v0.0.23) and put `blood.exe` on your `PATH` or in `%LOCALAPPDATA%\Programs\Blood\bin\` (or set `$env:BLOOD` to its full path).
+`tools/build.sh` and its self-extracting packer are POSIX-only, so on Windows use the PowerShell equivalent, [tools/build.ps1](tools/build.ps1): a plain `blood build --release --opt z --lto full`, the same flags `build.sh` falls back to without LLVM. You'll need Blood 0.0.23, the toolchain pinned in `package.blood`: download the `windows-x86_64` build from the [Blood releases](https://github.com/anomalyco/blood/releases/tag/v0.0.23) and put `blood.exe` on your `PATH` or in `%LOCALAPPDATA%\Programs\Blood\bin\` (or set `$env:BLOOD` to its full path). If Windows execution policy blocks scripts, run the build as `pwsh -ExecutionPolicy Bypass -File tools\build.ps1` — `Bypass` applies only to that process and does not change your system policy.
 
 ```powershell
 git clone https://github.com/galfrevn/typ0; cd typ0
-pwsh -File tools\build.ps1
+pwsh -ExecutionPolicy Bypass -File tools\build.ps1
 .\build\typ0.exe --version
 .\build\typ0.exe models
 ```

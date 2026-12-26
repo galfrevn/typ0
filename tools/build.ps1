@@ -26,6 +26,11 @@
   The toolchain version pinned in package.blood is 0.0.23. A different
   Blood version only warns; a missing Blood is an error.
 
+  Execution policy: if Windows blocks .ps1 scripts, run this script with
+    pwsh -NoProfile -ExecutionPolicy Bypass -File tools\build.ps1
+  -ExecutionPolicy Bypass there is process-scoped: it applies only to
+  that pwsh process and does not change your user or machine policy.
+
 .PARAMETER Output
   Where to write the executable. Default: build\typ0.exe (relative to the
   repository root). The parent directory is created if needed.
@@ -35,6 +40,7 @@
 
 .EXAMPLE
   pwsh -File tools\build.ps1
+  pwsh -NoProfile -ExecutionPolicy Bypass -File tools\build.ps1
   pwsh -File tools\build.ps1 -Output build\typ0-w4.exe
 #>
 [CmdletBinding()]
@@ -110,20 +116,25 @@ try {
             'Install Blood 0.0.23 (the toolchain pinned in package.blood), for example the Windows build:',
             '  https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-windows-x86_64.zip',
             'Unzip it so blood.exe is at %LOCALAPPDATA%\Programs\Blood\bin\blood.exe, or put its folder on PATH,',
-            'or set BLOOD to the full path of blood.exe. See https://blood-lang.org'
+            'or set BLOOD to the full path of blood.exe. See https://blood-lang.org',
+            'If script execution is blocked, run this build as: pwsh -NoProfile -ExecutionPolicy Bypass -File tools\build.ps1 (process-scoped; it does not change your user or machine execution policy).'
         ) -join "`n"
     }
 
     $bloodVersion = & $bloodExe --version
     if ($LASTEXITCODE -ne 0) { throw "blood --version failed with exit code $LASTEXITCODE." }
+    if ([string]::IsNullOrWhiteSpace("$bloodVersion")) { throw 'blood --version produced no output.' }
     Write-Host "blood: $bloodExe"
     Write-Host "blood: $bloodVersion"
 
     $packageFile = Join-Path $RepoRoot 'package.blood'
     if (Test-Path -LiteralPath $packageFile) {
-        $toolchain = (Select-String -LiteralPath $packageFile -Pattern 'toolchain:\s*"([^"]+)"' |
-            Select-Object -First 1 -ExpandProperty Matches).Groups[1].Value
-        if ($toolchain -and ("$bloodVersion" -notlike "*$toolchain*")) {
+        $toolchainMatch = Select-String -LiteralPath $packageFile -Pattern 'toolchain:\s*"([^"]+)"' | Select-Object -First 1
+        $toolchain = $null
+        if ($null -ne $toolchainMatch -and $null -ne $toolchainMatch.Matches -and $toolchainMatch.Matches.Count -ge 1 -and $toolchainMatch.Matches[0].Groups.Count -ge 2 -and $toolchainMatch.Matches[0].Groups[1].Success) {
+            $toolchain = $toolchainMatch.Matches[0].Groups[1].Value
+        }
+        if (-not [string]::IsNullOrWhiteSpace($toolchain) -and ("$bloodVersion" -notlike "*$toolchain*")) {
             Write-Warning "package.blood pins toolchain $toolchain, but this Blood reports: $bloodVersion"
         }
     }
@@ -151,6 +162,7 @@ try {
     $size = (Get-Item -LiteralPath $outPath).Length
     Write-Host "built: $outPath ($('{0:N0}' -f $size) bytes)"
     Write-Host "built: $exeVersion"
+    Write-Host 'Rebuild any time with: pwsh -NoProfile -ExecutionPolicy Bypass -File tools\build.ps1 (process-scoped; -ExecutionPolicy Bypass applies only to that pwsh process).'
 } finally {
     Pop-Location
 }

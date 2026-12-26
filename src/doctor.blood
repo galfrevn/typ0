@@ -9,9 +9,7 @@ priv const NAMES: str = "e='\x1b[' version=${app.VERSION}; IFS='|' read -r json 
 priv const REPORT: str = r#"
 .
 exec 2>/dev/null
-if [ "$win" ]; then PATH=/usr/bin:/bin:$PATH; else PATH=$PATH:/usr/bin:/bin; fi
-git=$(command -v git)
-[ "$gitp" = 1 ] && git=found
+if [ "$win" ]; then PATH=/usr/bin:/bin:$PATH; git=$(command -v git); [ "$gitp" = 1 ] && git=found; else git=$(command -v git); PATH=$PATH:/usr/bin:/bin; fi
 r() { printf '%s|%-9s %s|%s\n' "$@"; }
 [ -t 1 ] && [ "$TERM" != dumb ] && tty=1
 [ -z "$win" ] && [ $tty ] && [ -t 0 ] && {
@@ -113,9 +111,13 @@ pub fn run(args: app.cli.Args, move cfg: app.config.Config, cwd: str, trusted: b
         }
         if now >= from + LONGEST_MS { open = false }
     }
-    // git found by typ0 itself, through PATH and PATHEXT, not only by the shell text: on Windows the shell's PATH need not hold it.
-    let gout: Vec<u8> = std.Vec.zeroed_u8(512)
-    let gitp = app.sys.C.run("git\0--version\0", "", "", mut gout, 3000) >= 0
+    // Git found by typ0 itself, through PATH and PATHEXT, not only by the shell text: on Windows the shell's PATH need
+    // not hold it. Elsewhere the probe stays inert and the shell finds git as it always did.
+    let gitp = false
+    if std.os.target() is .Windows {
+        let gout: Vec<u8> = std.Vec.zeroed_u8(512)
+        gitp = app.sys.C.run("git\0--version\0", "", "", mut gout, 3000) >= 0
+    }
     let os_name = std.sys.Env.var("OS") ?? "Windows"
     let arch = std.sys.Env.var("PROCESSOR_ARCHITECTURE") ?? ""
     let win_sys = if std.os.target() is .Windows { "$os_name $arch".trim() } else { "" }

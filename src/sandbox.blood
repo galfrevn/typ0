@@ -52,6 +52,37 @@ priv fn is_abs_path(dir: str) -> bool {
     } else { dir.starts_with("/") }
 }
 
+/// `s` with "/" for "\": on Windows only, where a backslash may be a separator; elsewhere it may be part of a name.
+priv fn slashes(s: str) -> str {
+    if std.os.target() is .Windows { s.replace("\\", "/") } else { s.clone() }
+}
+
+/// Endings a PATH lookup tries after the bare name on Windows (PATHEXT, or .EXE;.CMD;.BAT;.COM;.PS1), in order; none elsewhere.
+priv fn pathexts() -> Vec<str> needs { std.sys.Env } {
+    if std.os.target() is .Windows {
+        let raw = std.sys.Env.var_non_empty("PATHEXT") ?? ""
+        if !raw.is_empty() {
+            let out: Vec<str> = []
+            for ext in raw.split(";") { if !ext.is_empty() { out.push(ext.clone()) } }
+            return out
+        }
+        return [".EXE", ".CMD", ".BAT", ".COM", ".PS1"]
+    }
+    []
+}
+
+/// The file for `name` in `dir` as a PATH lookup finds it, "" when it is not there: the bare name first, then on Windows each PATHEXT ending.
+priv fn find_in(dir: str, name: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let file = std.path.join(dir, name)
+    if exists(file) { return file }
+    for ext in pathexts() {
+        let named = if ext.starts_with(".") { "$name$ext" } else { "$name.$ext" }
+        let cand = std.path.join(dir, named)
+        if exists(cand) { return cand }
+    }
+    ""
+}
+
 /// The fence for a command of this kind, "" for none.
 pub fn fence(cfg: app.config.Config, kind: Kind, cwd: str) -> str needs { std.sys.Fs, std.sys.Env } {
     if kind == .Open || cfg.sandbox == .Off || cfg.mode == .Full { return "" }
@@ -86,7 +117,7 @@ pub fn known_programs(command: str, cwd: str) -> bool needs { std.sys.Fs, std.sy
     for name in app.shell.programs(command) {
         for dir in (std.sys.Env.var("PATH") ?? "").split(path_sep()) {
             if !is_abs_path(dir) { return false }
-            if !exists(std.path.join(dir, name)) { continue }
+            if find_in(dir, name).is_empty() { continue }
             if open_folder(dir, cwd) { return false }
             break
         }
@@ -109,11 +140,21 @@ pub fn path(cwd: str) -> str needs { std.sys.Fs, std.sys.Env } {
     } else { std.text.join(out, path_sep()) }
 }
 
-/// One folder as the shell that runs embedded scripts reads it: a drive `X:\foo` or `X:/foo` becomes `/x/foo`, a rooted `\foo`
-/// becomes `/foo` and a UNC `\\server\share` becomes `//server/share`; a folder already in that form passes through.
+/// One folder as the shell that runs embedded scripts reads it: an extended `\\?\X:\foo` loses its prefix and a drive
+/// `X:\foo` or `X:/foo` becomes `/x/foo`, `\\?\UNC\server\share` becomes `//server/share` and a UNC `\\server\share` likewise;
+/// a rooted `\foo` without a drive is dropped ("", which `path_line` skips) rather than mapped to the shell's root, and a
+/// folder already in that form passes through.
 priv fn sh_entry(dir: str) -> str {
     if dir.is_empty() { return "" }
     let d = dir.replace("\\", "/")
+    if d.starts_with("//?/") {
+        let rest: str = d[4..].clone()
+        if rest.len() >= 4 && std.text.ascii_lower(rest.byte(0)) == 'u' && std.text.ascii_lower(rest.byte(1)) == 'n' && std.text.ascii_lower(rest.byte(2)) == 'c' && rest.byte(3) == '/' {
+            let tail: str = rest[4..].clone()
+            return "//$tail"
+        }
+        d = rest
+    }
     if d.len() >= 3 && d.byte(1) == ':' && d.byte(2) == '/' {
         let c = d.byte(0)
         if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') {
@@ -123,6 +164,7 @@ priv fn sh_entry(dir: str) -> str {
             return out
         }
     }
+    if d.starts_with("/") && !d.starts_with("//") { return "" }
     d
 }
 
@@ -134,7 +176,9 @@ pub fn path_line(cwd: str) -> str needs { std.sys.Fs, std.sys.Env } {
         let out: Vec<str> = []
         for dir in path(cwd).split(";") {
             if dir.is_empty() { continue }
-            out.push(sh_entry(dir))
+            let entry = sh_entry(dir)
+            if entry.is_empty() { continue }
+            out.push(entry)
         }
         return "PATH=${app.command.word(std.text.join(out, ":"))}\n"
     }
@@ -144,8 +188,8 @@ pub fn path_line(cwd: str) -> str needs { std.sys.Fs, std.sys.Env } {
 /// Where that PATH has a program, "" for nowhere.
 pub fn program(name: str, cwd: str) -> str needs { std.sys.Fs, std.sys.Env } {
     for dir in path(cwd).split(path_sep()) {
-        let file = std.path.join(dir, name)
-        if exists(file) { return file }
+        let file = find_in(dir, name)
+        if !file.is_empty() { return file }
     }
     ""
 }
@@ -154,8 +198,9 @@ pub fn program(name: str, cwd: str) -> str needs { std.sys.Fs, std.sys.Env } {
 priv fn open_folder(dir: str, cwd: str) -> bool needs { std.sys.Fs } {
     let ws = std.path.resolve(cwd) ?? cwd.clone()
     ws = ws[0..app.clone.project_end(ws)].clone()
-    let real = std.path.resolve(dir) ?? ""
-    real.is_empty() || real == ws || real.starts_with("$ws/") || open_place(real, ws) || real.contains("/.cache/") || real.contains("/Caches/")
+    let ws_n = slashes(ws)
+    let real = slashes(std.path.resolve(dir) ?? "")
+    real.is_empty() || real == ws_n || real.starts_with("$ws_n/") || open_place(real, ws_n) || real.contains("/.cache/") || real.contains("/Caches/")
 }
 
 /// The fences of one agent, made anew for each step, while the model thinks: the files that they are about can change.
@@ -416,14 +461,15 @@ priv fn join(base: str, path: str) -> str {
 
 priv fn path_folders(home: str) -> Vec<str> needs { std.sys.Env } {
     let out: Vec<str> = []
-    let inside = "$home/"
+    let home_n = slashes(home)
+    let inside = "$home_n/"
     for entry in (std.sys.Env.var("PATH") ?? "").split(path_sep()) {
-        let dir = std.path.normalize(entry)
+        let dir = slashes(std.path.normalize(entry))
         if !dir.starts_with(inside) { continue }
         // bin/tool finds its files in bin/.., unless that is the home folder itself.
         if dir.ends_with("/bin") || dir.ends_with("/shims") {
-            let up = std.path.normalize(std.path.join(dir, ".."))
-            if up != home && up != "$home/.local" { dir = up }
+            let up = slashes(std.path.normalize(std.path.join(dir, "..")))
+            if up != home_n && up != "$home_n/.local" { dir = up }
         }
         if !out.contains(dir) { out.push(dir) }
     }
@@ -701,7 +747,7 @@ priv fn read_tree(mut out: std.bytes.Bytes, dir: str, mut left: u64) -> bool nee
 
 priv fn installed(name: str) -> bool needs { std.sys.Fs, std.sys.Env } {
     for dir in (std.sys.Env.var("PATH") ?? "").split(path_sep()) {
-        if is_abs_path(dir) && exists(std.path.join(dir, name)) { return true }
+        if is_abs_path(dir) && !find_in(dir, name).is_empty() { return true }
     }
     false
 }
