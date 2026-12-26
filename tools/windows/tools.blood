@@ -91,40 +91,32 @@ priv fn environment(path: str) -> Vec<u16> needs { Native } {
     std.sys.utf8_to_utf16_nul(text)
 }
 
-// Read GetLastError before releasing the environment block.
 @inline(never)
-priv fn launch(exe: [u16], mut line: [u16], vars: [u16], si: [u64], mut pi: [u64]) -> u32 needs { Native } {
-    if Native.create(exe, mut line, 0, 0, 1, 0x08080404, .Some(vars), 0, si, mut pi) != 0 { return 0 }
-    std.num.max(1, Native.error())
-}
-
-@inline(never)
-priv fn container(sandbox: str, path: str, exe: [u16], mut line: [u16], mut si: [u64], mut pi: [u64]) -> u32 needs { Native } {
+priv fn container(sandbox: str, path: str, exe: [u16], mut line: [u16], mut si: [u64], mut pi: [u64]) -> bool needs { Native } {
     let sid: [u64; 1] = [0]
-    if !sandbox.starts_with("S-1-15-2-") || Native.convert_sid(std.sys.utf8_to_utf16_nul(sandbox), mut sid) == 0 { return 1337 }
+    if !sandbox.starts_with("S-1-15-2-") || Native.convert_sid(std.sys.utf8_to_utf16_nul(sandbox), mut sid) == 0 { return false }
     defer { let _ = Native.free(sid[0]) }
     let bytes: [u64; 1] = [0]
     let _ = Native.init(0, 2, 0, mut bytes)
     let list = Native.alloc(0, bytes[0])
-    if list == 0 { return 8 }
+    if list == 0 { return false }
     defer { let _ = Native.free(list) }
-    if Native.init(list, 2, 0, mut bytes) == 0 { return 87 }
+    if Native.init(list, 2, 0, mut bytes) == 0 { return false }
     defer Native.discard(list)
     // SECURITY_CAPABILITIES without network capabilities. Inherit stdout and NUL.
     let caps: [u64; 3] = [sid[0], 0, 0]
     let handles: [u64; 2] = [si[10], si[11]]
-    if Native.update(list, 0, 0x20009, caps, 24, 0, 0) == 0 || Native.update(list, 0, 0x20002, handles, 16, 0, 0) == 0 { return 87 }
+    if Native.update(list, 0, 0x20009, caps, 24, 0, 0) == 0 || Native.update(list, 0, 0x20002, handles, 16, 0, 0) == 0 { return false }
     let vars = environment(path)
-    if vars.is_empty() { return 203 }
+    if vars.is_empty() { return false }
     si[0] = 112
     si[13] = list
-    let code = launch(exe, mut line, vars.view_of(), si, mut pi)
-    if code != 0 { return code }
-    if isolated(pi[0], sid[0]) { return 0 }
+    if Native.create(exe, mut line, 0, 0, 1, 0x08080404, .Some(vars.view_of()), 0, si, mut pi) == 0 { return false }
+    if isolated(pi[0], sid[0]) { return true }
     let _ = Native.terminate(pi[0], 1)
     drop_handle(pi[1])
     drop_handle(pi[0])
-    5
+    false
 }
 
 pub fn start(command: str, input: bool) -> Result<Child, str> needs { Native } {
@@ -191,10 +183,7 @@ priv fn spawn(command: str, input: bool, sandbox: str) -> Result<Child, str> nee
     let args: [u16] = line.slice_mut(0, line.len())
     if sandbox.is_empty() {
         if Native.create(exe, mut args, 0, 0, 1, 0x08000004, .None, 0, si, mut pi) == 0 { close(child); return .Err("Cannot launch cmd.exe") }
-    } else {
-        let code = if input { 5 } else { container(sandbox, path, exe, mut args, mut si, mut pi) }
-        if code != 0 { close(child); return .Err("Cannot start AppContainer ($code)") }
-    }
+    } else if input || !container(sandbox, path, exe, mut args, mut si, mut pi) { close(child); return .Err("Cannot start AppContainer") }
     child.process = pi[0]
     defer drop_handle(pi[1])
     if Native.assign(child.group, child.process) == 0 || Native.resume(pi[1]) == INVALID {

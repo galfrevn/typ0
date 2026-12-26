@@ -18,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [windows-x64, windows-arm64]
+        target: [windows-x64, windows-arm64, android-arm64]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -72,6 +72,19 @@ jobs:
         with:
           name: preview-windows-${{ matrix.arch }}
           path: dist
+      - name: Measure first frame and idle working set
+        shell: pwsh
+        run: |
+          $exe = (Get-Item ./dist/*.exe).FullName
+          $json = python tools/benchmark.py $exe
+          if ($LASTEXITCODE) { throw "Native benchmark failed" }
+          $json
+          $report = $json | ConvertFrom-Json
+          $platform = $report.platform
+          "### $platform, $($report.bytes) bytes, 11 warm launches" >> $env:GITHUB_STEP_SUMMARY
+          "* First prompt, median $($report.medianMs) ms" >> $env:GITHUB_STEP_SUMMARY
+          "* Idle working set at 2 s, median $($report.medianBytes) bytes" >> $env:GITHUB_STEP_SUMMARY
+          if ($report.medianBytes -ge 8000000) { throw "Idle working set exceeds 8 MB" }
       - name: Measure isolated command latency
         shell: pwsh
         run: |

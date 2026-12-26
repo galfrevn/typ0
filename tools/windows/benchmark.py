@@ -84,6 +84,8 @@ class Gateway(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Content-Length", str(len(data)))
+        if len(server.samples) == len(STEPS):
+            self.send_header("Connection", "close")
         self.end_headers()
         server.started = perf_counter_ns()
         self.wfile.write(data)
@@ -117,6 +119,8 @@ def run(exe, root, server):
             if (first + child.stdout.read()).strip() != b"completed" or child.wait():
                 raise SystemExit("Chunked response failed")
             print(json.dumps({"firstChunkMs": round(elapsed, 3)}), flush=True)
+            if elapsed >= 1000:
+                raise SystemExit("First chunk buffered until the end of the stream")
         result = subprocess.run(["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script],
                                 cwd=root, env=env, stdin=subprocess.DEVNULL, capture_output=True)
     finally:
