@@ -7,13 +7,12 @@ here="$(dirname "$0")"
 kind="$1" in="$2" out="$3"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
-if [ "$kind" = macos ]; then tight=0; else tight=1; fi # as macos.c and linux.c have it
-"${CC:-cc}" -std=gnu11 -O2 -Wall -Wextra "-DTIGHT=$tight" -o "$work/pack" "$here/pack.c" -lm
+"${CC:-cc}" -std=gnu11 -O2 -Wall -Wextra -o "$work/pack" "$here/pack.c" -lm
 case "$kind" in
 macos)
     "$work/pack" macos "$in" "$work/payload" "${4:-}"
     printf '\0' > "$work/place"
-    cc -target arm64-apple-macosx15.0 -O2 -Wall -Wextra -fno-vectorize -fno-slp-vectorize -fno-unroll-loops -fno-unwind-tables \
+    cc -target arm64-apple-macosx15.0 -Oz -Wall -Wextra -fno-vectorize -fno-slp-vectorize -fno-unroll-loops -fno-unwind-tables \
         -fno-asynchronous-unwind-tables -fno-stack-protector -fno-builtin \
         -Wl,-dead_strip -Wl,-x -Wl,-no_function_starts -Wl,-no_exported_symbols -Wl,-no_source_version -Wl,-no_adhoc_codesign \
         -Wl,-no_fixup_chains -Wl,-bind_at_load "-Wl,-sectcreate,__TEXT,__payload,$work/place" ${LAUNCHER_FLAGS:-} "$here/macos.c" -o "$work/launcher"

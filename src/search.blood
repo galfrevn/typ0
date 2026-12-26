@@ -1026,7 +1026,7 @@ priv fn grep_row(mut g: Grep, text: [u8], disp: str, lineno: u64, from: u64, to:
 priv fn grep_file(mut g: Grep, re: Regex, abs: str, disp: str, mut buf: Vec<u8>) needs { app.sys.C } {
     let got = app.sys.C.file_read(abs, mut buf)
     while got == buf.len().to_i64() && buf.len() <= MAX_FILE_BYTES {
-        buf = std.Vec.zeroed_u8(buf.len() * 8)
+        buf = std.Vec.zeroed_u8(std.num.min(buf.len() * 8, MAX_FILE_BYTES + 1))
         got = app.sys.C.file_read(abs, mut buf)
     }
     if got <= 0 { return }
@@ -1151,10 +1151,27 @@ pub fn grep(args: str, cwd: str) -> app.types.ToolResult needs { std.sys.Fs, std
 }
 
 priv fn grep_files(mut g: Grep, re: Regex, root: str, files: Vec<str>, cwd: str) needs { std.sys.Fs, app.sys.C } {
+    // A common literal can fill the result limit in the first batch.
+    if files.len() > 512 && re.has_lit {
+        grep_batch(mut g, re, root, files.view_of()[0..256], cwd)
+        if !g.cut { grep_batch(mut g, re, root, files.view_of()[256..], cwd) }
+    } else {
+        grep_batch(mut g, re, root, files.view_of(), cwd)
+    }
+}
+
+priv fn grep_batch(mut g: Grep, re: Regex, root: str, files: [str], cwd: str) needs { std.sys.Fs, app.sys.C } {
+    // The permission check has followed the links of the path; those above the workspace are left.
+    let real = if root == cwd || root.starts_with("$cwd/") { "${std.sys.Fs.resolve(cwd) ?? cwd}${root[cwd.len()..]}" } else { root.clone() }
+    let buf: Vec<u8> = std.Vec.zeroed_u8(65_536)
+    if files[0].is_empty() {
+        grep_file(mut g, re, real, shown_path(root, "", cwd), mut buf)
+        return
+    }
     // C marks the files that hold the literal, on a few threads, and only those are searched here.
     let hits = std.bytes.Bytes.zeroed(files.len())
     let marked = false
-    if re.has_lit && !files[0].is_empty() {
+    if re.has_lit {
         let names = std.bytes.Bytes.new()
         for rel in files {
             names.push_str(rel)
@@ -1163,13 +1180,10 @@ priv fn grep_files(mut g: Grep, re: Regex, root: str, files: Vec<str>, cwd: str)
         let marks: [u8] = hits.slice_mut(0, files.len())
         marked = app.sys.C.grep_scan(root, names.view_of(), re.literal.view_of(), if re.icase { 1 } else { 0 }, mut marks) == 0
     }
-    // The permission check has followed the links of the path; those above the workspace are left.
-    let real = if root == cwd || root.starts_with("$cwd/") { "${std.sys.Fs.resolve(cwd) ?? cwd}${root[cwd.len()..]}" } else { root.clone() }
-    let buf: Vec<u8> = std.Vec.zeroed_u8(65_536)
     for i in 0..files.len() {
         if g.cut { return }
         if marked && hits.byte(i) == 0 { continue }
-        grep_file(mut g, re, if files[i].is_empty() { real.clone() } else { std.path.join(real, files[i]) }, shown_path(root, files[i], cwd), mut buf)
+        grep_file(mut g, re, std.path.join(real, files[i]), shown_path(root, files[i], cwd), mut buf)
     }
 }
 

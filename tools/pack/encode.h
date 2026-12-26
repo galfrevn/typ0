@@ -7,7 +7,7 @@
 
 enum {
     ROUNDS = 9,
-    WHOLE = 40, /* classes for whole instructions */
+    ARM_WHOLE = 96, X86_WHOLE = 40, /* x86 has more opcode classes to keep */
     SEEDS = 400, /* the contexts that tables start from */
     /* How many tables to share. More of them pack better, up to what one symbol can name. */
     MOST_CLASS_TABLES = 63, MOST_PART_TABLES = 62,
@@ -607,7 +607,7 @@ static uint32_t class_symbol(const coder *q, const step *t) {
 static int best_shift(const coder *q, const int *at, int n, int f) {
     int best = 0;
     double least = 0;
-    for (int shift = 0; shift <= (!f ? 11 : TIGHT ? OWN_PART : 27); shift = shift == 27 ? OWN_PART : shift + 1) {
+    for (int shift = 0; shift <= (f ? OWN_PART : 11); shift = shift == 27 ? OWN_PART : shift + 1) {
         double h[32][64] = {{0}}, cost = 0;
         for (int i = 0; i < n; i++) h[seen(q, f, at[i]) >> shift & 31][part_at(q, f, at[i])]++;
         for (int k = 0; k < 32; k++) {
@@ -763,10 +763,10 @@ static bytes write_section(const coder *q, int section) {
 }
 
 /* The most common opcode bits get classes. */
-static void choose_classes(coder *q) {
+static void choose_classes(coder *q, int whole) {
     int counts[2048] = {0};
     for (int i = 0; i < q->n; i++) counts[q->w[i] >> 21]++;
-    for (q->count = 0; q->count < MAX_CLASSES - WHOLE; q->count++) {
+    for (q->count = 0; q->count < MAX_CLASSES - whole; q->count++) {
         uint32_t best = 0;
         for (uint32_t i = 1; i < 2048; i++) if (counts[i] > counts[best]) best = i;
         if (!counts[best]) break;
@@ -784,9 +784,9 @@ static int by_instruction(const void *a, const void *b) {
 }
 
 /* The instructions whose parts cost most, all together, get classes of their own. */
-static void choose_whole(coder *q) {
-    uint32_t (*own)[2] = need(sizeof *own * (size_t)q->nsteps), value[WHOLE];
-    double gains[WHOLE];
+static void choose_whole(coder *q, int whole) {
+    uint32_t (*own)[2] = need(sizeof *own * (size_t)q->nsteps), value[MAX_CLASSES];
+    double gains[MAX_CLASSES];
     int n = 0, chosen = 0;
     for (int i = 0; i < q->nsteps; i++) if (!q->steps[i].len) own[n][0] = q->w[q->steps[i].at], own[n++][1] = (uint32_t)q->steps[i].at;
     qsort(own, (size_t)n, sizeof *own, by_instruction);
@@ -798,8 +798,8 @@ static void choose_whole(coder *q) {
             for (int f = 0; c < q->plain && f < PARTS; f++) gain += price(&q->part[f], part_context(q, f, c, at), part_at(q, f, at));
         }
         int k = chosen;
-        if (gain <= 0 || (chosen == WHOLE && gain <= gains[--k])) continue;
-        if (chosen < WHOLE) chosen++;
+        if (gain <= 0 || (chosen == whole && gain <= gains[--k])) continue;
+        if (chosen < whole) chosen++;
         for (; k > 0 && gains[k - 1] < gain; k--) gains[k] = gains[k - 1], value[k] = value[k - 1];
         gains[k] = gain;
         value[k] = own[i][0];
@@ -830,7 +830,7 @@ static void collect(coder *q, block *b, int n) {
 }
 
 /* Packs the blocks, and the model that those of instructions need. */
-static void compress(block *b, int n, bytes *sections) {
+static void compress(block *b, int n, bytes *sections, int whole) {
     static struct unpack_model m;
     coder *q = need(sizeof *q);
     for (int i = 0; i < n; i++) if (b[i].unit == 4) q->n += b[i].size / 4;
@@ -846,13 +846,13 @@ static void compress(block *b, int n, bytes *sections) {
             q->w[q->n++] = load32(b[i].bytes + 4 * k);
         }
     }
-    choose_classes(q);
+    choose_classes(q, whole);
     collect(q, b, n);
     learn(q);
     for (int round = 0; round < ROUNDS; round++) {
         for (int i = 0; i < n; i++) if (b[i].unit == 4) parse(q, &b[i]);
         collect(q, b, n);
-        if (round < ROUNDS - 2) choose_whole(q), collect(q, b, n);
+        if (round < ROUNDS - 2) choose_whole(q, whole), collect(q, b, n);
         learn(q);
     }
     unpack_with = &m;

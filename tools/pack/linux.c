@@ -1,6 +1,5 @@
 /* The start of the packed program on Linux: unpacks the program file into memory, on a few threads, and runs it from there. It has no C library
    and no data of its own that it could write to. pack.c has checked the layout, so little is checked here. */
-#define TIGHT 1
 #include "codec.h"
 #include "linux.h"
 
@@ -76,7 +75,9 @@ extern const struct linux_pack pack __asm__("payload");
 long start_thread(void *stack_end);
 
 struct worker {
-    uint32_t words[BLOCK_WORDS]; /* x86-64: what a block unpacks to first */
+#if defined(__x86_64__)
+    uint32_t words[BLOCK_WORDS];
+#endif
     uint8_t stack[65536 - 16];
     struct shared *shared; /* where the thread finds it */
     uint64_t unused;

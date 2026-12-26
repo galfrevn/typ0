@@ -198,7 +198,7 @@ static void pack_macos(const char *in, const char *out, const char *cuts) {
     h.nblocks = (uint32_t)nb;
 
     bytes sections[SECTIONS], payload = {0};
-    compress(b, nb, sections);
+    compress(b, nb, sections, ARM_WHOLE);
     uint32_t model = 0, src = (uint32_t)(sizeof h + sizeof(struct packed_block) * (size_t)nb);
     for (int s = 0; s < SECTIONS; s++) {
         h.sections[s] = (struct packed){src, (uint32_t)sections[s].n};
@@ -454,7 +454,7 @@ static void pack_linux(const char *in, const char *out) {
         add_linux_block(&l, t.op, 0, (uint32_t)t.n * (uint32_t)sizeof *t.op, 0);
         add_bytes(&l, file.p, 0, from);
         for (int a = 0, b, i = 1; a < n; a = b, i++) {
-            for (b = (int)((int64_t)n * i / (X86_64_THREADS * CODE_BLOCKS)); b < n && starts[b] == starts[b - 1]; b--) {}
+            for (b = (int)((int64_t)n * i / X86_64_THREADS); b < n && starts[b] == starts[b - 1]; b--) {}
             uint32_t at = from + (uint32_t)starts[a], raw = (uint32_t)(starts[b] - starts[a]);
             uint8_t *back = need(raw + 16);
             if (x86_assemble(t.op, &t.layout, words + a, (uint32_t)(b - a), back, raw, at + h.address) != back + raw || memcmp(back, file.p + at, raw)) die("a block does not assemble back");
@@ -466,7 +466,7 @@ static void pack_linux(const char *in, const char *out) {
         add_bytes(&l, file.p, 0, from);
         filter_arm64(file.p, from, to);
         for (uint32_t a = from, b, i = 1; a < to; a = b, i++) {
-            b = from + (uint32_t)((uint64_t)(to - from) / 4 * i / (ARM64_THREADS * CODE_BLOCKS)) * 4;
+            b = from + (uint32_t)((uint64_t)(to - from) / 4 * i / (ARM64_THREADS * 2)) * 4;
             add_linux_block(&l, file.p + a, a, b - a, (b - a) / 4);
         }
     } else {
@@ -474,7 +474,7 @@ static void pack_linux(const char *in, const char *out) {
     }
     add_bytes(&l, file.p, to, h.size);
 
-    compress(l.b, l.n, sections);
+    compress(l.b, l.n, sections, e->machine == ELF_X86_64 ? X86_WHOLE : ARM_WHOLE);
     uint32_t src = (uint32_t)(sizeof h + sizeof(struct linux_block) * (size_t)(l.n + 1));
     h.nblocks = (uint32_t)l.n;
     for (int i = 0; i < SECTIONS; i++) h.sections[i] = src, src += (uint32_t)sections[i].n;
