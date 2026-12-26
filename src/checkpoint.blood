@@ -473,19 +473,18 @@ priv fn paths_of(changes: Vec<Change>) -> Vec<str> {
 
 priv fn read_log(mut l: Log) -> Vec<Group> needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     let out: Vec<Group> = []
-    if l.dir.is_empty() {
-        let dir = dir_of(l.session)
-        if std.sys.Fs.exists("$dir/log") ?? true { l.dir = dir }
-    }
+    let dir = if l.dir.is_empty() { dir_of(l.session) } else { l.dir.clone() }
     l.unread = ""
-    let raw: Vec<u8> = []
-    if !l.dir.is_empty() {
-        match (try std.sys.Fs.read("${l.dir}/log")) {
-            .Ok(bytes) => { raw = bytes },
-            .Err(e) => { if !(e.kind is .NotFound) { l.unread = "Cannot read what this session changed: ${std.sys.IoKind.message(e.kind)}" } },
-        }
+    let text = match (try std.sys.Fs.read("$dir/log")) {
+        .Ok(raw) => {
+            l.dir = dir
+            std.text.from_utf8_lossy(raw)
+        },
+        .Err(e) => {
+            if !(e.kind is .NotFound) { l.unread = "Cannot read what this session changed: ${std.sys.IoKind.message(e.kind)}" }
+            ""
+        },
     }
-    let text = std.text.from_utf8_lossy(raw)
     text.push(l.late)
     for line in text.split("\n") {
         let id = app.json.num_at(line, "turn") ?? continue
