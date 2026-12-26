@@ -2,6 +2,19 @@
 // every size, per-thread slabs, sanitizers, a profiler. One thread and short texts need none of it, and the difference is 80 KB.
 // tools/shrink2.c links each function here over the original of the same name, so nothing in src/ knows about this file.
 // A Blood function that returns more than one word gets a pointer to the result first; a trailing blame site is left out.
+#ifdef _WIN32
+// Use UCRT and Win32 without a cross-platform SDK.
+#include <stddef.h>
+#include <stdint.h>
+extern void *malloc(size_t);
+extern void *realloc(void *, size_t);
+extern void free(void *);
+extern void *memchr(const void *, int, size_t);
+extern int memcmp(const void *, const void *, size_t);
+extern void *memcpy(void *, const void *, size_t);
+extern void *memmove(void *, const void *, size_t);
+extern void *memset(void *, int, size_t);
+#else
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <errno.h>
@@ -15,6 +28,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 
 typedef uint8_t u8;
 typedef uint64_t u64;
@@ -23,7 +37,11 @@ typedef struct { u8 *at; u64 cap; } Block;
 
 #define STD(result, id, name, ...) result id(__VA_ARGS__) __asm__("blood$std." name); result id(__VA_ARGS__)
 // What the replaced functions looked like when this file was written; tools/shrink2.c stops the build when one of them has changed.
+#ifdef _WIN32
+const char digest[] __asm__("blood$digest") = "47c5892d5da9c51b";
+#else
 const char digest[] __asm__("blood$digest") = "dc9c550e279dfe33";
+#endif
 
 #define LENT __attribute__((noescape))  // a pointer the function does not keep
 #define TRAP() __builtin_trap()
@@ -66,10 +84,12 @@ static bool is_mapped(u64 bytes) {
 #endif
 }
 
+#ifndef _WIN32
 static u64 *map(u64 bytes) {
     void *block = mmap(0, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     return block == MAP_FAILED ? 0 : block;
 }
+#endif
 
 // A block for `count` items; `*count` becomes what fits.
 static u8 *take(u64 *count, u64 item) {
@@ -79,7 +99,11 @@ static u8 *take(u64 *count, u64 item) {
     unsigned k = class_of(bytes);
     u64 *block;
     if (k == CLASSES) {
+#ifndef _WIN32
         block = is_mapped(bytes) ? map(bytes) : malloc(bytes);
+#else
+        block = malloc(bytes);
+#endif
     } else {
         bytes = sizes[k];
         if (item) *count = (bytes - GUARD) / item;
@@ -106,8 +130,12 @@ static void give(void *at, u64 bytes) {
         for (u64 *waiting = lists[k].head; waiting; waiting = next_of(waiting)) if (waiting == block) TRAP();
     }
     if (k == CLASSES || (k >= CARVED && lists[k].kept >= KEEP)) {
+#ifndef _WIN32
         if (!is_mapped(bytes + GUARD)) free(block);
         else if (munmap(block, bytes + GUARD)) TRAP();
+#else
+        free(block);
+#endif
         return;
     }
     *block = (u64)lists[k].head ^ (u64)block >> 12;
@@ -255,11 +283,13 @@ STD(void, enter_blocking, "rt.enter_blocking", Buf *out) { *out = (Buf){0, 0, 0}
 
 // ---- searching
 
+#ifndef _WIN32
 STD(u64, find, "bytes.find", LENT const u8 *at, u64 len, u64 from, u64 to, LENT const u8 *what, u64 n) {
     if (from > to || to > len) TRAP();
     const u8 *hit = n ? memmem(at + from, to - from, what, n) : at + from;
     return hit ? (u64)(hit - at) : to;
 }
+#endif
 
 STD(u64, find_byte, "bytes.find_byte", LENT const u8 *at, u64 len, u64 from, u64 to, u8 c) {
     if (from > to || to > len) TRAP();
@@ -287,6 +317,7 @@ STD(u64, count_byte, "bytes.count_byte", LENT const u8 *at, u64 len, u8 c) {
 
 typedef struct { u64 some, at; } Found;
 
+#ifndef _WIN32
 STD(void, rfind_byte, "bytes.rfind_byte", Found *out, LENT const u8 *at, u64 len, u8 c) {
     while (len && at[len - 1] != c) len--;
     *out = len ? (Found){1, len - 1} : (Found){0, 0};
@@ -316,6 +347,7 @@ STD(void, rfind, "text.rfind", Found *out, LENT const Buf *s, LENT const Buf *wh
     }
 }
 
+#endif
 STD(bool, matches_at, "text.matches_at", LENT const Buf *s, u64 at, LENT const Buf *what) {
     Text x = text_of(s), y = text_of(what);
     return at <= x.len && y.len <= x.len - at && !memcmp(x.at + at, y.at, y.len);
@@ -338,6 +370,7 @@ STD(bool, letters_same, "bytes.eq_ignore_ascii_case", LENT const u8 *at, u64 len
     return true;
 }
 
+#ifndef _WIN32
 static int order(Text a, Text b) {
     int c = memcmp(a.at, b.at, a.len < b.len ? a.len : b.len);
     return c ? c : (a.len > b.len) - (a.len < b.len);
@@ -347,6 +380,7 @@ STD(u8, str_order, "text.cmp", LENT const Buf *a, LENT const Buf *b) {
     int c = order(text_of(a), text_of(b));
     return c < 0 ? 0 : c ? 2 : 1;
 }
+#endif
 
 // ---- building
 
@@ -413,7 +447,9 @@ STD(void, str_number, "text.parse_u64", Found *out, LENT const Buf *s) {
 STD(void, bytes_push_u64, "bytes.Bytes.push_u64", LENT Bytes *b, u64 n) { char buf[21]; Text t = digits(buf, n, false); add(b, t.at, t.len); }
 STD(void, bytes_push_i64, "bytes.Bytes.push_i64", LENT Bytes *b, int64_t n) { char buf[21]; Text t = digits(buf, MAGNITUDE(n), n < 0); add(b, t.at, t.len); }
 STD(void, str_push_u64, "text.push_u64", LENT Buf *s, u64 n) { char buf[21]; str_add(s, digits(buf, n, false)); }
+#ifndef _WIN32
 STD(void, str_push_i64, "text.push_i64", LENT Buf *s, int64_t n) { char buf[21]; str_add(s, digits(buf, MAGNITUDE(n), n < 0)); }
+#endif
 
 // Hands the block over instead of copying it, unless the text fits in the str itself.
 static void into_str(Buf *out, Bytes *b) {
@@ -454,6 +490,7 @@ STD(void, str_repeat, "text.repeat", Buf *out, LENT const Buf *s, u64 times) {
     into_str(out, &b);
 }
 
+#ifndef _WIN32
 STD(void, str_replace, "text.replace", Buf *out, LENT const Buf *s, LENT const Buf *from, LENT const Buf *to) {
     Text t = text_of(s), old = text_of(from), new = text_of(to);
     Bytes b = {0, 0, 0, 0};
@@ -507,6 +544,7 @@ STD(void, str_lines, "text.lines", Buf *out, LENT const Buf *s) {
     }
 }
 
+#endif
 // ---- UTF-8
 
 // The length of the character at `at`, or minus the length of the broken piece (Unicode 3.9, table 3-7).
@@ -568,6 +606,7 @@ STD(void, str_char_before, "text.decode_char_bounded", Char *out, LENT const Buf
     *out = i < end ? char_at(t.at + i, end - i) : (Char){0, 0xFFFD};
 }
 
+#ifndef _WIN32
 // How much of the first `n` bytes does not end inside a character.
 STD(u64, whole_chars, "bytes.utf8_safe_prefix_len", LENT const u8 *at, u64 len, u64 n) {
     if (n > len) n = len;
@@ -579,6 +618,7 @@ STD(u64, whole_chars, "bytes.utf8_safe_prefix_len", LENT const u8 *at, u64 len, 
     return n;
 }
 
+#endif
 static void add_lossy(Bytes *b, const u8 *at, u64 n) {
     while (n) {
         u64 ok = valid(at, n);
@@ -627,6 +667,7 @@ STD(void, str_char, "rt.str_char", Buf *out, unsigned c) {
     join(out, utf8, encode(utf8, c), 0, 0);
 }
 
+#ifndef _WIN32
 // ---- paths: the text only, no links
 
 typedef struct { const u8 *at; u64 n; } Walk;
@@ -1211,3 +1252,184 @@ STD(void, read_in, "sys.SystemStdio_86d901e6", Result *out, LENT Bytes *into) {
     into->used -= READ_STEP - (n > 0 ? n : 0);
     if (!fail(out, n < 0 ? errno : 0, &named_in)) out->number = n;
 }
+#else
+// Windows uses ordinary disk handles for bounded file reads and console handles for the terminal.
+typedef unsigned U32;
+typedef uint16_t U16;
+typedef struct { U32 attributes, times[6], volume, high, low, links, index[2]; } FileInfo;
+extern u64 CreateFileW(const U16 *, U32, U32, u64, U32, U32, u64);
+extern U32 GetFileType(u64);
+extern int GetFileInformationByHandle(u64, FileInfo *);
+extern int CloseHandle(u64);
+extern int ReadFile(u64, void *, U32, U32 *, u64);
+extern int WriteFile(u64, const void *, U32, U32 *, u64);
+extern int ReadConsoleW(u64, U16 *, U32, U32 *, u64);
+extern int WriteConsoleW(u64, const U16 *, U32, U32 *, u64);
+extern int GetConsoleMode(u64, U32 *);
+extern u64 GetStdHandle(int);
+extern U32 GetLastError(void);
+extern int MultiByteToWideChar(U32, U32, const u8 *, int, U16 *, int);
+extern int WideCharToMultiByte(U32, U32, const U16 *, int, u8 *, int, u64, u64);
+
+extern int *__p___argc(void);
+extern U16 ***__p___wargv(void);
+extern U32 GetEnvironmentVariableW(const U16 *, U16 *, U32);
+extern void SetLastError(U32);
+
+static void from_wide(Buf *out, const U16 *value) {
+    int n = WideCharToMultiByte(65001, 0, value, -1, 0, 0, 0, 0);
+    if (n <= 0) { *out = (Buf){0, 0, NONE}; return; }
+    u64 cap = n;
+    u8 *at = take(&cap, 1);
+    if (WideCharToMultiByte(65001, 0, value, -1, at, n, 0, 0) != n) {
+        give(at, cap);
+        *out = (Buf){0, 0, NONE};
+    } else *out = (Buf){at, n - 1, cap};
+}
+
+STD(void, arg_get, "sys.SystemEnv_fcb508b0", Buf *out, u64 i) {
+    int n = *__p___argc();
+    if (n > 1 && i < (u64)n - 1) from_wide(out, (*__p___wargv())[i + 1]);
+    else *out = (Buf){0, 0, NONE};
+}
+
+STD(void, env_get, "sys.SystemEnv_9af78802", Buf *out, LENT const Buf *name) {
+    Text t = text_of(name);
+    U16 key[256], local[512];
+    *out = (Buf){0, 0, NONE};
+    if (!t.len || t.len >= 256 || memchr(t.at, 0, t.len) || memchr(t.at, '=', t.len)) return;
+    int n = MultiByteToWideChar(65001, 8, t.at, t.len, key, 255);
+    if (!n) return;
+    key[n] = 0;
+    local[0] = 0;
+    SetLastError(0);
+    U32 size = GetEnvironmentVariableW(key, local, 512);
+    if (size < 512) {
+        if (size || !GetLastError()) from_wide(out, local);
+    } else if (size <= 32768) {
+        U16 *buf = malloc(2 * size);
+        if (!buf) return;
+        U32 got = GetEnvironmentVariableW(key, buf, size);
+        if (got && got < size) from_wide(out, buf);
+        free(buf);
+    }
+}
+
+typedef struct { u8 failed; union { Buf text; u64 number; Bytes bytes; struct { Buf path; u8 kind; int code; } why; }; } Result;
+
+static void error(Result *out, const Buf *name, U32 code) {
+    out->failed = 1;
+    if (name) str_clone(&out->why.path, name->at, name->len, name->cap);
+    else out->why.path = (Buf){0};
+    out->why.kind = code == 2 || code == 3 ? 0 : code == 5 ? 1 : 6;
+    out->why.code = code;
+}
+
+static void disk(Result *out, const Buf *path, u64 limit, bool nofollow) {
+    Text t = text_of(path);
+    U16 name[4096];
+    int n = t.len && t.len <= 16384 && !memchr(t.at, 0, t.len) ? MultiByteToWideChar(65001, 8, t.at, t.len, name, 4095) : 0;
+    if (!n) { error(out, path, 87); return; }
+    name[n] = 0;
+    u64 h = CreateFileW(name, 0x80000000, 7, 0, 3, nofollow ? 0x200000 : 0, 0);
+    if (h == UINT64_MAX) { error(out, path, GetLastError()); return; }
+    FileInfo info;
+    if (GetFileType(h) != 1 || !GetFileInformationByHandle(h, &info) || info.attributes & (nofollow ? 0x410 : 16)
+        || info.high || info.low == UINT32_MAX || info.low > limit) {
+        CloseHandle(h);
+        error(out, path, 87);
+        return;
+    }
+    // Read one extra byte so a file that grew under us cannot become a partial edit.
+    U32 got, len = info.low;
+    u64 cap = len + 1;
+    u8 *at = take(&cap, 1);
+    bool ok = ReadFile(h, at, len + 1, &got, 0) && got == len;
+    CloseHandle(h);
+    if (!ok) { give(at, cap); error(out, path, 30); return; }
+    out->failed = 0;
+    out->bytes = (Bytes){at, cap, cap, len};
+}
+
+STD(void, fs_read_limited, "fs_read_regular_bounded", Result *out, LENT const Buf *path, u64 most, u8 how) {
+    disk(out, path, most, how == 2);
+}
+
+STD(void, fs_read, "sys.SystemFs_0fc65ecf", Result *out, LENT const Buf *path) {
+    disk(out, path, 1 << 24, false);
+    if (!out->failed) out->text = (Buf){out->bytes.at, out->bytes.used, out->bytes.cap};
+}
+
+STD(void, fs_read_text, "sys.SystemFs_bdad7e90", Result *out, LENT const Buf *path) {
+    fs_read(out, path);
+    if (out->failed) return;
+    u64 ok = valid(out->text.at, out->text.len);
+    if (ok != out->text.len) {
+        give(out->text.at, out->text.cap);
+        out->failed = 2;
+        out->number = ok;
+    }
+}
+
+STD(void, read_in, "sys.SystemStdio_f33d99a0", Result *out, LENT Bytes *into, u64 most) {
+    u64 h = GetStdHandle(-10);
+    U32 mode, n = most > 8192 ? 8192 : most, got = 0;
+    u8 *p = grow(into, n);
+    U32 code = 0;
+    if (GetConsoleMode(h, &mode)) {
+        U16 w[2049];
+        if (!ReadConsoleW(h, w, n / 4, &got, 0)) code = GetLastError();
+        else if (got && w[0] == 26) got = 0;
+        else if (got) {
+            if (w[got - 1] >> 10 == 0x36) {
+                U32 more;
+                if (ReadConsoleW(h, w + got, 1, &more, 0)) got += more;
+            }
+            got = WideCharToMultiByte(65001, 0x80, w, got, p, n, 0, 0);
+            if (!got) code = GetLastError();
+        }
+    } else if (!ReadFile(h, p, n, &got, 0)) {
+        code = GetLastError();
+        if (code == 109) code = 0;
+    }
+    into->used -= code ? n : n - got;
+    if (code) error(out, 0, code);
+    else { out->failed = 0; out->number = got; }
+}
+
+STD(bool, tty, "sys.SystemStdio_d706a50f", int fd) {
+    U32 mode;
+    return GetConsoleMode(GetStdHandle(-10 - fd), &mode);
+}
+
+static bool write_out(int fd, const u8 *at, u64 len) {
+    u64 h = GetStdHandle(-10 - fd);
+    U32 mode, wrote;
+    bool console = GetConsoleMode(h, &mode);
+    while (len) {
+        U32 n = len > 4096 ? 4096 : len;
+        if (console) {
+            U16 w[4096];
+            while (n && n < len && (at[n] & 192) == 128) n--;
+            U32 count = MultiByteToWideChar(65001, 0, at, n, w, 4096);
+            if (!count || !WriteConsoleW(h, w, count, &wrote, 0) || wrote != count) return false;
+        } else {
+            if (!WriteFile(h, at, n, &wrote, 0) || !wrote) return false;
+            n = wrote;
+        }
+        len -= n;
+        at += n;
+    }
+    return true;
+}
+
+STD(void, print, "sys.SystemStdio_37d0dc6e", Result *out, LENT const u8 *at, u64 len) {
+    if (!write_out(1, at, len)) error(out, 0, GetLastError());
+    else out->failed = 0;
+}
+
+STD(void, print_err_line, "sys.SystemStdio_998afc3c", LENT const Buf *line) {
+    Text t = text_of(line);
+    if (write_out(2, t.at, t.len)) write_out(2, (u8 *)"\n", 1);
+}
+#endif

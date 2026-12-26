@@ -308,9 +308,16 @@ static struct fence *fence_find(const uint8_t *text, size_t len) {
 }
 
 const struct fence *fence_of(const uint8_t *text, size_t len) {
+#if defined(__ANDROID__)
+    // Probing Landlock can trigger SIGSYS under Android app seccomp.
+    (void)text;
+    (void)len;
+    return NULL;
+#else
     struct fence *f = fence_find(text, len);
     if (f && f->state == PREPARING) finish(f);
     return f && f->state != FAILED ? f : NULL;
+#endif
 }
 
 void sys_fence_warm(const uint8_t *text, size_t len) {

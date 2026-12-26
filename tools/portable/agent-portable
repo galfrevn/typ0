@@ -1,0 +1,102 @@
+#!/bin/sh
+set -eu
+die() { printf 'agent-portable: %s\n' "$*" >&2; exit 2; }
+usage() {
+    cat <<'USAGE'
+Usage: agent-portable --project DIR --state DIR [--read-only]
+                      [--offline | --network INTERNAL | --online] [-- AGENT_ARGS...]
+Mount the project and a separate, private state directory on a local Docker engine.
+Offline by default. Use --network only for a Docker internal network.
+USAGE
+}
+project='' state='' network='' access=''
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --help|-h) usage; exit 0 ;;
+        --project|--state|--network)
+            [ -n "${2:-}" ] || die "missing value for $1"
+            case "$1" in
+                --project) project=$2 ;;
+                --state) state=$2 ;;
+                --network)
+                    [ -z "$network" ] || die 'choose one network mode'
+                    case "$2" in -*|*[!a-zA-Z0-9_.-]*) die 'invalid network name' ;; esac
+                    network=private:$2 ;;
+            esac
+            shift 2 ;;
+        --offline|--online)
+            [ -z "$network" ] || die 'choose one network mode'
+            if [ "$1" = --offline ]; then network=none; else network=bridge; fi
+            shift ;;
+        --read-only) access=,readonly; shift ;;
+        --) shift; break ;;
+        *) die 'unknown option, use -- before agent arguments' ;;
+    esac
+done
+[ -n "$project" ] && [ -n "$state" ] || { usage >&2; exit 2; }
+uid=$(id -u)
+[ "$uid" != 0 ] || die 'run as the owner of the workspace, without sudo'
+
+physical() { CDPATH='' cd -P "$1" && pwd -P; }
+for path in "$project" "$state"; do
+    case "$path" in -*|*[[:cntrl:]]*) die 'invalid directory name' ;; esac
+done
+home=$(physical "${HOME:?missing HOME}")
+project=$(physical "$project") || die 'project directory not found'
+while [ "${state%/}" != "$state" ]; do state=${state%/}; done
+case "$state" in ''|.|..|*/.|*/..) die 'choose a dedicated state directory' ;; esac
+[ ! -L "$state" ] || die 'state directory must not be a symbolic link'
+parent=$(physical "$(dirname "$state")") || die 'state parent directory not found'
+state=${parent%/}/${state##*/}
+for path in "$project" "$state"; do
+    case "$path" in /|*,*|*\"*|*[[:cntrl:]]*) die 'unsupported mount path' ;; esac
+    [ ! "$path" -ef "$home" ] || die 'refusing to mount the host home'
+    case "$home/" in "$path/"*) die 'refusing to mount the host home or its parent' ;; esac
+done
+case "$state/" in "$project/"*) die 'keep state outside the project' ;; esac
+case "$project/" in "$state/"*) die 'keep the project outside state' ;; esac
+dir=$state
+while [ -n "$dir" ]; do
+    [ ! -e "$dir/.git" ] || die 'keep state outside Git checkouts'
+    dir=${dir%/*}
+done
+
+case "$(docker context inspect --format '{{(index .Endpoints "docker").Host}}')" in
+    unix://*) ;;
+    *) die 'select a local Docker engine on a Unix socket' ;;
+esac
+case "$network" in
+    '') network=none ;;
+    private:*)
+        info=$(docker network inspect --format '{{.Internal}} {{.Id}}' "${network#*:}")
+        case "$info" in
+            'true '?*) network=${info#* } ;;
+            *) die 'the selected network must be internal' ;;
+        esac ;;
+esac
+
+umask 077
+if [ ! -d "$state" ]; then mkdir "$state"; fi
+[ -n "$(find "$state" -prune -type d -user "$uid" -perm 700 -print)" ] ||
+    die 'state must be your own private directory with mode 700'
+marker=$state/.agent-portable
+if [ ! -f "$marker" ]; then
+    for file in "$state"/* "$state"/.[!.]* "$state"/..?*; do
+        [ ! -e "$file" ] && [ ! -L "$file" ] || die 'use a new or previously initialized state directory'
+    done
+    (set -C; : >"$marker")
+fi
+printf 'project%s: %s\nstate: %s\nnetwork: %s\n' "$access" "$project" "$state" "$network" >&2
+
+tty=-i
+if [ -t 0 ] && [ -t 1 ]; then tty=-it; fi
+# Explicitly override proxy settings that Docker can inject from the client configuration.
+set -- terminal-agent:local "$@"
+for key in HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY FTP_PROXY http_proxy https_proxy all_proxy no_proxy ftp_proxy; do
+    set -- --env "$key=" "$@"
+done
+exec docker run --rm --pull=never "$tty" --network "$network" --log-driver none \
+    --user "$uid:$(id -g)" --cap-drop ALL --security-opt no-new-privileges \
+    --read-only --tmpfs /tmp:rw,nosuid,nodev,mode=1777 --env HOME=/home/agent \
+    --mount "type=bind,bind-recursive=disabled,src=$state,dst=/home/agent" \
+    --mount "type=bind,bind-recursive=disabled,src=$project,dst=/project$access" --workdir /project "$@"

@@ -1,0 +1,82 @@
+#!/bin/sh
+# Optional shell entry point. Install extensions only in directories you trust.
+set -eu
+
+die() { printf '%s\n' "$*" >&2; exit 2; }
+
+native() {
+    if [ -z "${AGENT_BIN:-}" ]; then
+        root=$(CDPATH='' cd -P "$(dirname "$0")/../.." && pwd)
+        [ -f "$root/src/main.blood" ] || die 'Set AGENT_BIN to the absolute path of the native executable'
+        name=$(sed -n 's/^pub const NAME: str = "\([^"]*\)"$/\1/p' "$root/src/main.blood")
+        [ -n "$name" ] || die 'Cannot resolve executable name'
+        if [ -x "$root/build/$name" ]; then
+            AGENT_BIN=$root/build/$name
+        else
+            AGENT_BIN=$(command -v "$name") || die 'Build the agent or set AGENT_BIN'
+        fi
+    fi
+    case "$AGENT_BIN" in /*) ;; *) die 'AGENT_BIN must be absolute' ;; esac
+    [ -f "$AGENT_BIN" ] && [ -x "$AGENT_BIN" ] || die "Cannot run $AGENT_BIN"
+    [ ! "$AGENT_BIN" -ef "$0" ] || die 'AGENT_BIN points to the wrapper'
+    export AGENT_BIN
+}
+
+extension() {
+    case "$1" in
+        ask|each|race|commit|pr|login|models|sessions|acp|upgrade|doctor|help|version|ext) return 1 ;;
+        ''|[!a-z]*|*[!a-z0-9-]*) return 1 ;;
+    esac
+}
+
+cmd=${1:-}
+required=false
+if [ "$cmd" = ext ]; then
+    case "${2:-list}" in
+        list) [ "$#" -le 2 ] || die 'Usage: agent ext list' ;;
+        search) [ "$#" -le 3 ] || die 'Usage: agent ext search [text]' ;;
+        run)
+            shift 2
+            cmd=${1:-}
+            extension "$cmd" || die 'Usage: agent ext run NAME [args...]'
+            required=true ;;
+        *) die 'Usage: agent ext list | search [text] | run NAME [args...]' ;;
+    esac
+elif ! extension "$cmd"; then
+    native
+    exec "$AGENT_BIN" "$@"
+fi
+
+dirs=${AGENT_EXT_DIR:-${HOME:?}/.agents/extensions}
+while :; do
+    dir=${dirs%%:*}
+    case "$dir" in /*) ;; *) die 'Use absolute extension directories' ;; esac
+    if [ "$cmd" = ext ]; then
+        for file in "$dir"/[a-z]*; do
+            [ -f "$file" ] || continue
+            base=${file##*/}
+            case "$base" in
+                *.md) key=${base%.md}; kind=prompt ;;
+                agent-*) [ -x "$file" ] || continue; key=${base#agent-}; kind="exec" ;;
+                *) continue ;;
+            esac
+            extension "$key" || continue
+            case "$key" in *"${3:-}"*) printf '%s\t%s\t%s\n' "$key" "$kind" "$file" ;; esac
+        done
+    elif [ -f "$dir/agent-$cmd" ] && [ -x "$dir/agent-$cmd" ]; then
+        native
+        shift
+        exec "$dir/agent-$cmd" "$@"
+    elif [ -f "$dir/$cmd.md" ]; then
+        native
+        shift
+        prompt=$(cat "$dir/$cmd.md")
+        [ -n "$prompt" ] || die "Empty command: $cmd"
+        exec "$AGENT_BIN" ask -- "$prompt" "$@"
+    fi
+    case "$dirs" in *:*) dirs=${dirs#*:} ;; *) break ;; esac
+done
+[ "$cmd" != ext ] || exit 0
+[ "$required" = false ] || die "Unknown extension: $cmd"
+native
+exec "$AGENT_BIN" "$@"

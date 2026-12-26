@@ -30,9 +30,15 @@
 curl -fsSL https://typ0.sh/install.sh | sh
 ```
 
-The [installer](tools/install.sh) puts the latest release in `~/.local/bin`. Make sure that directory is on your `PATH`. Supported platforms are Apple silicon with macOS 15 or later and Linux x86_64 or arm64 with glibc and libcurl. Run `typ0 upgrade` to update.
+The [shell installer](tools/install.sh) verifies the release checksum and installs into `~/.local/bin`. Put that directory on your `PATH`. The standard builds support Apple silicon with macOS 15 or later and Linux x86_64 or ARM64 with glibc and libcurl. Run `typ0 upgrade` to update.
+
+**Native previews.** Build [Alpine Linux](tools/README.md#alpine-linux), [Android ARM64 in Termux](tools/android/) or [Windows x64 and ARM64](tools/windows/) from source until the latest release lists your target in `SHA256SUMS`. Once published, use the shell installer above on Alpine and Termux. On Windows, run the [PowerShell installer](tools/install.ps1) from a checkout with `.\tools\install.ps1` or download `install.ps1` from the same release.
+
+The Windows preview includes the interactive terminal and `ask`. It uses AI Gateway or a local streaming endpoint. Commands run as your account by default. Review the [Windows isolation options](tools/windows/) before enabling tools. Android requires Termux and has no command sandbox.
 
 ## Quick start
+
+These examples use the standard macOS and Linux builds. See the [platform guide](tools/README.md#native-previews) for preview capabilities and installation.
 
 ```sh
 cd your-project
@@ -106,6 +112,8 @@ export REPAIR_STORE="$HOME/.local/state/repairs/my-parser"
 
 ## Integrations
 
+[Choose a smaller build or extend the agent](tools/README.md). Build just the commands you use, connect to a remote workspace, install a local extension or embed the terminal in a browser.
+
 | Where | How |
 | --- | --- |
 | Scripts and CI | Read `final_output` from `ask --json` or follow events with `ask --json-stream`. Limit a run with `--max-cost`, `--max-steps` or `--max-time`. |
@@ -159,7 +167,7 @@ Use the executable in `build/` to try your changes. Your shell may still find an
 
 A good first contribution is a small reproduction of a terminal glitch. Include your OS, terminal, window size and the shortest sequence of keystrokes that triggers it. [Open an issue](https://github.com/galfrevn/typ0/issues) or send a pull request. We're especially interested in Linux testing, Markdown rendering and ways to reduce startup time or binary size.
 
-Before opening a pull request, read [AGENTS.md](AGENTS.md), [build your changes](#build-from-source) and describe how you verified them. For performance changes, include before and after measurements on the same machine.
+The [contributing guide](CONTRIBUTING.md) has first tasks, local checks that work without a model key, and tips for reporting results.
 
 The agent lives in [src/](src/). The [C code](csrc/) handles system calls and networking. The [packer](tools/pack/) compresses the executable and, on macOS, unpacks code as it runs.
 

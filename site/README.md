@@ -13,7 +13,8 @@ A push to `main` publishes it on https://typ0.sh: Vercel runs the same build.
   It stops when the text or the function it changes is not there any more. `check.ts` stops when `src/term/host.ts` lacks a function.
 - `public/typ0.wasm`: the program itself. Rebuild it with `wasm/build.sh` after changing `../src`.
 - `bench/`: measurements, versions and the [benchmark procedure](#benchmarks).
-- `public/install.md`: what the agent prompt points to. The page also serves `../tools/install.sh`. Both download the latest GitHub release.
+- [Will it run?](ports.html) is served at `/ports/`. Its searchable table uses [reference builds and device reports](public/ports.js). Update the byte counts from measured binaries and keep cross-builds, emulation and hardware results labeled separately.
+- [Installation instructions](public/install.md) are served at `/install.md`. The site build copies the [shell installer](../tools/install.sh) to `/install.sh` and renders the [PowerShell installer](../tools/install.ps1) at `/install.ps1` using the product name from `../src/main.blood`. Each installer checks the matching executable against the latest release's `SHA256SUMS`. Deploying the site does not publish release assets.
 
 ## Benchmarks
 
@@ -37,3 +38,5 @@ python3 bench/compare.py "$AGENT_BIN" "$FX_BIN" "$PI_BIN" "$OPENCODE_BIN" "$CODE
 Check versions, SHA-256 digests and samples before replacing `bench/compare.json`. Run `bun run build` to regenerate `src/data.json`, then update the root README table from the same run.
 
 The [earlier fx run](bench/results.md) uses version 0.2.0 and a different setup. Its stream, shell, request and long-session numbers apply only to those two builds.
+
+The [native preview benchmark](../tools/benchmark.py) runs separately on Windows or Android. It measures time to a model marker in the Windows console or `/help` in a Termux pseudo-terminal, then reads the main process's working set or `VmRSS` two seconds later. Keep these results separate from the macOS comparison above.

@@ -1,18 +1,35 @@
 # Install typ0
 
-typ0 is a coding agent for the terminal: one binary of under 300 KB. These steps are for a coding agent installing it for someone.
-A person can run the command in step 2.
+This terminal coding agent ships as one executable under 300 KB. Install it for the current user without administrator access.
 
-1. Check the platform with `uname -sm`. There are builds for `Darwin arm64`, `Linux x86_64` and `Linux aarch64`. On anything else, stop and say so.
-2. Run the installer. It downloads the latest release from GitHub, checks its SHA-256 and writes `~/.local/bin/typ0`. It does not use sudo.
+## Check the target
 
-       curl -fsSL https://typ0.sh/install.sh | sh
+- On macOS or Linux, run `uname -sm`. The standard builds support Apple silicon on macOS 15+ and Linux x86_64 or ARM64 with glibc and libcurl.
+- On Alpine, choose the matching musl build. On Android, use ARM64 Termux with curl, CA certificates, Bash, Git and coreutils. Keep the executable in Termux's private home directory.
+- On Windows 10 or later, use PowerShell on x64 or ARM64 with the system curl.exe and a terminal that supports VT output.
 
-3. Check it with `~/.local/bin/typ0 --version`.
-4. If the installer said to add `~/.local/bin` to PATH, ask before you edit a shell profile.
-5. typ0 needs a model: a key of the Vercel AI Gateway, OpenAI, Anthropic, Google or another provider, a ChatGPT subscription, or a model on the same machine.
-   Do not ask for the key or type it yourself. Tell the person to run `typ0` and choose from the list, or `typ0 login chatgpt` for the subscription.
+Alpine, Android and Windows are previews. Before installing a preview, confirm that the latest GitHub release lists the matching executable in `SHA256SUMS`. If it is missing, use the source build instructions in the repository's `tools/` directory or report that the release is unavailable.
 
-To update, run `~/.local/bin/typ0 upgrade`, or step 2 again for a version before 0.1.0. To remove it, delete `~/.local/bin/typ0`. Settings are in `~/.typ0/`.
+## Install and verify
 
-Source: https://github.com/galfrevn/typ0
+Both installers select a matching executable, verify its SHA-256 against the release manifest and install it in the user's `.local/bin` directory. Use the installer for the current operating system.
+
+On macOS, Linux or Termux, run
+
+```sh
+curl -fsSL https://typ0.sh/install.sh | sh
+```
+
+Check the result with `~/.local/bin/typ0 --version`.
+
+On Windows, download the [PowerShell installer](/install.ps1) from the same site as this guide. Review it and run `.\install.ps1` from the download folder. Use the installed executable path printed by the installer to check `--version`.
+
+If the installation directory is missing from PATH, ask before changing the user's environment or shell profile. Rerun the installer to update. To uninstall, remove the executable. Leave the user's settings and sessions intact.
+
+## Connect a model
+
+Let the user configure their own credentials. Never ask them to paste a secret into chat. The standard builds offer a provider menu on first launch and support `typ0 login chatgpt`.
+
+On Windows, use AI Gateway or a local OpenAI-compatible streaming server with `--base http://127.0.0.1:PORT/v1 -m MODEL`. Windows asks before interactive tool use. F8 approves one call and Esc declines it. Commands run without a sandbox by default. Android has no command sandbox.
+
+[Source and platform guides](https://github.com/galfrevn/typ0)

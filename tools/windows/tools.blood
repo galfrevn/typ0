@@ -1,0 +1,751 @@
+/// The caller must approve every invocation before dispatch.
+namespace app.wintools
+
+pub extern service Native {
+    fn full(@ptr name: [u16], n: u32, @ptr mut data: [u16], part: u64) -> u32 = "GetFullPathNameW";
+    fn final(h: u64, @ptr mut data: [u16], n: u32, flags: u32) -> u32 = "GetFinalPathNameByHandleW";
+    fn compare(@ptr a: [u16], na: i32, @ptr b: [u16], nb: i32, fold: i32) -> i32 = "CompareStringOrdinal";
+    fn attr(@ptr name: [u16]) -> u32 = "GetFileAttributesW";
+    fn stat(@ptr name: [u16], level: u32, @ptr mut info: [u32]) -> i32 = "GetFileAttributesExW";
+    fn folder(@ptr name: [u16], attrs: u64) -> i32 = "CreateDirectoryW";
+    fn first(@ptr mask: [u16], @ptr mut data: [u16]) -> u64 = "FindFirstFileW";
+    fn next(search: u64, @ptr mut data: [u16]) -> i32 = "FindNextFileW";
+    fn finish(search: u64) -> i32 = "FindClose";
+    fn open(@ptr name: [u16], access: u32, share: u32, attrs: u64, creation: u32, flags: u32, template: u64) -> u64 = "CreateFileW";
+    fn remove(@ptr path: [u16]) -> i32 = "DeleteFileW";
+    fn rename(@ptr from: [u16], @ptr to: [u16], flags: u32) -> i32 = "MoveFileExW";
+    fn write(h: u64, @ptr data: [u8], n: u32, @ptr mut wrote: [u32], ov: u64) -> i32 = "WriteFile";
+    fn read(h: u64, @ptr mut data: [u8], n: u32, @ptr mut got: [u32], ov: u64) -> i32 = "ReadFile";
+    fn close(h: u64) -> i32 = "CloseHandle";
+    fn error() -> u32 = "GetLastError";
+    fn pid() -> u32 = "GetCurrentProcessId";
+    fn system(@ptr mut buffer: [u16], n: u32) -> u32 = "GetSystemDirectoryW";
+    fn pipe(@ptr mut read: [u64], @ptr mut write: [u64], attrs: u64, n: u32) -> i32 = "CreatePipe";
+    fn inherit(h: u64, mask: u32, flags: u32) -> i32 = "SetHandleInformation";
+    fn create(@ptr app: [u16], @ptr mut line: [u16], process: u64, thread: u64, inherit: i32, flags: u32, @ptr env: Option<[u16]>, cwd: u64, @ptr si: [u64], @ptr mut pi: [u64]) -> i32 = "CreateProcessW";
+    fn convert_sid(@ptr name: [u16], @ptr mut sid: [u64]) -> i32 = "ConvertStringSidToSidW";
+    fn equal_sid(a: u64, b: u64) -> i32 = "EqualSid";
+    fn token(process: u64, access: u32, @ptr mut token: [u64]) -> i32 = "OpenProcessToken";
+    fn token_info(token: u64, kind: u32, @ptr mut buf: [u64], bytes: u32, @ptr mut used: [u32]) -> i32 = "GetTokenInformation";
+    fn init(attrs: u64, count: u32, flags: u32, @ptr mut size: [u64]) -> i32 = "InitializeProcThreadAttributeList";
+    fn update(attrs: u64, flags: u32, key: u64, @ptr value: [u64], size: u64, previous: u64, returned: u64) -> i32 = "UpdateProcThreadAttribute";
+    fn discard(attrs: u64) = "DeleteProcThreadAttributeList";
+    fn alloc(flags: u32, bytes: u64) -> u64 = "LocalAlloc";
+    fn free(ptr: u64) -> u64 = "LocalFree";
+    fn env(@ptr key: [u16], @ptr mut buf: [u16], size: u32) -> u32 = "GetEnvironmentVariableW";
+    fn group(attrs: u64, name: u64) -> u64 = "CreateJobObjectW";
+    fn limits(h: u64, kind: i32, @ptr info: [u64], size: u32) -> i32 = "SetInformationJobObject";
+    fn assign(h: u64, process: u64) -> i32 = "AssignProcessToJobObject";
+    fn resume(thread: u64) -> u32 = "ResumeThread";
+    fn terminate(h: u64, code: u32) -> i32 = "TerminateProcess";
+    fn wait(h: u64, ms: u32) -> u32 = "WaitForSingleObject";
+    fn exit_code(h: u64, @ptr mut code: [u32]) -> i32 = "GetExitCodeProcess";
+    fn peek(h: u64, data: u64, n: u32, got: u64, @ptr mut ready: [u32], left: u64) -> i32 = "PeekNamedPipe";
+    fn now() -> u64 = "GetTickCount64";
+}
+
+priv const CAP: u64 = 1_048_576
+priv const OUTPUT: u64 = 40_960
+priv const INVALID: u32 = 0xffffffff
+
+pub struct Child {
+    priv group: u64 = 0
+    priv process: u64 = 0
+    priv input: u64 = 0
+    priv output: u64 = 0
+    priv sent: u64 = 0
+    priv data: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+priv fn drop_handle(h: u64) needs { Native } {
+    if h != 0 && h != std.u64.MAX { let _ = Native.close(h) }
+}
+
+pub fn close(child: Child) needs { Native } {
+    drop_handle(child.group)
+    drop_handle(child.process)
+    drop_handle(child.input)
+    drop_handle(child.output)
+}
+
+// TokenAppContainerSid includes a pointer into the supplied buffer.
+priv fn isolated(process: u64, sid: u64) -> bool needs { Native } {
+    let handle: [u64; 1] = [0]
+    if Native.token(process, 8, mut handle) == 0 { return false }
+    defer drop_handle(handle[0])
+    let data: [u64; 16] = [0; 16]
+    let used: [u32; 1] = [0]
+    Native.token_info(handle[0], 31, mut data, 128, mut used) != 0 && data[0] != 0 && Native.equal_sid(data[0], sid) != 0
+}
+
+priv fn environment(path: str) -> Vec<u16> needs { Native } {
+    let text = "ComSpec=$path\\cmd.exe\x00"
+    let buf: [u16; 32768] = [0; 32768]
+    // Windows redirects the profile and temp paths for the AppContainer.
+    for key in ["LOCALAPPDATA", "Path", "SystemRoot", "TEMP", "TMP", "USERPROFILE"] {
+        let n = Native.env(std.sys.utf8_to_utf16_nul(key), mut buf, 32768)
+        if n == 0 || n >= 32768 { return [] }
+        let value = std.sys.utf16_slice_to_utf8(buf) ?? return []
+        text.push("$key=$value\x00")
+    }
+    std.sys.utf8_to_utf16_nul(text)
+}
+
+@inline(never)
+priv fn container(sandbox: str, path: str, exe: [u16], mut line: [u16], mut si: [u64], mut pi: [u64]) -> bool needs { Native } {
+    let sid: [u64; 1] = [0]
+    if !sandbox.starts_with("S-1-15-2-") || Native.convert_sid(std.sys.utf8_to_utf16_nul(sandbox), mut sid) == 0 { return false }
+    defer { let _ = Native.free(sid[0]) }
+    let bytes: [u64; 1] = [0]
+    let _ = Native.init(0, 2, 0, mut bytes)
+    let list = Native.alloc(0, bytes[0])
+    if list == 0 { return false }
+    defer { let _ = Native.free(list) }
+    if Native.init(list, 2, 0, mut bytes) == 0 { return false }
+    defer Native.discard(list)
+    // SECURITY_CAPABILITIES without network capabilities. Inherit stdout and NUL.
+    let caps: [u64; 3] = [sid[0], 0, 0]
+    let handles: [u64; 2] = [si[10], si[11]]
+    if Native.update(list, 0, 0x20009, caps, 24, 0, 0) == 0 || Native.update(list, 0, 0x20002, handles, 16, 0, 0) == 0 { return false }
+    let vars = environment(path)
+    if vars.is_empty() { return false }
+    si[0] = 112
+    si[13] = list
+    if Native.create(exe, mut line, 0, 0, 1, 0x08080404, .Some(vars.view_of()), 0, si, mut pi) == 0 { return false }
+    if isolated(pi[0], sid[0]) { return true }
+    let _ = Native.terminate(pi[0], 1)
+    drop_handle(pi[1])
+    drop_handle(pi[0])
+    false
+}
+
+pub fn start(command: str, input: bool) -> Result<Child, str> needs { Native } {
+    spawn(command, input, "")
+}
+
+@derive(Copy) priv struct Pipes {
+    stdin: u64 = 0
+    stdout: u64 = 0
+    null: u64 = 0
+}
+
+priv fn redirect(mut child: Child, mut io: Pipes, input: bool) -> bool needs { Native } {
+    // Kill the entire tree on timeout, session exit or unexpected parent death.
+    let info: [u64; 18] = [0; 18]
+    info[2] = 0x2000
+    if child.group == 0 || Native.limits(child.group, 9, info, 144) == 0 { return false }
+    let rx: [u64; 1] = [0]
+    let tx: [u64; 1] = [0]
+    if Native.pipe(mut rx, mut tx, 0, 65536) == 0 { return false }
+    child.output = rx[0]
+    io.stdout = tx[0]
+    io.null = Native.open(std.sys.utf8_to_utf16_nul("NUL"), 0xc0000000, 3, 0, 3, 128, 0)
+    if io.null == std.u64.MAX { return false }
+    if Native.inherit(io.stdout, 1, 1) == 0 || Native.inherit(io.null, 1, 1) == 0 { return false }
+    if input {
+        if Native.pipe(mut rx, mut tx, 0, 65536) == 0 { return false }
+        child.input = tx[0]
+        io.stdin = rx[0]
+        if Native.inherit(io.stdin, 1, 1) == 0 { return false }
+    }
+    true
+}
+
+priv fn spawn(command: str, input: bool, sandbox: str) -> Result<Child, str> needs { Native } {
+    if command.trim_view().is_empty() || command.len() > 8100 || command.contains("\x00") || command.contains("\r") || command.contains("\n") {
+        return .Err("Expected one cmd.exe command, up to 8100 bytes")
+    }
+    let sys: [u16; 512] = [0; 512]
+    let n = Native.system(mut sys, 512)
+    if n == 0 || n >= 512 { return .Err("Missing system directory") }
+    let path = std.sys.utf16_slice_to_utf8(sys) ?? return .Err("Invalid system directory")
+    let io = Pipes {}
+    let child = Child { group: Native.group(0, 0) }
+    defer {
+        drop_handle(io.stdin)
+        drop_handle(io.stdout)
+        drop_handle(io.null)
+    }
+    if !redirect(mut child, mut io, input) {
+        close(child)
+        return .Err("Cannot create process group or pipes")
+    }
+    let exe = std.sys.utf8_to_utf16_nul("$path\\cmd.exe")
+    let line = std.sys.utf8_to_utf16_nul("cmd.exe /d /s /c \"$command\"")
+    // STARTUPINFOW, STARTF_USESTDHANDLES. Keep stderr out of the MCP channel.
+    let si: [u64; 14] = [0; 14]
+    si[0] = 104
+    si[7] = 0x10000000000
+    si[10] = if input { io.stdin } else { io.null }
+    si[11] = io.stdout
+    si[12] = if input { io.null } else { io.stdout }
+    let pi: [u64; 3] = [0; 3]
+    let args: [u16] = line.slice_mut(0, line.len())
+    if sandbox.is_empty() {
+        if Native.create(exe, mut args, 0, 0, 1, 0x08000004, .None, 0, si, mut pi) == 0 { close(child); return .Err("Cannot launch cmd.exe") }
+    } else if input || !container(sandbox, path, exe, mut args, mut si, mut pi) { close(child); return .Err("Cannot start AppContainer") }
+    child.process = pi[0]
+    defer drop_handle(pi[1])
+    if Native.assign(child.group, child.process) == 0 || Native.resume(pi[1]) == INVALID {
+        let _ = Native.terminate(child.process, 1)
+        close(child)
+        return .Err("Cannot contain child process")
+    }
+    .Ok(child)
+}
+
+priv fn write_all(handle: u64, data: [u8]) -> bool needs { Native } {
+    let n: [u32; 1] = [0]
+    data.len() <= CAP && (data.is_empty() || Native.write(handle, data, data.len().to_u32(), mut n, 0) != 0 && n[0].to_u64() == data.len())
+}
+
+pub fn send(mut child: Child, line: str) -> bool needs { Native } {
+    if child.input == 0 || line.len() > 65536 - child.sent { return false }
+    child.sent += line.len()
+    write_all(child.input, line)
+}
+
+// One bounded read. Caller polls again when the pipe is empty.
+priv fn pump(mut c: Child) -> bool needs { Native } {
+    let n: [u32; 1] = [0]
+    if Native.peek(c.output, 0, 0, 0, mut n, 0) == 0 || n[0] == 0 { return false }
+    let b: [u8; 8192] = [0; 8192]
+    let size = std.num.min(n[0], 8192)
+    if Native.read(c.output, mut b, size, mut n, 0) == 0 || n[0] == 0 || n[0] > size { return false }
+    c.data.push_bytes(b[..n[0].to_u64()])
+    true
+}
+
+pub fn receive(mut child: Child, timeout_ms: u64, ui: app.winconsole.Console) -> Result<str, str> needs { app.winconsole.Terminal, std.sys.Stdio, Native } {
+    let from = Native.now()
+    let at: u64 = 0
+    loop {
+        let end = std.bytes.find_byte(child.data.view_of(), at, child.data.len(), '\n')
+        if end > CAP { return .Err("MCP reply too long") }
+        if end < child.data.len() {
+            let line = std.text.from_utf8_slice(child.data.view_of()[..end]) ?? return .Err("Invalid MCP text")
+            child.data.consume(end + 1)
+            return .Ok(line)
+        }
+        at = end
+        if app.winconsole.interrupted(ui) { return .Err("cancelled") }
+        if Native.now() - from >= timeout_ms { return .Err("MCP timeout") }
+        if !pump(mut child) && Native.wait(child.process, 10) != 258 && !pump(mut child) { return .Err("MCP closed") }
+    }
+}
+
+priv fn shell(cmd: str, timeout: u64, ui: app.winconsole.Console) -> Result<str, str> needs { app.winconsole.Terminal, std.sys.Stdio, Native } {
+    let c = spawn(cmd, false, ui.sandbox)?
+    defer close(c)
+    let from = Native.now()
+    let code: [u32; 1] = [0]
+    let cut = false
+    loop {
+        if app.winconsole.interrupted(ui) { return .Err("cancelled") }
+        if Native.now() - from >= timeout { return .Err("Command timed out") }
+        if pump(mut c) {
+            if c.data.len() > OUTPUT { cut = true; c.data.truncate(OUTPUT) }
+        } else if Native.wait(c.process, 10) != 258 && !pump(mut c) {
+            break
+        }
+    }
+    if Native.exit_code(c.process, mut code) == 0 { return .Err("Cannot read exit status") }
+    let out = std.text.from_utf8_lossy(c.data.view_of())
+    if cut { out.push("\n[truncated]") }
+    if code[0] != 0 { .Err("Exit ${code[0]}\n$out") } else { .Ok(out) }
+}
+
+pub fn schemas() -> str {
+    let base = r#"{"type":"function","function":{"name":"read","parameters":{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer"},"limit":{"type":"integer"},"ranges":{"type":"string"},"outline":{"type":"boolean"}},"required":["path"]}}},{"type":"function","function":{"name":"write","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"},"then":{"type":"string","description":"cmd.exe command after a successful write"}},"required":["path","content"]}}},{"type":"function","function":{"name":"edit","description":"Replace old_text with new_text. Read first.","parameters":{"type":"object","properties":{"path":{"type":"string"},"old_text":{"type":"string"},"new_text":{"type":"string"},"all":{"type":"boolean"},"then":{"type":"string","description":"cmd.exe command after a successful edit"},"edits":{"type":"array","items":{"type":"object","properties":{"old_text":{"type":"string"},"new_text":{"type":"string"}},"required":["old_text","new_text"]}}},"required":["path"]}}},{"type":"function","function":{"name":"list","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}},{"type":"function","function":{"name":"glob","description":"Find files by pattern. path is a folder.","parameters":{"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"}},"required":["pattern"]}}},{"type":"function","function":{"name":"grep","description":"Search by regular expression.","parameters":{"type":"object","properties":{"path":{"type":"string"},"pattern":{"type":"string"},"glob":{"type":"string"},"ignore_case":{"type":"boolean"},"max":{"type":"integer"},"context":{"type":"integer"}},"required":["pattern"]}}},{"type":"function","function":{"name":"bash","description":"Run a Windows cmd.exe command in the project folder.","parameters":{"type":"object","properties":{"command":{"type":"string"},"timeout_ms":{"type":"integer"}},"required":["command"]}}}"#
+    let jobs = r#"{"type":"function","function":{"name":"job","description":"Manage session jobs using cmd.exe.","parameters":{"type":"object","properties":{"action":{"type":"string","enum":["start","list","read","stop"]},"command":{"type":"string"},"name":{"type":"string"},"until":{"type":"string"},"id":{"type":"integer"}},"required":["action"]}}}"#
+    "$base,$jobs,${app.rules.schema()},${app.skills.schema()}"
+}
+
+priv struct Job {
+    id: u64
+    label: str
+    child: Child
+}
+
+pub struct Jobs {
+    priv items: Vec<Job> = []
+    priv next: u64 = 0
+}
+
+pub fn Jobs.new() -> Jobs { Jobs {} }
+
+pub fn poll(mut jobs: Jobs) -> bool needs { Native } {
+    let active = false
+    for item in mut jobs.items {
+        drain(mut item.child)
+        if Native.wait(item.child.process, 0) == 258 { active = true }
+    }
+    active
+}
+
+pub fn stop(mut jobs: Jobs) needs { Native } {
+    for item in jobs.items { close(item.child) }
+    jobs.items.clear()
+}
+
+priv fn drain(mut child: Child) needs { Native } {
+    for _ in 0..16 {
+        if !pump(mut child) { break }
+    }
+    if child.data.len() > OUTPUT { child.data.consume(child.data.len() - OUTPUT) }
+}
+
+pub fn job(mut jobs: Jobs, args: str, ui: app.winconsole.Console) -> Result<str, str> needs { app.winconsole.Terminal, std.sys.Stdio, Native } {
+    let action = app.json.text_at(args, "action") ?? ""
+    if action == "start" {
+        if jobs.items.len() >= 6 { return .Err("Job limit reached") }
+        if app.json.bool_at(args, "detach") ?? false { return .Err("Jobs end with this session") }
+        let cmd = app.json.text_at(args, "command") ?? ""
+        let child = spawn(cmd, false, ui.sandbox)?
+        jobs.next += 1
+        let tag = "job ${jobs.next} ${app.json.text_at(args, "name") ?? cmd}"
+        let until = app.json.text_at(args, "until") ?? ""
+        if !until.is_empty() {
+            let from = Native.now()
+            while Native.now() - from < 10000 {
+                if app.winconsole.interrupted(ui) { close(child); return .Err("cancelled") }
+                drain(mut child)
+                if std.text.from_utf8_lossy(child.data.view_of()).contains(until) || Native.wait(child.process, 25) != 258 { break }
+            }
+        }
+        jobs.items.push(Job { id: jobs.next, label: tag.clone(), child })
+        return .Ok("$tag started")
+    }
+    let id = app.json.num_at(args, "id") ?? 0
+    let out = ""
+    for i in 0..jobs.items.len() {
+        if action != "list" && jobs.items[i].id != id { continue }
+        if action == "stop" {
+            let item = jobs.items.swap_remove(i) ?? return .Err("No such job")
+            close(item.child)
+            return .Ok("Stopped ${item.label}")
+        }
+        drain(mut jobs.items[i].child)
+        let done = Native.wait(jobs.items[i].child.process, 0) == 0
+        out.push("${jobs.items[i].label} ${if done { "finished" } else { "running" }}\n")
+        if action == "read" {
+            out.push(std.text.from_utf8_lossy(jobs.items[i].child.data.view_of()))
+            jobs.items[i].child.data.clear()
+            if done {
+                let removed = jobs.items.swap_remove(i) ?? return .Err("No such job")
+                close(removed.child)
+            }
+            return .Ok(out)
+        }
+    }
+    if action == "list" { .Ok(if out.is_empty() { "No jobs." } else { out }) } else { .Err("No such job or action") }
+}
+
+priv fn home() -> str needs { std.sys.Env } {
+    std.sys.Env.var_non_empty("USERPROFILE") ?? std.sys.Env.var_non_empty("HOME") ?? ""
+}
+
+priv fn read(path: str) -> Result<str, str> needs { Native, std.sys.Fs } {
+    let lock = pin(path, false)
+    if lock == 0 { return .Err("Unsafe or missing file") }
+    defer drop_handle(lock)
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path, CAP) ?? return .Err("Expected a regular file up to 1 MiB")
+    let text = data.into_str() ?? return .Err("Invalid UTF-8")
+    if text.contains("\x00") { return .Err("Binary file") }
+    .Ok(text)
+}
+
+pub fn memory() -> str needs { Native, std.sys.Fs, std.sys.Env } {
+    let base = home()
+    if base.is_empty() { return "" }
+    let folder = "$base/.${app.NAME}"
+    let lock = pin(folder, true)
+    if lock == 0 { return "" }
+    defer drop_handle(lock)
+    let .Ok(text) = read("$folder/AGENTS.md") else { return "" }
+    text[..text.floor_char_boundary(std.num.min(text.len(), 16384))].clone()
+}
+
+// Win32 normalizes device names, trailing dots and alternate data streams.
+priv fn valid_part(part: str) -> bool {
+    if part.is_empty() || part.ends_with(".") || part.ends_with(" ") { return false }
+    for i in 0..part.len() {
+        let b = part.byte(i)
+        if b < 32 || b == ':' || b == '"' || b == '?' || b == '*' || b == '<' || b == '>' || b == '|' || b == '\\' || b == '/' { return false }
+    }
+    let head: view str = part[..part.find(".") ?? part.len()]
+    let stem = std.text.ascii_upper_str(head.trim())
+    if stem == "CON" || stem == "NUL" || stem == "AUX" || stem == "PRN" || stem == "CONIN$$" || stem == "CONOUT$$" { return false }
+    if stem.starts_with("COM") || stem.starts_with("LPT") {
+        let suffix: view str = stem[3..]
+        if suffix.len() == 1 && std.text.is_ascii_digit(suffix.byte(0)) || suffix == "¹" || suffix == "²" || suffix == "³" { return false }
+    }
+    !std.text.eq_ignore_ascii_case(part, ".git")
+}
+
+// Wine can report ordinary attributes for a symlink. Check where the handle landed.
+priv fn same_path(h: u64, path: [u16]) -> bool needs { Native } {
+    let a: [u16; 4096] = [0; 4096]
+    let b: [u16; 4096] = [0; 4096]
+    let n = Native.full(path, 4096, mut a, 0)
+    if n == 0 || n >= 4092 || Native.final(h, mut b, 4096, 0) != n + 4 { return false }
+    Native.compare(a, n.to_i32(), b[4..], n.to_i32(), 1) == 2
+}
+
+// Hold the path without share-delete permission until the operation finishes.
+pub fn pin(name: str, folder: bool) -> u64 needs { Native } {
+    let path = std.sys.utf8_to_utf16_nul(name)
+    let h = Native.open(path, 128, 3, 0, 3, 0x02200000, 0)
+    if h == std.u64.MAX { return 0 }
+    let mask: u32 = if folder { 16 } else { 0 }
+    if Native.attr(path) & 0x410 != mask || !same_path(h, path) { drop_handle(h); return 0 }
+    h
+}
+
+priv fn guarded(path: str, create: bool, mut held: Vec<u64>) -> Result<u32, str> needs { Native } {
+    if path.is_empty() || path.len() > 2048 { return .Err("Invalid path") }
+    if path == "." { return .Ok(16) }
+    let parts = path.split("/")
+    if parts.len() > 64 { return .Err("Path too deep") }
+    for part in parts { if !valid_part(part) { return .Err("Use a relative project path without device names or ..") } }
+    let dir = ""
+    for i in 0..parts.len() - 1 {
+        if i > 0 { dir.push("/") }
+        dir.push(parts[i])
+        let h = pin(dir, true)
+        if h == 0 && create && Native.folder(std.sys.utf8_to_utf16_nul(dir), 0) != 0 { h = pin(dir, true) }
+        if h == 0 { return .Err("Unsafe or missing directory") }
+        held.push(h)
+    }
+    let wide = std.sys.utf8_to_utf16_nul(path)
+    let attr = Native.attr(wide)
+    if attr == INVALID {
+        if create && Native.error() == 2 { return .Ok(0) }
+        return .Err("Path not found")
+    }
+    if attr & 0x400 != 0 { return .Err("Reparse point refused") }
+    if create && attr & 16 == 0 {
+        let h = pin(path, false)
+        if h == 0 { return .Err("Unsafe file") }
+        drop_handle(h)
+    }
+    .Ok(attr)
+}
+
+priv fn save(path: str, body: str) -> Result<str, str> needs { Native } {
+    if body.len() > CAP || body.contains("\x00") { return .Err("Expected text up to 1 MiB") }
+    let tmp = std.sys.utf8_to_utf16_nul("$path.${Native.pid()}.${Native.now()}.tmp")
+    let file = Native.open(tmp, 0x40000000, 0, 0, 1, 128, 0)
+    if file == std.u64.MAX { return .Err("Cannot stage file") }
+    let ok = write_all(file, body)
+    if Native.close(file) == 0 || !ok || Native.rename(tmp, std.sys.utf8_to_utf16_nul(path), 1) == 0 {
+        let _ = Native.remove(tmp)
+        return .Err("Cannot save file")
+    }
+    .Ok("Saved $path")
+}
+
+priv fn remember(args: str) -> Result<str, str> needs { Native, std.sys.Fs, std.sys.Env } {
+    let base = home()
+    let note = (app.json.text_at(args, "note") ?? "").trim()
+    if base.is_empty() || note.is_empty() || note.len() > 500 || note.contains("\n") || note.contains("\r") { return .Err("Expected a single note up to 500 bytes") }
+    let folder = "$base/.${app.NAME}"
+    let _ = Native.folder(std.sys.utf8_to_utf16_nul(folder), 0)
+    let lock = pin(folder, true)
+    if lock == 0 { return .Err("Cannot open settings folder") }
+    defer drop_handle(lock)
+    let path = "$folder/AGENTS.md"
+    let wide = std.sys.utf8_to_utf16_nul(path)
+    let existing = Native.attr(wide)
+    let text = if existing == INVALID && Native.error() == 2 { "" } else { read(path)? }
+    let line = "- $note\n"
+    if text.contains(line) { return .Ok("Already saved") }
+    if !text.is_empty() && !text.ends_with("\n") { text.push("\n") }
+    text.push(line)
+    if text.len() > 16384 { return .Err("Memory full") }
+    save(path, text)
+}
+
+priv fn skill(args: str) -> Result<str, str> needs { Native, std.sys.Fs, std.sys.Env } {
+    let name = app.json.text_at(args, "name") ?? ""
+    if name.len() > 255 || !valid_part(name) { return .Err("Invalid skill name") }
+    for base in [".", home()] {
+        if base.is_empty() { continue }
+        for root in [".agents", ".claude", ".${app.NAME}"] {
+            let parent = pin("$base/$root", true)
+            if parent == 0 { continue }
+            defer drop_handle(parent)
+            let skills = pin("$base/$root/skills", true)
+            if skills == 0 { continue }
+            defer drop_handle(skills)
+            let dir = "$base/$root/skills/$name"
+            let lock = pin(dir, true)
+            if lock == 0 { continue }
+            defer drop_handle(lock)
+            let body = read("$dir/SKILL.md")?
+            return .Ok(body[..body.floor_char_boundary(std.num.min(OUTPUT, body.len()))].clone())
+        }
+    }
+    .Err("Skill not found")
+}
+
+// Limit both the number of passes and the size of a repeated replacement.
+priv fn patch(move body: str, args: str) -> Result<str, str> {
+    let edits = app.edits.parse(args)?
+    if edits.len() > 32 { return .Err("At most 32 edits") }
+    for edit in edits {
+        let crlf = body.contains("\r\n")
+        let old = if crlf { edit.old.replace("\r\n", "\n").replace("\n", "\r\n") } else { edit.old.replace("\r\n", "\n") }
+        let new = if crlf { edit.fresh.replace("\r\n", "\n").replace("\n", "\r\n") } else { edit.fresh.replace("\r\n", "\n") }
+        if old.is_empty() || old == new { return .Err("Empty or unchanged edit") }
+        let out = std.bytes.Bytes.new()
+        let at: u64 = 0
+        loop {
+            let found = body.find_from(old, at) ?? break
+            if at > 0 && !edit.all { return .Err("Ambiguous edit, include more context") }
+            if out.len() + (found - at) + new.len() > CAP { return .Err("Result exceeds 1 MiB") }
+            out.push_str(body[at..found])
+            out.push_str(new)
+            at = found + old.len()
+        }
+        if at == 0 { return .Err("old_text not found") }
+        if out.len() + body.len() - at > CAP { return .Err("Result exceeds 1 MiB") }
+        out.push_str(body[at..])
+        body = out.into_str_lossy()
+    }
+    .Ok(body)
+}
+
+pub fn execute(name: str, args: str, ui: app.winconsole.Console) -> Result<str, str> needs { app.winconsole.Terminal, std.sys.Stdio, Native, std.sys.Fs, std.sys.Env } {
+    if !app.json.is_object(args) { return .Err("Invalid tool arguments") }
+    if name == "bash" {
+        let ms = app.json.num_at(args, "timeout_ms") ?? 0
+        let timeout = if ms == 0 { 120000 } else { std.num.min(ms, 600000) }
+        return shell(app.json.text_at(args, "command") ?? "", timeout, ui)
+    }
+    if name == "remember" { return remember(args) }
+    if name == "skill" { return skill(args) }
+    let path = (app.json.text_at(args, "path") ?? ".").replace("\\", "/")
+    if path.starts_with("./") { path = if path.len() == 2 { "." } else { path[2..].clone() } }
+    let lookup = name == "list" || name == "glob" || name == "grep"
+    if lookup && path.ends_with("/") && path.len() > 1 { path = path[..path.len() - 1].clone() }
+    let content = if name == "write" { app.json.text_at(args, "content") ?? return .Err("Missing content") } else { "" }
+    if content.contains("\x00") { return .Err("Binary file") }
+    let held: Vec<u64> = []
+    defer { for i in 0..held.len() { drop_handle(held[i]) } }
+    let dir = guarded(path, name == "write", mut held)? & 16 != 0
+    if lookup { return app.search.win_search(name, path, args, dir, ui) }
+    if dir { return .Err("Expected a file") }
+    if name == "read" { return app.files.win_page(read(path)?, args, path) }
+    if name == "write" || name == "edit" {
+        let then = app.json.text_at(args, "then") ?? ""
+        let text = if name == "write" { content } else { patch(move read(path)?, args)? }
+        let saved = save(path, text)?
+        if then.is_empty() { return .Ok(saved) }
+        for i in 0..held.len() { drop_handle(held[i]) }
+        held.clear()
+        return match shell(then, 120000, ui) {
+            .Ok(out) => .Ok("$saved\n$out"),
+            .Err(e) if e == "cancelled" => .Err("cancelled"),
+            .Err(e) => .Err("$saved\n$e"),
+        }
+    }
+    .Err("Unknown tool")
+}
+
+// Keep the shared regex VM and glob matcher without pulling in the POSIX reader.
+namespace app.search
+
+priv struct WinScan {
+    operation: str
+    globs: Globs
+    re: Regex
+    g: Grep
+    cancelled: bool = false
+    seen: u64 = 0
+    bytes: u64 = 0
+    until: u64
+    rules: Vec<IgnoreRule> = []
+}
+
+priv fn win_grep(mut scan: WinScan, path: str, ui: app.winconsole.Console) needs { app.winconsole.Terminal, app.wintools.Native, std.sys.Stdio, std.sys.Fs } {
+    let lock = app.wintools.pin(path, false)
+    if lock == 0 { return }
+    defer { let _ = app.wintools.Native.close(lock) }
+    let file = std.sys.Fs.read_regular_bounded_nofollow(path, 1_048_576) ?? return
+    let text = file.view_of()
+    scan.bytes += text.len()
+    if std.bytes.find_byte(text, 0, std.num.min(text.len(), BINARY_PROBE), 0) < std.num.min(text.len(), BINARY_PROBE) { return }
+    if scan.re.has_lit && lit_at(scan.re, text) >= text.len() { return }
+    let pos: u64 = 0
+    let line: u64 = 0
+    let done: u64 = 0
+    let after: u64 = 0
+    while pos < text.len() && !scan.g.cut {
+        let at = pos
+        let end = std.bytes.next_line(text, mut pos)
+        line += 1
+        if line % 1024 == 0 {
+            scan.cancelled = app.winconsole.interrupted(ui)
+            if scan.cancelled || app.wintools.Native.now() >= scan.until { scan.g.cut = true; break }
+        }
+        if !line_matches(scan.re, text[at..end], mut scan.g.vm) {
+            if after > 0 {
+                grep_row(mut scan.g, text, path, line, at, end, '-')
+                after -= 1
+                done = pos
+            }
+            continue
+        }
+        if scan.g.shown >= scan.g.max { scan.g.cut = true; break }
+        let back = at
+        let lines: u64 = 0
+        while lines < scan.g.ctx && back > done {
+            back -= 1
+            while back > done && text[back - 1] != '\n' { back -= 1 }
+            lines += 1
+        }
+        while back < at {
+            let from = back
+            let to = std.bytes.next_line(text, mut back)
+            grep_row(mut scan.g, text, path, line - lines, from, to, '-')
+            lines -= 1
+        }
+        grep_row(mut scan.g, text, path, line, at, end, ':')
+        scan.g.shown += 1
+        after = scan.g.ctx
+        done = pos
+    }
+}
+
+priv fn win_fit(g: Globs, path: str, base: u64) -> bool {
+    if g.take.is_empty() && g.leave.is_empty() { return true }
+    let rel: view str = path[base..]
+    let hit = g.take.is_empty()
+    for p in g.take { hit = hit || path_matches(p, rel) || path_matches(p, path) }
+    for p in g.leave { hit = hit && !path_matches(p, rel) && !path_matches(p, path) }
+    hit
+}
+
+priv fn win_folder(mut scan: WinScan, dir: str, base: u64, depth: u64, ui: app.winconsole.Console) -> bool needs { app.winconsole.Terminal, std.sys.Stdio, app.wintools.Native, std.sys.Fs } {
+    let lock = app.wintools.pin(dir, true)
+    if lock == 0 { return false }
+    defer { let _ = app.wintools.Native.close(lock) }
+    let listing = scan.operation == "list"
+    let prefix = if dir == "." { "" } else { "$dir/" }
+    let old = scan.rules.len()
+    defer scan.rules.truncate(old)
+    if !listing {
+        let ignore = "$prefix.gitignore"
+        let info: [u32; 9] = [0; 9]
+        if app.wintools.Native.stat(std.sys.utf8_to_utf16_nul(ignore), 0, mut info) != 0 &&
+            info[0] & 0x410 == 0 && info[7] == 0 && info[8] <= 65536 {
+            let file = app.wintools.pin(ignore, false)
+            if file != 0 {
+                load_gitignore(ignore, prefix.len(), mut scan.rules)
+                let _ = app.wintools.Native.close(file)
+            }
+        }
+    }
+    // WIN32_FIND_DATAW.cFileName starts at byte 44.
+    let data: [u16; 296] = [0; 296]
+    let h = app.wintools.Native.first(std.sys.utf8_to_utf16_nul("$prefix*"), mut data)
+    if h == std.u64.MAX { return app.wintools.Native.error() == 2 }
+    defer { let _ = app.wintools.Native.finish(h) }
+    loop {
+        if scan.seen % 16 == 0 && app.winconsole.interrupted(ui) { scan.cancelled = true; scan.g.cut = true }
+        if scan.seen > 50000 || scan.bytes > 67108864 || app.wintools.Native.now() >= scan.until { scan.g.cut = true }
+        if scan.g.cut { break }
+        scan.seen += 1
+        let item = std.sys.utf16_slice_to_utf8(data[22..282]) ?? ""
+        let folder = data[0] & 16 != 0
+        if !item.is_empty() && item != "." && item != ".." && data[0] & 0x400 == 0 && !std.text.eq_ignore_ascii_case(item, ".git") {
+            let path = "$prefix$item"
+            if listing {
+                scan.g.out.push_str(item)
+                if folder { scan.g.out.push_byte('/') }
+                scan.g.out.push_byte('\n')
+                scan.g.shown += 1
+            } else if path.len() <= 2048 && !is_ignored(scan.rules, path, item, folder) {
+                if folder {
+                    if depth < 64 { let _ = win_folder(mut scan, path, base, depth + 1, ui) }
+                } else if win_fit(scan.globs, path, base) {
+                    if scan.operation == "glob" {
+                        scan.g.out.push_str(path)
+                        scan.g.out.push_byte('\n')
+                        scan.g.shown += 1
+                    } else if !app.permit.path_secret(path) {
+                        win_grep(mut scan, path, ui)
+                    }
+                }
+            }
+            if scan.g.out.len() >= MAX_OUTPUT || scan.g.shown >= scan.g.max { scan.g.cut = true }
+        }
+        if app.wintools.Native.next(h, mut data) == 0 { break }
+    }
+    true
+}
+
+pub fn win_search(name: str, path: str, args: str, dir: bool, ui: app.winconsole.Console) -> Result<str, str> needs { app.winconsole.Terminal, std.sys.Stdio, app.wintools.Native, std.sys.Fs } {
+    let pattern = app.json.text_at(args, "pattern") ?? ""
+    if name != "list" && (pattern.is_empty() || pattern.len() > MAX_PATTERN) { return .Err("Invalid pattern") }
+    let mask = if name == "glob" { pattern.clone() } else { app.json.text_at(args, "glob") ?? "" }
+    if mask.len() > MAX_PATTERN { return .Err("Invalid glob") }
+    let re = if name == "grep" { compile_regex(pattern, app.json.bool_at(args, "ignore_case") ?? false) } else { Regex{} }
+    if !re.odd.is_empty() { return .Err("Unsupported regular expression") }
+    let max = if name == "list" { MAX_ENTRIES } else { std.num.clamp(app.json.num_at(args, "max") ?? MAX_MATCHES, 1, MAX_MATCHES) }
+    let ctx = std.num.min(app.json.num_at(args, "context") ?? 0, GREP_CONTEXT_MAX)
+    let scan = WinScan {
+        operation: name.clone(), globs: parse_globs(mask, "."), re,
+        g: Grep { max, ctx }, until: app.wintools.Native.now() + 10000,
+    }
+    if dir {
+        let base = if path == "." { 0u64 } else { path.len() + 1 }
+        if !win_folder(mut scan, path, base, 0, ui) { return .Err("Cannot search folder") }
+    } else if name == "grep" { win_grep(mut scan, path, ui) }
+    else { return .Err("Expected a folder") }
+    if scan.cancelled { return .Err("cancelled") }
+    if scan.g.cut { scan.g.out.push_str("[truncated]\n") }
+    if scan.g.out.is_empty() { return .Ok(if name == "list" { "(empty)" } else { "No matches" }) }
+    .Ok(scan.g.out.into_str_lossy())
+}
+
+namespace app.files
+
+pub fn win_page(text: str, args: str, path: str) -> Result<str, str> {
+    let ranges = app.json.text_at(args, "ranges") ?? ""
+    if ranges.len() > 1024 { return .Err("Too many line ranges") }
+    let parts = parts_of(ranges)
+    if !ranges.is_empty() && (parts.is_empty() || parts.len() > 32) { return .Err("Invalid ranges") }
+    let out = std.bytes.Bytes.new()
+    let offset = std.num.max(1u64, app.json.num_at(args, "offset") ?? 1)
+    let limit = app.json.num_at(args, "limit") ?? 0
+    if !parts.is_empty() { offset = 1; limit = 0 }
+    else if want_outline(args, path, text) {
+        let rows = app.outline.of(path, text, OUTLINE_ROWS)
+        if !rows.is_empty() {
+            out.push_str("[outline]\n$rows[first 80 lines]\n")
+            offset = 1
+            limit = OUTLINE_LINES
+        }
+    }
+    let pos: u64 = 0
+    let line: u64 = 0
+    while pos < text.len() {
+        let at = pos
+        let end = std.bytes.next_line(text, mut pos)
+        line += 1
+        if line < offset || !in_parts(parts, line) { continue }
+        if limit > 0 && line - offset >= limit { break }
+        if out.len() + 64 >= 40960 { out.push_str("[continue at line $line]"); break }
+        out.push_u64(line)
+        out.push_byte('\t')
+        let stop = text.floor_char_boundary(std.num.min(end, at + 40960 - out.len()))
+        out.push_str(text[at..stop])
+        if stop < end { out.push_str(" [truncated]") }
+        out.push_byte('\n')
+    }
+    if line == 0 { return .Ok("(empty)") }
+    if line < offset { return .Err("Offset past end of file") }
+    .Ok(out.into_str_lossy())
+}

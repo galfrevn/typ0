@@ -18,6 +18,12 @@ async function stub(name: string, fn: string, code: string) {
   await Bun.write(`${src}/${name}`, [...lines.slice(0, open + 1), code, ...lines.slice(end)].join("\n"))
 }
 
+if (Bun.argv[3] === "embed") {
+  await patch("web.blood", 'PROJECT: str = "/home/you/paperboy"', 'PROJECT: str = "/home/you/project"')
+  // The host needs only the project. An extra file lets it reject a truncated snapshot.
+  await patch("web.blood", "push_tree(HOME, mut left)", "left += 1\n    push_tree(PROJECT, mut left)")
+}
+
 // C becomes a service whose layer forwards to JavaScript, except for the functions that app.web has.
 const own = new Set([...(await read("web.blood")).matchAll(/^pub fn (\w+)/gm)].map(m => m[1]))
 const [head, rest] = (await read("sys.blood")).split("pub extern service C {") as [string, string]

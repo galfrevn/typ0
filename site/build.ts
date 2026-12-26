@@ -32,6 +32,7 @@ await Bun.write("src/data.json", JSON.stringify(data, null, 2) + "\n")
 check(await Bun.file("public/typ0.wasm").bytes())
 await cp("public", out, { recursive: true })
 await cp("../tools/install.sh", out + "/install.sh")
+await Bun.write(out + "/install.ps1", (await Bun.file("../tools/install.ps1").text()).replaceAll("%NAME%", name))
 await cp("src/blood/LICENSE", out + "/licenses/blood.txt")
 await cp("bench/results.md", out + "/bench.txt")
 await cp("bench/compare.json", out + "/compare.json")
@@ -47,10 +48,27 @@ const pre = await Bun.build({ ...shared, entrypoints: ["src/prerender.tsx"], out
 if (!pre.success) throw new AggregateError(pre.logs)
 const media = { matches: false, addEventListener() {}, removeEventListener() {} }
 Object.assign(globalThis, { matchMedia: () => media })
-const { html } = await import(resolve(server, "prerender.js"))
+const { html, portsInk, portsBrand, report, SITE, REPO } = await import(resolve(server, "prerender.js"))
 const hash = async (name: string) => Bun.hash(await Bun.file(`${out}/${name}`).bytes()).toString(36)
-const page = (await Bun.file("index.html").text())
+const css = "Home.css?v=" + await hash("Home.css")
+const page = (await Bun.file("index.html").text()).replaceAll("%NAME%", name)
   .replaceAll("%SIZE%", (agents[0].size / 1000).toFixed(1)).replaceAll("%FRAME%", agents[0].start.toFixed(1))
-  .replace("./Home.css", "./Home.css?v=" + await hash("Home.css")).replace("./Home.js", "./Home.js?v=" + await hash("Home.js"))
+  .replace("./Home.css", "./" + css).replace("./Home.js", "./Home.js?v=" + await hash("Home.js"))
   .replace('<div id="root"></div>', () => `<div id="root">${relative(html())}</div>`)
 await Bun.write(out + "/index.html", page)
+
+await Bun.write(out + "/benchmarks/index.html", report(css, comparison.cpu, runs))
+const ports = (await Bun.file("ports.html").text()).replaceAll("./public/", "../").replaceAll("%REPO%", REPO)
+  .replace("<!-- home-styles -->", `<link rel="stylesheet" href="../${css}">`)
+  .replace("<!-- ink -->", portsInk)
+  .replace(/<img class="mark"[^>]*>/, portsBrand)
+  .replace("../ports.js", "../ports.js?v=" + await hash("ports.js"))
+await Bun.write(out + "/ports/index.html", ports)
+await Bun.write(out + "/robots.txt", `User-agent: *\nAllow: /\nSitemap: ${SITE}/sitemap.xml\n`)
+await Bun.write(out + "/sitemap.xml", `<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <url><loc>${SITE}/</loc></url>
+  <url><loc>${SITE}/benchmarks/</loc></url>
+  <url><loc>${SITE}/ports/</loc></url>
+</urlset>
+`)

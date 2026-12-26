@@ -62,7 +62,7 @@ function Header({ choose }: { choose: (tab: Metric) => void }) {
       <h1 className="hero-title"><span>A <em>tiny</em></span> coding agent</h1>
       <div className="hero-actions">
         <div>
-          <p>Write code, run tests, and review diffs in your terminal. One {size} KB binary, no runtime to install.</p>
+          <p>{project.name} is an open-source terminal coding agent in one {size} KB file. Try fixes in parallel and review the first patch that passes.</p>
           <a className="try-link" href="#try">Try it in your browser ↓</a>
         </div>
         <Install/>
@@ -91,20 +91,17 @@ function measurement(metric: Metric, n: number) {
   return { n: n / 1e6, d: n < 1e7 ? 2 : 1, suffix: " MB" }
 }
 
-function AllResults() {
-  return <details className="bench-results">
-    <summary>all measurements</summary>
-    <table aria-label="Coding agent benchmarks">
-      <thead><tr><th scope="col">agent</th>{metrics.map(([key]) => <th scope="col" key={key}>{columns[key]}</th>)}</tr></thead>
-      <tbody>{agents.map(agent => <tr key={agent.name}>
-        <th scope="row">{agent.name} <span>v{agent.version}</span></th>
-        {metrics.map(([key]) => {
-          const { n, d, suffix } = measurement(key, agent[key])
-          return <td key={key}>{n.toFixed(d)}{suffix}</td>
-        })}
-      </tr>)}</tbody>
-    </table>
-  </details>
+export function ResultsTable() {
+  return <table aria-label="Coding agent benchmarks">
+    <thead><tr><th scope="col">agent</th>{metrics.map(([key]) => <th scope="col" key={key}>{columns[key]}</th>)}</tr></thead>
+    <tbody>{agents.map(agent => <tr key={agent.name}>
+      <th scope="row">{agent.name} <span>v{agent.version}</span></th>
+      {metrics.map(([key]) => {
+        const { n, d, suffix } = measurement(key, agent[key])
+        return <td key={key}>{n.toFixed(d)}{suffix}</td>
+      })}
+    </tr>)}</tbody>
+  </table>
 }
 
 function Benchmarks({ tab, choose }: { tab: Metric; choose: (tab: Metric) => void }) {
@@ -126,13 +123,13 @@ function Benchmarks({ tab, choose }: { tab: Metric; choose: (tab: Metric) => voi
     <div className="bs-rail">
       <h2>benchmarks</h2>
       <p aria-live="polite"><BloodStamp className="bench-stamp"><BloodMetricVal value={rows[0].bloodVal}/></BloodStamp> {notes[tab]}</p>
-      <a className="bs-rail-link" href={`${REPO}/blob/HEAD/site/README.md#benchmarks`}>how we measured <OutArrow/></a>
+      <a className="bs-rail-link" href="./benchmarks/">how we measured <OutArrow/></a>
     </div>
     <div className="bs-body agent-charts">
       <ChartDeck bloodName="" maxRows={rows.length} tabs={metrics} tab={tab} onSelect={choose} onStep={step} ariaLabel="Benchmark metric"
         active={{ rows, workloadCol: "agent", gainCol: `vs ${project.name}`, bloodCol: columns[tab], rivalCol: "version", rivalHead: "",
           rivalTitle: "", footLeft: "lower is better", detailLabel: "raw data", detailHref: "./compare.json" }}/>
-      <AllResults/>
+      <details className="bench-results"><summary>all measurements</summary><ResultsTable/></details>
     </div>
   </section>
 }

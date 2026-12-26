@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>In-memory workspace</title>
+<link rel="stylesheet" href="./xterm.css">
+<style>
+  body { margin: 5vh auto; max-width: 48rem; padding: 0 1rem; background: #111; color: #eee; font: 16px/1.5 system-ui }
+  #screen { background: black; padding: 1rem }
+  pre { white-space: pre-wrap }
+</style>
+<h1>In-memory workspace</h1>
+<p>Try <code>!cat notes.txt</code>, then <code>!echo done &gt;&gt; notes.txt</code>. Press Ctrl+D to see the final text.</p>
+<div id="screen"></div>
+<pre id="status">Starting the offline terminal…</pre>
+<script type="module">
+  import { create, supported } from "./agent.mjs"
+  import { Terminal } from "./xterm.mjs"
+
+  const status = document.querySelector("#status")
+  const screen = document.querySelector("#screen")
+  try {
+    if (!supported()) throw Error("This example requires WebAssembly JSPI.")
+    const module = await WebAssembly.compileStreaming(fetch("./agent.wasm"))
+    const term = new Terminal({ cols: 80, rows: 22, fontSize: 14, convertEol: true })
+    term.open(screen)
+    const agent = create({ terminal: term, files: new Map([["notes.txt", "One task left.\n"]]) })
+    term.onData(agent.type)
+    const observer = new ResizeObserver(() => {
+      const cell = term.element.querySelector(".xterm-screen").clientWidth / term.cols
+      if (!cell) return
+      const cols = Math.max(24, Math.floor((screen.clientWidth - 48) / cell))
+      if (cols !== term.cols) { term.resize(cols, term.rows); agent.resize() }
+    })
+    observer.observe(screen)
+    term.focus()
+    status.textContent = "The shell runs locally in memory. Network access is off."
+    try {
+      const { files } = await agent.start(module)
+      status.textContent = files.get("notes.txt") ?? "notes.txt was removed."
+    } finally { observer.disconnect(); term.dispose() }
+  } catch (e) { status.textContent = e.message }
+</script>
+</html>

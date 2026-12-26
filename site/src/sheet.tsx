@@ -141,13 +141,14 @@ export function Footer({ name, version }: { name: string; version: string }) {
       <nav aria-label="Project">
         <h2>Project</h2>
         <a href={`${REPO}#quick-start`}>Quick start <OutArrow/></a>
+        <a href="./ports/">Will it run?</a>
         <a href={REPO}>Source code <OutArrow/></a>
         <a href={`${REPO}/releases`}>Releases <OutArrow/></a>
       </nav>
       <nav aria-label="Community">
         <h2>Community</h2>
         <a href={`${REPO}/issues`}>Report an issue <OutArrow/></a>
-        <a href={`${REPO}#contribute`}>Contribute <OutArrow/></a>
+        <a href={`${REPO}/blob/HEAD/CONTRIBUTING.md`}>Contribute <OutArrow/></a>
         <a href={`${REPO}#sponsor`}>Sponsor <OutArrow/></a>
       </nav>
     </div>

@@ -48,8 +48,8 @@ jobs:
       - name: Size
         run: |
           size=$(wc -c < build/typ0)
-          if [ "$size" -gt 300000 ]; then
-            echo "typ0 is $size bytes, over the limit of 300000" >&2
+          if [ "$size" -ge 300000 ]; then
+            echo "typ0 is $size bytes, must be below 300000" >&2
             exit 1
           fi
       - name: Name the file
@@ -58,6 +58,21 @@ jobs:
         run: |
           mkdir dist
           install -m 0755 build/typ0 "dist/typ0-$TARGET"
+      - name: Build and exercise the native Alpine binary
+        if: runner.os == 'Linux'
+        run: |
+          name=$(awk -F'"' '/^pub const NAME: str/ {print $2}' src/main.blood)
+          tools/musl.sh
+          file="$name-musl-$(uname -m)"
+          test "$(wc -c < "build/$file")" -lt 300000
+          docker run --rm -v "$PWD/build/$file:/agent:ro" -v "$PWD/tools/ci/smoke.c:/smoke.c:ro" alpine:3.22 sh -ec '
+            apk add --no-cache gcc musl-dev git bash libcurl ca-certificates
+            /agent --version
+            cc -o /tmp/smoke /smoke.c
+            /tmp/smoke /agent headless
+            /tmp/smoke /agent interactive
+          '
+          install -m 0755 "build/$file" "dist/$file"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: typ0-${{ matrix.target }}
