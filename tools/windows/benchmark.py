@@ -1,4 +1,4 @@
-"""Measure sandboxed command round trips through the Windows CLI and WinHTTP."""
+"""Measure chunked streaming and sandboxed commands through the Windows CLI and WinHTTP."""
 
 import json
 import os
@@ -41,6 +41,18 @@ class Gateway(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
+    def stream(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Transfer-Encoding", "chunked")
+        self.end_headers()
+        first, rest = response(len(STEPS)).split(b"\n\n", 1)
+        first += b"\n\n"
+        self.server.sent = perf_counter_ns()
+        self.wfile.write(b"%x\r\n" % len(first) + first + b"\r\n")
+        self.server.seen.wait(1)
+        self.wfile.write(b"%x\r\n" % len(rest) + rest + b"\r\n0\r\n\r\n")
+
     def do_POST(self):
         now = perf_counter_ns()
         server = self.server
@@ -50,6 +62,8 @@ class Gateway(BaseHTTPRequestHandler):
             if self.path != "/v1/chat/completions" or not 0 < size <= 4194304:
                 raise ValueError("unexpected request path or size")
             last = json.loads(self.rfile.read(size))["messages"][-1]
+            if last.get("content") == "stream" and last["role"] == "user":
+                return self.stream()
             if server.started:
                 label, command, expected = STEPS[i]
                 if last["role"] != "tool" or last["tool_call_id"] != f"bench_{i}":
@@ -91,8 +105,17 @@ def run(exe, root, server):
               "-Arguments @('ask','--mode','full','--base',$env:BENCH_BASE,'-m','local','go'); "
               "exit $LASTEXITCODE")
     server.samples, server.started, server.error = [], 0, ""
+    server.seen = threading.Event()
     threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True).start()
     try:
+        cli = [exe, "ask", "--base", env["BENCH_BASE"], "-m", "local", "stream"]
+        with subprocess.Popen(cli, cwd=project, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE) as child:
+            first = child.stdout.read(1)
+            elapsed = (perf_counter_ns() - server.sent) / 1e6 if first else None
+            server.seen.set()
+            if (first + child.stdout.read()).strip() != b"completed" or child.wait():
+                raise SystemExit("Chunked response failed")
+            print(json.dumps({"firstChunkMs": round(elapsed, 3)}), flush=True)
         result = subprocess.run(["pwsh", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script],
                                 cwd=root, env=env, stdin=subprocess.DEVNULL, capture_output=True)
     finally:
