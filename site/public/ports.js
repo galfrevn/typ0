@@ -102,8 +102,10 @@ const deviceIcon = type => '<svg aria-hidden="true" width="20" height="20" viewB
 const rows = [devices, targets, profiles]
 const views = ["devices", "builds", "profiles"]
 const filters = [["kind","type"], ["system","os"], ["state","status"]]
-const page = 50
-let view = 0, sort = -1, direction = 1, selected, limit = page
+const viewport = $("main"), table = $("table"), head = $("thead tr"), body = $("tbody")
+const overscan = 8
+let view = 0, sort = -1, direction = 1, selected, columns, results
+let first = 0, end = 0, height = 0, frame = 0
 function fields(t) {
   if (t.type) return [t.name, t.type, t.os, t.cpu, t.method, t.status]
   const n = t.n || 0
@@ -112,91 +114,168 @@ function fields(t) {
   return [t.name, t.os, t.cpu, t.runtime, t.sizes[n] || 0, !n, native && has("ask"), suite && has("acp"), suite && has("fleet"), t.status, t.evidence]
 }
 const fold = s => s.toLowerCase().replace(/plus/g,"+").replace(/[\s._-]/g,"")
-function render(append = false) {
-  const columns = view === 0 ? ["Device", "Type", "Platform", "Arch", "Run with", "Status"] :
-    [view === 1 ? "Build" : "Profile", "Platform", "Arch", "Runtime", "Bytes", "TUI", "Ask", "ACP", "Fleet", "Status", "Verified on"]
-  const head = $("thead tr"), body = $("tbody")
-  if (!append) {
-    limit = page
-    $("main").scrollTo(0,0)
-    $("table").toggleAttribute("data-devices", !view)
-    head.replaceChildren()
-    body.replaceChildren()
-    columns.forEach((title, i) => {
-      const th = document.createElement("th"), button = document.createElement("button")
-      if (title === "Bytes") th.className = "num"
-      button.textContent = title
-      if (sort === i) {
-        th.setAttribute("aria-sort", direction > 0 ? "ascending" : "descending")
-        button.insertAdjacentHTML("beforeend", "<span>" + (direction > 0 ? "↑" : "↓") + "</span>")
-      }
-      button.onclick = () => { direction = sort === i ? -direction : 1; sort = i; render(); head.cells[i].firstChild.focus() }
-      th.append(button)
-      head.append(th)
-    })
-    head.insertAdjacentHTML("beforeend", '<th aria-label="Actions"></th>')
+const deviceColumns = ["Device", "Type", "Platform", "Arch", "Run with", "Status"]
+const order = new Intl.Collator("en", { numeric: true })
+const deviceKeys = ["name","type","os","cpu","method","status"]
+for (const t of devices) t.key = fold([...fields(t),t.id,t.alias].join("|"))
+
+function spacer() {
+  const row = document.createElement("tr")
+  row.className = "spacer"
+  row.setAttribute("aria-hidden", "true")
+  row.insertCell()
+  return row
+}
+const above = spacer(), below = spacer()
+
+function makeRow(t, index) {
+  const row = document.createElement("tr"), th = document.createElement("th"), title = document.createElement("button")
+  th.scope = "row"
+  th.append(title)
+  if (t.type) {
+    row.className = "device"
+    title.innerHTML = deviceIcon(t.type)
+  } else {
+    const sub = document.createElement("small")
+    sub.textContent = t.id + (t.n ? "-" + groups[t.n].split(" ").sort().join("-") : "")
+    th.append(sub)
   }
-  const words = search.value.trim().split(/\s+/).map(fold)
+  const label = document.createElement("span")
+  label.textContent = t.name
+  title.append(label)
+  row.append(th)
+  fields(t).forEach((value,i) => {
+    if (!i) return
+    const cell = row.insertCell()
+    if (columns[i] === "Platform") {
+      const label = document.createElement("span")
+      label.className = "host"
+      label.innerHTML = glyph(t.os)
+      label.append(value)
+      cell.append(label)
+    } else if (columns[i] === "Bytes") { cell.className = "num"; cell.textContent = bytes(value) }
+    else if (typeof value === "boolean") { cell.className = value ? "yes" : "no"; cell.textContent = value ? "Yes" : "No" }
+    else {
+      if (columns[i] === "Status") cell.className = t.type ? "result " + value.toLowerCase() : value === "Preview" ? "preview" : ""
+      cell.textContent = value
+    }
+  })
+  row.onclick = () => details(t)
+  const cell = row.insertCell()
+  if (t.type) {
+    cell.className = "open"
+    cell.textContent = "→"
+  } else {
+    const btn = document.createElement("button")
+    btn.className = "copy"
+    btn.textContent = "Copy build"
+    btn.setAttribute("aria-label", "Copy build for " + t.name)
+    btn.onclick = event => { event.stopPropagation(); copy(btn, command(t,t.n || 0)) }
+    cell.append(btn)
+  }
+  row.setAttribute("aria-rowindex", index + 2)
+  return row
+}
+
+// Keep overlapping rows mounted so links and buttons retain focus.
+function paint() {
+  frame = 0
+  if (view || !results.length) return
+  const top = Math.min(Math.max(0, viewport.scrollTop), (results.length - 1) * height)
+  const start = Math.max(0, Math.floor(top / height) - overscan)
+  const stop = Math.min(results.length, Math.ceil((top + viewport.clientHeight) / height) + overscan)
+  if (first === start && end === stop) return
+  while (first < start && first < end) { above.nextSibling.remove(); first++ }
+  while (end > stop && end > first) { below.previousSibling.remove(); end-- }
+  if (first === end) first = end = start
+  while (first > start) {
+    first--
+    above.after(makeRow(results[first], first))
+  }
+  while (end < stop) {
+    below.before(makeRow(results[end], end))
+    end++
+  }
+  above.style.height = start * height + "px"
+  below.style.height = (results.length - stop) * height + "px"
+}
+
+function schedule() {
+  if (!view && !frame) frame = requestAnimationFrame(paint)
+}
+viewport.addEventListener("scroll", schedule, { passive: true })
+new ResizeObserver(schedule).observe(viewport)
+
+// Fast key repeat can reach the edge of the mounted rows before the next frame.
+body.addEventListener("keydown", event => {
+  if (view || event.altKey || event.ctrlKey || event.metaKey) return
+  const index = Number(event.target.closest("tr").getAttribute("aria-rowindex")) - 2
+  let next
+  switch (event.key) {
+    case "Tab": next = index + (event.shiftKey ? -1 : 1); break
+    case "ArrowDown": next = index + 1; break
+    case "ArrowUp": next = index - 1; break
+    case "Home": next = 0; break
+    case "End": next = results.length - 1; break
+    default: return
+  }
+  if (next < 0 || next >= results.length) return
+  if (next < first || next >= end) {
+    viewport.scrollTop = next * height
+    cancelAnimationFrame(frame)
+    paint()
+  }
+  event.preventDefault()
+  body.rows[next - first + 1].querySelector("button").focus()
+})
+
+function render() {
+  cancelAnimationFrame(frame)
+  frame = first = end = 0
+  viewport.scrollTo(0,0)
+  table.toggleAttribute("data-devices", !view)
+  columns = view === 0 ? deviceColumns :
+    [view === 1 ? "Build" : "Profile", "Platform", "Arch", "Runtime", "Bytes", "TUI", "Ask", "ACP", "Fleet", "Status", "Verified on"]
+  head.replaceChildren()
+  body.replaceChildren()
+  columns.forEach((title, i) => {
+    const th = document.createElement("th"), button = document.createElement("button")
+    if (title === "Bytes") th.className = "num"
+    button.textContent = title
+    if (sort === i) {
+      th.setAttribute("aria-sort", direction > 0 ? "ascending" : "descending")
+      button.insertAdjacentHTML("beforeend", "<span>" + (direction > 0 ? "↑" : "↓") + "</span>")
+    }
+    button.onclick = () => { direction = sort === i ? -direction : 1; sort = i; render(); head.cells[i].firstChild.focus() }
+    th.append(button)
+    head.append(th)
+  })
+  head.insertAdjacentHTML("beforeend", '<th aria-label="Actions"></th>')
+  const words = search.value.trim().split(/\s+/).map(fold).filter(Boolean)
   const active = view ? [] : filters.map(([key,field]) => [field, $("#" + key).value]).filter(([,value]) => value)
-  const results = rows[view].filter(t => {
+  results = rows[view].filter(t => {
     if (active.some(([field,value]) => t[field] !== value)) return false
+    if (!words.length) return true
+    if (t.type) return words.every(w => t.key.includes(w))
     const terms = fields(t).map((v,i) => typeof v === "boolean" ? v ? columns[i] : "" : v)
-    const haystack = fold([...terms,t.id,t.alias].join("|"))
+    const haystack = fold([...terms,t.id].join("|"))
     return words.every(w => haystack.includes(w))
   })
-  if (sort >= 0) results.sort((t,u) => {
-    const a = fields(t)[sort], b = fields(u)[sort]
-    return direction * (typeof a === "string" ? a.localeCompare(b) : a - b)
-  })
-  const fragment = document.createDocumentFragment()
-  for (const t of results.slice(body.rows.length,limit)) {
-    const row = document.createElement("tr"), th = document.createElement("th"), title = document.createElement("button")
-    th.scope = "row"
-    th.append(title)
-    if (t.type) {
-      row.className = "device"
-      title.innerHTML = deviceIcon(t.type)
-    } else {
-      const sub = document.createElement("small")
-      sub.textContent = t.id + (t.n ? "-" + groups[t.n].split(" ").sort().join("-") : "")
-      th.append(sub)
-    }
-    title.append(t.name)
-    row.append(th)
-    fields(t).forEach((value,i) => {
-      if (!i) return
-      const cell = row.insertCell()
-      if (columns[i] === "Platform") {
-        const label = document.createElement("span")
-        label.className = "host"
-        label.innerHTML = glyph(t.os)
-        label.append(value)
-        cell.append(label)
-      } else if (columns[i] === "Bytes") { cell.className = "num"; cell.textContent = bytes(value) }
-      else if (typeof value === "boolean") { cell.className = value ? "yes" : "no"; cell.textContent = value ? "Yes" : "No" }
-      else {
-        if (columns[i] === "Status") cell.className = t.type ? "result " + value.toLowerCase() : value === "Preview" ? "preview" : ""
-        cell.textContent = value
-      }
+  if (sort >= 0) {
+    const value = view ? t => fields(t)[sort] : t => t[deviceKeys[sort]]
+    results.sort((t,u) => {
+      const a = value(t), b = value(u)
+      return direction * (typeof a === "string" ? order.compare(a,b) : a - b)
     })
-    row.onclick = () => details(t)
-    const cell = row.insertCell()
-    if (t.type) {
-      cell.className = "open"
-      cell.textContent = "→"
-    } else {
-      const btn = document.createElement("button")
-      btn.className = "copy"
-      btn.textContent = "Copy build"
-      btn.setAttribute("aria-label", "Copy build for " + t.name)
-      btn.onclick = event => { event.stopPropagation(); copy(btn, command(t,t.n || 0)) }
-      cell.append(btn)
-    }
-    fragment.append(row)
   }
-  body.append(fragment)
+  table.setAttribute("aria-rowcount", results.length + 1)
+  if (view) body.append(...results.map(makeRow))
+  else if (results.length) {
+    body.append(above, below)
+    height = parseFloat(getComputedStyle(table).getPropertyValue("--row-height"))
+    paint()
+  }
   $("#empty").hidden = !!results.length
-  $("#more").hidden = results.length <= limit
   $("#count").textContent = results.length + " " + (results.length === 1 ? columns[0].toLowerCase() : views[view])
   $("#reset").hidden = !active.length && !search.value
   $("#suggest").href = issue(search.value.trim().slice(0,100))
@@ -313,12 +392,6 @@ modal.onclick = event => {
 $("#share").onclick = e => copy(e.currentTarget, location.href)
 $("#help").onclick = () => details()
 $("#all").onclick = $("#reset").onclick = clear
-$("#more").onclick = () => {
-  const next = $("tbody").rows.length
-  limit += page
-  render(true)
-  $("tbody").rows[next]?.querySelector("button").focus({preventScroll:true})
-}
 search.oninput = () => render()
 document.addEventListener("keydown", e => {
   if (modal.open) return
