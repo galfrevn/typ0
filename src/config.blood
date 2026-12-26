@@ -47,8 +47,7 @@ pub fn save(key: str, value: str) -> bool needs { std.sys.Fs, std.sys.Env } {
 pub fn save_key(provider: str, key: str) -> bool needs { std.sys.Fs, std.sys.Env } {
     let value = if key.is_empty() { "" } else { app.json.quoted(key) }
     if provider.is_empty() { return write_field("api_key", value) }
-    let all = file_config().providers
-    if all.is_empty() { all = "{}" }
+    let .Some(all) = saved_providers() else { return false }
     let one = app.json.raw_at(all, provider)
     if !app.json.is_object(one) { one = "{}" }
     let .Some(entry) = app.json.with_field(one, "api_key", value) else { return false }
@@ -60,11 +59,21 @@ pub fn save_key(provider: str, key: str) -> bool needs { std.sys.Fs, std.sys.Env
 
 /// Stores a server of the user: nothing of another one that had its name stays, least of all a key.
 pub fn save_server(name: str, base: str, key: str) -> bool needs { std.sys.Fs, std.sys.Env } {
-    let all = file_config().providers
-    if all.is_empty() { all = "{}" }
+    let .Some(all) = saved_providers() else { return false }
     let entry = "{\"base_url\":${app.json.quoted(base)}${if key.is_empty() { "" } else { ",\"api_key\":${app.json.quoted(key)}" }}}"
     let .Some(text) = app.json.with_field(all, name, entry) else { return false }
     write_field("providers", text)
+}
+
+/// The text of the file, "{}" for none. None when it cannot be read: writing then would lose what it holds.
+priv fn saved_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    let text = read_file(path) ?? if std.sys.Fs.exists(path) ?? true { return .None } else { "{}" }
+    .Some(if text.trim().is_empty() { "{}" } else { text })
+}
+
+priv fn saved_providers() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let all = app.json.raw_at(saved_text(config_path()?)?, "providers")
+    .Some(if all.is_empty() { "{}" } else { all })
 }
 
 /// Sets the key to its JSON text; "" removes it.
@@ -72,8 +81,7 @@ pub fn save_server(name: str, base: str, key: str) -> bool needs { std.sys.Fs, s
 priv fn write_field(key: str, value: str) -> bool needs { std.sys.Fs, std.sys.Env } {
     let .Some(path) = config_path() else { return false }
     if !make_parent(path) { return false }
-    let text: str = read_file(path) ?? if std.sys.Fs.exists(path) ?? true { return false } else { "{}" }
-    if text.trim().is_empty() { text = "{}" }
+    let .Some(text) = saved_text(path) else { return false }
     let .Some(next) = app.json.with_field(text, key, value) else { return false }
     next.push("\n")
     write_private(path, next)
