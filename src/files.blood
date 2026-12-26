@@ -430,16 +430,20 @@ priv fn Undo.store(mut u: Undo, j: Job) -> str needs { app.sys.C, std.sys.Fs, st
     if encoding is .None { return j.cannot("it is not UTF-8, and its encoding has no place for some of these characters") }
     let raw = encoding ?? []
     let before = if j.file.stamp != 0 { u.log.put(j.target, if u.editor.text is .Some(_) { j.old } else { file }) } else { "" }
+    let fresh = u.log.put(j.target, raw.view_of())
+    // Before the file changes: a crash in between must not leave an edit that /undo has never heard of.
+    u.log.add([app.checkpoint.Change { path: j.target.clone(), old: before, fresh: fresh, old_mode: j.file.mode, mode: j.file.mode, keep: near.len() }])
     if u.editor.writes {
         u.editor.path = j.path.clone()
         u.editor.unsaved = .Some(j.next.clone())
         u.editor.known = u.seen.clone()
     } else {
         let code = app.sys.C.file_save(j.target, raw.view_of(), j.file.mode.to_u32(), j.file.stamp)
-        if code != 0 { return j.cannot(app.checkpoint.reason(code)) }
+        if code != 0 {
+            u.log.void(j.target)
+            return j.cannot(app.checkpoint.reason(code))
+        }
     }
-    let fresh = u.log.put(j.target, raw.view_of())
-    u.log.add([app.checkpoint.Change { path: j.target.clone(), old: before, fresh: fresh, old_mode: j.file.mode, mode: j.file.mode, keep: near.len() }])
     u.saw(j.target, j.next)
     ""
 }
