@@ -43,7 +43,10 @@ priv struct Worker {
     command: str = ""
     out: app.shell.Output = app.shell.Output.new()
     /// How its last command ended, and what that printed.
-    succeeded: bool = false
+    status: i32 = 0
+    /// The second clean run of the same check.
+    again: bool = false
+    tree: str = ""
     text: str = ""
     /// The file it wants to change while another agent works on it.
     want: str = ""
@@ -136,13 +139,21 @@ priv fn manage(mut f: Fleet, mut team: Vec<Worker>, args: app.cli.Args) -> u8 ne
     if race { f.o.isolated = true }
     if f.o.max_cost == 0 { f.o.max_cost = std.u64.MAX }
     if f.o.jobs == 0 { f.o.jobs = if race { std.num.max(f.models.len(), 3) } else { 8 } }
-    let problem = if args.prompt.trim_view().is_empty() { "no prompt" }
+    let problem = if args.prompt.trim_view().is_empty() && args.into.is_empty() { "no prompt" }
         else if f.o.jobs > MAX_AGENTS { "at most $MAX_AGENTS at once" }
         else if race && args.check.is_empty() { "--check is missing: the command that tells whether a try is good" }
         else if !race && std.sys.Stdio.is_tty(0) { "no lines. Pipe them in, like: git ls-files | ${app.NAME} each \"...\"" }
         else { "" }
     if !problem.is_empty() { return refuse(race, problem) }
+    if !f.o.into.is_empty() {
+        f.o.jobs = 1
+        f.o.retries = 0
+        f.o.into = std.sys.Fs.resolve(args.into) ?? return refuse(true, "cannot read the patch")
+        let st = std.sys.Fs.stat(f.o.into) ?? return refuse(true, "cannot read the patch")
+        if !(st.kind is .File) || st.len == 0 || st.len > PATCH_BYTES { return refuse(true, "invalid patch file") }
+    }
     for model in f.models {
+        if !f.o.into.is_empty() { break }
         let route = if model.is_empty() { app.providers.route(f.cfg, f.cfg.model) } else { app.providers.route(f.cfg, model) }
         if !route.problem.is_empty() {
             let _ = refuse(race, route.problem.replace("/login", "${app.NAME} login").replace("/model", "--model"))
@@ -211,11 +222,14 @@ priv const RACE_OPTIONS: str = "race -n 4 'fix the failing test' --check 'cargo 
   -n <n>                  tries (3)
   -m, --model <a,b,c>     models that take turns
       --smallest          let all tries end; the smallest patch that passes wins
+      --prove             fresh copies: check must exit 1 twice before the fix, 0 twice after
+      --replay <patch>    with --prove, verify a saved patch without a model or prompt
   -y, --yes               apply the patch without asking
 "
 priv const RACE_END: str = "
 Without a terminal the patch goes to standard output and is not applied.
-Exit codes: 0 a try passed, 1 none did or the patch does not fit, 2 wrong usage, 4 --max-cost, 5 --max-time, 130 interrupted.
+Exit codes: 0 a try passed, 1 none did or the patch does not fit, 2 wrong usage, 3 replay could not reproduce the failure,
+4 --max-cost, 5 time limit, 130 interrupted.
 "
 priv const EACH_HEAD: str = "each [options] <prompt>
 
@@ -486,7 +500,11 @@ priv fn begin(mut f: Fleet, mut w: Worker) needs { app.sys.C, std.sys.Fs, std.sy
     if f.o.isolated {
         w.cwd = f.run.folder(item)
         w.cwd.push(f.run.sub)
-        start(f, mut w, .Preparing, f.run.prepare(item))
+        let command = f.run.prepare(item)
+        if !f.o.into.is_empty() {
+            command.push("\ncp ${app.clone.word(f.o.into)} \"$$G/replay.patch\"")
+        }
+        start(f, mut w, .Preparing, move command)
     }
     if !f.o.isolated { start_agent(mut f, mut w) }
 }
@@ -498,6 +516,7 @@ priv fn start_agent(mut f: Fleet, mut w: Worker) needs { app.sys.C, std.sys.Fs, 
     w.agent.retry_budget_ms = 0
     w.agent.gate_writes = !f.o.isolated && f.o.jobs > 1
     let system = if f.o.isolated { "${app.prompt.system(w.cwd, w.agent.cfg.model)}$ALONE" } else { f.system.clone() }
+    if f.o.prove { system.push("Fix the product only. Leave checks, scripts and tests unchanged.\n") }
     w.agent.msgs.push(app.types.Msg { role: .System, text: system })
     w.work(fill(f, f.o.prompt, w.item, false))
 }
@@ -508,18 +527,49 @@ priv fn Worker.work(mut w: Worker, prompt: str) needs { app.sys.C, std.sys.Fs, s
     w.agent.submit(prompt)
 }
 
+// The index and collect scripts supply G, D and copy. Only collect sets end.
+priv const REPLAY: str = """
+for t in first second; do
+    V="$$G/$$t"
+    rm -rf "$$V" && copy "$$G/base" "$$V" || exit 1
+    if [ -n "$${end:-}" ]; then
+        (cd "$$V" && git apply --whitespace=nowarn "$$G/patch") || exit 1
+    fi
+done
+"""
+
+priv const PROTECT: str = """
+test -s "$$G/patch" || { echo "empty patch"; exit 1; }
+g diff-tree --quiet -r --no-renames "$$start" "$$end" -- ':(icase)test*' ':(icase)*/test*' ':(icase)*[._-]test*' '*Test.*' ':(icase)spec/*' ':(icase)*/spec/*' ':(icase)*[._-]spec.*' '*.sh' 'check.*' '*/check.*' 'verify.*' '*/verify.*' 'Makefile' '*/Makefile' 'package.json' '*/package.json' '.github/*' || { echo "changed a check, script or test"; exit 1; }
+"""
+
 /// Runs a command for the line of the worker; `serve_shell` hears of the end.
 /// Checks and git meet what an agent wrote, and git runs programs that the settings of repositories inside the project name: they may do
 /// no more than the agent, and write only in its place and in caches.
 priv fn start(f: Fleet, mut w: Worker, stage: Stage, move command: str) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     w.stage = stage
     let fence = ""
+    let cwd: view str = if stage == .Checking { w.cwd } else { "/" }
+    let replica = ""
     if stage != .Preparing && stage != .Applying {
-        fence = app.sandbox.fence(f.cfg, .Work, if f.o.isolated { f.run.place(w.item) } else { f.cwd.clone() })
+        let place = if f.o.isolated { f.run.place(w.item) } else { f.cwd.clone() }
+        if f.o.prove {
+            if stage == .Checking {
+                place.push(if w.again { "/git/second" } else { "/git/first" })
+                replica = "$place${f.run.sub}"
+            } else if stage == .Indexing || stage == .Collecting {
+                command.push("\n[ $$? = 0 ] || exit 1\n")
+                if stage == .Indexing {
+                    command.push("unset end\ncopy \"$$D\" \"$$G/base\" || exit 1\n")
+                } else { command.push(PROTECT) }
+                command.push("\n$REPLAY")
+            }
+        }
+        fence = app.sandbox.fence(f.cfg, .Work, place)
         let guard = if fence.is_empty() { 0 } else { app.sys.C.fence_ready(fence) }
         if guard == 0 { fence = "" } else if !f.o.isolated { w.look = app.sandbox.look(.Work, f.cwd, guard) }
     }
-    w.shell = app.sys.C.proc_spawn_in(command, if stage == .Checking { w.cwd } else { "/" }, fence)
+    w.shell = app.sys.C.proc_spawn_in(command, if replica.is_empty() { cwd } else { replica }, fence)
     w.command = command
 }
 
@@ -575,6 +625,7 @@ priv fn serve(mut f: Fleet, mut w: Worker) needs { app.sys.C, std.sys.Fs, std.sy
             return
         }
         w.why = "took longer than ${app.activity.time_text(f.o.agent_ms)}"
+        if !f.o.into.is_empty() { f.code = 5 }
         finish(mut f, mut w, false)
         return
     }
@@ -625,7 +676,7 @@ priv fn turn_done(mut f: Fleet, mut w: Worker) needs { app.sys.C, std.sys.Fs, st
     bank(mut f, mut w)
     if !w.why.is_empty() {
         verdict(mut f, mut w, false)
-    } else if f.o.check.is_empty() {
+    } else if f.o.check.is_empty() || f.o.prove {
         verdict(mut f, mut w, true)
     } else {
         start(f, mut w, .Checking, fill(f, f.o.check, w.item, true))
@@ -636,11 +687,36 @@ priv fn serve_shell(mut f: Fleet, mut w: Worker) needs { app.sys.C, std.sys.Fs, 
     if !w.ended(mut f.buf) { return }
     if w.stage == .Checking {
         w.agent.told.push(std.mem.replace(mut w.look, app.sandbox.Look {}).mend(false))
+        if f.o.prove {
+            if w.status == (if w.passed { 0 } else { 1 }) {
+                if !w.again {
+                    w.again = true
+                    start(f, mut w, .Checking, f.o.check.clone())
+                } else if w.passed {
+                    w.patch = f.run.keep(w.item)
+                    let kept = std.sys.Fs.exists(w.patch) ?? false
+                    if !kept { w.why = "could not save the patch" }
+                    finish(mut f, mut w, kept)
+                } else if f.o.into.is_empty() {
+                    start_agent(mut f, mut w)
+                } else {
+                    verdict(mut f, mut w, true)
+                }
+                return
+            }
+            if !w.passed {
+                w.why = "base did not reproduce the failure (exit ${w.status})"
+                if !f.o.into.is_empty() { f.code = 3 }
+                finish(mut f, mut w, false)
+                return
+            }
+        }
         check_done(mut f, mut w)
         return
     }
-    let ok = w.succeeded
+    let ok = w.status == 0
     if !ok {
+        if !f.o.into.is_empty() && w.stage != .Collecting { f.code = 3 }
         let what: str = if w.stage == .Preparing || w.stage == .Indexing { "could not copy the project" } else if w.stage == .Collecting { "could not write the patch" }
             else { "the patch does not fit any more or cannot be written${lost(mut f)}" }
         w.why = "$what${last_line(w.text)}"
@@ -648,7 +724,10 @@ priv fn serve_shell(mut f: Fleet, mut w: Worker) needs { app.sys.C, std.sys.Fs, 
         start(f, mut w, .Indexing, f.run.index(w.item))
         return
     } else if w.stage == .Indexing {
-        start_agent(mut f, mut w)
+        if f.o.prove {
+            w.tree = (std.sys.Fs.read_text("${f.run.place(w.item)}/git/start") ?? "").trim()
+            start(f, mut w, .Checking, f.o.check.clone())
+        } else { start_agent(mut f, mut w) }
         return
     }
     if w.stage == .Collecting {
@@ -656,6 +735,13 @@ priv fn serve_shell(mut f: Fleet, mut w: Worker) needs { app.sys.C, std.sys.Fs, 
         w.count(std.text.from_utf8_lossy(std.sys.Fs.read(f.run.files(w.item)) ?? []))
         if !ok { w.passed = false }
         ok = w.passed
+        if f.o.prove {
+            if ok {
+                w.again = false
+                start(f, mut w, .Checking, f.o.check.clone())
+            } else { finish(mut f, mut w, false) }
+            return
+        }
         if !w.paths.is_empty() {
             w.patch = f.run.keep(w.item)
             if ok && !f.o.race {
@@ -701,13 +787,9 @@ priv fn Worker.ended(mut w: Worker, mut buf: Vec<u8>) -> bool needs { app.sys.C 
         w.shell = -1
     }
     let r = app.shell.finish(std.mem.replace(mut w.out, app.shell.Output.new()), w.command, code, "")
-    w.take(r)
+    w.status = code
+    w.text = r.output
     true
-}
-
-priv fn Worker.take(mut w: Worker, r: app.types.ToolResult) {
-    w.succeeded = r.ok
-    w.text = r.output.clone()
 }
 
 /// Takes the files of its patch from the lines of `git diff-tree --numstat`.
@@ -724,7 +806,7 @@ priv fn Worker.count(mut w: Worker, text: str) {
 
 @overflow(wrap)
 priv fn check_done(mut f: Fleet, mut w: Worker) needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
-    if w.succeeded {
+    if w.status == 0 {
         verdict(mut f, mut w, true)
         return
     }
@@ -755,7 +837,7 @@ priv fn last_line(text: str) -> str {
 
 /// The agent's work is over. From a copy it comes back as a patch, also when it did not pass.
 priv fn verdict(mut f: Fleet, mut w: Worker, ok: bool) needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
-    if !f.o.isolated {
+    if !f.o.isolated || (f.o.prove && !ok) {
         finish(mut f, mut w, ok)
         return
     }
@@ -763,7 +845,13 @@ priv fn verdict(mut f: Fleet, mut w: Worker, ok: bool) needs { app.sys.C, std.sy
     w.paths = []
     w.added = 0
     w.removed = 0
-    start(f, mut w, .Collecting, f.run.collect(w.item))
+    let command = f.run.collect(w.item)
+    if !f.o.into.is_empty() {
+        let dir = app.clone.word(f.run.folder(w.item))
+        let file = app.clone.word("${f.run.place(w.item)}/git/replay.patch")
+        command = "${app.sandbox.path_line(f.cwd)}unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE\n(cd $dir && git apply --whitespace=nowarn $file) || exit 1\n$command"
+    }
+    start(f, mut w, .Collecting, move command)
 }
 
 /// Books what the last turn used and changed.
@@ -863,6 +951,11 @@ priv fn result_json(f: Fleet, w: Worker, ok: bool) -> std.bytes.Bytes {
     }
     out.push_byte(']')
     app.record.text(mut out, "patch", w.patch)
+    if f.o.prove {
+        app.record.text(mut out, "base_tree", w.tree)
+        app.record.text(mut out, "check", f.o.check)
+        app.record.flag(mut out, "proved", ok)
+    }
     app.record.number(mut out, "duration_ms", f.now.saturating_sub(w.since))
     out.push_str("}\n")
     out
@@ -1125,7 +1218,7 @@ priv fn summary(mut f: Fleet, team: [Worker]) needs { app.sys.C, std.sys.Fs, std
 /// Shows the patch of the winner, and applies it after a yes.
 priv fn crown(mut f: Fleet, code: u8) -> u8 needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     let .Some(item) = f.winner else {
-        if f.bad > 0 { std.sys.Stdio.eprintln("The patches of the tries: ${f.run.patches}/${f.run.id}-*.patch") }
+        if f.bad > 0 && !f.o.prove { std.sys.Stdio.eprintln("The patches of the tries: ${f.run.patches}/${f.run.id}-*.patch") }
         return if code == 0 { 1 } else { code }
     }
     for n in 0..f.items.len() {
@@ -1134,6 +1227,7 @@ priv fn crown(mut f: Fleet, code: u8) -> u8 needs { app.sys.C, std.sys.Fs, std.s
     let path = f.run.patch(item)
     let patch = std.sys.Fs.read(path) ?? []
     if patch.is_empty() {
+        if f.o.prove { return 1 }
         std.sys.Stdio.eprintln("${f.items[item]} passed without a change")
         return 0
     }

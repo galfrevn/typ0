@@ -49,11 +49,12 @@ ${layer.join("\n")}
 `)
 
 // Only the terminal interface: the other commands need a shell to be typed in.
+await stub("cli.blood", "pub fn parse", "    Args {}")
 await stub("main.blood", "pub fn main", `
     let env: std.sys.EnvMap = std.sys.EnvMap.from([("HOME", "/home/you"), ("PWD", app.web.PROJECT), ("SHELL", "/bin/sh"), ("COLORTERM", "truecolor"), ("COLORFGBG", "15;0")]) ?? std.sys.EnvMap.empty()
     provide { std.sys.MemFs, std.sys.Env.Fixed(move env), std.sys.Stdio.Null, app.sys.J, app.sys.Web } {
         app.web.seed()
-        app.tui.run(app.cli.Args {}, app.config.load(), app.web.PROJECT)
+        app.tui.run(app.cli.parse([]), app.config.load(), app.web.PROJECT)
     }`)
 await patch("config.blood", "make_dir_all(path[0..i])", "make_dir_all(path[0..i].clone())")
 await patch("images.blood", "create_dir_mode(dir[0..dir.len() - 7], 448)", "create_dir_mode(dir[0..dir.len() - 7].clone(), 448)")
