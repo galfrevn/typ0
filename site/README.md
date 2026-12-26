@@ -40,3 +40,22 @@ Check versions, SHA-256 digests and samples before replacing `bench/compare.json
 The [earlier fx run](bench/results.md) uses version 0.2.0 and a different setup. Its stream, shell, request and long-session numbers apply only to those two builds.
 
 The [native preview benchmark](../tools/benchmark.py) runs separately on Windows or Android. It measures time to a model marker in the Windows console or `/help` in a Termux pseudo-terminal, then reads the main process's working set or `VmRSS` two seconds later. Keep these results separate from the macOS comparison above.
+
+## Add a device
+
+Use **+ Add device** on the [catalog](https://typ0.sh/ports/) to suggest hardware. If you tried a device, open its row and use **Report a result**. The form opens in GitHub with the model in the title. Include the OS, CPU, release or commit, command and output. Remove tokens, private paths and identifying information.
+
+A maintainer reviews the report before publishing it. Add new models to `additions` in [ports.js](public/ports.js) with the target ID, device type, hardware reference URL and model names. Use an existing build only when its OS and architecture match. A machine that needs a new OS or CPU port belongs in an issue until a build exists.
+
+- The default status is **Untested**. It describes a configuration to try. Some devices require an alternative OS already installed.
+- For a documented hardware run, add the exact device name to `reports` with a status of `Tested` or `Failed` and an evidence URL. Keep CI, container and emulation results under Builds. SSH clients stay **Remote**.
+- Verify the model by searching the catalog. The row has a shareable URL. Check it in a fresh tab and confirm the source and instructions match the device.
+
+[import-devices.ts](import-devices.ts) extracts model names and hardware identifiers from local checkouts of the [LineageOS wiki](https://github.com/LineageOS/lineage_wiki/tree/main/_data/devices) and [Armbian build configurations](https://github.com/armbian/build/tree/main/config/boards). The generated [device list](public/devices.js) records both source revisions. The importer selects ARM64 Android entries with LineageOS 16 or later, and an allowlist of 64-bit Linux board families. A match does not establish compatibility with stock firmware. To refresh the catalog, run the following from this directory and review the diff.
+
+```sh
+bun import-devices.ts /path/to/lineage_wiki /path/to/armbian-build
+bun run build
+```
+
+The site build uses the checked-in list. Only the catalog page downloads it.

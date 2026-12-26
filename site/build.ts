@@ -62,6 +62,8 @@ await Bun.write(out + "/index.html", page)
 
 await Bun.write(out + "/benchmarks/index.html", report(css, comparison.cpu, runs))
 const ports = (await Bun.file("ports.html").text()).replaceAll("./public/", "../").replaceAll("%REPO%", REPO)
+  .replaceAll("%NAME%", name).replace("%SITE%", SITE)
+  .replace("../devices.js", "../devices.js?v=" + await hash("devices.js"))
   .replace("<!-- home-styles -->", `<link rel="stylesheet" href="../${css}">`)
   .replace("<!-- ink -->", portsInk)
   .replace(/<img class="mark"[^>]*>/, portsBrand)
