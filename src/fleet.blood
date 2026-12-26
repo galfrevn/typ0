@@ -630,6 +630,8 @@ priv fn serve(mut f: Fleet, mut w: Worker) needs { app.sys.C, std.sys.Fs, std.sy
             dismiss(mut f, mut w)
             return
         }
+        // Include completed requests in the result even when the next one times out.
+        bank(mut f, mut w)
         w.why = "took longer than ${app.activity.time_text(f.o.agent_ms)}"
         if !f.o.into.is_empty() { f.code = 5 }
         finish(mut f, mut w, false)
@@ -882,17 +884,12 @@ priv fn verdict(mut f: Fleet, mut w: Worker, ok: bool) needs { app.sys.C, std.sy
 priv fn bank(mut f: Fleet, mut w: Worker) {
     let u = w.agent.used
     if w.agent.unpriced { f.unpriced = true }
-    w.bank(u)
     add_usage(mut f.spent, u)
-}
-
-@overflow(wrap)
-priv fn Worker.bank(mut w: Worker, u: app.types.Usage) {
     w.agent.used = app.types.Usage {}
     add_usage(mut w.used, u)
     for r in std.mem.take(mut w.agent.results) {
-        w.added += r.added
-        w.removed += r.removed
+        w.added = w.added.saturating_add(r.added)
+        w.removed = w.removed.saturating_add(r.removed)
         if !r.path.is_empty() && !w.paths.contains(r.path) { w.paths.push(r.path.clone()) }
     }
 }

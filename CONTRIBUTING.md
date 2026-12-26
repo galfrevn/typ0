@@ -38,7 +38,9 @@ The [smoke suite](tools/ci/smoke.c) starts a local gateway with scripted replies
 
 ## Release verification and recovery
 
-The [tag workflow](.github/workflows/release.yml) stages eight executables and both installers, creates checksums and attests the files. It tries the staged installers on macOS, Ubuntu, Alpine and Windows before publication. Android still requires a device check. After publication the workflow downloads the release again on the five native runners. Keep the previous verified release until the new one has passed those checks.
+Run the [release workflow](.github/workflows/release.yml) manually on the reviewed commit's branch before tagging. Check the run's commit ID and wait for `verify` to pass. Manual runs stop there. Push a version tag only for the reviewed commit, matching both `src/main.blood` and `package.blood`.
+
+The tag workflow stages eight executables and both installers, creates checksums and attests the files. It tries the staged installers on macOS, Ubuntu, Alpine and Windows before publication. Android still requires a device check. After publication the workflow downloads the release again on the five native runners. Keep the previous verified release until the new one has passed those checks.
 
 To verify a downloaded asset with GitHub CLI, set `REPO` to the upstream owner and repository, `TAG` to the release tag including the leading v, `COMMIT` to the reviewed full commit ID, and `ASSET` to the local file. Repeat for each installer, manifest and binary you intend to use.
 

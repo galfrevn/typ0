@@ -317,10 +317,16 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     push_head(mut out, now_ms, how, over)
     let any = false
     let base = std.sys.Fs.resolve(cwd) ?? cwd.clone()
-    let folders: Vec<u64> = []
-    for i in 0..changes.len() {
-        let c = changes[i]
-        if c.keep < c.path.len() && (c.path.find_from("/", c.keep + 1) ?? c.path.len()) < c.path.len() { folders.push(i) }
+    let folders: Vec<Folder> = []
+    let heads: Vec<u64> = []
+    for c in changes {
+        if c.keep >= c.path.len() { continue }
+        let end = std.bytes.find_byte(c.path, c.keep + 1, c.path.len(), '/')
+        if end == c.path.len() { continue }
+        if heads.is_empty() { for _ in 0..changes.len() { heads.push(0) } }
+        let bucket = folder_hash(c.path, end) % heads.len()
+        folders.push(Folder { path: c.path[..end + 1].clone(), keep: c.keep, next: heads[bucket] })
+        heads[bucket] = folders.len()
     }
     for group in by_path(changes) {
         let path = changes[group.rows[0]].path
@@ -333,11 +339,7 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env } {
             chain.push(c.clone())
             keep = std.num.min(keep, c.keep)
         }
-        // A folder made for another file goes as well, when both files are gone.
-        for j in folders {
-            let c = changes[j]
-            if c.keep < keep && in_new_folder(path, c) { keep = c.keep }
-        }
+        if !folders.is_empty() { keep = shared_parent(path, keep, heads, folders) }
         let row = match undo_file(mut l, path, chain, keep, now_ms, mut out) {
             .Ok(text) => {
                 any = true
@@ -356,10 +358,31 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     any
 }
 
-/// Whether `path` lies in the topmost folder that had to be made for `c`, or is its file.
-priv fn in_new_folder(path: str, c: Change) -> bool {
-    let end = c.path.find_from("/", std.num.min(c.keep + 1, c.path.len())) ?? return c.path == path
-    path.starts_with(c.path[0..end + 1])
+priv struct Folder { path: str, keep: u64, next: u64 }
+
+@overflow(wrap)
+priv fn folder_hash(path: str, end: u64) -> u64 {
+    let hash: u64 = 0
+    for i in 0..end { hash = hash * 31 + path.byte(i).to_u64() }
+    hash
+}
+
+// The last file removed also cleans up folders created for its siblings.
+@overflow(wrap)
+priv fn shared_parent(path: str, keep: u64, heads: Vec<u64>, folders: Vec<Folder>) -> u64 {
+    let hash: u64 = 0
+    for i in 0..std.num.min(keep + 1, path.len()) {
+        if path.byte(i) == '/' {
+            let at = heads[hash % heads.len()]
+            while at != 0 {
+                let f = folders[at - 1]
+                if f.path.len() == i + 1 && path.starts_with(f.path) { return std.num.min(keep, f.keep) }
+                at = f.next
+            }
+        }
+        hash = hash * 31 + path.byte(i).to_u64()
+    }
+    keep
 }
 
 @inline(never)

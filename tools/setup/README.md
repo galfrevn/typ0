@@ -8,7 +8,7 @@ From a trusted checkout containing this action, add the following steps.
 - uses: ./tools/setup
   id: agent
   with:
-    version: '0.2.1'
+    version: '0.2.2'
 - name: Check installation
   env:
     AGENT_BIN: ${{ steps.agent.outputs.binary }}

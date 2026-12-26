@@ -32,9 +32,9 @@ curl -fsSL https://typ0.sh/install.sh | sh
 
 The [shell installer](tools/install.sh) verifies the release checksum and installs into `~/.local/bin`. Put that directory on your `PATH`. The standard builds support Apple silicon with macOS 15 or later and Linux x86_64 or ARM64 with glibc and libcurl. Run `typ0 upgrade` to update.
 
-On this branch, the built-in updater pins one release, checks the installer against the SHA-256 digest in its GitHub release metadata, then stages the executable and checks its version before replacement. A missing digest stops the update. Both downloads rely on GitHub. See [release verification and recovery](CONTRIBUTING.md#release-verification-and-recovery) for independent checks.
+Starting with v0.2.2, the built-in updater pins one release, checks the installer against the SHA-256 digest in its GitHub release metadata, then stages the executable and checks its version before replacement. A missing digest stops the update. Both downloads rely on GitHub. See [release verification and recovery](CONTRIBUTING.md#release-verification-and-recovery) for independent checks.
 
-**Native previews.** Build [Alpine Linux](tools/README.md#alpine-linux), [Android ARM64 in Termux](tools/android/) or [Windows x64 and ARM64](tools/windows/) from source until the latest release lists your target in `SHA256SUMS`. Once published, use the shell installer above on Alpine and Termux. On Windows, run the [PowerShell installer](tools/install.ps1) from a checkout with `.\tools\install.ps1` or download `install.ps1` from the same release.
+**Native previews in v0.2.2.** Use the shell installer above on [Alpine Linux](tools/README.md#alpine-linux) and [Android ARM64 in Termux](tools/android/). On [Windows x64 or ARM64](tools/windows/), download `install.ps1` from the [release](https://github.com/galfrevn/typ0/releases/tag/v0.2.2) and run it in PowerShell. Rerun the installer to update these previews.
 
 The Windows preview includes the interactive terminal and `ask`. It uses AI Gateway or a local streaming endpoint. Commands run as your account by default. Review the [Windows isolation options](tools/windows/) before enabling tools. Android requires Termux and has no command sandbox.
 
@@ -84,7 +84,7 @@ typ0 race -n 3 --check "npm test" "fix the login bug"
 
 Use `typ0 commit` to commit staged changes with a generated message. On a feature branch, `typ0 pr` asks before pushing and creating or updating a GitHub pull request. For setup problems, run `typ0 doctor`.
 
-### Script behavior on this branch
+### Script behavior in v0.2.2
 
 - `ask -c --no-save` and `ask --resume ID --no-save` read the saved conversation and use a separate temporary session. The saved undo history stays intact. Edits to the working directory still take effect. A warning about unsaved undo history means recovery may only work until you quit.
 - `ask` and `each` reject standard input above 64 MiB. The Unix agent stops a model response above 32 MiB, an event or tool argument above 8 MiB, or more than 256 calls in one response. ACP accepts up to 32 MiB per line and resumes at the next line after an oversized message.
@@ -93,10 +93,10 @@ Use `typ0 commit` to commit staged changes with a generated message. On a featur
 
 ### Verify and replay a repair
 
-**Requires a [build from this branch](#build-from-source).** The v0.2.1 release predates `--prove` and `--replay`. Start in the source directory after building, then switch to a project with a failing `check.sh`.
+**Available since v0.2.2.** Start in the source checkout to locate the optional repair helper, then switch to a project with a failing `check.sh`.
 
 ```sh
-export AGENT_BIN="$PWD/build/typ0"
+export AGENT_BIN="$(command -v typ0)"
 REPAIR_HELPER="$PWD/tools/repair.sh"
 cd /path/to/project
 patch=$(mktemp)
@@ -137,7 +137,7 @@ export REPAIR_STORE="$HOME/.local/state/repairs/my-parser"
 
 ## Benchmarks
 
-**Six terminal coding agents on one Apple M3 Pro.** The 0.2.1 release fits in 300 KB and showed its first screen in 6.5 ms. For comparison, Codex took 95.6 ms and Claude Code took 104.9 ms.
+**Six terminal coding agents on one Apple M3 Pro.** This comparison used v0.2.1. That release fits in 300 KB and showed its first screen in 6.5 ms. For comparison, Codex took 95.6 ms and Claude Code took 104.9 ms.
 
 | Agent | Version | Executable | First screen | RSS after 2 s |
 | --- | --- | ---: | ---: | ---: |

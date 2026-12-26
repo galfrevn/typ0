@@ -1,6 +1,7 @@
 name: release
 
 on:
+  workflow_dispatch:
   push:
     tags: ['v*']
 
@@ -10,6 +11,7 @@ jobs:
   version:
     outputs:
       name: ${{ steps.metadata.outputs.name }}
+      tag: ${{ steps.metadata.outputs.tag }}
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -24,7 +26,10 @@ jobs:
           [[ "$name" =~ ^[a-z0-9_-]+$ ]]
           echo "name=$name" >> "$GITHUB_OUTPUT"
           version=$(sed -n 's/^pub const VERSION: str = "\(.*\)"$/\1/p' src/main.blood)
-          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "$version" = "$(awk -F'"' '/^    version:/ {print $2}' package.blood)"
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
+          if [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF_NAME" != "v$version" ]; then
             echo "tag $GITHUB_REF_NAME, but the program says $version" >&2
             exit 1
           fi
@@ -98,6 +103,7 @@ jobs:
       - name: Install staged release and check the installed version
         env:
           APP_NAME: ${{ needs.version.outputs.name }}
+          RELEASE_TAG: ${{ needs.version.outputs.tag }}
         working-directory: dist
         shell: python
         run: |
@@ -105,7 +111,7 @@ jobs:
           from pathlib import Path
 
           name = os.environ["APP_NAME"]
-          expected = name + " " + os.environ["GITHUB_REF_NAME"][1:]
+          expected = name + " " + os.environ["RELEASE_TAG"][1:]
           key = name.upper() + "_RELEASE_URL"
           windows = os.name == "nt"
           with http.server.ThreadingHTTPServer(("127.0.0.1", 0), http.server.SimpleHTTPRequestHandler) as server:
@@ -123,18 +129,21 @@ jobs:
                                   "sh", expected], check=True)
               server.shutdown()
 
-  publish:
+  verify:
     needs: preflight
+    outputs:
+      manifest: ${{ steps.check.outputs.manifest }}
     runs-on: ubuntu-24.04
     permissions:
-      contents: write
+      contents: read
       attestations: read
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-files
           path: dist
-      - name: Verify release provenance and publish
+      - name: Verify release provenance
+        id: check
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -145,7 +154,29 @@ jobs:
               --source-ref "$GITHUB_REF" --source-digest "$GITHUB_SHA" \
               --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml"
           done
-          gh release create "$GITHUB_REF_NAME" ./* --repo "$GITHUB_REPOSITORY" \
+          echo "manifest=$(sha256sum SHA256SUMS | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+
+  publish:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: verify
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-files
+          path: dist
+      - name: Publish verified files
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MANIFEST: ${{ needs.verify.outputs.manifest }}
+        run: |
+          echo "$MANIFEST  SHA256SUMS" | sha256sum -c -
+          sha256sum -c SHA256SUMS
+          mapfile -t assets < <(awk '{print "./" $2}' SHA256SUMS)
+          gh release create "$GITHUB_REF_NAME" SHA256SUMS "${assets[@]}" --repo "$GITHUB_REPOSITORY" \
             --title "$GITHUB_REF_NAME" --verify-tag --generate-notes
 
   install:

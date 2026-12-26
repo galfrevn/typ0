@@ -50,6 +50,7 @@ pub fn Decoder.new() -> Decoder { Decoder { buf: std.bytes.Bytes.new() } }
 
 /// Feeds any slice of the response body and appends the events it completes.
 pub fn Decoder.feed(mut d: Decoder, data: [u8], mut out: Vec<app.types.StreamEvent>) {
+    if d.excess { return }
     if data.len() == 0 {
         d.flush_eof(mut out)
         return
@@ -62,6 +63,7 @@ pub fn Decoder.feed(mut d: Decoder, data: [u8], mut out: Vec<app.types.StreamEve
             if data[i] == '\n' { continue(i + 1) }
         }
         let eol: u64 = std.bytes.find_byte2(data, i, n, '\r', '\n')
+        if d.buf.len() + (eol - i) > 8 << 20 { d.excess = true; return }
         if eol >= n {
             if i < n { d.buf.push_bytes(data[i..n]) }
             break
@@ -71,23 +73,23 @@ pub fn Decoder.feed(mut d: Decoder, data: [u8], mut out: Vec<app.types.StreamEve
             process_line(mut d, data[i..eol], mut out)
         } else {
             if eol > i { d.buf.push_bytes(data[i..eol]) }
-            let moved: std.bytes.Bytes = std.mem.replace(mut d.buf, std.bytes.Bytes.new())
-            process_line(mut d, moved.view_of(), mut out)
-            moved.clear()
-            d.buf = move moved
+            d.buffered_line(mut out)
         }
+        if d.excess { return }
         if cr { d.pending_lf = true }
         continue(eol + 1)
     }
 }
 
+priv fn Decoder.buffered_line(mut d: Decoder, mut out: Vec<app.types.StreamEvent>) {
+    let moved = std.mem.replace(mut d.buf, std.bytes.Bytes.new())
+    process_line(mut d, moved.view_of(), mut out)
+    moved.clear()
+    d.buf = move moved
+}
+
 priv fn Decoder.flush_eof(mut d: Decoder, mut out: Vec<app.types.StreamEvent>) {
-    if d.buf.len() > 0 {
-        let moved: std.bytes.Bytes = std.mem.replace(mut d.buf, std.bytes.Bytes.new())
-        process_line(mut d, moved.view_of(), mut out)
-        moved.clear()
-        d.buf = move moved
-    }
+    if d.buf.len() > 0 { d.buffered_line(mut out) }
     d.pending_lf = false
     d.dispatch(mut out)
     d.end(mut out)
@@ -100,7 +102,6 @@ priv fn Decoder.end(mut d: Decoder, mut out: Vec<app.types.StreamEvent>) {
 }
 
 priv fn process_line(mut d: Decoder, line: [u8], mut out: Vec<app.types.StreamEvent>) {
-    if line.len() > 8 << 20 { d.excess = true; return }
     if line.len() == 0 {
         d.dispatch(mut out)
         return

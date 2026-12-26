@@ -57,7 +57,7 @@ tools/musl.sh aarch64 ask
 
 Outputs in `build/` use the suffixes `-musl-aarch64` and `-musl-x86_64`, followed by any selected groups in alphabetical order. Use the packed executable. The larger `-raw` file is for debugging. The ARM64 build requests a generic CPU for older boards. Install libcurl and certificates on the target. Use Git and Bash for project workflows. Only use the installer for a release whose checksum manifest includes the matching musl asset.
 
-**Experimental.** The ARM64 build ran the TUI and a headless task with a loopback gateway in Docker. On this Docker host, `doctor` reported that the kernel sandbox was unavailable. Two sandbox smoke cases (`strict` and `git-settings`) stopped at approval. Test on the target kernel and check `doctor` before relying on sandboxed commands. The packed x86-64 executable needs a native Linux runner to verify startup. Emulation here exited with 127, while the raw build printed its version. Both targets must start and pass headless and interactive checks on their own architecture in CI before release.
+**Experimental.** CI runs packed ARM64 and x86-64 binaries in Alpine containers on native runners. It checks startup, a headless task and the interactive terminal. Command isolation depends on the host kernel and container policy. Check `doctor` on the target before relying on sandboxed commands.
 
 ## Native previews
 
@@ -72,7 +72,7 @@ Cross-build on macOS or Linux with Blood and LLVM 23. The [native workflow](../.
 
 ### Installation
 
-Check the release's `SHA256SUMS` before using an installer. If the matching asset is missing, build from source. Once published, run `sh tools/install.sh` in Termux or `.\tools\install.ps1` in PowerShell from a checkout. Both installers select the architecture, verify the executable and install under the current user's `.local/bin`. Rerun the installer to update.
+Check the release's `SHA256SUMS` before using an installer. If the matching asset is missing, build from source. For v0.2.2, run `sh tools/install.sh` in Termux or `.\tools\install.ps1` in PowerShell from a checkout. Both installers select the architecture, verify the executable and install under the current user's `.local/bin`. Rerun the installer to update.
 
 Android uses Termux libcurl and cannot enforce the Linux command sandbox. On Windows the terminal and `ask` share one PE and use asynchronous WinHTTP. Press F8 to allow a tool once or Esc to decline. Shell commands use `cmd.exe` and run as your account by default. The optional [AppContainer launcher](windows/sandbox.ps1) requires a dedicated local NTFS checkout. It applies to command processes. The agent's own file and network tools remain outside that container.
 
@@ -80,7 +80,7 @@ Windows can issue up to eight independent task requests together. It applies too
 
 ### Measure a native build
 
-Run `python tools/benchmark.py PATH_TO_EXECUTABLE` on the target with 64-bit Python on Windows or Python 3.11+ in Termux. The [benchmark](benchmark.py) discards one warmup and reports eleven samples, their medians, the executable's size and its SHA-256. It sends no prompts. The Windows workflow rejects a median working set of 8,000,000 bytes or more. A successful Android cross-build still needs [device verification](android/#measure-on-a-phone).
+Run `python tools/benchmark.py PATH_TO_EXECUTABLE` on the target with 64-bit Python on Windows or Python 3.11+ on Linux or in Termux. The [benchmark](benchmark.py) discards one warmup and reports eleven samples, their medians, the executable's size and its SHA-256. It sends no prompts. CI requires median idle memory below 8,000,000 bytes on Linux (RSS) and Windows (working set). A successful Android cross-build still needs [device verification](android/#measure-on-a-phone).
 
 ## Porting notes
 

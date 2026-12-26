@@ -1,4 +1,4 @@
-"""Time the native Windows or Android terminal and report 11 samples as JSON."""
+"""Time the native Linux, Windows or Android terminal and report 11 samples as JSON."""
 import hashlib
 import json
 import os
@@ -74,7 +74,7 @@ def windows(exe):
                 memory="WorkingSetSize", cols=cols, rows=rows), sample
 
 
-def android(exe):
+def linux(exe):
     import errno
     import select
     import termios
@@ -82,13 +82,16 @@ def android(exe):
     def prop(key):
         return subprocess.check_output(["/system/bin/getprop", key], text=True).strip()
 
-    if not Path("/system/bin/getprop").is_file() or os.uname().machine != "aarch64":
-        sys.exit("Run on Android ARM64 in Termux or on Windows")
-    if prop("ro.kernel.qemu") == "1" or prop("ro.boot.qemu") == "1":
-        sys.exit("Use a physical device for Android measurements")
+    arch = os.uname().machine
     elf = exe.read_bytes()
-    if elf[:4] != b"\x7fELF" or elf[18:20] != b"\xb7\0":
-        sys.exit("Expected the packed ARM64 terminal executable")
+    machine = {"aarch64": 183, "x86_64": 62}.get(arch)
+    if elf[:4] != b"\x7fELF" or int.from_bytes(elf[18:20], "little") != machine:
+        sys.exit("Expected a native ARM64 or x86-64 Linux executable")
+    report = dict(platform="linux-" + arch, pageBytes=os.sysconf("SC_PAGE_SIZE"), memory="VmRSS", cols=120, rows=35)
+    if Path("/system/bin/getprop").is_file():
+        if arch != "aarch64" or prop("ro.kernel.qemu") == "1" or prop("ro.boot.qemu") == "1":
+            sys.exit("Use a physical ARM64 device for Android measurements")
+        report.update(platform="android-arm64", android=prop("ro.build.version.release"), model=prop("ro.product.model"))
 
     def sample(i, cwd, env):
         master, slave = os.openpty()
@@ -132,15 +135,14 @@ def android(exe):
                 os.close(slave)
             os.close(master)
 
-    return dict(platform="android-arm64", android=prop("ro.build.version.release"), model=prop("ro.product.model"),
-                pageBytes=os.sysconf("SC_PAGE_SIZE"), memory="VmRSS", cols=120, rows=35), sample
+    return report, sample
 
 
 def main(exe):
     size = exe.stat().st_size
     if size >= 307200:
         sys.exit(f"Executable exceeds size budget ({size} bytes)")
-    report, sample = windows(exe) if os.name == "nt" else android(exe)
+    report, sample = windows(exe) if os.name == "nt" else linux(exe)
     frames, memory = [], []
     for i in range(12):
         with tempfile.TemporaryDirectory() as root:
