@@ -18,10 +18,13 @@ pub struct Log {
     dir: str = ""
     /// Why the changes of commands are not known in this turn.
     missed: str = ""
-    /// Contents that must not reach the disk (secrets) or could not, with their name as `path`: they last as long as the program.
+    /// Contents that must not reach the disk (secrets) or could not (`keep` is 1), with their name as `path`: they last as long as the
+    /// program.
     held: Vec<Named> = []
     /// Lines of the log that the disk had no room for.
     late: str = ""
+    /// Why the log could not be read the last time, "" when it could.
+    pub unread: str = ""
 }
 
 
@@ -115,17 +118,18 @@ priv fn store(mut l: Log, path: str, data: [u8], place: str) -> str needs { app.
     let name = name_of(data)
     if l.session.is_empty() { return name }
     for h in l.held { if h.path == name { return name } }
-    if !secret(path) && open_dir(mut l) {
+    let hidden = secret(path)
+    if !hidden && open_dir(mut l) {
         let at = "${l.dir}/$place$name"
         let facts: [u64; 6] = [0; 6]
         let found = app.sys.C.file_look(at, mut facts) == 0 && facts[1] == data.len()
         if found || app.sys.C.file_save(at, data, PRIVATE_FILE, facts[0]) == 0 { return name }
     }
-    l.held.push(Named { path: name.clone(), file: File { data: data.to_vec() }, keep: 0 })
+    l.held.push(Named { path: name.clone(), file: File { data: data.to_vec() }, keep: if hidden { 0 } else { 1 } })
     name
 }
 
-/// Writes changes down, right after they happened.
+/// Writes changes down, right before or after they happen.
 pub fn Log.add(mut l: Log, changes: Vec<Change>) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     if changes.is_empty() || l.session.is_empty() { return }
     let out = std.bytes.Bytes.with_capacity(256)
@@ -138,6 +142,15 @@ pub fn Log.add(mut l: Log, changes: Vec<Change>) needs { app.sys.C, std.sys.Fs, 
         if !c.old.is_empty() { keep_held(mut l, c) }
         push_change(mut out, l.turn, c)
     }
+    append(mut l, out)
+}
+
+/// The last change of this file, written down already, did not happen after all.
+pub fn Log.void(mut l: Log, path: str) needs { std.sys.Fs, std.sys.Env } {
+    if l.session.is_empty() { return }
+    let out = std.bytes.Bytes.new()
+    push_head(mut out, l.turn, "void", path)
+    l.titled = false
     append(mut l, out)
 }
 
@@ -154,12 +167,17 @@ pub fn Log.miss(mut l: Log, why: str, did: bool) needs { std.sys.Fs, std.sys.Env
     append(mut l, out)
 }
 
-/// Forgets what was held for changes that did not come, and the folder when there was no change at all.
-pub fn Log.close(l: Log) needs { std.sys.Fs } {
-    if l.dir.is_empty() { return }
-    let entries = std.sys.Fs.list(l.dir) ?? return
-    for e in entries { if e.name == "held" || e.name.starts_with("git") { clear("${l.dir}/${e.name}", 2) } }
-    if !(std.sys.Fs.exists("${l.dir}/log") ?? true) { clear(l.dir, 1) }
+/// Forgets what was held for changes that did not come, and the folder when there was no change at all. What the disk had no room for
+/// gets a last try.
+pub fn Log.close(l: Log) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    let last = Log { session: l.session.clone(), dir: l.dir.clone(), late: l.late.clone() }
+    for h in l.held { if h.keep == 1 && open_dir(mut last) { let _ = app.sys.C.file_save("${last.dir}/${h.path}", h.file.data, PRIVATE_FILE, 0) } }
+    if !l.late.is_empty() { append(mut last, std.bytes.Bytes.new()) }
+    let dir = last.dir
+    if dir.is_empty() { return }
+    let entries = std.sys.Fs.list(dir) ?? return
+    for e in entries { if e.name == "held" || e.name.starts_with("git") { clear("$dir/${e.name}", 2) } }
+    if !(std.sys.Fs.exists("$dir/log") ?? true) { clear(dir, 1) }
 }
 
 /// Moves contents that were held to those that stay.
@@ -246,6 +264,7 @@ pub fn Log.turns(mut l: Log) -> Vec<Turn> needs { app.sys.C, std.sys.Fs, std.sys
 pub fn Log.undo(mut l: Log, count: u64, cwd: str, now_ms: u64) -> Result<str, str> needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     let groups = read_log(mut l)
     let done = standing(groups).0
+    if done.is_empty() && !l.unread.is_empty() { return .Err(l.unread.clone()) }
     if done.is_empty() { return .Err("Nothing to undo in this session${if l.missed.is_empty() { "" } else { ". What commands changed is not known: ${l.missed}" }}") }
     let from = done.len() - std.num.clamp(count, 1, done.len())
     let changes: Vec<Change> = []
@@ -271,7 +290,7 @@ pub fn Log.undo(mut l: Log, count: u64, cwd: str, now_ms: u64) -> Result<str, st
 pub fn Log.redo(mut l: Log, cwd: str, now_ms: u64) -> Result<str, str> needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     let groups = read_log(mut l)
     let undone = standing(groups).1
-    if undone.is_empty() { return .Err("Nothing to redo") }
+    if undone.is_empty() { return .Err(if l.unread.is_empty() { "Nothing to redo" } else { l.unread.clone() }) }
     let g = groups[undone[undone.len() - 1]]
     let rows = ""
     if !take_back(mut l, g.changes, "redo", "${g.id}", cwd, now_ms, mut rows) { return .Err("Could not redo$rows") }
@@ -456,9 +475,17 @@ priv fn read_log(mut l: Log) -> Vec<Group> needs { app.sys.C, std.sys.Fs, std.sy
     let out: Vec<Group> = []
     if l.dir.is_empty() {
         let dir = dir_of(l.session)
-        if std.sys.Fs.exists("$dir/log") ?? false { l.dir = dir }
+        if std.sys.Fs.exists("$dir/log") ?? true { l.dir = dir }
     }
-    let text = std.text.from_utf8_lossy(std.sys.Fs.read("${l.dir}/log") ?? [])
+    l.unread = ""
+    let raw: Vec<u8> = []
+    if !l.dir.is_empty() {
+        match (try std.sys.Fs.read("${l.dir}/log")) {
+            .Ok(bytes) => { raw = bytes },
+            .Err(e) => { if !(e.kind is .NotFound) { l.unread = "Cannot read what this session changed: ${std.sys.IoKind.message(e.kind)}" } },
+        }
+    }
+    let text = std.text.from_utf8_lossy(raw)
     text.push(l.late)
     for line in text.split("\n") {
         let id = app.json.num_at(line, "turn") ?? continue
@@ -475,6 +502,14 @@ priv fn read_log(mut l: Log) -> Vec<Group> needs { app.sys.C, std.sys.Fs, std.sy
                 keep: app.json.num_at(line, "keep") ?? 0
                 why: app.json.text_at(line, "why") ?? ""
             })
+            continue
+        }
+        if app.json.text_at(line, "void") is .Some(path) {
+            let n = out[at].changes.len()
+            if n == 0 || out[at].changes[n - 1].path != path { continue }
+            out[at].changes.truncate(n - 1)
+            // A turn that changed nothing is none. The next change names it again.
+            if n == 1 && at + 1 == out.len() && out[at].missed.is_empty() { out.truncate(at) }
             continue
         }
         if app.json.text_at(line, "title") is .Some(title) { out[at].title = title }
