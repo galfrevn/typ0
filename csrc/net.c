@@ -3,9 +3,56 @@
 #include <stdatomic.h>
 
 typedef void (*Status)(uint64_t, uint64_t, uint32_t, void *, uint32_t);
-extern Status WinHttpSetStatusCallback(uint64_t, Status, uint32_t, uint64_t);
-extern int WinHttpSetOption(uint64_t, uint32_t, void *, uint32_t);
-extern int WinHttpCloseHandle(uint64_t);
+typedef uint64_t Handle;
+typedef uint32_t DWORD;
+typedef void (*Proc)(void);
+extern Handle LoadLibraryExW(const uint16_t *, Handle, DWORD);
+extern Proc GetProcAddress(Handle, const char *);
+
+// Share symbol order between the loader and Blood's typed WinHTTP calls.
+#define WINHTTP(X) \
+    X(int, SetTimeouts, (Handle h, int resolve, int connect, int send, int receive), (h, resolve, connect, send, receive)) \
+    X(Handle, Connect, (Handle h, const uint16_t *host, uint16_t port, DWORD reserved), (h, host, port, reserved)) \
+    X(Handle, OpenRequest, (Handle h, const uint16_t *verb, const uint16_t *path, Handle ver, Handle ref, Handle accept, DWORD flags), \
+      (h, verb, path, ver, ref, accept, flags)) \
+    X(int, SetOption, (Handle h, DWORD key, void *value, DWORD size), (h, key, value, size)) \
+    X(Status, SetStatusCallback, (Handle h, Status cb, DWORD flags, Handle reserved), (h, cb, flags, reserved)) \
+    X(int, SendRequest, (Handle h, const uint16_t *headers, DWORD len, void *body, DWORD n, DWORD total, Handle ctx), \
+      (h, headers, len, body, n, total, ctx)) \
+    X(int, ReceiveResponse, (Handle h, Handle reserved), (h, reserved)) \
+    X(int, QueryHeaders, (Handle h, DWORD info, Handle name, void *out, DWORD *size, Handle index), (h, info, name, out, size, index)) \
+    X(int, QueryDataAvailable, (Handle h, Handle count), (h, count)) \
+    X(int, ReadData, (Handle h, void *out, DWORD size, Handle count), (h, out, size, count)) \
+    X(int, CloseHandle, (Handle h), (h))
+
+#define SYMBOL(type, name, args, call) "WinHttp" #name "\0"
+#define SLOT(type, name, args, call) name,
+enum { Open, WINHTTP(SLOT) NPROC };
+static Proc http[NPROC];
+
+#define FORWARD(type, name, args, call) \
+    type WinHttp##name args { return ((typeof(&WinHttp##name))http[name]) call; }
+WINHTTP(FORWARD)
+
+// Resolve once on the main thread. Keep the module loaded through the final callback.
+Handle WinHttpOpen(const uint16_t *agent, DWORD access, Handle proxy, Handle bypass, DWORD flags) {
+    static int loaded;
+    if (!loaded) {
+        const char *p = "WinHttpOpen\0" WINHTTP(SYMBOL);
+        loaded = -1;
+        Handle dll = LoadLibraryExW(u"winhttp.dll", 0, 0x800);  // LOAD_LIBRARY_SEARCH_SYSTEM32
+        if (!dll) return 0;
+        for (int i = 0; i < NPROC; i++) {
+            http[i] = GetProcAddress(dll, p);
+            if (!http[i]) return 0;
+            while (*p++) {}
+        }
+        loaded = 1;
+    }
+    if (loaded < 0) return 0;
+    return ((typeof(&WinHttpOpen))http[Open])(agent, access, proxy, bypass, flags);
+}
+
 extern int WaitOnAddress(volatile void *, void *, uint64_t, uint32_t);
 extern void WakeByAddressSingle(void *);
 extern uint32_t GetLastError(void);

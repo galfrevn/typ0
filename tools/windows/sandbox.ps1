@@ -19,12 +19,14 @@ $drive = [IO.DriveInfo]::new($root.Root.FullName)
 if ($drive.DriveType -ne 'Fixed' -or $drive.DriveFormat -ne 'NTFS') { throw 'Use a local NTFS volume' }
 
 $prefix = $root.FullName.TrimEnd('\') + '\'
-foreach ($path in @($env:SystemRoot, $env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:ProgramData, $env:USERPROFILE, $exe.FullName)) {
+$reserved = @($env:SystemRoot, $env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:ProgramData,
+    $env:APPDATA, $env:LOCALAPPDATA, $env:USERPROFILE, $exe.FullName, $PSCommandPath)
+foreach ($path in $reserved) {
     if (!$path) { continue }
     $dir = $path.TrimEnd('\') + '\'
     if ($dir.StartsWith($prefix, 'OrdinalIgnoreCase') -or
         ($path -ne $env:USERPROFILE -and $prefix.StartsWith($dir, 'OrdinalIgnoreCase'))) {
-        throw 'Choose a dedicated checkout away from the system and executable'
+        throw 'Choose a dedicated checkout away from the system, launcher and executable'
     }
 }
 for ($dir = $root; $dir; $dir = $dir.Parent) {

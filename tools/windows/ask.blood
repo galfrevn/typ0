@@ -273,10 +273,14 @@ priv fn group(mut a: Session, mut lanes: Vec<Lane>) -> Result<(),str> needs { Ht
             let req = lanes[i].req
             lanes[i].req = 0
             let reply = response(mut a, req, i + 2, true, parent)?
-            let count = reply.calls.len()
-            let pos = lanes[i].msgs.len()
+            lanes[i].done = reply.calls.is_empty()
             lanes[i].msgs.push(move reply)
-            if count == 0 { lanes[i].done = true; continue }
+        }
+        // A failed sibling must not leave another task's command half applied.
+        for i in 0..lanes.len() {
+            if lanes[i].done { continue }
+            let pos = lanes[i].msgs.len() - 1
+            let count = lanes[i].msgs[pos].calls.len()
             complete = false
             if opts.tools.is_empty() { return .Err("tools require approval or --mode full") }
             for k in 0..count {
@@ -396,7 +400,7 @@ priv fn begin(ui: app.winconsole.Console, conn: u64, tls: bool, path: str, field
     let verb = if body.is_empty() { "GET" } else { "POST" }
     let req = Http.request(conn, wide(verb), wide(path), 0, 0, 0, if tls { 0x800000 } else { 0 })
     if req == 0 { return .Err("cannot open request") }
-    if Http.option(req, 88, [0], 4) == 0 || Http.option(req, 63, [1], 4) == 0 || Http.watch(req, slot) == 0 {
+    if Http.option(req, 88, [0], 4) == 0 || Http.option(req, 63, [7], 4) == 0 || Http.watch(req, slot) == 0 {
         close(req)
         return .Err("cannot configure request")
     }
@@ -444,11 +448,8 @@ priv fn response(mut a: Session, req: u64, slot: u64, stream: bool, show: bool) 
     loop {
         wait_net(mut a, slot, Http.available(req, 0))?
         let want = std.num.min(Http.count(slot), buf.len().to_u32())
-        let got: u64 = 0
-        if want != 0 {
-            wait_net(mut a, slot, Http.read(req, mut buf, want, 0))?
-            got = Http.count(slot).to_u64()
-        }
+        wait_net(mut a, slot, Http.read(req, mut buf, if want == 0 { 8192 } else { want }, 0))?
+        let got = Http.count(slot).to_u64()
         total += got
         if got > buf.len() || total > (if stream { 8_388_608 } else { 1048576 }) { return .Err("response too large") }
         if !stream {
@@ -540,8 +541,11 @@ priv fn web(mut a: Session, name: str, args: str) -> Result<str,str> needs { Htt
 priv fn rpc(ui: app.winconsole.Console, mut child: app.wintools.Child, id: u64, method: str, params: str) -> Result<str,str> needs { app.wintools.Native, app.winconsole.Terminal, std.sys.Stdio } {
     let line = "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"$method\",\"params\":$params}\n"
     if !app.wintools.send(mut child, line) { return .Err("MCP send failed") }
+    let start = app.wintools.Native.now()
     for _ in 0..32 {
-        let text = app.wintools.receive(mut child, 10000, ui)?
+        let elapsed = app.wintools.Native.now() - start
+        if elapsed >= 10000 { return .Err("MCP timeout") }
+        let text = app.wintools.receive(mut child, 10000 - elapsed, ui)?
         if app.json.num_at(text, "id") != .Some(id) || app.json.text_at(text, "method") is .Some(_) { continue }
         if app.json.validate(text) is .Some(_) || app.json.text_at(text, "jsonrpc") != .Some("2.0") { return .Err("bad MCP response") }
         let result = app.json.raw_at(text, "result")
@@ -578,12 +582,25 @@ pub fn win_decode(body: str, header: str) -> Option<Vec<app.types.Msg>> {
     let out: Vec<app.types.Msg> = []
     let complete: u64 = 0
     let at = header.len()
+    let pending: u64 = 0
+    let next: u64 = 0
     while at < body.len() {
         let end = body.find_from("\n", at) ?? break
         let line = body[at..end].clone()
         if app.json.validate(line) is .Some(_) { return .None }
         let m = parse_line(line) ?? return .None
         if !m.media.is_empty() || out.len() >= 16384 { return .None }
+        if out.len() == complete {
+            if !(m.role is .User) { return .None }
+        } else if next < out[pending].calls.len() {
+            if !(m.role is .Tool) || m.call_id != out[pending].calls[next].id { return .None }
+            next += 1
+        } else if !(m.role is .Assistant) { return .None }
+        if !m.calls.is_empty() {
+            if !(m.role is .Assistant) || m.calls.len() > 32 { return .None }
+            pending = out.len()
+            next = 0
+        }
         let last = m.role is .Assistant && m.calls.is_empty()
         out.push(move m)
         if last { complete = out.len() }

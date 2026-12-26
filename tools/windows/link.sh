@@ -99,7 +99,7 @@ imports() {
     printf '%s\n' "$@" >>"$tmp/$name.def"
     llvm-dlltool -m "$machine" -d "$tmp/$name.def" -l "$tmp/$name.lib"
 }
-imports kernel32 CancelIoEx CloseHandle CreateEventW CreateFileW DeviceIoControl ExitProcess FlsAlloc FlsGetValue FlsSetValue \
+imports kernel32 GetProcAddress LoadLibraryExW CancelIoEx CloseHandle CreateEventW CreateFileW DeviceIoControl ExitProcess FlsAlloc FlsGetValue FlsSetValue \
     SetConsoleMode GetConsoleScreenBufferInfo ReadConsoleInputW GetNumberOfConsoleInputEvents FlushConsoleInputBuffer \
     GetFinalPathNameByHandleW GetFullPathNameW CompareStringOrdinal \
     CreateProcessW CreatePipe PeekNamedPipe WaitForSingleObject GetExitCodeProcess GetSystemDirectoryW GetTickCount64 \
@@ -115,8 +115,6 @@ imports api-ms-win-core-synch-l1-2-0 WaitOnAddress WakeByAddressAll WakeByAddres
 imports kernelbase __chkstk
 imports ucrtbase __p___argc __p___wargv __stdio_common_vsprintf _configure_wide_argv \
     _aligned_free _aligned_malloc _exit _setmode exit fflush free getenv malloc realloc memchr memcmp memcpy memmove memset strlen
-imports winhttp WinHttpOpen WinHttpConnect WinHttpOpenRequest WinHttpSetOption WinHttpSetTimeouts WinHttpSetStatusCallback \
-    WinHttpSendRequest WinHttpReceiveResponse WinHttpQueryHeaders WinHttpQueryDataAvailable WinHttpReadData WinHttpCloseHandle
 
 lld-link /entry:mainCRTStartup /subsystem:console /timestamp:0 /nodefaultlib /opt:ref,icf \
     /stack:16777216 /include:_tls_used /out:"$2" "$tmp/main.obj" "$tmp"/*.lib

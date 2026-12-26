@@ -122,7 +122,7 @@ pub fn start(command: str, input: bool) -> Result<Child, str> needs { Native } {
     spawn(command, input, "")
 }
 
-priv struct Pipes {
+@derive(Copy) priv struct Pipes {
     stdin: u64 = 0
     stdout: u64 = 0
     null: u64 = 0
@@ -255,7 +255,7 @@ priv fn shell(cmd: str, timeout: u64, ui: app.winconsole.Console) -> Result<str,
 }
 
 pub fn schemas() -> str {
-    let base = r#"{"type":"function","function":{"name":"read","parameters":{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer"},"limit":{"type":"integer"},"ranges":{"type":"string"},"outline":{"type":"boolean"}},"required":["path"]}}},{"type":"function","function":{"name":"write","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"},"then":{"type":"string","description":"cmd.exe command after a successful write"}},"required":["path","content"]}}},{"type":"function","function":{"name":"edit","parameters":{"type":"object","properties":{"path":{"type":"string"},"old_text":{"type":"string"},"new_text":{"type":"string"},"all":{"type":"boolean"},"then":{"type":"string","description":"cmd.exe command after a successful edit"},"edits":{"type":"array","items":{"type":"object","properties":{"old_text":{"type":"string"},"new_text":{"type":"string"}},"required":["old_text","new_text"]}}},"required":["path"]}}},{"type":"function","function":{"name":"list","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}},{"type":"function","function":{"name":"glob","parameters":{"type":"object","properties":{"path":{"type":"string"},"pattern":{"type":"string"}},"required":["pattern"]}}},{"type":"function","function":{"name":"grep","description":"Search by regular expression.","parameters":{"type":"object","properties":{"path":{"type":"string"},"pattern":{"type":"string"},"glob":{"type":"string"},"ignore_case":{"type":"boolean"},"max":{"type":"integer"},"context":{"type":"integer"}},"required":["pattern"]}}},{"type":"function","function":{"name":"bash","description":"Run a Windows cmd.exe command in the project folder.","parameters":{"type":"object","properties":{"command":{"type":"string"},"timeout_ms":{"type":"integer"}},"required":["command"]}}}"#
+    let base = r#"{"type":"function","function":{"name":"read","parameters":{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer"},"limit":{"type":"integer"},"ranges":{"type":"string"},"outline":{"type":"boolean"}},"required":["path"]}}},{"type":"function","function":{"name":"write","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"},"then":{"type":"string","description":"cmd.exe command after a successful write"}},"required":["path","content"]}}},{"type":"function","function":{"name":"edit","description":"Replace old_text with new_text. Read first.","parameters":{"type":"object","properties":{"path":{"type":"string"},"old_text":{"type":"string"},"new_text":{"type":"string"},"all":{"type":"boolean"},"then":{"type":"string","description":"cmd.exe command after a successful edit"},"edits":{"type":"array","items":{"type":"object","properties":{"old_text":{"type":"string"},"new_text":{"type":"string"}},"required":["old_text","new_text"]}}},"required":["path"]}}},{"type":"function","function":{"name":"list","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}},{"type":"function","function":{"name":"glob","description":"Find files by pattern. path is a folder.","parameters":{"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"}},"required":["pattern"]}}},{"type":"function","function":{"name":"grep","description":"Search by regular expression.","parameters":{"type":"object","properties":{"path":{"type":"string"},"pattern":{"type":"string"},"glob":{"type":"string"},"ignore_case":{"type":"boolean"},"max":{"type":"integer"},"context":{"type":"integer"}},"required":["pattern"]}}},{"type":"function","function":{"name":"bash","description":"Run a Windows cmd.exe command in the project folder.","parameters":{"type":"object","properties":{"command":{"type":"string"},"timeout_ms":{"type":"integer"}},"required":["command"]}}}"#
     let jobs = r#"{"type":"function","function":{"name":"job","description":"Manage session jobs using cmd.exe.","parameters":{"type":"object","properties":{"action":{"type":"string","enum":["start","list","read","stop"]},"command":{"type":"string"},"name":{"type":"string"},"until":{"type":"string"},"id":{"type":"integer"}},"required":["action"]}}}"#
     "$base,$jobs,${app.rules.schema()},${app.skills.schema()}"
 }
@@ -518,7 +518,8 @@ priv fn patch(move body: str, args: str) -> Result<str, str> {
 pub fn execute(name: str, args: str, ui: app.winconsole.Console) -> Result<str, str> needs { app.winconsole.Terminal, std.sys.Stdio, Native, std.sys.Fs, std.sys.Env } {
     if !app.json.is_object(args) { return .Err("Invalid tool arguments") }
     if name == "bash" {
-        let timeout = std.num.clamp(app.json.num_at(args, "timeout_ms") ?? 120000, 1, 600000)
+        let ms = app.json.num_at(args, "timeout_ms") ?? 0
+        let timeout = if ms == 0 { 120000 } else { std.num.min(ms, 600000) }
         return shell(app.json.text_at(args, "command") ?? "", timeout, ui)
     }
     if name == "remember" { return remember(args) }
