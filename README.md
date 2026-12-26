@@ -1,8 +1,28 @@
+# [![typ0](.github/assets/banner.webp)](https://typ0.sh)
+
 <p align="center">
-  <a href="https://typ0.sh"><img src=".github/assets/og.png" alt="typ0: a tiny coding agent written in Blood" width="100%"></a>
+  <b>An open-source terminal coding agent under <a href=".github/workflows/build.yml">300 KB</a>.</b><br>
+  Try several fixes in parallel and review the first patch that passes your tests.
 </p>
 
-typ0 is a coding agent for your terminal. It reads your project, edits files, runs commands and checks its work, in one file of under 300 KB. It is written in [Blood](https://blood-lang.org), with a little C where it talks to the system.
+<p align="center">
+  <a href="LICENSE"><img alt="Apache 2.0 license" src="https://shieldcn.dev/badge/license-Apache_2.0.svg?size=xs&amp;variant=secondary"></a>
+  <a href="#install"><img alt="Linux and macOS" src="https://shieldcn.dev/badge/platform-Linux_%26_macOS.svg?size=xs&amp;variant=secondary"></a>
+  <a href="https://blood-lang.org"><img alt="Written in Blood" src="https://shieldcn.dev/badge/written_in-Blood.svg?size=xs&amp;variant=secondary"></a>
+</p>
+
+<p align="center">
+  <b><a href="https://typ0.sh">Try it in your browser</a></b> ·
+  <a href="#install">Install</a> ·
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#features">Features</a> ·
+  <a href="#integrations">Integrations</a> ·
+  <a href="#benchmarks">Benchmarks</a>
+</p>
+
+<p align="center">
+  We're looking for <a href="#contribute">contributors</a> and <a href="#sponsor">sponsors</a>.
+</p>
 
 ## Install
 
@@ -10,80 +30,133 @@ typ0 is a coding agent for your terminal. It reads your project, edits files, ru
 curl -fsSL https://typ0.sh/install.sh | sh
 ```
 
-For macOS 15 or later (Apple silicon) and Linux (x86_64 and arm64, with glibc and libcurl). `typ0 upgrade` brings the next release. Or [try it in your browser](https://typ0.sh) first.
+The [installer](tools/install.sh) puts the latest release in `~/.local/bin`. Make sure that directory is on your `PATH`. Supported platforms are Apple silicon with macOS 15 or later and Linux x86_64 or arm64 with glibc and libcurl. Run `typ0 upgrade` to update.
 
-## Use
+## Quick start
 
 ```sh
 cd your-project
-typ0       # start
-typ0 -c    # or pick up where you left off
+typ0
 ```
 
-The first start shows whose models you can use: the [Vercel AI Gateway](https://vercel.com/ai-gateway), OpenAI, Anthropic, Google, xAI, DeepSeek, Mistral, OpenRouter, Groq, Ollama or LM Studio on your own machine, or any other server that speaks OpenAI's API. `/connect` brings that list back, and one line does the same: `typ0 login openai KEY`, or `typ0 login --url https://llm.example.com/v1 --name work KEY`. With a ChatGPT subscription you need no key: `typ0 login chatgpt` signs you in with your browser, and requests count against your plan.
+Choose a provider on first launch. Try asking **“Find where this project handles expired sessions and show me the tests.”**
 
-Then say what you want done. `@` adds a file, `!` runs a command, `/` lists the rest, and `ctrl+d` leaves.
+Use `@` to add a file, `!` to run a command, `/help` to explore and `Ctrl+D` to leave. Run `typ0 -c` to continue later.
 
-From the shell:
+### Connect a model
+
+Open `/connect` to switch between [Vercel AI Gateway](https://vercel.com/ai-gateway), OpenAI, Anthropic, Google, xAI, DeepSeek, Mistral, OpenRouter and Groq. For local models, choose Ollama or LM Studio.
+
+With a ChatGPT subscription, `typ0 login chatgpt` signs you in through your browser. For a custom OpenAI Chat Completions endpoint, use `typ0 login --url https://llm.example.com/v1 --name work KEY`.
+
+## Features
+
+- **Compare fixes.** Give `race` a failing test. Each agent works in a separate copy of your project. Use `--smallest` to wait for the smallest passing patch.
+- **Explore a codebase.** Search files, inspect images and PDFs, read URLs and delegate tasks to subagents.
+- **Review a turn.** Use `/diff` to inspect edits, `/undo` to restore files and `/redo` to bring changes back. In a Git repository, undo also tracks changes made by commands.
+- **Choose when to approve actions.** The default `auto` mode asks before risky steps. Use `--mode ask` for every edit and most commands. `--mode full` skips approval prompts.
+- **Control command access.** On supported macOS and Linux 6.2+ systems, the default sandbox limits writes to the project, temporary folders and build caches. It also restricts reads of sensitive paths such as `~/.ssh`. Network access is on by default. Use `/sandbox` to change it.
+
+This project is experimental. Work under version control and review changes before committing.
+
+## From the shell
 
 ```sh
-git diff | typ0 ask "what could break here?"
+# Review an unstaged diff
+git diff | typ0 ask "What might break here?"
 
-# writes the message for what is staged; writes the pull request of the branch
-typ0 commit
-typ0 pr
+# Run one agent per file
+git ls-files '*.py' | typ0 each "Add type hints to {}"
 
-# one agent per line
-ls src/*.py | typ0 each "add type hints to {}"
-
-# several tries, the first that passes wins
+# Review the first patch that passes the check
 typ0 race -n 3 --check "npm test" "fix the login bug"
-
-# says what is wrong, and how to fix it
-typ0 doctor
 ```
 
-## What it does
+Use `typ0 commit` to commit staged changes with a generated message. On a feature branch, `typ0 pr` asks before pushing and creating or updating a GitHub pull request. For setup problems, run `typ0 doctor`.
 
-- **Works on code**: searches, reads and edits files, looks at pictures and PDFs, and shows each diff.
-- **Takes it back**: `/undo` restores what a turn changed, in a git repository also what its commands changed.
-- **Fences commands in**: on macOS and Linux 6.2 or later, a command can write only to your project, temporary folders and build caches, and cannot read places like `~/.ssh`, unless you say yes. It can still use the network. `/sandbox` changes this.
-- **Asks when it matters**: `auto` asks before risky steps, `--mode ask` before every edit and most commands, `--mode full` never.
-- **Fits your setup**: `AGENTS.md`, [skills](https://agentskills.io), MCP servers, and editors that speak the [Agent Client Protocol](https://agentclientprotocol.com).
+### Verify and replay a repair
 
-typ0 is young. Use it in a project under version control, and look over what it changes.
+**Requires a [build from this branch](#build-from-source).** The v0.2.1 release predates `--prove` and `--replay`. Start in the source directory after building, then switch to a project with a failing `check.sh`.
 
-## How fast, how small
+```sh
+export AGENT_BIN="$PWD/build/typ0"
+REPAIR_HELPER="$PWD/tools/repair.sh"
+cd /path/to/project
+patch=$(mktemp)
+"$AGENT_BIN" race --prove -n 2 --check 'sh check.sh' 'fix the parser' > "$patch"
+cat "$patch"
+```
+
+The check must exit with code 1 twice on the original project and 0 twice after applying the candidate patch. Each run starts from a fresh copy. The verifier rejects edits to common test paths and scripts. Use a focused regression check and review the diff, since an exit code alone cannot tell you why the check failed.
+
+To verify a saved patch without calling a model, run the same check with `--replay`.
+
+```sh
+"$AGENT_BIN" race --prove --check 'sh check.sh' --replay "$patch"
+```
+
+For recurring failures, use the [repair helper](tools/repair.sh) in place of the two commands above. On the first run it asks a model for a fix and saves the verified patch. On subsequent runs with the same check and prompt, it tries the saved patch first. It writes the patch to standard output for review.
+
+Run the helper from a clean Git root. Choose a private store outside the checkout, one per project.
+
+```sh
+export REPAIR_STORE="$HOME/.local/state/repairs/my-parser"
+"$REPAIR_HELPER" 'sh check.sh' 'fix the parser' -n 2
+```
+
+## Integrations
+
+| Where | How |
+| --- | --- |
+| Scripts and CI | Read `final_output` from `ask --json` or follow events with `ask --json-stream`. Limit a run with `--max-cost`, `--max-steps` or `--max-time`. |
+| Editors | Start the `acp` subcommand over stdio from an [Agent Client Protocol](https://agentclientprotocol.com) client. |
+| Project instructions | Put rules in `AGENTS.md` and [skills](https://agentskills.io) in `.agents/skills/`. |
+| External tools | Connect MCP servers over stdio or HTTP using `.mcp.json`. |
+| Cloudflare | Use [Workers AI locally](tools/worker/#use-workers-ai-from-a-local-checkout) or run the [source build](#build-from-source) in a Linux container on your account. The experimental [Worker](tools/worker/) lets you start, inspect or cancel repairs and retrieve patches over MCP. |
+
+## Benchmarks
 
 <p align="center">
   <a href=".github/assets/typ0.mp4"><img src=".github/assets/typ0.gif" alt="typ0 0.0.2 next to fx in the benchmarks, then rewriting a small app" width="100%"></a>
 </p>
 
-The video shows typ0 0.0.2. These are the medians of 0.2.0 against [fx](https://github.com/vercel-labs/fx) 0.0.21, on an Apple M3 Pro ([full results](https://typ0.sh/bench.txt)):
+The demo shows version 0.0.2. The table compares version 0.2.0 with [fx](https://github.com/vercel-labs/fx) 0.0.21 on an Apple M3 Pro. See the [full results](site/bench/results.md) for sample counts, medians and p95 timings.
 
 | | typ0 0.2.0 | fx |
 | --- | ---: | ---: |
 | File on disk | **299 KB** | 7.9 MB |
 | First frame | **4.8 ms** | 7.8 ms |
 | Each streamed word on screen | **0.9 ms** | 14.5 ms |
-| Memory at rest | **2.0 MB** | 9.6 MB |
-| Memory at the peak of a long session | **3.1 MB** | 15.1 MB |
+| Idle memory (RSS) | **1.95 MiB** | 9.11 MiB |
+| Peak memory over 150 steps (RSS) | **2.94 MiB** | 14.41 MiB |
 
-The Mac was in everyday use during this run, which slows both. The long session talks to a local server without encryption; with it, typ0 needs about 1 MB more. On Linux typ0 needs more there, as it still uses the system's libcurl.
+The timings are medians. Each memory figure comes from one run. The long session used a local HTTP server. TLS added about 1 MB in the macOS measurements. Linux uses the system's libcurl and can use more memory. The streamed word timings measure the delay between receiving a word and showing it on screen.
 
-How: one loop that waits, handles and draws only what changed. A network client of our own on macOS, and on Linux a library that loads at your first key press. And a compression of its own, so that most code stays packed until it runs.
+## Build from source
 
-## Build it
-
-You need [Blood](https://blood-lang.org) 0.0.20 and LLVM 23. `tools/ci/setup.sh` shows what Linux needs on top.
+You'll need [Blood](https://blood-lang.org) 0.0.20 and LLVM 23. See [the Linux setup script](tools/ci/setup.sh) for system dependencies.
 
 ```sh
 git clone https://github.com/galfrevn/typ0 && cd typ0
-tools/build.sh      # writes build/typ0
+blood check
+tools/build.sh
+./build/typ0 --help
 ```
 
-`src/` holds the agent, one file per topic. `csrc/` is the C side, `tools/` builds and packs the file. Found a bug? [Open an issue](https://github.com/galfrevn/typ0/issues).
+Use the executable in `build/` to try your changes. Your shell may still find an older release on `PATH`.
+
+## Contribute
+
+A good first contribution is a small reproduction of a terminal glitch. Include your OS, terminal, window size and the shortest sequence of keystrokes that triggers it. [Open an issue](https://github.com/galfrevn/typ0/issues) or send a pull request. We're especially interested in Linux testing, Markdown rendering and ways to reduce startup time or binary size.
+
+Before opening a pull request, read [AGENTS.md](AGENTS.md), [build your changes](#build-from-source) and describe how you verified them. For performance changes, include before and after measurements on the same machine.
+
+The agent lives in [src/](src/). The [C code](csrc/) handles system calls and networking. The [packer](tools/pack/) compresses the executable and, on macOS, unpacks code as it runs.
+
+## Sponsor
+
+We welcome individual and company sponsors. Sponsorship helps cover model calls for evaluations and testing across platforms. [Email the maintainer](mailto:work@galfrevn.com?subject=Project%20sponsorship) to discuss supporting the project.
 
 ## License
 
-[Apache-2.0](LICENSE). [What comes from others](THIRD_PARTY.md).
+[Apache 2.0](LICENSE) · [Third-party notices](THIRD_PARTY.md)
