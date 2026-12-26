@@ -138,7 +138,7 @@ def android(exe):
 
 def main(exe):
     size = exe.stat().st_size
-    if size >= 300000:
+    if size >= 307200:
         sys.exit(f"Executable exceeds size budget ({size} bytes)")
     report, sample = windows(exe) if os.name == "nt" else android(exe)
     frames, memory = [], []

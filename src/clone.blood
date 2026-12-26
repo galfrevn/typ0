@@ -120,12 +120,13 @@ g add -A && g write-tree > "$$G/start" && g diff --submodule=diff --ignore-submo
 
 priv const COLLECT: str = """
 g add -A && end=$$(g write-tree) && start=$$(cat "$$G/start") || exit 1
-g diff-tree -r -p --binary --full-index $$start $$end > "$$G/patch" && g diff-tree -r --numstat $$start $$end > "$$G/files" || exit 1
+g diff-tree -r --no-renames -p --binary --full-index $$start $$end > "$$G/patch" || exit 1
+g diff-tree -r --no-renames --numstat -z $$start $$end > "$$G/files" || exit 1
 g diff --submodule=diff --ignore-submodules=untracked | cmp -s - "$$G/inner" || { echo "changes in a repository inside the project cannot come back"; exit 1; }
 """
 
 priv const APPLY: str = """
-cd "$$R" && git apply --whitespace=nowarn "$$P"
+cd "$$R" && git apply --check --whitespace=nowarn "$$P" && git apply --whitespace=nowarn "$$P"
 """
 
 priv fn command(r: Run, n: u64, script: str) -> str {
@@ -149,16 +150,24 @@ pub fn Run.files(r: Run, n: u64) -> str { "${r.dir}/$n/git/files" }
 pub fn Run.keep(r: Run, n: u64) -> str needs { std.sys.Fs } {
     std.sys.Fs.create_dir_mode(r.patches, 448) ?? ()
     let to = r.patch(n)
-    std.sys.Fs.rename("${r.dir}/$n/git/patch", to) ?? ()
+    if (std.sys.Fs.stat("${r.dir}/$n/git/patch") ?? return "").len == 0 { return "" }
+    std.sys.Fs.rename(r.files(n), "${r.dir}/files$n") ?? return ""
+    std.sys.Fs.rename("${r.dir}/$n/git/patch", to) ?? return ""
     to
 }
 
 /// The files that the patch is going to change.
 pub fn Run.targets(r: Run, n: u64) -> Vec<str> needs { std.sys.Fs } {
     let out: Vec<str> = []
-    for line in std.text.from_utf8_lossy(std.sys.Fs.read(r.patch(n)) ?? []).split("\n") {
-        // The same name twice: "diff --git a/x b/x"
-        if line.starts_with("diff --git a/") { out.push("${r.root}/${line[13..line.floor_char_boundary(13 + line.len().saturating_sub(16) / 2)]}") }
+    let list = std.sys.Fs.read_text("${r.dir}/files$n") ?? return []
+    if !list.ends_with("\0") { return [] }
+    for row in list.split("\0") {
+        if row.is_empty() { continue }
+        let tab = row.find("\t") ?? return []
+        let at = (row.find_from("\t", tab + 1) ?? return []) + 1
+        let path = row[at..].clone()
+        if path.is_empty() || path.starts_with("/") || path.split("/").contains("..") { return [] }
+        out.push("${r.root}/$path")
     }
     out
 }

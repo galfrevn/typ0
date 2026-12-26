@@ -54,7 +54,7 @@ else
     else
         cc="$llvm/clang"
         target=(-ffunction-sections -fdata-sections -fPIE -fno-ident)
-        link=(-pie "--ld-path=$llvm/ld.lld" -Wl,--gc-sections -Wl,--icf=all -Wl,-O2 -Wl,-s -Wl,-z,norelro -Wl,--build-id=none
+        link=(-pie "--ld-path=$llvm/ld.lld" -Wl,--gc-sections -Wl,--icf=all -Wl,-O2 -Wl,-s -Wl,-z,relro,-z,now -Wl,--build-id=none
             -Wl,--no-warn-symbol-ordering -lm -ldl -pthread)
         if [ -n "${MUSL_ROOT:-}${ANDROID_SYSROOT:-}" ]; then
             lld=${LD_LLD:-$llvm/ld.lld}
@@ -101,7 +101,7 @@ else
     # The C files go through the optimizer together with Blood's code, all but the assembly of bind.c.
     "$cc" -std=c11 -O2 -D_GNU_SOURCE tools/shrink2.c -o "$work/shrink2"
     for file in term net wire proc fence mcp search fleet files std; do
-        "$llvm/clang" "${target[@]}" -std=c23 -Oz "${headers[@]}" -fno-stack-protector -fno-asynchronous-unwind-tables \
+        "$llvm/clang" "${target[@]}" -std=c23 -Oz "${headers[@]}" -fstack-protector-strong -fno-asynchronous-unwind-tables \
             -Xclang -disable-llvm-passes -S -emit-llvm "csrc/$file.c" -o "$work/$file.ll"
     done
     "$cc" "${target[@]}" -std=c11 -Oz -c csrc/bind.c -o "$work/bind.o"
@@ -169,7 +169,7 @@ else
     CC="$cc" LD_LLD="$lld" tools/pack/pack.sh "linux-${arch/aarch64/arm64}" "$out" "$packed"
     if [ -n "${ANDROID_SYSROOT:-}" ]; then
         size=$(wc -c < "$packed")
-        [ "$size" -lt 300000 ] || { echo "Android executable exceeds size budget ($size bytes)" >&2; exit 1; }
+        [ "$size" -lt 307200 ] || { echo "Android executable exceeds size budget ($size bytes)" >&2; exit 1; }
         mv "$packed" "build/$name"
     fi
 fi

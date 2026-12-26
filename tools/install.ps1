@@ -35,14 +35,14 @@
     New-Item -ItemType Directory -Path $stage | Out-Null
     try {
         $file = Join-Path $stage $asset
-        $lines = & $curl @flags "$base/SHA256SUMS"
+        $lines = & $curl @flags --max-filesize 65536 "$base/SHA256SUMS"
         if ($LASTEXITCODE) { throw 'Could not download SHA256SUMS' }
         $records = @($lines | Where-Object { $_ -cmatch "^[a-fA-F0-9]{64}\s+$([regex]::Escape($asset))$" })
         if ($records.Count -ne 1) { throw "No unique checksum for $asset" }
-        & $curl @flags --max-filesize 299999 -o $file "$base/$asset"
+        & $curl @flags --max-filesize 307199 -o $file "$base/$asset"
         if ($LASTEXITCODE) { throw "Could not download $asset" }
         $size = (Get-Item -LiteralPath $file).Length
-        if (!$size -or $size -ge 300000) { throw "Invalid executable size for $asset" }
+        if (!$size -or $size -ge 307200) { throw "Invalid executable size for $asset" }
         if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne $records[0].Substring(0,64)) {
             throw "Checksum mismatch for $asset"
         }

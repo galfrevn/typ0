@@ -222,11 +222,11 @@ pub fn Named.back(f: Named) -> bool needs { app.sys.C } {
     stamp == f.file.stamp || app.sys.C.file_save(f.path, f.file.data, f.file.mode.to_u32(), stamp) == 0
 }
 
-/// Puts back what has changed or is gone since `keep`, and names what could not be.
+/// Restores into an empty destination only. A concurrent save must survive.
 pub fn put_back(files: Vec<Named>) -> str needs { app.sys.C } {
     let out = ""
     for f in files {
-        if f.file.stamp != 0 && !f.back() { out.push(" ${f.path}") }
+        if f.file.stamp != 0 && app.sys.C.file_save(f.path, f.file.data, f.file.mode.to_u32(), 0) != 0 { out.push(" ${f.path}") }
     }
     out
 }
@@ -255,7 +255,7 @@ pub fn Log.turns(mut l: Log) -> Vec<Turn> needs { app.sys.C, std.sys.Fs, std.sys
     while i > 0 {
         i -= 1
         let g = groups[done[i]]
-        out.push(Turn { id: g.id, title: g.title.clone(), files: paths_of(g.changes).len() })
+        out.push(Turn { id: g.id, title: g.title.clone(), files: by_path(g.changes).len() })
     }
     out
 }
@@ -303,7 +303,7 @@ pub fn Log.untold(mut l: Log, since_ms: u64) -> str needs { app.sys.C, std.sys.F
     for g in read_log(mut l) {
         if g.kind == .Turn || g.id <= since_ms { continue }
         out.push(if g.kind == .Undo { "/undo changed back:" } else { "/redo brought back the changes of:" })
-        for path in paths_of(g.changes) { out.push("\n$path") }
+        for group in by_path(g.changes) { out.push("\n${g.changes[group.rows[0]].path}") }
         out.push("\n")
     }
     out
@@ -317,12 +317,25 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     push_head(mut out, now_ms, how, over)
     let any = false
     let base = std.sys.Fs.resolve(cwd) ?? cwd.clone()
-    for path in paths_of(changes) {
+    let folders: Vec<u64> = []
+    for i in 0..changes.len() {
+        let c = changes[i]
+        if c.keep < c.path.len() && (c.path.find_from("/", c.keep + 1) ?? c.path.len()) < c.path.len() { folders.push(i) }
+    }
+    for group in by_path(changes) {
+        let path = changes[group.rows[0]].path
         let chain: Vec<Change> = []
         let keep = path.len()
-        for c in changes {
-            if c.path == path { chain.push(c.clone()) }
-            // A folder made for another file goes as well, when both files are gone.
+        let i = group.rows.len()
+        while i > 0 {
+            i -= 1
+            let c = changes[group.rows[i]]
+            chain.push(c.clone())
+            keep = std.num.min(keep, c.keep)
+        }
+        // A folder made for another file goes as well, when both files are gone.
+        for j in folders {
+            let c = changes[j]
             if c.keep < keep && in_new_folder(path, c) { keep = c.keep }
         }
         let row = match undo_file(mut l, path, chain, keep, now_ms, mut out) {
@@ -357,18 +370,24 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     let at = disk.clone()
     let merged = false
     let i = chain.len()
+    let known_until = i
     while i > 0 {
         i -= 1
         let c = chain[i]
         if !c.why.is_empty() { return .Err(c.why.clone()) }
+        if i > known_until { continue }
         if at == c.fresh {
             at = c.old.clone()
             continue
         }
         // Somewhere earlier in the chain already: another change covers this one.
-        let known = at == c.old
-        for k in 0..i { if chain[k].old == at || chain[k].fresh == at { known = true } }
-        if known { continue }
+        if at == c.old { continue }
+        let k = i
+        while k > 0 {
+            k -= 1
+            if chain[k].old == at || chain[k].fresh == at { known_until = k; break }
+        }
+        if i > known_until { continue }
         if at == disk { let _ = l.put(path, file.data) }
         let .Some(text) = merge_out(l, c, at) else { return .Err("it was changed since, in the same place") }
         at = l.put(path, text)
@@ -461,12 +480,24 @@ priv fn standing(groups: Vec<Group>) -> (Vec<u64>, Vec<u64>) {
 }
 
 /// The files, the last one changed first.
-priv fn paths_of(changes: Vec<Change>) -> Vec<str> {
-    let out: Vec<str> = []
+priv struct Chain { rows: Vec<u64>, next: u64 }
+
+// Newest file first. A bucket holds a one-based index, zero ends the list.
+priv fn by_path(changes: Vec<Change>) -> Vec<Chain> {
+    let out: Vec<Chain> = []
+    let heads: Vec<u64> = []
+    for _ in 0..changes.len() { heads.push(0) }
     let i = changes.len()
     while i > 0 {
         i -= 1
-        if !out.contains(changes[i].path) { out.push(changes[i].path.clone()) }
+        let path = changes[i].path
+        let bucket = std.hash.wyhash(path, 0) % heads.len()
+        let at = heads[bucket]
+        while at != 0 && changes[out[at - 1].rows[0]].path != path { at = out[at - 1].next }
+        if at == 0 {
+            out.push(Chain { rows: [i], next: heads[bucket] })
+            heads[bucket] = out.len()
+        } else { out[at - 1].rows.push(i) }
     }
     out
 }

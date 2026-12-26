@@ -11,7 +11,7 @@ tools/android/build.sh
 tools/android/build.sh ask
 ```
 
-The first command writes the executable with suffix `-android-arm64` in `build/`. The larger `-raw` PIE is for debugging. The second command uses the existing Python [command profiles](../README.md) to build a smaller `-android-arm64-ask` executable. The builder rejects packed executables of 300,000 bytes or more.
+The first command writes the executable with suffix `-android-arm64` in `build/`. The larger `-raw` PIE is for debugging. The second command uses the existing Python [command profiles](../README.md) to build a smaller `-android-arm64-ask` executable. The builder rejects packed executables of 307,200 bytes or more.
 
 For a standalone NDK sysroot, set `ANDROID_SYSROOT` to the directory containing `usr/include` and `usr/lib`. Set `LD_LLD` to the host linker if needed. Set `CURL_INCLUDE` to the directory containing `curl/curl.h` if the host headers are outside the default search paths. Only the curl headers are taken from that directory.
 

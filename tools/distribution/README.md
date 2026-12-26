@@ -8,7 +8,7 @@ cd "$out"
 shasum -a 256 -c SHA256SUMS
 ```
 
-The generator checks all three executables before writing into `build/distribution/<version>/`. It rejects missing or duplicate checksums, symlinks and binaries over 300,000 bytes. Other release assets are ignored. It neither runs the binaries nor contacts registries. Package metadata and license files add archive overhead. The executable installed by each archive is byte-for-byte identical to the corresponding release.
+The generator checks all three executables before writing into `build/distribution/<version>/`. It rejects missing or duplicate checksums, symlinks and binaries of at least 307,200 bytes. Other release assets are ignored. It neither runs the binaries nor contacts registries. Package metadata and license files add archive overhead. The executable installed by each archive is byte-for-byte identical to the corresponding release.
 
 ## Local packages
 

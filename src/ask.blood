@@ -51,14 +51,15 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     let sid = args.resume.clone()
     if args.last { for info in app.session.recent(cwd, 1) { sid = info.id.clone() } }
     let resuming = args.last || !sid.is_empty()
-    if !resuming { sid = app.session.new_id(app.sys.C.unix_ms()) }
+    let previous = sid.clone()
+    if !resuming || !args.save { sid = app.session.new_id(app.sys.C.unix_ms()) }
     let x = Run { args: args, agent: app.agent.Agent.new(move cfg, cwd, sid), styled: std.sys.Stdio.is_tty(2) && app.style.colors() }
     if resuming {
-        if app.session.load(sid) is .Some(loaded) {
+        if app.session.load(previous) is .Some(loaded) {
             x.agent.pics = app.images.labelled(loaded)
             x.agent.msgs = loaded
         } else {
-            std.sys.Stdio.eprintln(if sid.is_empty() { "no saved sessions in this folder" } else { "no such session: $sid" })
+            std.sys.Stdio.eprintln(if previous.is_empty() { "no saved sessions in this folder" } else { "no such session: $previous" })
             return FAILED
         }
     }
@@ -131,7 +132,7 @@ priv fn Run.step(mut x: Run) -> bool needs { app.sys.C, std.sys.Fs, std.sys.Env,
     let now = app.sys.C.now_ms()
     // Subagents spend while a step runs.
     if x.args.max_cost > 0 && x.agent.phase == .Tools && x.agent.used.cost >= x.agent.max_cost {
-        x.stop(MAX_COST, "Stopped at the cost limit, ${app.activity.cost_text(x.used.cost + x.agent.used.cost)} spent")
+        x.stop(MAX_COST, "Stopped at the cost limit, ${app.activity.cost_text(x.used.cost.saturating_add(x.agent.used.cost))} spent")
     } else if now >= x.end_ms { x.stop(MAX_TIME, "Stopped after ${x.args.max_ms / 1000} seconds") }
     if x.code != 0 { return false }
     let left = std.num.min(x.end_ms - now, 1_000_000_000).to_i32()
@@ -210,11 +211,11 @@ priv fn Run.repair(mut x: Run) -> bool needs { app.sys.C, std.sys.Fs, std.sys.En
 }
 
 priv fn Run.count_turn(mut x: Run) {
-    x.used.input += x.agent.used.input
-    x.used.output += x.agent.used.output
-    x.used.cached += x.agent.used.cached
-    x.used.cost += x.agent.used.cost
-    x.meter.missed += x.agent.meter.missed
+    x.used.input = x.used.input.saturating_add(x.agent.used.input)
+    x.used.output = x.used.output.saturating_add(x.agent.used.output)
+    x.used.cached = x.used.cached.saturating_add(x.agent.used.cached)
+    x.used.cost = x.used.cost.saturating_add(x.agent.used.cost)
+    x.meter.missed = x.meter.missed.saturating_add(x.agent.meter.missed)
     x.meter.calls += x.agent.meter.calls
     x.meter.failed += x.agent.meter.failed
     x.meter.edits += x.agent.meter.edits
@@ -284,6 +285,12 @@ priv fn decimal(n: u64, unit: u64) -> str {
     "${n / unit}.${digits[1..]}"
 }
 
+priv fn hit_rate(u: app.types.Usage) -> u64 {
+    let n = std.num.min(u.cached, u.input)
+    if n > std.u64.MAX / 1000 { return std.num.min(n / (u.input / 1000), 1000) }
+    n * 1000 / std.num.max(u.input, 1)
+}
+
 priv fn Run.report(mut x: Run, duration: u64) needs { app.sys.C, std.sys.Stdio } {
     let answer = std.text.from_utf8_lossy(x.text.view_of())
     if x.code == 0 && answer.trim_view().is_empty() {
@@ -291,15 +298,15 @@ priv fn Run.report(mut x: Run, duration: u64) needs { app.sys.C, std.sys.Stdio }
         x.error = "The model gave no answer"
     }
     if !x.error.is_empty() { std.sys.Stdio.eprintln("error: ${safe(x.error)}") }
-    if x.args.max_cost > 0 && x.used.output > 0 && x.used.cost == 0 {
-        std.sys.Stdio.eprintln("this server reports no cost, so --max-cost had no effect")
+    if x.args.max_cost > 0 && x.agent.unpriced {
+        std.sys.Stdio.eprintln("Some costs were not reported. --max-cost only covers reported costs")
     }
     if !x.args.json && !x.args.stream {
         // With a schema, standard output gets an answer that fits, or nothing.
         let text = if x.schema.is_empty() { answer } else { x.value.clone() }
         if app.sys.C.is_tty(1) == 1 { text = safe(text) }
         if !text.is_empty() && !text.ends_with("\n") { text.push("\n") }
-        let _ = app.sys.C.stdout_write(text)
+        if app.sys.C.stdout_write(text) != 0 && x.code == 0 { x.code = FAILED }
         return
     }
     let out = app.record.open()
@@ -319,8 +326,9 @@ priv fn Run.report(mut x: Run, duration: u64) needs { app.sys.C, std.sys.Stdio }
     app.record.number(mut out, "cost", x.used.cost)
     out.push_byte('}')
     app.record.raw(mut out, "cost_usd", decimal(x.used.cost, 1_000_000))
+    app.record.text(mut out, "cost_status", if !x.agent.priced { "unknown" } else if x.agent.unpriced { "partial" } else { "reported" })
     app.record.raw(mut out, "cache", "{")
-    app.record.raw(mut out, "hit_rate", decimal(std.num.min(x.used.cached, x.used.input) * 1000 / std.num.max(x.used.input, 1), 1000))
+    app.record.raw(mut out, "hit_rate", decimal(hit_rate(x.used), 1000))
     app.record.number(mut out, "missed", x.meter.missed)
     out.push_byte('}')
     app.record.raw(mut out, "calls", "{")
@@ -352,5 +360,5 @@ priv fn Run.report(mut x: Run, duration: u64) needs { app.sys.C, std.sys.Stdio }
     app.record.number(mut out, "duration_ms", duration)
     if !x.staying.is_empty() { app.record.text(mut out, "still_running", x.staying) }
     out.push_str("}\n")
-    let _ = app.sys.C.stdout_write(out.view_of())
+    if app.sys.C.stdout_write(out.view_of()) != 0 && x.code == 0 { x.code = FAILED }
 }

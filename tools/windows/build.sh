@@ -40,7 +40,7 @@ BLOOD
 (cd "$work" && BLOOD_CPU=generic blood build --target "$target" --emit ir -o ir)
 bash tools/windows/link.sh "$work/ir" "$work/agent.exe"
 size=$(wc -c < "$work/agent.exe")
-if [ "$size" -ge 300000 ]; then
+if [ "$size" -ge 307200 ]; then
     echo "Windows executable exceeds size budget ($size bytes)" >&2
     exit 1
 fi

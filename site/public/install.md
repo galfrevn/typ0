@@ -1,6 +1,6 @@
 # Install typ0
 
-This terminal coding agent ships as one executable under 300 KB. Install it for the current user without administrator access.
+This terminal coding agent ships as one executable under 300 KiB. Install it for the current user without administrator access.
 
 ## Check the target
 

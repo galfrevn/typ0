@@ -54,7 +54,7 @@ case $models$known in
 esac
 [ $broken = true ] && r minor config '~/.typ0/config.json is not valid JSON' 'correct it or delete it'
 case $sandbox in
-not*) r minor sandbox "$sandbox" 'it needs Linux 6.2 with Landlock, or no other sandbox around it';;
+Sandbox\ unavailable*) r minor sandbox "$sandbox" 'it needs Linux 6.2 with Landlock, or no other sandbox around it';;
 *\ but\ *) r minor sandbox "$sandbox" 'allow user namespaces';;
 *) r ok sandbox "$sandbox";;
 esac
@@ -91,14 +91,13 @@ pub fn run(args: app.cli.Args, move cfg: app.config.Config, cwd: str, trusted: b
     // One hub for each server, so that none waits for another.
     let servers: Vec<app.mcp.Hub> = []
     let waiting: u64 = 0
-    loop (i: u64 = 0) {
-        let h = app.mcp.Hub.new(cwd)
-        if i >= h.servers.len() { break }
-        if trusted || h.servers[i].shown.is_empty() {
-            h.start("{\"server\":${app.json.quoted(h.servers[i].name)}}", from)
+    let config = app.mcp.Hub.new(cwd)
+    for s in move config.servers {
+        if trusted || s.shown.is_empty() {
+            let h = app.mcp.Hub { cwd: cwd.clone(), servers: [s] }
+            h.start("{}", from)
             servers.push(h)
         } else { waiting += 1 }
-        continue(i + 1)
     }
     let ms: u64 = 0
     let open = true
@@ -128,7 +127,7 @@ pub fn run(args: app.cli.Args, move cfg: app.config.Config, cwd: str, trusted: b
     fact(mut text, if app.images.may_draw() { "" } else { "no " })
     text.push("${servers.len()}|$waiting|")
     for h in mut servers {
-        if h.phase != 0 || !h.res_ok { text.push(" ${app.picker.clean(h.servers[h.idx].name)}") }
+        if h.phase != 0 || !h.res_ok { text.push(" ${app.picker.clean(h.servers[0].name)}") }
         h.stop()
     }
     fact(mut text, "")

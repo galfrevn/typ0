@@ -7,7 +7,7 @@ tools/windows/build.sh x64
 tools/windows/build.sh arm64
 ```
 
-Each command prints the executable path in `build/`. The default is x64. Each PE targets a generic CPU, imports only Windows system DLLs and must be smaller than 300,000 bytes. Copy the matching executable to Windows. The interactive agent and `ask` share it.
+Each command prints the executable path in `build/`. The default is x64. Each PE targets a generic CPU, imports only Windows system DLLs and must be smaller than 307,200 bytes. Copy the matching executable to Windows. The interactive agent and `ask` share it.
 
 ## Open a terminal session
 

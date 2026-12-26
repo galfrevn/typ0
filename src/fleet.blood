@@ -79,6 +79,8 @@ priv struct Fleet {
     before: Vec<app.checkpoint.Named> = []
     /// Of a race: the try that won so far, and the size of its patch.
     winner: Option<u64> = .None
+    priv changed: bool = false
+    priv unpriced: bool = false
     size: u64 = std.u64.MAX
     items: Vec<str> = []
     /// The line of each item in the input.
@@ -130,7 +132,7 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
 priv fn manage(mut f: Fleet, mut team: Vec<Worker>, args: app.cli.Args) -> u8 needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     let race = args.race
     if args.help {
-        std.sys.Stdio.write_out(help_text(race)) ?? ()
+        std.sys.Stdio.write_out(help_text(race)) ?? return 1
         return 0
     }
     if !args.model.is_empty() { f.cfg.model = f.models[0].clone() }
@@ -171,7 +173,7 @@ priv fn manage(mut f: Fleet, mut team: Vec<Worker>, args: app.cli.Args) -> u8 ne
             let n = std.sys.Stdio.read_in(mut input) ?? std.u64.MAX
             if n == 0 { break }
             // A part of the list is worse than none.
-            if n == std.u64.MAX || input.len() > INPUT_MAX { input.clear(); break }
+            if n == std.u64.MAX || input.len() > INPUT_MAX { return refuse(false, "cannot read input or it exceeds 64 MiB") }
         }
         read_items(mut f, std.text.from_utf8_lossy(input.view_of()))
         open_journal(mut f)
@@ -486,7 +488,7 @@ priv fn may_start(f: Fleet, busy: u64) -> bool {
     // Lines that would be cut off at the limit are money for nothing.
     let done = f.good + f.bad
     let usual = if done > 0 { f.spent.cost / done } else { 0 }
-    std.u64.saturating_add(f.spent.cost, usual * (busy + 1)) <= f.o.max_cost
+    std.u64.saturating_add(f.spent.cost, usual.saturating_mul(busy + 1)) <= f.o.max_cost
 }
 
 @overflow(wrap)
@@ -567,7 +569,11 @@ priv fn start(f: Fleet, mut w: Worker, stage: Stage, move command: str) needs { 
         }
         fence = app.sandbox.fence(f.cfg, .Work, place)
         let guard = if fence.is_empty() { 0 } else { app.sys.C.fence_ready(fence) }
-        if guard == 0 { fence = "" } else if !f.o.isolated { w.look = app.sandbox.look(.Work, f.cwd, guard) }
+        if guard == 0 && !fence.is_empty() {
+            w.why = "Sandbox unavailable. Check /sandbox before running commands"
+            w.shell = -2
+            return
+        } else if guard > 0 && !f.o.isolated { w.look = app.sandbox.look(.Work, f.cwd, guard) }
     }
     w.shell = app.sys.C.proc_spawn_in(command, if replica.is_empty() { cwd } else { replica }, fence)
     w.command = command
@@ -596,7 +602,7 @@ priv fn pause_ms(f: Fleet, team: [Worker]) -> i32 needs { app.sys.C } {
 @overflow(wrap)
 priv fn check_limits(mut f: Fleet, mut team: [Worker]) {
     if !f.stop.is_empty() { return }
-    if cost_now(f, team) >= f.o.max_cost {
+    if f.o.max_cost != std.u64.MAX && cost_now(f, team) >= f.o.max_cost {
         f.stop = "Stopped at the cost limit"
         f.code = 4
     } else if f.now >= f.ends {
@@ -684,6 +690,11 @@ priv fn turn_done(mut f: Fleet, mut w: Worker) needs { app.sys.C, std.sys.Fs, st
 }
 
 priv fn serve_shell(mut f: Fleet, mut w: Worker) needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    if w.shell == -2 {
+        if !f.o.into.is_empty() { f.code = 3 }
+        finish(mut f, mut w, false)
+        return
+    }
     if !w.ended(mut f.buf) { return }
     if w.stage == .Checking {
         w.agent.told.push(std.mem.replace(mut w.look, app.sandbox.Look {}).mend(false))
@@ -718,7 +729,7 @@ priv fn serve_shell(mut f: Fleet, mut w: Worker) needs { app.sys.C, std.sys.Fs, 
     if !ok {
         if !f.o.into.is_empty() && w.stage != .Collecting { f.code = 3 }
         let what: str = if w.stage == .Preparing || w.stage == .Indexing { "could not copy the project" } else if w.stage == .Collecting { "could not write the patch" }
-            else { "the patch does not fit any more or cannot be written${lost(mut f)}" }
+            else { "the patch does not fit any more or cannot be written${lost(mut f, w.item)}" }
         w.why = "$what${last_line(w.text)}"
     } else if w.stage == .Preparing {
         start(f, mut w, .Indexing, f.run.index(w.item))
@@ -744,6 +755,7 @@ priv fn serve_shell(mut f: Fleet, mut w: Worker) needs { app.sys.C, std.sys.Fs, 
         }
         if !w.paths.is_empty() {
             w.patch = f.run.keep(w.item)
+            if w.patch.is_empty() { w.why = "could not save the patch"; ok = false }
             if ok && !f.o.race {
                 w.stage = .Ready
                 return
@@ -761,14 +773,26 @@ priv fn serve_shell(mut f: Fleet, mut w: Worker) needs { app.sys.C, std.sys.Fs, 
 
 /// The command that puts the patch in.
 priv fn apply(mut f: Fleet, item: u64) -> str needs { app.sys.C, std.sys.Fs } {
-    f.before = app.checkpoint.keep(f.run.targets(item), PATCH_BYTES)
+    let paths = f.run.targets(item)
+    f.before = app.checkpoint.keep(paths, PATCH_BYTES)
+    if paths.is_empty() || f.before.len() != paths.len() { f.before.clear(); return "exit 1" }
     f.run.apply(item)
 }
 
-/// After a patch that did not go in: puts back what is missing, and says what could not be.
-priv fn lost(mut f: Fleet) -> str needs { app.sys.C } {
+// A concurrent save belongs to the user. Recover the earlier bytes beside the patch.
+priv fn lost(mut f: Fleet, item: u64) -> str needs { app.sys.C, std.sys.Fs } {
+    if f.before.is_empty() { return ", incomplete backup" }
+    let dir = "${f.run.patch(item)}.before"
+    let changed = false
+    for file in mut f.before {
+        if file.same() { file.file.stamp = 0; continue }
+        if !changed { std.sys.Fs.create_dir_mode(dir, 448) ?? return ", backup directory unavailable" }
+        changed = true
+        file.path = "$dir${file.path[f.run.root.len()..]}"
+    }
+    if !changed { return "" }
     let names = app.checkpoint.put_back(std.mem.take(mut f.before))
-    if names.is_empty() { "" } else { ", and these files could not be put back:$names" }
+    if names.is_empty() { ". Review changes. Earlier files in $dir" } else { ". Could not save:$names" }
 }
 
 /// Whether its command has ended; `text` has what it printed then.
@@ -795,12 +819,12 @@ priv fn Worker.ended(mut w: Worker, mut buf: Vec<u8>) -> bool needs { app.sys.C 
 /// Takes the files of its patch from the lines of `git diff-tree --numstat`.
 @overflow(wrap)
 priv fn Worker.count(mut w: Worker, text: str) {
-    for row in text.split("\n") {
-        let cells = row.split("\t")
-        if cells.len() != 3 { continue }
-        w.added += std.text.parse_u64(cells[0]) ?? 0
-        w.removed += std.text.parse_u64(cells[1]) ?? 0
-        w.paths.push(cells[2].clone())
+    for row in text.split("\0") {
+        let tab = row.find("\t") ?? continue
+        let end = row.find_from("\t", tab + 1) ?? continue
+        w.added += std.text.parse_u64(row[..tab]) ?? 0
+        w.removed += std.text.parse_u64(row[tab + 1..end]) ?? 0
+        w.paths.push(row[end + 1..].clone())
     }
 }
 
@@ -857,6 +881,7 @@ priv fn verdict(mut f: Fleet, mut w: Worker, ok: bool) needs { app.sys.C, std.sy
 /// Books what the last turn used and changed.
 priv fn bank(mut f: Fleet, mut w: Worker) {
     let u = w.agent.used
+    if w.agent.unpriced { f.unpriced = true }
     w.bank(u)
     add_usage(mut f.spent, u)
 }
@@ -913,6 +938,7 @@ priv fn finish(mut f: Fleet, mut w: Worker, ok: bool) needs { app.sys.C, std.sys
     let size = w.added + w.removed
     if f.o.race && ok && size < f.size {
         f.winner = .Some(item)
+        f.changed = !w.patch.is_empty()
         f.size = size
     }
     if f.results {
@@ -944,6 +970,8 @@ priv fn result_json(f: Fleet, w: Worker, ok: bool) -> std.bytes.Bytes {
     app.record.number(mut out, "cached", w.used.cached)
     app.record.number(mut out, "cost", w.used.cost)
     out.push_byte('}')
+    let price = if !f.o.into.is_empty() { "not_requested" } else if !w.agent.priced { "unknown" } else if w.agent.unpriced { "partial" } else { "reported" }
+    app.record.text(mut out, "cost_status", price)
     app.record.raw(mut out, "files_changed", "[")
     for k in 0..w.paths.len() {
         if k > 0 { out.push_byte(',') }
@@ -1121,7 +1149,7 @@ priv fn paint(mut f: Fleet, team: [Worker], last: bool) needs { app.sys.C, std.s
             if w.stage == .Free { continue }
             busy += 1
             if busy > most { continue }
-            let cost = w.used.cost + w.agent.used.cost
+            let cost = w.used.cost.saturating_add(w.agent.used.cost)
             rows.push(row("  ", f.items[w.item], doing(w), w.steps, f.now.saturating_sub(w.since), cost, cols))
         }
         if busy > most { rows.push("${app.style.DIM}  … and ${busy - most} more${app.style.RESET}") }
@@ -1195,15 +1223,18 @@ priv fn done_line(f: Fleet, w: Worker, ok: bool) -> str {
 @overflow(wrap)
 priv fn summary(mut f: Fleet, team: [Worker]) needs { app.sys.C, std.sys.Fs, std.sys.Stdio } {
     f.now = app.sys.C.now_ms()
+    if f.o.max_cost != std.u64.MAX && (f.unpriced || f.cut_off) {
+        say(mut f, "Some costs were not reported. --max-cost only covers reported costs")
+    }
     let line = totals(f, f.spent.cost, 0)
     line.push(" (↑${app.activity.count_text(f.spent.input)} ↓${app.activity.count_text(f.spent.output)})")
+    if !f.stop.is_empty() { line = "${f.stop}: $line" }
     if f.o.race {
         say(mut f, line)
         paint(mut f, team, true)
         return
     }
     let left = f.items.len() - f.good - f.bad
-    if !f.stop.is_empty() { line = "${f.stop}: $line" }
     say(mut f, line)
     if left + f.bad > 0 {
         say(mut f, "The same command with -c goes on with what is not done")
@@ -1227,12 +1258,16 @@ priv fn crown(mut f: Fleet, code: u8) -> u8 needs { app.sys.C, std.sys.Fs, std.s
     let path = f.run.patch(item)
     let patch = std.sys.Fs.read(path) ?? []
     if patch.is_empty() {
-        if f.o.prove { return 1 }
+        if f.changed || f.o.prove { return 1 }
+        if !f.stop.is_empty() { return code }
         std.sys.Stdio.eprintln("${f.items[item]} passed without a change")
         return 0
     }
     let shown = std.sys.Stdio.is_tty(1)
-    if !f.o.json { show(f, patch, shown) }
+    if !f.stop.is_empty() || (!f.o.json && !show(f, patch, shown)) {
+        std.sys.Stdio.eprintln("Incomplete result. Not applied. The patch: $path")
+        return if code == 0 { 1 } else { code }
+    }
     if !f.o.yes && !(shown && std.sys.Stdio.is_tty(0) && confirm("Apply the patch of ${f.items[item]}? [y/N] ")) {
         std.sys.Stdio.eprintln("Not applied. The patch: $path")
         return 0
@@ -1245,7 +1280,7 @@ priv fn crown(mut f: Fleet, code: u8) -> u8 needs { app.sys.C, std.sys.Fs, std.s
         let _ = app.sys.C.wait(50)
     }
     if end != 0 {
-        std.sys.Stdio.eprintln("Not applied: the patch does not fit any more or cannot be written${lost(mut f)}. The patch: $path")
+        std.sys.Stdio.eprintln("Not applied: the patch does not fit any more or cannot be written${lost(mut f, item)}. The patch: $path")
         return 1
     }
     remove(path)
@@ -1254,21 +1289,18 @@ priv fn crown(mut f: Fleet, code: u8) -> u8 needs { app.sys.C, std.sys.Fs, std.s
 }
 
 /// The patch as it is, or painted on a terminal.
-priv fn show(f: Fleet, raw: [u8], painted: bool) needs { app.sys.C } {
-    if !painted {
-        let _ = app.sys.C.stdout_write(raw)
-        return
-    }
+priv fn show(f: Fleet, raw: [u8], painted: bool) -> bool needs { app.sys.C } {
+    if !painted { return app.sys.C.stdout_write(raw) == 0 }
     let patch = std.text.from_utf8_lossy(raw)
     let out = std.bytes.Bytes.new()
     // Only patches of several files name them.
-    let name: view str = if patch.split("\n--- ").len() == 2 { patch[13..(patch.find(" b/") ?? 13)] } else { "" }
+    let name: view str = if patch.starts_with("diff --git a/") && patch.split("\n--- ").len() == 2 { patch[13..(patch.find_from(" b/", 13) ?? 13)] } else { "" }
     if !name.is_empty() { out.push_str("${app.style.BRIGHT}$name${app.style.RESET}\n") }
     for line in app.diff.paint(patch, name, f.scr.cols, 2000) {
         app.screen.put_row(mut out, line)
         out.push_byte('\n')
     }
-    let _ = app.sys.C.stdout_write(out)
+    app.sys.C.stdout_write(out) == 0
 }
 
 priv fn remove(path: str) needs { std.sys.Fs } { std.sys.Fs.remove(path) ?? () }

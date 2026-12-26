@@ -1,7 +1,7 @@
 # [![typ0](.github/assets/banner.webp)](https://typ0.sh)
 
 <p align="center">
-  <b>An open-source terminal coding agent under <a href=".github/workflows/build.yml">300 KB</a>.</b><br>
+  <b>An open-source terminal coding agent under <a href=".github/workflows/build.yml">300 KiB</a>.</b><br>
   Try several fixes in parallel and review the first patch that passes your tests.
 </p>
 
@@ -31,6 +31,8 @@ curl -fsSL https://typ0.sh/install.sh | sh
 ```
 
 The [shell installer](tools/install.sh) verifies the release checksum and installs into `~/.local/bin`. Put that directory on your `PATH`. The standard builds support Apple silicon with macOS 15 or later and Linux x86_64 or ARM64 with glibc and libcurl. Run `typ0 upgrade` to update.
+
+On this branch, the built-in updater pins one release, checks the installer against the SHA-256 digest in its GitHub release metadata, then stages the executable and checks its version before replacement. A missing digest stops the update. Both downloads rely on GitHub. See [release verification and recovery](CONTRIBUTING.md#release-verification-and-recovery) for independent checks.
 
 **Native previews.** Build [Alpine Linux](tools/README.md#alpine-linux), [Android ARM64 in Termux](tools/android/) or [Windows x64 and ARM64](tools/windows/) from source until the latest release lists your target in `SHA256SUMS`. Once published, use the shell installer above on Alpine and Termux. On Windows, run the [PowerShell installer](tools/install.ps1) from a checkout with `.\tools\install.ps1` or download `install.ps1` from the same release.
 
@@ -63,6 +65,8 @@ With a ChatGPT subscription, `typ0 login chatgpt` signs you in through your brow
 - **Choose when to approve actions.** The default `auto` mode asks before risky steps. Use `--mode ask` for every edit and most commands. `--mode full` skips approval prompts.
 - **Control command access.** On supported macOS and Linux 6.2+ systems, the default sandbox limits writes to the project, temporary folders and build caches. It also restricts reads of sensitive paths such as `~/.ssh`. Network access is on by default. Use `/sandbox` to change it.
 
+**Check the effective policy with `/sandbox`.** When the default sandbox is unavailable, model commands require approval to run as your account. Offline commands and unattended checks that require an unavailable sandbox stop. Offline limits commands. Inference still uses the configured provider. Full access disables the command sandbox. Project MCP servers require trust separately. The diagnostic reads a fresh configuration and skips those servers. Use regular UTF-8 files up to 2,000,000 bytes for MCP configuration. Symlinks are skipped.
+
 This project is experimental. Work under version control and review changes before committing.
 
 ## From the shell
@@ -80,6 +84,13 @@ typ0 race -n 3 --check "npm test" "fix the login bug"
 
 Use `typ0 commit` to commit staged changes with a generated message. On a feature branch, `typ0 pr` asks before pushing and creating or updating a GitHub pull request. For setup problems, run `typ0 doctor`.
 
+### Script behavior on this branch
+
+- `ask -c --no-save` and `ask --resume ID --no-save` read the saved conversation and use a separate temporary session. The saved undo history stays intact. Edits to the working directory still take effect. A warning about unsaved undo history means recovery may only work until you quit.
+- `ask` and `each` reject standard input above 64 MiB. The Unix agent stops a model response above 32 MiB, an event or tool argument above 8 MiB, or more than 256 calls in one response. ACP accepts up to 32 MiB per line and resumes at the next line after an oversized message.
+- Check the exit status as well as JSON. A closed output stream can fail after a tool has already changed files. Progress and warnings use standard error. With `race --json`, a row describes one candidate. Use the process status and the application message on standard error to determine the final outcome.
+- `cost_status` distinguishes `reported` (including zero), `unknown`, `partial` and, for replay, `not_requested`. Numeric fields retain the sum of reported costs. A time limit, interrupted response or missing provider price can leave usage uncounted. Set billing limits with the provider.
+
 ### Verify and replay a repair
 
 **Requires a [build from this branch](#build-from-source).** The v0.2.1 release predates `--prove` and `--replay`. Start in the source directory after building, then switch to a project with a failing `check.sh`.
@@ -94,6 +105,8 @@ cat "$patch"
 ```
 
 The check must exit with code 1 twice on the original project and 0 twice after applying the candidate patch. Each run starts from a fresh copy. The verifier rejects edits to common test paths and scripts. Use a focused regression check and review the diff, since an exit code alone cannot tell you why the check failed.
+
+The base tree identifies the indexed files. Ignored files, caches and the check’s network access can affect the outcome. A timeout or cost stop during a comparison returns a nonzero status and leaves any winning patch for review. Applying requires a readable backup of each target. If application fails, inspect the working tree and the reported patch path. Earlier contents of changed files go into a private `.patch.before` directory beside the patch when possible. Later edits stay in place.
 
 To verify a saved patch without calling a model, run the same check with `--replay`.
 

@@ -6,7 +6,7 @@ import { run, type Change, type Disk } from "./shell"
 export const EV = { stdin: 1, net: 2, proc: 4, resize: 8, quit: 16 }
 
 export interface Terminal { write(data: Uint8Array | string): void; cols: number; rows: number }
-interface Net { status: number; error: string; retry: number; chunks: Uint8Array[]; done: boolean; abort: AbortController }
+interface Net { status: number; error: string; retry: number; chunks: Uint8Array[]; resume?: () => void; done: boolean; abort: AbortController }
 interface Proc { out: Uint8Array; code: number }
 type Jspi = typeof WebAssembly & { Suspending: new (f: Function) => WebAssembly.ImportValue; promising(f: Function): () => Promise<number> }
 
@@ -23,12 +23,23 @@ const GATEWAY = "ai-gateway.vercel.sh"
 
 /** When the gateway refuses a key or an empty account, its answer lacks the header that lets a page read it, and `fetch` just fails.
  *  Its answer about credits has that header, so it tells why. */
-async function refusal(url: string, headers: [string, string][]): Promise<{ status: number; body: string } | null> {
+async function refusal(url: string, headers: [string, string][], signal: AbortSignal): Promise<{ status: number; body: string } | null> {
   const auth = headers.filter(([name]) => name.toLowerCase() === "authorization")
   if (!auth.length || !url.endsWith("/chat/completions")) return null
   try {
-    const res = await fetch(url.replace(/chat\/completions$/, "credits"), { headers: auth, credentials: "omit", referrerPolicy: "no-referrer" })
-    const body = await res.text()
+    const res = await fetch(url.replace(/chat\/completions$/, "credits"), { headers: auth, signal, redirect: "error", credentials: "omit", referrerPolicy: "no-referrer" })
+    const reader = res.body?.getReader()
+    if (!reader) return null
+    const decoder = new TextDecoder()
+    let body = "", remaining = 65536
+    for (;;) {
+      const { value, done } = await reader.read()
+      if (done) break
+      remaining -= value.byteLength
+      if (remaining < 0) { await reader.cancel(); return null }
+      body += decoder.decode(value, { stream: true })
+    }
+    body += decoder.decode()
     if (!res.ok) return { status: res.status, body }
     return Number(JSON.parse(body).balance) <= 0 ? { status: 402, body: '{"error":{"message":"add some at https://vercel.com/ai-gateway"}}' } : null
   } catch { return null }
@@ -122,6 +133,7 @@ export class Runtime {
   private open(url: string, headers: string, body: string): number {
     const h = this.next++, net: Net = { status: 0, error: "", retry: 0, chunks: [], done: false, abort: new AbortController() }
     this.nets.set(h, net)
+    net.abort.signal.addEventListener("abort", () => net.resume?.(), { once: true })
     const push = (chunk: Uint8Array) => { net.chunks.push(chunk); this.raise(EV.net) }
     const sent = headers.split("\n").filter(l => SENT.test(l)).map(l => { const i = l.indexOf(":"); return [l.slice(0, i), l.slice(i + 1).trim()] as [string, string] })
     const host = URL.canParse(url) ? new URL(url).origin : ""
@@ -137,12 +149,28 @@ export class Runtime {
         net.retry = Number(res.headers.get("retry-after")) || 0
         this.raise(EV.net)
         const reader = res.body?.getReader()
-        for (let r = await reader?.read(); r && !r.done; r = await reader!.read()) push(r.value)
+        let remaining = 32 << 20
+        for (let r = await reader?.read(); r && !r.done; r = await reader!.read()) {
+          if (net.abort.signal.aborted) break
+          remaining -= r.value.byteLength
+          if (remaining < 0) {
+            net.abort.abort()
+            throw new Error("response too large")
+          }
+          if (!r.value.byteLength) continue
+          push(r.value)
+          if (net.chunks.length >= 64) {
+            await new Promise<void>(resume => { net.resume = resume })
+            if (net.abort.signal.aborted) break
+          }
+        }
       } catch (e) {
-        const why = !net.status && !net.abort.signal.aborted && this.explain ? await this.explain(url, sent) : null
+        const why = !net.status && !net.abort.signal.aborted && this.explain ? await this.explain(url, sent, net.abort.signal) : null
         if (why) { net.status = why.status; push(enc.encode(why.body)) }
-        if (!net.status) net.status = -1
-        if (!why) net.error = `this page could not reach ${host}: ${e instanceof Error ? e.message : e}`
+        else {
+          net.status = -1
+          net.error = `this page could not reach ${host}: ${e instanceof Error ? e.message : e}`
+        }
       }
       net.done = true
       this.raise(EV.net)
@@ -188,6 +216,7 @@ export class Runtime {
         if (!net || !chunk) return !net || net.done ? -1n : 0n
         const n = this.put(chunk, p, cap)
         if (n < chunk.length) net.chunks[0] = chunk.subarray(n); else net.chunks.shift()
+        if (net.resume && net.chunks.length < 32) { net.resume(); delete net.resume }
         if (net.chunks.length || net.done) this.raise(EV.net)
         return BigInt(n)
       },

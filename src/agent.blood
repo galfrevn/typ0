@@ -181,6 +181,10 @@ pub struct Agent {
     /// Why the reply ended, or "" while it has not.
     stream_finish: str = ""
     stream_fail: str = ""
+    priv priced: bool = false
+    priv unpriced: bool = false
+    priv received: u64 = 0
+    priv draining: bool = false
     text_end_sent: bool = false
     /// The last message is the start of a reply that was cut; the next one goes on from it.
     cut: bool = false
@@ -217,6 +221,7 @@ pub struct Agent {
     pub unsaved: bool = false
     /// Keys of `app.permit.grant`.
     session_allowed: Vec<str> = []
+    priv approval_open: bool = false
     box: app.sandbox.Box = app.sandbox.Box {}
     /// What the user must hear about commands, once.
     pub told: str = ""
@@ -357,7 +362,7 @@ pub fn Agent.answer(mut a: Agent, choice: u64) needs { app.sys.C, std.sys.Fs, st
             let call = agent_call_of(a.calls[pos])
             // The file that the question showed, not where a link leads by now.
             call.args = a.undo.allowed(call.args)
-            a.session_allowed.push(app.permit.grant(call, a.cwd).key.clone())
+            a.session_allowed.push(agent_grant(call, a.cwd, a.approval_open))
         }
         a.calls[pos].approved = yes
         a.calls[pos].declined = !yes
@@ -522,7 +527,7 @@ pub fn Agent.task_rows(a: Agent, cols: u64) -> Vec<str> needs { app.sys.C } {
 pub fn Agent.timeout_ms(a: Agent) -> i32 needs { app.sys.C } {
     let idle = a.proc_jobs.len() == 0 && a.fetch_jobs.len() == 0 && a.mcp_pos < 0 && a.task_pos < 0
     let asking = a.phase == .Waiting || a.phase == .Streaming || a.phase == .Compacting
-    if a.cancel_pending || a.pending_fail.len() > 0 || (a.phase == .Tools && idle) ||
+    if a.draining || a.cancel_pending || a.pending_fail.len() > 0 || (a.phase == .Tools && idle) ||
         (asking && (!a.net.is_open() || a.net.has_failed()) && !a.has_retry && !a.prep.busy()) { return 0 }
     if a.phase == .Question { return -1 }
     let now = app.sys.C.now_ms()
@@ -595,6 +600,11 @@ priv fn agent_append_queued(mut a: Agent, mut out: Vec<Event>) {
 }
 
 priv fn agent_close_net(mut a: Agent) needs { app.sys.C } {
+    a.draining = false
+    if a.received > 0 {
+        if !a.sd.priced { a.unpriced = true }
+        a.received = 0
+    }
     if a.net.is_open() { a.net.close() }
     if a.prep.busy() { a.prep.stop() }
 }
@@ -650,6 +660,8 @@ priv fn agent_reset_attempt(mut a: Agent) {
     a.sealed_to = 0
     a.stream_finish = ""
     a.stream_fail = ""
+    a.received = 0
+    a.draining = false
     a.text_end_sent = false
     a.calls.clear()
     a.tool_cursor = 0
@@ -1112,11 +1124,16 @@ priv fn agent_needs_async(call: app.types.ToolCall) -> bool {
 @inline(never)
 priv fn agent_place(mut a: Agent, call: app.types.ToolCall) -> app.permit.Place needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     let guard: i32 = 0
-    if app.permit.runs_command(call) {
+    let command = app.permit.runs_command(call)
+    if command {
         if !app.sandbox.Box.fits(a.box, a.cfg) { a.box = app.sandbox.Box.new(a.cfg, a.cwd) }
         if !a.box.work.is_empty() { guard = app.sys.C.fence_ready(a.box.work) }
     }
     let p = app.permit.place(a.cfg.mode, call, a.cwd, guard)
+    if command && a.cfg.mode != .Full {
+        if a.cfg.sandbox == .Offline && p.kind == .Open { return app.permit.Place { ask: p.ask, kind: .Work } }
+        if guard == 0 && a.cfg.sandbox == .On { return app.permit.Place {} }
+    }
     if p.kind == .Strict && a.box.strict.is_empty() { a.box.strict = app.sandbox.fence(a.cfg, .Strict, a.cwd) }
     if p.kind == .Strict && app.sys.C.fence_ready(a.box.strict) == 0 { return app.permit.Place { ask: true, kind: .Work } }
     if p.keys && !app.sandbox.known_programs(app.json.text_at(call.args, "command") ?? "", a.cwd) { return app.permit.Place { ask: p.ask, kind: .Work } }
@@ -1126,10 +1143,13 @@ priv fn agent_place(mut a: Agent, call: app.types.ToolCall) -> app.permit.Place 
 /// The call as the user judges it.
 priv fn agent_question(mut a: Agent, raw: app.types.ToolCall) -> app.types.ToolCall needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     let call = a.undo.gate(raw.clone(), a.cwd)
+    a.approval_open = false
     if !app.permit.runs_command(call) { return call }
     let outside = agent_place(mut a, call).kind == .Open
+    a.approval_open = outside
     let boxed = !a.box.work.is_empty() && app.sys.C.fence_ready(a.box.work) > 0
-    let place = if !boxed { "" } else if outside { "runs outside the sandbox" } else { "runs in the sandbox" }
+    let place = if !boxed && a.cfg.mode != .Full && a.cfg.sandbox == .On { "sandbox unavailable, runs as you" }
+        else if !boxed { "" } else if outside { "runs outside the sandbox" } else { "runs in the sandbox" }
     let command = app.json.text_at(call.args, "command") ?? ""
     if a.undo.is_wide(command) && !a.undo.try_look(command, a.cwd).is_empty() { place.push(" · /undo cannot take it back") }
     app.permit.with_place(call, place)
@@ -1143,8 +1163,14 @@ priv fn agent_allowed(mut a: Agent, raw: app.types.ToolCall) -> bool needs { app
     // Every mode asks: a page or a file could have talked the model into it.
     if call.name == "remember" { return false }
     if a.gate_writes && (call.name == "write" || call.name == "edit") { return false }
-    if !agent_place(mut a, call).ask { return true }
-    a.session_allowed.len() > 0 && a.session_allowed.contains(app.permit.grant(call, a.cwd).key)
+    let place = agent_place(mut a, call)
+    if !place.ask { return true }
+    a.session_allowed.len() > 0 && a.session_allowed.contains(agent_grant(call, a.cwd, place.kind == .Open && app.permit.runs_command(call)))
+}
+
+priv fn agent_grant(call: app.types.ToolCall, cwd: str, outside: bool) -> str needs { std.sys.Fs, std.sys.Env } {
+    let key = app.permit.grant(call, cwd).key
+    if outside { "open:$key" } else { key }
 }
 
 priv fn agent_may_run(mut a: Agent, pos: u64, call: app.types.ToolCall) -> bool needs { app.sys.C, std.sys.Fs, std.sys.Env } {
@@ -1276,8 +1302,8 @@ priv fn agent_cut_open(a: Agent) -> bool {
     false
 }
 
-priv fn agent_process_events(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
-    if a.decoded.len() == 0 { return }
+priv fn agent_process_events(mut a: Agent, mut out: Vec<Event>) -> bool needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    if a.decoded.len() == 0 { return true }
     let chat = a.job == .Chat
     let evs = std.mem.take(mut a.decoded)
     for ev in move evs {
@@ -1289,6 +1315,7 @@ priv fn agent_process_events(mut a: Agent, mut out: Vec<Event>) needs { app.sys.
                     agent_take_text(mut a, s, mut out)
                 } else {
                     for c in calls {
+                        if a.calls.len() >= 256 || c.args.len() > 8 << 20 { return false }
                         agent_open_call(mut a, a.calls.len(), "", c.name, mut out)
                         a.calls[a.calls.len() - 1].args = c.args.clone()
                     }
@@ -1300,6 +1327,7 @@ priv fn agent_process_events(mut a: Agent, mut out: Vec<Event>) needs { app.sys.
             }
             .Sealed { signed, fields } => agent_seal(mut a, signed, fields)
             .CallStart { index, id, name } => {
+                if a.calls.len() >= 256 { return false }
                 if app.tools.canonical(name) == "bash" || name == "job" { a.box.warm() }
                 if chat { agent_open_call(mut a, index, id, app.tools.canonical(name), mut out) }
             }
@@ -1307,7 +1335,8 @@ priv fn agent_process_events(mut a: Agent, mut out: Vec<Event>) needs { app.sys.
                 if chat {
                     for i in 0..a.calls.len() {
                         if a.calls[i].index == index {
-                            a.calls[i].args.push(part.clone())
+                            a.calls[i].args.push(part)
+                            if a.calls[i].args.len() > 8 << 20 { return false }
                             break
                         }
                     }
@@ -1321,8 +1350,9 @@ priv fn agent_process_events(mut a: Agent, mut out: Vec<Event>) needs { app.sys.
                 a.stream_finish = if cut { "cut call" } else { reason.clone() }
             }
             .Used(u) => {
+                if a.sd.priced { a.priced = true }
                 if chat && u.input > 0 {
-                    a.meter.missed += std.u64.saturating_sub(a.last_input, u.cached)
+                    a.meter.missed = a.meter.missed.saturating_add(a.last_input.saturating_sub(u.cached))
                     a.last_input = u.input
                 }
                 agent_add_usage(mut a, u)
@@ -1332,6 +1362,7 @@ priv fn agent_process_events(mut a: Agent, mut out: Vec<Event>) needs { app.sys.
             }
         }
     }
+    true
 }
 
 priv fn agent_take_text(mut a: Agent, s: str, mut out: Vec<Event>) {
@@ -1424,7 +1455,7 @@ priv fn agent_error_msg(net: app.net.Call, fallback: str) -> str needs { app.sys
     if why.is_empty() { fallback.clone() } else { why }
 }
 
-/// Moves what has arrived into `body`, which keeps its first `cap` bytes. True at the end of the response.
+/// Moves what has arrived into `body`, which keeps its first `cap` bytes. True at EOF or the limit.
 @inline(never)
 priv fn agent_drain(mut buf: Vec<u8>, mut net: app.net.Call, mut body: std.bytes.Bytes, cap: u64) -> bool needs { app.sys.C } {
     loop {
@@ -1432,6 +1463,7 @@ priv fn agent_drain(mut buf: Vec<u8>, mut net: app.net.Call, mut body: std.bytes
         if n <= 0 { return n < 0 }
         let room = std.u64.saturating_sub(cap, body.len())
         body.push_bytes(buf[0..std.num.min(room, agent_clamp_len(n, READ_BUF))])
+        if body.len() >= cap { return true }
     }
 }
 
@@ -1472,29 +1504,22 @@ priv fn agent_poll_net(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, std
         if a.phase == .Waiting {
             a.phase = .Streaming
         }
-        let eof = false
-        let going = true
-        while going {
+        a.draining = true
+        for _ in 0..32 {
             let n = a.net.read(mut a.buf)
-            if n > 0 {
-                let len = agent_clamp_len(n, READ_BUF)
-                a.sd.feed(a.buf[0..len], mut a.decoded)
-                if a.decoded.len() > 0 {
-                    agent_process_events(mut a, mut out)
-                }
-            } else if n < 0 {
-                eof = true
-                going = false
-            } else {
-                going = false
+            if n == 0 { a.draining = false; return }
+            let len = if n < 0 { 0 } else { agent_clamp_len(n, READ_BUF) }
+            a.received += len
+            a.sd.feed(a.buf[0..len], mut a.decoded)
+            if a.received > 32 << 20 || a.sd.buf.len() > 8 << 20 || a.sd.excess || !agent_process_events(mut a, mut out) {
+                agent_fail_turn(mut a, mut out, "Model response too large")
+                return
             }
-        }
-        if eof {
-            a.sd.feed(a.buf[0..0], mut a.decoded)
-            if a.decoded.len() > 0 {
-                agent_process_events(mut a, mut out)
+            if n < 0 {
+                a.draining = false
+                agent_reply_ended(mut a, mut out)
+                return
             }
-            agent_reply_ended(mut a, mut out)
         }
         return
     }

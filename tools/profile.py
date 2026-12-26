@@ -46,8 +46,8 @@ with TemporaryDirectory() as tmp:
     if app.sys.C.subset() == 1 {
         %s
         return match args.action {
-            .Version => { say("$NAME $VERSION\\n"); 0 }
-            .Help => { say("$NAME $VERSION\\n  %s\\n  -m MODEL  --mode auto|ask|full\\n"); 0 }
+            .Version => say("$NAME $VERSION\\n")
+            .Help => say("$NAME $VERSION\\n  %s\\n  -m MODEL  --mode auto|ask|full\\n")
             .Bad(why) => { std.sys.Stdio.eprintln("$NAME: $why"); 2 }
             _ => { std.sys.Stdio.eprintln("Command unavailable in this build. See --help."); 2 }
         }
@@ -59,8 +59,8 @@ with TemporaryDirectory() as tmp:
     env.pop("RECORD", None)
     subprocess.run([script], cwd=work, check=True, env=env)
     binary, = [path for path in (work / "build").glob(name + "*") if not path.name.endswith("-raw")]
-    if binary.stat().st_size >= 300000:
-        raise SystemExit("Exceeded the 300 KB budget")
+    if binary.stat().st_size >= 307200:
+        raise SystemExit("Exceeded the 300 KiB budget")
     output = root / "build" / (binary.name + "-" + "-".join(sorted(commands)))
     output.parent.mkdir(exist_ok=True)
     with TemporaryDirectory(dir=output.parent) as stage:

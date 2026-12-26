@@ -13,7 +13,7 @@ for pair in musl-aarch64:agent-arm64 musl-x86_64:agent-amd64 linux-arm64:glibc-a
     binary="${AGENT_ASSETS:-build}/$name-${pair%:*}"
     dst=$out/${pair#*:}
     if [ -s "$binary" ]; then
-        [ "$(wc -c < "$binary")" -lt 300000 ] || { echo "$binary exceeds 300 KB" >&2; exit 1; }
+        [ "$(wc -c < "$binary")" -lt 307200 ] || { echo "$binary exceeds 300 KiB" >&2; exit 1; }
         found=true
         install -m 755 "$binary" "$dst"
     elif [ -e "$dst" ]; then

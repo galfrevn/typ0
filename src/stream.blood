@@ -17,6 +17,8 @@ pub struct Decoder {
     priv pending_lf: bool = false
     priv data: std.bytes.Bytes = std.bytes.Bytes.new()
     priv has_data: bool = false
+    priv excess: bool = false
+    priv priced: bool = false
     priv calls: Vec<CallTrack> = []
     priv next_auto: u64 = 0
     priv last_index: u64 = 0
@@ -98,6 +100,7 @@ priv fn Decoder.end(mut d: Decoder, mut out: Vec<app.types.StreamEvent>) {
 }
 
 priv fn process_line(mut d: Decoder, line: [u8], mut out: Vec<app.types.StreamEvent>) {
+    if line.len() > 8 << 20 { d.excess = true; return }
     if line.len() == 0 {
         d.dispatch(mut out)
         return
@@ -114,6 +117,7 @@ priv fn process_line(mut d: Decoder, line: [u8], mut out: Vec<app.types.StreamEv
         colon
     }
     if d.has_data { d.data.push_byte('\n') }
+    if d.data.len() + line.len() - start > 8 << 20 { d.excess = true; return }
     if start < line.len() { d.data.push_bytes(line[start..line.len()]) }
     d.has_data = true
 }
@@ -332,7 +336,7 @@ priv fn parse_event(mut d: Decoder, src: [u8], mut out: Vec<app.types.StreamEven
         if key_is(src, k.0, k.1, "choices") {
             parse_choices(mut s, src, mut d, mut out)
         } else if key_is(src, k.0, k.1, "usage") {
-            if parse_usage(mut s, src) is .Some(u) { d.used = .Some(u) }
+            if parse_usage(mut s, src, mut d.priced) is .Some(u) { d.used = .Some(u) }
         } else if key_is(src, k.0, k.1, "error") {
             let before = out.len()
             parse_stream_error(mut s, src, mut out)
@@ -690,6 +694,7 @@ priv fn note_call(
         }
     }
     if !found {
+        if d.calls.len() >= 256 { d.excess = true; return chosen }
         d.calls.push(CallTrack { index: chosen, sent: explicit ?? chosen, id: id.clone(), name: name.clone() })
         out.push(.CallStart { index: chosen, id: id, name: name })
     } else {
@@ -713,12 +718,13 @@ priv fn index_used(d: Decoder, idx: u64) -> bool {
     false
 }
 
-priv fn parse_usage(mut s: Scan, src: [u8]) -> Option<app.types.Usage> {
+priv fn parse_usage(mut s: Scan, src: [u8], mut priced: bool) -> Option<app.types.Usage> {
     if !s.enter('{') { return .None }
     let input: u64 = 0
     let output: u64 = 0
     let cached: u64 = 0
     let cost: u64 = 0
+    priced = false
     loop {
         let .Some(k) = s.next_key() else { break }
         if key_is(src, k.0, k.1, "prompt_tokens") {
@@ -729,6 +735,7 @@ priv fn parse_usage(mut s: Scan, src: [u8]) -> Option<app.types.Usage> {
             // Moonshot and DeepSeek have it here.
             cached = s.value_uint()
         } else if key_is(src, k.0, k.1, "cost") {
+            priced = s.at < src.len() && src[s.at] >= '0' && src[s.at] <= '9'
             cost = s.cost_micros()
         } else if key_is(src, k.0, k.1, "prompt_tokens_details") {
             if s.enter('{') {

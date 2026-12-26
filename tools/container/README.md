@@ -10,7 +10,7 @@ docker run --rm terminal-agent:local --version
 docker run --rm -it -v "$PWD:/project" terminal-agent:local
 ```
 
-The last command gives the agent access to the working directory. The image runs as UID 1000 with a home at `/home/agent`. Use the [portable launcher](../portable/) for persistent state. The executable is under 300 KB. The image also includes Alpine, certificates, libcurl, Bash and Git.
+The last command gives the agent access to the working directory. The image runs as UID 1000 with a home at `/home/agent`. Use the [portable launcher](../portable/) for persistent state. The executable is under 300 KiB. The image also includes Alpine, certificates, libcurl, Bash and Git.
 
 To stage both platforms, run `tools/musl.sh aarch64` and `tools/musl.sh x86_64` before preparing the context. Use native Linux builders for the final image tests. An emulator may be able to start a raw ELF and fail when the packed launcher calls `execveat`. To export an OCI archive on a multi-platform builder, run
 

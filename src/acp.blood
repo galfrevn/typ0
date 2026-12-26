@@ -103,7 +103,7 @@ pub fn run(args: app.cli.Args, move cfg: app.config.Config) -> u8 needs { app.sy
         let _ = app.sys.C.wait(100)
         flush(mut s.client)
     }
-    0
+    if s.client.gone || behind(s.client) > 0 { 1 } else { 0 }
 }
 
 priv fn timeout(s: Server) -> i32 needs { app.sys.C } {
@@ -137,13 +137,15 @@ priv fn flush(mut c: Client) needs { app.sys.C } {
 
 /// False at the end of the input.
 priv fn read_input(mut s: Server) -> bool needs { app.sys.C, std.sys.Fs, std.sys.Env } {
-    loop {
+    for _ in 0..32 {
         let n = app.sys.C.stdin_read(mut s.buf)
         if n == 0 { return true }
         if n > 0 { s.input.push_bytes(s.buf[0..n.to_u64()]) }
         take_lines(mut s, n < 0)
         if n < 0 { return false }
+        if s.client.gone || behind(s.client) >= MAX_BEHIND { break }
     }
+    true
 }
 
 @overflow(wrap)
@@ -155,7 +157,10 @@ priv fn take_lines(mut s: Server, last: bool) needs { app.sys.C, std.sys.Fs, std
     loop {
         let end = std.bytes.find_byte(input.view_of(), at, n, '\n')
         if end >= n && !(last && from < n) { break }
-        if !s.skipping { take_line(mut s, input.view_of()[from..end]) }
+        if !s.skipping {
+            if end - from > MAX_LINE { refuse(mut s.client, "null", BAD_REQUEST, "The message is too long") }
+            else { take_line(mut s, input.view_of()[from..end]) }
+        }
         s.skipping = false
         from = std.num.min(end + 1, n)
         at = from
@@ -912,7 +917,7 @@ priv fn end_turn(mut c: Client, mut x: Session) needs { app.sys.C } {
     }
     x.open.clear()
     // The next turn may have begun, and counts for itself.
-    x.cost += x.agent.ended.cost
+    x.cost = x.cost.saturating_add(x.agent.ended.cost)
     if x.agent.phase == .Idle { x.agent.used.cost = 0 }
     send_usage(mut c, x)
     if !x.titled { send_title(mut c, mut x) }
@@ -947,7 +952,7 @@ priv fn send_title(mut c: Client, mut x: Session) needs { app.sys.C } {
 @overflow(wrap)
 priv fn send_usage(mut c: Client, x: Session) {
     if x.agent.context == 0 { return }
-    let cost = x.cost + x.agent.used.cost
+    let cost = x.cost.saturating_add(x.agent.used.cost)
     update(mut c, x, "usage_update")
     put_number(mut c, ",\"used\":", app.compact.estimate(x.agent.msgs))
     put_number(mut c, ",\"size\":", x.agent.context)

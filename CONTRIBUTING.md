@@ -34,7 +34,23 @@ The [smoke suite](tools/ci/smoke.c) starts a local gateway with scripted replies
 - Keep public signatures stable. Keep the event loop responsive while the model, network and shell are busy.
 - Check bounds on untrusted inputs, including incomplete UTF-8 and streamed responses. Keep helpers private and avoid adding dependencies.
 - Use temporary tests for isolated cases. Remove them and any generated logs before committing.
-- For performance work, include the command, machine, build settings, sample count and before/after results. CI checks a 300,000-byte limit on each release target. See [how the comparison is measured](site/README.md#benchmarks).
+- For performance work, include the command, machine, build settings, sample count and before/after results. CI checks a 307,200-byte limit on each release target. See [how the comparison is measured](site/README.md#benchmarks).
+
+## Release verification and recovery
+
+The [tag workflow](.github/workflows/release.yml) stages eight executables and both installers, creates checksums and attests the files. It tries the staged installers on macOS, Ubuntu, Alpine and Windows before publication. Android still requires a device check. After publication the workflow downloads the release again on the five native runners. Keep the previous verified release until the new one has passed those checks.
+
+To verify a downloaded asset with GitHub CLI, set `REPO` to the upstream owner and repository, `TAG` to the release tag including the leading v, `COMMIT` to the reviewed full commit ID, and `ASSET` to the local file. Repeat for each installer, manifest and binary you intend to use.
+
+```sh
+gh attestation verify "$ASSET" --repo "$REPO" \
+  --source-ref "refs/tags/$TAG" --source-digest "$COMMIT" \
+  --signer-workflow "$REPO/.github/workflows/release.yml"
+```
+
+If a release fails, stop promotion, mark the last verified version as latest and identify the affected targets. To roll back locally, run the previous verified installer with its release URL override pointing to that same tag. Check the installed version and reopen a saved session. Leave configuration, transcripts and undo history in place. Keep previews labeled separately from the standard macOS and Linux builds.
+
+For a sensitive report, use the repository’s private vulnerability reporting option in the Security tab if available. Otherwise request a private channel from the maintainer without publishing the details. Include the revision, platform and a minimal reproduction using synthetic data.
 
 ## Work on the website
 

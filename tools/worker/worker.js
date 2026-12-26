@@ -118,7 +118,11 @@ function summary(job) {
 export class Runner extends DurableObject {
   async runTool(name, args) {
     const { kv } = this.ctx.storage
-    const current = kv.get("job")
+    let current = kv.get("job")
+    if (current && Date.now() >= current.expires) {
+      kv.delete("job")
+      current = undefined
+    }
     if (name === "start") {
       const { ACCOUNT, MODEL, CHECK, AI_TOKEN } = this.env
       if (!/^[0-9a-f]{32}$/.test(ACCOUNT) || !MODEL?.startsWith("@cf/") || !CHECK || !AI_TOKEN) {
@@ -148,7 +152,7 @@ export class Runner extends DurableObject {
   reserve(id) {
     const { kv } = this.ctx.storage
     const job = kv.get("job")
-    if (job?.id !== id || job.status !== "running" || job.requests >= 20) return false
+    if (!job || job.id !== id || Date.now() >= job.expires || job.status !== "running" || job.requests >= 20) return false
     job.requests++
     kv.put("job", job)
     return true
@@ -160,7 +164,7 @@ export class Runner extends DurableObject {
     const job = kv.get("job")
     if (!job) return
     // A retried alarm must never repeat an interrupted run.
-    if (job.status !== "queued") {
+    if (job.status !== "queued" || Date.now() >= job.expires) {
       if (box.running) await box.destroy()
       const current = kv.get("job")
       if (current?.id !== job.id) return
@@ -174,10 +178,12 @@ export class Runner extends DurableObject {
     await this.ctx.storage.setAlarm(Date.now() + 420000)
     const active = () => {
       const now = kv.get("job")
-      return now?.id === job.id && now.status === "running"
+      return now?.id === job.id && now.status === "running" && Date.now() < now.expires
     }
     try {
+      if (!active()) return
       if (box.running) await box.destroy()
+      if (!active()) return
       if (job.image !== box.images.base || job.model !== this.env.MODEL || job.check !== this.env.CHECK) {
         throw new Error("Deployment changed")
       }
@@ -199,7 +205,7 @@ export class Runner extends DurableObject {
     } catch {
       if (active()) kv.put("job", { ...kv.get("job"), status: "failed" })
     } finally {
-      if (box.running) await box.destroy()
+      if (kv.get("job")?.id === job.id && box.running) await box.destroy()
       if (kv.get("job")?.id === job.id) await this.ctx.storage.setAlarm(job.expires)
     }
   }

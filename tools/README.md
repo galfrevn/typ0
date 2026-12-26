@@ -43,7 +43,7 @@ name=$(awk -F'"' '/^pub const NAME: str/ {print $2}' src/main.blood)
 
 Subsets retain the native tools, permissions and provider settings. Configure a provider through the full CLI or the environment first. Unselected commands exit with status 2. The command selector is a size optimization, never a permissions boundary.
 
-The builder works in a temporary copy. A constant from that copy's C layer lets the compiler check standard library signatures before LLVM removes unused entry points. Reduced macOS builds omit the interactive startup trace. The default binary is left alone. Keep a profile only if its packed executable fits the 300,000-byte limit.
+The builder works in a temporary copy. A constant from that copy's C layer lets the compiler check standard library signatures before LLVM removes unused entry points. Reduced macOS builds omit the interactive startup trace. The default binary is left alone. Keep a profile only if its packed executable fits the 307,200-byte limit.
 
 ## Alpine Linux
 
@@ -61,7 +61,7 @@ Outputs in `build/` use the suffixes `-musl-aarch64` and `-musl-x86_64`, followe
 
 ## Native previews
 
-Cross-build on macOS or Linux with Blood and LLVM 23. The [native workflow](../.github/workflows/ports.yml) runs manually or as part of a [tagged release](../.github/workflows/release.yml). It builds three standalone executables and measures startup and memory on both Windows architectures. Release packaging requires every executable to fit below 300,000 bytes.
+Cross-build on macOS or Linux with Blood and LLVM 23. The [native workflow](../.github/workflows/ports.yml) runs manually or as part of a [tagged release](../.github/workflows/release.yml). It builds three standalone executables and measures startup and memory on both Windows architectures. Release packaging requires every executable to fit below 307,200 bytes.
 
 | Target | Build from the repository root | Verification |
 | --- | --- | --- |
