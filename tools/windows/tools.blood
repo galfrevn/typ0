@@ -81,7 +81,8 @@ priv fn isolated(process: u64, sid: u64) -> bool needs { Native } {
 priv fn environment(path: str) -> Vec<u16> needs { Native } {
     let text = "ComSpec=$path\\cmd.exe\x00"
     let buf: [u16; 32768] = [0; 32768]
-    for key in ["Path", "SystemRoot"] {
+    // Windows redirects the profile and temp paths for the AppContainer.
+    for key in ["LOCALAPPDATA", "Path", "SystemRoot", "TEMP", "TMP", "USERPROFILE"] {
         let n = Native.env(std.sys.utf8_to_utf16_nul(key), mut buf, 32768)
         if n == 0 || n >= 32768 { return [] }
         let value = std.sys.utf16_slice_to_utf8(buf) ?? return []
@@ -90,33 +91,40 @@ priv fn environment(path: str) -> Vec<u16> needs { Native } {
     std.sys.utf8_to_utf16_nul(text)
 }
 
+// Read GetLastError before releasing the environment block.
 @inline(never)
-priv fn container(sandbox: str, path: str, exe: [u16], mut line: [u16], mut si: [u64], mut pi: [u64]) -> Result<(),str> needs { Native } {
+priv fn launch(exe: [u16], mut line: [u16], vars: [u16], si: [u64], mut pi: [u64]) -> u32 needs { Native } {
+    if Native.create(exe, mut line, 0, 0, 1, 0x08080404, .Some(vars), 0, si, mut pi) != 0 { return 0 }
+    std.num.max(1, Native.error())
+}
+
+@inline(never)
+priv fn container(sandbox: str, path: str, exe: [u16], mut line: [u16], mut si: [u64], mut pi: [u64]) -> u32 needs { Native } {
     let sid: [u64; 1] = [0]
-    if !sandbox.starts_with("S-1-15-2-") || Native.convert_sid(std.sys.utf8_to_utf16_nul(sandbox), mut sid) == 0 { return .Err("AppContainer SID failed (${Native.error()})") }
+    if !sandbox.starts_with("S-1-15-2-") || Native.convert_sid(std.sys.utf8_to_utf16_nul(sandbox), mut sid) == 0 { return 1337 }
     defer { let _ = Native.free(sid[0]) }
     let bytes: [u64; 1] = [0]
     let _ = Native.init(0, 2, 0, mut bytes)
     let list = Native.alloc(0, bytes[0])
-    if list == 0 { return .Err("AppContainer allocation failed (${Native.error()})") }
+    if list == 0 { return 8 }
     defer { let _ = Native.free(list) }
-    if Native.init(list, 2, 0, mut bytes) == 0 { return .Err("AppContainer attributes failed (${Native.error()})") }
+    if Native.init(list, 2, 0, mut bytes) == 0 { return 87 }
     defer Native.discard(list)
     // SECURITY_CAPABILITIES without network capabilities. Inherit stdout and NUL.
     let caps: [u64; 3] = [sid[0], 0, 0]
     let handles: [u64; 2] = [si[10], si[11]]
-    if Native.update(list, 0, 0x20009, caps, 24, 0, 0) == 0 || Native.update(list, 0, 0x20002, handles, 16, 0, 0) == 0 { return .Err("AppContainer capabilities failed (${Native.error()})") }
+    if Native.update(list, 0, 0x20009, caps, 24, 0, 0) == 0 || Native.update(list, 0, 0x20002, handles, 16, 0, 0) == 0 { return 87 }
     let vars = environment(path)
-    if vars.is_empty() { return .Err("AppContainer environment failed (${Native.error()})") }
+    if vars.is_empty() { return 203 }
     si[0] = 112
     si[13] = list
-    if Native.create(exe, mut line, 0, 0, 1, 0x08080404, .Some(vars.view_of()), 0, si, mut pi) == 0 { return .Err("AppContainer CreateProcessW failed (${Native.error()})") }
-    if isolated(pi[0], sid[0]) { return .Ok(()) }
-    let err = Native.error()
+    let code = launch(exe, mut line, vars.view_of(), si, mut pi)
+    if code != 0 { return code }
+    if isolated(pi[0], sid[0]) { return 0 }
     let _ = Native.terminate(pi[0], 1)
     drop_handle(pi[1])
     drop_handle(pi[0])
-    .Err("AppContainer token mismatch ($err)")
+    5
 }
 
 pub fn start(command: str, input: bool) -> Result<Child, str> needs { Native } {
@@ -184,11 +192,8 @@ priv fn spawn(command: str, input: bool, sandbox: str) -> Result<Child, str> nee
     if sandbox.is_empty() {
         if Native.create(exe, mut args, 0, 0, 1, 0x08000004, .None, 0, si, mut pi) == 0 { close(child); return .Err("Cannot launch cmd.exe") }
     } else {
-        if input { close(child); return .Err("MCP unavailable in sandbox") }
-        if container(sandbox, path, exe, mut args, mut si, mut pi) is .Err(why) {
-            close(child)
-            return .Err(why)
-        }
+        let code = if input { 5 } else { container(sandbox, path, exe, mut args, mut si, mut pi) }
+        if code != 0 { close(child); return .Err("Cannot start AppContainer ($code)") }
     }
     child.process = pi[0]
     defer drop_handle(pi[1])

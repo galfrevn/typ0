@@ -45,6 +45,7 @@ class Gateway(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Transfer-Encoding", "chunked")
+        self.send_header("Connection", "close")
         self.end_headers()
         first, rest = response(len(STEPS)).split(b"\n\n", 1)
         first += b"\n\n"
@@ -93,9 +94,9 @@ def run(exe, root, server):
     home = root / "home"
     project.mkdir()
     home.mkdir()
-    keep = "OS SYSTEMROOT SYSTEMDRIVE WINDIR PROGRAMFILES PROGRAMFILES(X86) PROGRAMDATA PATH PATHEXT COMSPEC"
+    keep = "OS SYSTEMROOT SYSTEMDRIVE WINDIR PROGRAMFILES PROGRAMFILES(X86) PROGRAMDATA PATH PATHEXT COMSPEC LOCALAPPDATA"
     env = {key: os.environ[key] for key in keep.split() if key in os.environ}
-    for key in "HOME USERPROFILE APPDATA LOCALAPPDATA TMP TEMP".split():
+    for key in "HOME USERPROFILE APPDATA TMP TEMP".split():
         env[key] = str(home)
     env.update(BENCH_AGENT=str(exe), BENCH_PROJECT=str(project),
                BENCH_SCRIPT=str(Path(__file__).resolve().with_name("sandbox.ps1")),
