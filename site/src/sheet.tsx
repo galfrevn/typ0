@@ -1,6 +1,8 @@
 // The page's material, after anomalyco/blood's sheet.tsx: the ink filter, the grain, the lockup, the corner and the footer.
 import { type CSSProperties, type ReactNode, useEffect, useState, useSyncExternalStore } from "react"
 import { isSfxMuted, playSfxIfUnlocked, subscribeSfx, toggleSfxMuted } from "./blood/bloodSfx"
+import data from "./data.json"
+import { fetchStars } from "./stars"
 import { Wave } from "./Wave"
 
 export const SITE = "https://typ0.sh", REPO = "https://github.com/galfrevn/typ0"
@@ -75,25 +77,34 @@ export function Lockup() {
   </div>
 }
 
+const starKey = "github-stars"
+function savedStars() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(starKey) || "null")
+    if (Number.isSafeInteger(saved?.count) && saved.count >= 0 && Number.isFinite(saved.time) && saved.time <= Date.now()) {
+      return { count: saved.count as number, time: saved.time as number }
+    }
+  } catch {}
+  return { count: data.stars, time: 0 }
+}
+
 function Corner() {
   const muted = useSyncExternalStore(subscribeSfx, isSfxMuted, () => false)
-  const [stars, setStars] = useState<number>()
+  const [stars] = useState(savedStars)
   useEffect(() => {
-    const repo = new URL(REPO).pathname
-    fetch(`https://api.github.com/repos${repo}`, { signal: AbortSignal.timeout(5000) })
-      .then(res => res.ok ? res.json() : null)
-      .then(data => {
-        if (Number.isSafeInteger(data?.stargazers_count) && data.stargazers_count >= 0) setStars(data.stargazers_count)
-      })
-      .catch(() => {}) // Keep the repository link when GitHub is unavailable.
-  }, [])
+    // Refresh for the next visit without changing the visible counter.
+    if (Date.now() - stars.time < 900_000) return
+    fetchStars(data.comparison.agents[0].name).then(count => {
+      if (count !== undefined) localStorage.setItem(starKey, JSON.stringify({ count, time: Date.now() }))
+    }).catch(() => {})
+  }, [stars])
   return <div className="bs-corner">
-    <a className="bs-corner-btn repo-link" href={REPO}>
-      GitHub
+    <a className="bs-corner-btn repo-link" href={REPO} aria-label={`GitHub, ${stars.count} stars`}>
+      <span className="repo-name">GitHub</span>
       <svg width="15" height="15" viewBox="0 0 16 16" aria-hidden="true" fill="currentColor">
         <path d="M8 0.5 10.3 5.3 15.6 6 11.8 9.7 12.7 15 8 12.5 3.3 15 4.2 9.7.4 6 5.7 5.3Z"/>
       </svg>
-      {stars !== undefined && <span>{stars.toLocaleString("en-US")}<span className="bs-sr-only"> stars</span></span>}
+      <span className="repo-stars">{stars.count.toLocaleString("en-US")}</span>
     </a>
     <span className="bs-corner-rule" aria-hidden="true"/>
     <button type="button" className="bs-corner-btn" data-muted={muted ? "" : undefined} aria-pressed={!muted}
@@ -112,6 +123,7 @@ export const Masthead = () => <nav className="masthead" aria-label="Main">
   <a href="#try">try it</a>
   <a href="#bench">benchmarks</a>
   <a href="#fits">features</a>
+  <a href="./ports/">will it run?</a>
   <Corner/>
 </nav>
 

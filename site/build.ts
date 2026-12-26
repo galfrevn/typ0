@@ -1,5 +1,6 @@
 import { cp, mkdir, rm } from "node:fs/promises"
 import { resolve } from "node:path"
+import { fetchStars } from "./src/stars"
 import { check } from "./wasm/check"
 
 const out = "./dist", server = "./node_modules/.prerender"
@@ -22,7 +23,9 @@ const agents = comparison.agents.map((a: Sample) => {
 })
 if (agents[0].name !== name || agents.length < 2) throw Error("Missing benchmark baseline or competitors")
 
+const stars = process.env.VERCEL ? await fetchStars(name).catch(() => undefined) : undefined
 const data = {
+  stars: stars ?? (await Bun.file("src/data.json").json()).stars,
   version: main.match(/VERSION: str = "([^"]+)"/)![1],
   comparison: { agents },
   node: { bytes: 119_168_512 }, // bin/node 24.14.1, macOS arm64
