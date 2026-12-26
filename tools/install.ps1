@@ -21,7 +21,8 @@
   normalizes entries before comparing (case-insensitive): surrounding
   whitespace and one pair of surrounding single/double quotes are
   stripped, %VAR%-style variables are expanded, '/' is treated as '\',
-  and trailing '\' or '/' is trimmed. So an existing
+  trailing '\' or '/' is trimmed, and dot segments in rooted entries
+  ('...\typ0\.', '...\foo\..\typ0') are canonicalized away. So an existing
   %LOCALAPPDATA%\Programs\typ0, a quoted entry, or a trailing-slash /
   forward-slash form of the prefix is recognized and not appended again.
 
@@ -83,28 +84,56 @@ function Normalize-PathEntry {
     $normalized = Expand-PercentEnvironmentVariables $normalized
     $normalized = $normalized.Trim()
     $normalized = $normalized -replace '/', '\'
+    # Canonicalize dot segments ('.\', '..\') so a rooted entry such as
+    # 'C:\...\Programs\.\typ0' or 'C:\...\Programs\foo\..\typ0' dedup-matches
+    # the plain prefix. Only rooted entries: GetFullPath would root a
+    # relative entry against the current directory, which is not what a
+    # PATH entry means. On any error keep the uncanonicalized form.
+    if ([System.IO.Path]::IsPathRooted($normalized)) {
+        try {
+            $normalized = [System.IO.Path]::GetFullPath($normalized)
+        } catch {
+            # Fall back to $normalized unchanged above.
+        }
+    }
     $normalized = $normalized.TrimEnd([char[]]@('\', '/'))
+    # TrimEnd turns a drive root ('C:\') into 'C:'; restore the separator.
+    if ($normalized -match '^[A-Za-z]:$') { $normalized += '\' }
     return $normalized
 }
 
-$RepoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
-
-if (-not $Prefix) {
-    if (-not $env:LOCALAPPDATA) { throw 'LOCALAPPDATA is unset; pass -Prefix explicitly.' }
-    $Prefix = Join-Path $env:LOCALAPPDATA 'Programs\typ0'
+$RepoRoot = $null
+$dest = $null
+# Best-effort destination for the uninstall hint in `finally`, computed
+# before the main try so a failure while resolving LOCALAPPDATA, the
+# repository root, or -Prefix still prints the hint when a destination is
+# known. This copy must not throw; the authoritative resolution inside the
+# try below recomputes $dest and does throw.
+try {
+    $RepoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
+    $destPrefix = $Prefix
+    if (-not $destPrefix -and $env:LOCALAPPDATA) { $destPrefix = Join-Path $env:LOCALAPPDATA 'Programs\typ0' }
+    if ($destPrefix -and -not [System.IO.Path]::IsPathRooted($destPrefix)) { $destPrefix = Join-Path $RepoRoot $destPrefix }
+    if ($destPrefix) { $dest = Join-Path $destPrefix 'typ0.exe' }
+} catch {
+    $dest = $null
 }
-if (-not [System.IO.Path]::IsPathRooted($Prefix)) {
-    $Prefix = Join-Path $RepoRoot $Prefix
-}
-if ([System.IO.Path]::IsPathRooted($Source)) {
-    $sourcePath = $Source
-} else {
-    $sourcePath = Join-Path $RepoRoot $Source
-}
-
-$dest = Join-Path $Prefix 'typ0.exe'
 
 try {
+    if (-not $RepoRoot) { $RepoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path }
+    if (-not $Prefix) {
+        if (-not $env:LOCALAPPDATA) { throw 'LOCALAPPDATA is unset; pass -Prefix explicitly.' }
+        $Prefix = Join-Path $env:LOCALAPPDATA 'Programs\typ0'
+    }
+    if (-not [System.IO.Path]::IsPathRooted($Prefix)) {
+        $Prefix = Join-Path $RepoRoot $Prefix
+    }
+    if ([System.IO.Path]::IsPathRooted($Source)) {
+        $sourcePath = $Source
+    } else {
+        $sourcePath = Join-Path $RepoRoot $Source
+    }
+    $dest = Join-Path $Prefix 'typ0.exe'
     if (-not (Test-Path -LiteralPath $sourcePath -PathType Leaf)) {
         throw "typ0-install: $sourcePath was not found. Build it first:`n  pwsh -File tools\build.ps1"
     }
@@ -138,11 +167,16 @@ try {
             Write-Host "User PATH already contains $Prefix"
         } else {
             $resultingUserPath = (@($entries) + $Prefix) -join ';'
+        }
+        # Warn before writing, on the length already computed above: choice
+        # is warn-then-proceed, so an over-long PATH is still written (the
+        # user asked for the install) but never silently.
+        if ($null -ne $resultingUserPath -and $resultingUserPath.Length -gt 32767) {
+            Write-Warning "The resulting user PATH is $($resultingUserPath.Length) characters, over the 32767-character limit; Windows may truncate it, but it will still be written. Consider removing unused entries."
+        }
+        if (-not $present) {
             [Environment]::SetEnvironmentVariable('Path', $resultingUserPath, 'User')
             Write-Host "Added $Prefix to the user PATH (open a new terminal to use it)"
-        }
-        if ($null -ne $resultingUserPath -and $resultingUserPath.Length -gt 32767) {
-            Write-Warning "The resulting user PATH is $($resultingUserPath.Length) characters, over the 32767-character limit; Windows may truncate it. Consider removing unused entries."
         }
         # Also make it resolvable in this session.
         $sessionPath = $env:Path
@@ -157,10 +191,13 @@ try {
         }
     }
 } finally {
-    Write-Host @"
+    if ($dest) {
+        $hintPrefix = Split-Path -Path $dest -Parent
+        Write-Host @"
 To uninstall:
   Remove-Item -LiteralPath '$dest'
-and, if you added it, remove '$Prefix' from the user PATH (Settings > Environment Variables,
+and, if you added it, remove '$hintPrefix' from the user PATH (Settings > Environment Variables,
 or in PowerShell: [Environment]::SetEnvironmentVariable('Path', ..., 'User')).
 "@
+    }
 }

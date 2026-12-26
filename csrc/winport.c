@@ -446,9 +446,9 @@ BOOL win_find_on_path(const wchar_t *name, wchar_t *out, size_t out_count, BOOL 
     wchar_t *pathext_buf = win_env_dup(L"PATHEXT");
     const wchar_t *exts_src = pathext_buf && *pathext_buf ? pathext_buf : L".exe;.cmd;.bat;.com";
     wchar_t *extbuf = (wchar_t *)malloc((wcslen(exts_src) + 1) * sizeof *extbuf);
-    free(pathext_buf);
-    if (!extbuf) { free(pathbuf); return FALSE; }
+    if (!extbuf) { free(pathext_buf); free(pathbuf); return FALSE; }
     wcscpy(extbuf, exts_src);
+    free(pathext_buf);
 
     // Both lists split by hand into tables first: two wcstok_s streams interleaved lose their place in this CRT.
     wchar_t *dirs[512];
@@ -480,20 +480,25 @@ BOOL win_find_on_path(const wchar_t *name, wchar_t *out, size_t out_count, BOOL 
     for (size_t di = 0; di < ndirs && !found; di++) {
         for (size_t ei = 0; ei < nexts && !found; ei++) {
             const wchar_t *ext = ext_list[ei];
+            // A PATHEXT entry may omit the dot (PATHEXT=EXE;CMD): compare dotless, build dotted.
+            const wchar_t *ext_bare = ext[0] == L'.' ? ext + 1 : ext;
             if (!has_ext
-                && _wcsicmp(ext, L".exe") != 0 && _wcsicmp(ext, L".com") != 0
-                && _wcsicmp(ext, L".bat") != 0 && _wcsicmp(ext, L".cmd") != 0)
+                && _wcsicmp(ext_bare, L"exe") != 0 && _wcsicmp(ext_bare, L"com") != 0
+                && _wcsicmp(ext_bare, L"bat") != 0 && _wcsicmp(ext_bare, L"cmd") != 0)
                 continue;
             size_t dl = wcslen(dirs[di]), el = wcslen(ext);
-            if (dl + 1 + name_len + el >= out_count) continue;
+            size_t dot_pad = (!has_ext && el > 0 && ext[0] != L'.') ? 1 : 0;
+            if (dl + 1 + name_len + el + dot_pad >= out_count) continue;
             wcscpy(out, dirs[di]);
             if (out[dl - 1] != L'\\' && out[dl - 1] != L'/') wcscat(out, L"\\");
             wcscat(out, name);
+            if (dot_pad) wcscat(out, L".");
             wcscat(out, ext);
             if (file_exists_w(out)) {
                 if (via_cmd) {
-                    const wchar_t *dot = has_ext ? name_dot : ext;
-                    *via_cmd = _wcsicmp(dot, L".bat") == 0 || _wcsicmp(dot, L".cmd") == 0;
+                    const wchar_t *dot = has_ext ? name_dot : ext_bare;
+                    const wchar_t *bare = (has_ext && dot && dot[0] == L'.') ? dot + 1 : dot;
+                    *via_cmd = bare && (_wcsicmp(bare, L"bat") == 0 || _wcsicmp(bare, L"cmd") == 0);
                 }
                 found = TRUE;
             }

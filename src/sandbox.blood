@@ -57,22 +57,43 @@ priv fn slashes(s: str) -> str {
     if std.os.target() is .Windows { s.replace("\\", "/") } else { s.clone() }
 }
 
-/// Endings a PATH lookup tries after the bare name on Windows (PATHEXT, or .EXE;.CMD;.BAT;.COM;.PS1), in order; none elsewhere.
+/// Whether a PATHEXT ending is one the C helper can run: .EXE, .COM, .BAT or .CMD (.BAT/.CMD through cmd), in any case, with or without the dot. A .PS1 or .PY hit must not count, or shadow a real executable.
+priv fn runnable_ext(ext: str) -> bool {
+    let bare: str = if ext.starts_with(".") { ext[1..].clone() } else { ext.clone() }
+    let low = std.text.ascii_lower_str(bare)
+    low == "exe" || low == "com" || low == "bat" || low == "cmd"
+}
+
+/// Runnable endings a PATH lookup tries on Windows (PATHEXT filtered to runnable_ext, or .EXE;.CMD;.BAT;.COM when PATHEXT is unset), in order; none elsewhere.
 priv fn pathexts() -> Vec<str> needs { std.sys.Env } {
     if std.os.target() is .Windows {
         let raw = std.sys.Env.var_non_empty("PATHEXT") ?? ""
         if !raw.is_empty() {
             let out: Vec<str> = []
-            for ext in raw.split(";") { if !ext.is_empty() { out.push(ext.clone()) } }
+            for ext in raw.split(";") { if !ext.is_empty() && runnable_ext(ext.clone()) { out.push(ext.clone()) } }
             return out
         }
-        return [".EXE", ".CMD", ".BAT", ".COM", ".PS1"]
+        return [".EXE", ".CMD", ".BAT", ".COM"]
     }
     []
 }
 
-/// The file for `name` in `dir` as a PATH lookup finds it, "" when it is not there: the bare name first, then on Windows each PATHEXT ending.
+/// The file for `name` in `dir` as a PATH lookup finds it, "" when it is not there. On Windows a name that already carries an ending is tried exact-only, as in the C helper (win_find_on_path); otherwise the runnable PATHEXT endings in order come first and the bare name last, only as a fallback in this folder, so an extensionless file or a script cannot shadow a real executable here. Callers walk folders outermost, so this folder's candidates settle before the next folder. Elsewhere the bare name comes first, then each PATHEXT ending (none).
 priv fn find_in(dir: str, name: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    if std.os.target() is .Windows {
+        let file = std.path.join(dir, name)
+        if name.contains(".") {
+            if exists(file) { return file }
+            return ""
+        }
+        for ext in pathexts() {
+            let named = if ext.starts_with(".") { "$name$ext" } else { "$name.$ext" }
+            let cand = std.path.join(dir, named)
+            if exists(cand) { return cand }
+        }
+        if exists(file) { return file }
+        return ""
+    }
     let file = std.path.join(dir, name)
     if exists(file) { return file }
     for ext in pathexts() {

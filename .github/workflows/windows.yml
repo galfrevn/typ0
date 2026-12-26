@@ -93,13 +93,28 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          # doctor exits non-zero when a check reports a fail state (e.g.
-          # no API key on a clean runner), so the gate is the git entry
-          # asserted below, not the exit code. A crash emits no such
-          # entry and still fails this step.
-          $doctor = & .\build\typ0.exe doctor --json
+          # doctor exits 1 when a check reports a fail state (e.g. no API
+          # key on a clean runner) and 0 when all pass, so the gate is the
+          # git entry asserted below plus an exit code in {0, 1}. A crash
+          # exits with some other code, emits no such entry, and still
+          # fails this step. Pin native-exit handling off around the
+          # capture (PowerShell 7.3+ turns a non-zero native exit into a
+          # terminating error under 'Stop' by default) and restore it, so
+          # the 0/1 assertion below decides, not the shell version.
+          $prevNative = $PSNativeCommandUseErrorActionPreference
+          try {
+            $PSNativeCommandUseErrorActionPreference = $false
+            $doctor = & .\build\typ0.exe doctor --json
+            $doctorExit = $LASTEXITCODE
+          } finally {
+            $PSNativeCommandUseErrorActionPreference = $prevNative
+          }
           $doctorText = (@($doctor) -join "`n")
           Write-Output $doctorText
+          if ($doctorExit -notin @(0, 1)) {
+            Write-Output "::error::doctor --json exited $doctorExit (expected 0 or 1)"
+            exit 1
+          }
           if (-not $doctorText.Contains('"name":"git","text":"found"')) {
             Write-Output '::error::doctor --json did not report "name":"git","text":"found"'
             exit 1

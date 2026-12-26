@@ -156,7 +156,7 @@ pwsh -ExecutionPolicy Bypass -File tools\build.ps1
 .\build\typ0.exe models
 ```
 
-`build.ps1` runs `blood check` first, accepts `-Output` (default `build\typ0.exe`) and prints the version and size. The result is an unpacked `typ0.exe` — about 1.9 MB in testing on this branch, not the packed POSIX binary — and there is no Windows sandbox yet, so work under version control as above. To install that build for your user, run `.\tools\install.ps1`: it copies `build\typ0.exe` to `%LOCALAPPDATA%\Programs\typ0`, adds that folder to the user `PATH` if needed and verifies `--version` (open a new terminal afterwards; re-run it after rebuilding to update). The manual [windows workflow](.github/workflows/windows.yml) builds the same way and uploads `typ0-windows-x86_64.exe` as an artifact; it does not publish a release.
+`build.ps1` runs `blood check` first, accepts `-Output` (default `build\typ0.exe`) and prints the version and size. The result is an unpacked `typ0.exe` — about 1.9 MB in testing on this branch, not the packed POSIX binary — and there is no Windows sandbox yet, so work under version control as above. To install that build for your user, run `.\tools\install.ps1`: it copies `build\typ0.exe` to `%LOCALAPPDATA%\Programs\typ0`, adds that folder to the user `PATH` if needed and verifies `--version` (open a new terminal afterwards; re-run it after rebuilding to update). The [windows workflow](.github/workflows/windows.yml) runs weekly (Mondays 06:00 UTC) and on manual dispatch, builds the same way and uploads `typ0-windows-x86_64.exe` as an artifact; it does not publish a release.
 
 ## Contribute
 
