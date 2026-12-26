@@ -96,12 +96,34 @@ static int search_match_any_case(const uint8_t *buf, size_t rlen, const ScanArg 
 }
 
 #if defined(_WIN32)
+// 1 when some folder of `w` is a link, or the leaf is not the kind of thing wanted: a search follows no reparse point in any
+// part of a path, as files.c does not. `want_file` says the leaf is a file to read; otherwise it is the folder to search.
+static int search_path_link(wchar_t *w, int want_file) {
+    size_t len = wcslen(w);
+    int unc = len >= 2 && (w[0] == L'\\' || w[0] == L'/') && (w[1] == L'\\' || w[1] == L'/');
+    int server = 0;
+    for (size_t i = 1; i < len; i++) {
+        if (w[i] != L'\\' && w[i] != L'/') continue;
+        if (i <= 2) continue;  // a drive or root prefix is no folder that could be a link
+        if (unc && !server) { server = 1; continue; }  // "\\server" alone is not a folder either; the share after it is checked
+        wchar_t save = w[i];
+        w[i] = 0;
+        DWORD attrs = GetFileAttributesW(w);
+        w[i] = save;
+        if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_REPARSE_POINT) || !(attrs & FILE_ATTRIBUTE_DIRECTORY)) return 1;
+    }
+    DWORD attrs = GetFileAttributesW(w);
+    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_REPARSE_POINT)) return 1;
+    return want_file ? (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 : !(attrs & FILE_ATTRIBUTE_DIRECTORY);
+}
+
 static int search_one(ScanArg *a, const char *rel) {
     char full[SEARCH_PATH_MAX + 1024];
     if (snprintf(full, sizeof full, "%s/%s", a->root, rel) >= (int)sizeof full) return 0;
     wchar_t *w = win_wide((const uint8_t *)full, (size_t)-1);
     if (!w) return 0;
-    HANDLE h = CreateFileW(w, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (search_path_link(w, 1)) { free(w); return 0; }  // a candidate under a linked folder, or a link itself, is not read
+    HANDLE h = CreateFileW(w, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
     free(w);
     if (h == INVALID_HANDLE_VALUE) return 0;
     uint8_t *buf = a->buf;
@@ -234,9 +256,9 @@ int32_t sys_grep_scan(const uint8_t *root, size_t root_len, const uint8_t *rels,
     if (!pool) { free(rootbuf); free(relv); return -1; }
 #if defined(_WIN32)
     wchar_t *root_w = win_wide((const uint8_t *)rootbuf, (size_t)-1);
-    DWORD root_attrs = root_w ? GetFileAttributesW(root_w) : INVALID_FILE_ATTRIBUTES;
+    int root_bad = !root_w || search_path_link(root_w, 0);
     free(root_w);
-    if (root_attrs == INVALID_FILE_ATTRIBUTES || !(root_attrs & FILE_ATTRIBUTE_DIRECTORY)) {
+    if (root_bad) {
         free(rootbuf);
         free(pool);
         free(relv);

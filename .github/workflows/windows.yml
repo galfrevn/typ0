@@ -1,0 +1,98 @@
+name: windows
+
+# Manual only: a plain (unpacked) native Windows build, for testing the
+# port. This deliberately does not run on push and does not publish a
+# release; the POSIX release pipeline (build.yml/release.yml) is unchanged.
+# There is no Windows packer or sandbox yet, so the artifact is the plain
+# `blood build` output from tools/build.ps1, not a packed binary.
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  build:
+    name: windows-x86_64 (plain build)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Blood 0.0.23 (windows-x86_64)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # Verified 2026-12-26 against the anomalyco/blood v0.0.23 release
+          # via the GitHub API: blood-0.0.23-windows-x86_64.zip exists
+          # (119491657 bytes). The digest below is that asset's published
+          # sha256; the download is refused if it does not match.
+          $bloodVersion = '0.0.23'
+          $asset = "blood-$bloodVersion-windows-x86_64.zip"
+          $url = "https://github.com/anomalyco/blood/releases/download/v$bloodVersion/$asset"
+          $expected = '5db3eb5c56217271f373b0000e5e6f8943a2eb22bf043af9d9da8aa95a2869dc'
+          $zip = Join-Path $env:RUNNER_TEMP $asset
+          curl.exe -fsSL --retry 3 -o $zip $url
+          if ($LASTEXITCODE -ne 0) {
+            Write-Output "::error::could not download Blood $bloodVersion from $url"
+            exit 1
+          }
+          $actual = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $expected) {
+            Write-Output "::error::$asset sha256 mismatch: got $actual, expected $expected"
+            exit 1
+          }
+          $dest = Join-Path $env:RUNNER_TEMP 'blood'
+          Expand-Archive -LiteralPath $zip -DestinationPath $dest -Force
+          $bloodExe = Get-ChildItem -LiteralPath $dest -Recurse -Filter 'blood.exe' | Select-Object -First 1
+          if (-not $bloodExe) {
+            Write-Output "::error::$asset did not contain blood.exe after extraction to $dest"
+            exit 1
+          }
+          & $bloodExe.FullName --version
+          if ($LASTEXITCODE -ne 0) {
+            Write-Output "::error::$($bloodExe.FullName) --version failed"
+            exit 1
+          }
+          Add-Content -LiteralPath $env:GITHUB_PATH -Value $bloodExe.DirectoryName
+      - name: Build
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          .\tools\build.ps1 -Output 'build\typ0.exe'
+      - name: Smoke test
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = & .\build\typ0.exe --version
+          if ($LASTEXITCODE -ne 0) {
+            Write-Output "::error::build\typ0.exe --version failed"
+            exit 1
+          }
+          Write-Output $version
+          $models = & .\build\typ0.exe models
+          if ($LASTEXITCODE -ne 0) {
+            Write-Output "::error::build\typ0.exe models failed"
+            exit 1
+          }
+          if (-not $models) {
+            Write-Output "::error::build\typ0.exe models produced no output"
+            exit 1
+          }
+          $models | Out-File -Encoding utf8 models.txt
+          Write-Output ("models: {0} lines" -f @($models).Count)
+      - name: Name the file
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Path dist -Force | Out-Null
+          Copy-Item -LiteralPath 'build\typ0.exe' -Destination 'dist\typ0-windows-x86_64.exe' -Force
+          Get-Item -LiteralPath 'dist\typ0-windows-x86_64.exe' | Format-Table Name, Length -AutoSize | Out-String | Write-Output
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: typ0-windows-x86_64
+          path: dist/typ0-windows-x86_64.exe
+          if-no-files-found: error
+          retention-days: 14

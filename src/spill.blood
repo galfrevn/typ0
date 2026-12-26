@@ -1,4 +1,4 @@
-/// Long texts in files of their own, for the model to read in parts: $TMPDIR/typ0-<uid>/<session>/<name>.txt.
+/// Long texts in files of their own, for the model to read in parts: $TMPDIR/typ0-<uid>/<session>/<name>.txt, or %TEMP%\typ0\<session>\<name>.txt on Windows.
 namespace app.spill
 
 priv const PRIVATE_DIR: u32 = 448
@@ -22,14 +22,29 @@ pub fn save(session: str, name: str, text: [u8]) -> str needs { std.sys.Fs, std.
     ""
 }
 
+/// Whether `path` is absolute: a leading "/" elsewhere; on Windows also a drive letter with a slash, a rooted slash, or a UNC name.
+priv fn is_abs_path(dir: str) -> bool {
+    if std.os.target() is .Windows {
+        if dir.starts_with("/") || dir.starts_with("\\") { return true }
+        if dir.len() < 3 || dir.byte(1) != ':' || (dir.byte(2) != '\\' && dir.byte(2) != '/') { return false }
+        let c = dir.byte(0)
+        (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+    } else { dir.starts_with("/") }
+}
+
+/// Whether `path` is below `root`, whichever slash follows it.
+priv fn below(path: str, root: str) -> bool {
+    path.starts_with(root) && path.len() > root.len() && (path.byte(root.len()) == '/' || path.byte(root.len()) == '\\')
+}
+
 /// Whether `path`, followed through its links, is one of the saved texts of this user.
 pub fn owns(path: str) -> bool needs { std.sys.Fs, std.sys.Env } {
-    if !path.starts_with("/") { return false }
+    if !is_abs_path(path) { return false }
     let real = std.sys.Fs.resolve(path) ?? return false
     for base in bases() {
         if !is_private(base) { continue }
         let root = std.sys.Fs.resolve(base) ?? continue
-        if real.starts_with("$root/") { return true }
+        if below(real, root) { return true }
     }
     false
 }
@@ -45,10 +60,17 @@ pub fn drop(session: str) needs { std.sys.Fs, std.sys.Env } {
 /// others by trying them, so it does not use the shared one.
 priv fn bases() -> Vec<str> needs { std.sys.Env } {
     let out: Vec<str> = []
-    let uid = std.os.current_euid() ?? 0
-    if uid != 0 {
-        let tmp = std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp"
-        if tmp.starts_with("/") { out.push(std.path.join(tmp, "${app.NAME}-$uid")) }
+    if std.os.target() is .Windows {
+        // current_euid is None here (as 0 it would read as root), and %TEMP% is already this user's alone.
+        let tmp = std.sys.Env.var_non_empty("TEMP") ?? ""
+        if tmp.is_empty() { tmp = std.sys.Env.var_non_empty("TMP") ?? "" }
+        if is_abs_path(tmp) { out.push(std.path.join(tmp, app.NAME)) }
+    } else {
+        let uid = std.os.current_euid() ?? 0
+        if uid != 0 {
+            let tmp = std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp"
+            if tmp.starts_with("/") { out.push(std.path.join(tmp, "${app.NAME}-$uid")) }
+        }
     }
     if std.sys.home_dir() is .Some(home) { out.push(std.path.join(home, ".${app.NAME}/tmp")) }
     out
@@ -68,7 +90,11 @@ priv fn private_dir(path: str) -> bool needs { std.sys.Fs } {
 /// would not, because in /tmp another user could change the mode between two looks.
 priv fn is_private(path: str) -> bool needs { std.sys.Fs } {
     let st = std.sys.Fs.lstat(path) ?? return false
-    st.kind is .Dir && (st.mode & 511) == 448 && (try std.sys.Fs.set_times(path, .At(st.modified), .At(st.modified))).is_ok()
+    if !(st.kind is .Dir) { return false }
+    if !(try std.sys.Fs.set_times(path, .At(st.modified), .At(st.modified))).is_ok() { return false }
+    // The mode bits are unix; Windows reports 0755 for a folder asked for as 0700, so there the times alone tell.
+    if std.os.target() is .Windows { return true }
+    (st.mode & 511) == 448
 }
 
 priv fn sweep(base: str) needs { std.sys.Fs } {

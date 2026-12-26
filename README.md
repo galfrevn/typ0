@@ -7,7 +7,7 @@
 
 <p align="center">
   <a href="LICENSE"><img alt="Apache 2.0 license" src="https://shieldcn.dev/badge/license-Apache_2.0.svg?size=xs&amp;variant=secondary"></a>
-  <a href="#install"><img alt="Linux and macOS" src="https://shieldcn.dev/badge/platform-Linux_%26_macOS.svg?size=xs&amp;variant=secondary"></a>
+  <a href="#install"><img alt="Linux, macOS and Windows" src="https://shieldcn.dev/badge/platform-Linux%2C_macOS_%26_Windows.svg?size=xs&amp;variant=secondary"></a>
   <a href="https://blood-lang.org"><img alt="Written in Blood" src="https://shieldcn.dev/badge/written_in-Blood.svg?size=xs&amp;variant=secondary"></a>
 </p>
 
@@ -30,7 +30,7 @@
 curl -fsSL https://typ0.sh/install.sh | sh
 ```
 
-The [installer](tools/install.sh) puts the latest release in `~/.local/bin`. Make sure that directory is on your `PATH`. Supported platforms are Apple silicon with macOS 15 or later and Linux x86_64 or arm64 with glibc and libcurl. Run `typ0 upgrade` to update.
+The [installer](tools/install.sh) puts the latest release in `~/.local/bin`. Make sure that directory is on your `PATH`. Supported platforms are Apple silicon with macOS 15 or later and Linux x86_64 or arm64 with glibc and libcurl. Run `typ0 upgrade` to update. Windows has no release download or installer yet: build it from source instead (see [Windows (plain build)](#windows-plain-build-no-packer-yet)) and optionally install that build with `tools\install.ps1`.
 
 ## Quick start
 
@@ -144,6 +144,19 @@ tools/build.sh
 ```
 
 Use the executable in `build/` to try your changes. Your shell may still find an older release on `PATH`.
+
+### Windows (plain build, no packer yet)
+
+`tools/build.sh` and its self-extracting packer are POSIX-only, so on Windows use the PowerShell equivalent, [tools/build.ps1](tools/build.ps1): a plain `blood build --release --opt z --lto full`, the same flags `build.sh` falls back to without LLVM. You'll need Blood 0.0.23, the toolchain pinned in `package.blood`: download the `windows-x86_64` build from the [Blood releases](https://github.com/anomalyco/blood/releases/tag/v0.0.23) and put `blood.exe` on your `PATH` or in `%LOCALAPPDATA%\Programs\Blood\bin\` (or set `$env:BLOOD` to its full path).
+
+```powershell
+git clone https://github.com/galfrevn/typ0; cd typ0
+pwsh -File tools\build.ps1
+.\build\typ0.exe --version
+.\build\typ0.exe models
+```
+
+`build.ps1` runs `blood check` first, accepts `-Output` (default `build\typ0.exe`) and prints the version and size. The result is an unpacked `typ0.exe` — about 1.9 MB in testing on this branch, not the packed POSIX binary — and there is no Windows sandbox yet, so work under version control as above. To install that build for your user, run `.\tools\install.ps1`: it copies `build\typ0.exe` to `%LOCALAPPDATA%\Programs\typ0`, adds that folder to the user `PATH` if needed and verifies `--version` (open a new terminal afterwards; re-run it after rebuilding to update). The manual [windows workflow](.github/workflows/windows.yml) builds the same way and uploads `typ0-windows-x86_64.exe` as an artifact; it does not publish a release.
 
 ## Contribute
 

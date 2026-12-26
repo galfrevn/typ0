@@ -3,17 +3,18 @@ namespace app.doctor
 
 /// The rest of the 3 seconds is for the shell.
 priv const LONGEST_MS: u64 = 2300
-priv const NAMES: str = "e='\x1b[' version=${app.VERSION}; IFS='|' read -r json model known broken key who ms models account left error tag sandbox draws started waiting missing problem way _ <<'.'\n"
+priv const NAMES: str = "e='\x1b[' version=${app.VERSION}; IFS='|' read -r json model known broken key who ms models account left error tag sandbox draws started waiting missing problem way gitp win _ <<'.'\n"
 /// Says what those mean, adds what a shell can see, and ends with 1 when something keeps typ0 from working.
 /// r STATE NAME TEXT FIX: "ok", "minor" for something that is missing, "fail". Backwards they sort in this order.
 priv const REPORT: str = r#"
 .
 exec 2>/dev/null
+if [ "$win" ]; then PATH=/usr/bin:/bin:$PATH; else PATH=$PATH:/usr/bin:/bin; fi
 git=$(command -v git)
-PATH=$PATH:/usr/bin:/bin
+[ "$gitp" = 1 ] && git=found
 r() { printf '%s|%-9s %s|%s\n' "$@"; }
 [ -t 1 ] && [ "$TERM" != dumb ] && tty=1
-[ $tty ] && [ -t 0 ] && {
+[ -z "$win" ] && [ $tty ] && [ -t 0 ] && {
 o=$(stty -g); stty -echo -icanon min 0 time 3; printf "${e}?u"; k=$(cat); stty $o
 case $COLORTERM in true*|24*) c=24-bit;; *) c=256;; esac
 case $k in *u*) k=;; *) k=', no shift+enter (use ctrl+j)';; esac
@@ -60,13 +61,12 @@ esac
 if mkdir -p -m 700 ~/.typ0 && cd ~/.typ0 && echo 1 > .doctor && rm .doctor; then
 set -- $(du -sh . & p=$!; (sleep .4; kill $p) >/dev/null & wait $p; kill $!)
 r ok files "~/.typ0 is writable${1:+, $1}"
-[ -e config.json ] && ! ls -lL config.json | grep -q '^-r.....-' && r minor config 'the rights of ~/.typ0/config.json are wrong' 'chmod 600 ~/.typ0/config.json'
+[ -z "$win" ] && [ -e config.json ] && ! ls -lL config.json | grep -q '^-r.....-' && r minor config 'the rights of ~/.typ0/config.json are wrong' 'chmod 600 ~/.typ0/config.json'
 else r minor files '~/.typ0 cannot be written' 'look at its owner and the free space'; fi
 [ "$missing" ] && r minor mcp "no answer from$missing" 'run its command from mcp.json by hand'
 [ $started$waiting = 00 ] || r ok mcp "$started asked, $waiting wait for your yes in a session"
 [ $c ] && r ok terminal "$c colors, ${draws}pictures$k"
-set -- $(uname -srm; getconf GNU_LIBC_VERSION)
-r ok system "$*"
+if [ "$win" ]; then r ok system "$win"; else set -- $(uname -srm; getconf GNU_LIBC_VERSION); r ok system "$*"; fi
 }
 a=$(look)
 rows="s/^ok|/${e}32m✓${e}m /; s/^minor|/${e}33m!${e}m /; s/^fail|/${e}31m✗${e}m /; s/|$//; s/|\(.*\)/\\
@@ -113,6 +113,12 @@ pub fn run(args: app.cli.Args, move cfg: app.config.Config, cwd: str, trusted: b
         }
         if now >= from + LONGEST_MS { open = false }
     }
+    // git found by typ0 itself, through PATH and PATHEXT, not only by the shell text: on Windows the shell's PATH need not hold it.
+    let gout: Vec<u8> = std.Vec.zeroed_u8(512)
+    let gitp = app.sys.C.run("git\0--version\0", "", "", mut gout, 3000) >= 0
+    let os_name = std.sys.Env.var("OS") ?? "Windows"
+    let arch = std.sys.Env.var("PROCESSOR_ARCHITECTURE") ?? ""
+    let win_sys = if std.os.target() is .Windows { "$os_name $arch".trim() } else { "" }
     let text = "${app.sandbox.path_line(cwd)}$NAMES${args.json}|"
     let list = std.text.from_utf8_lossy(asked.sources[1].body.view_of())
     fact(mut text, cfg.model)
@@ -132,6 +138,8 @@ pub fn run(args: app.cli.Args, move cfg: app.config.Config, cwd: str, trusted: b
     fact(mut text, "")
     fact(mut text, r.problem)
     fact(mut text, asked.sources[1].net.way())
+    fact(mut text, if gitp { "1" } else { "" })
+    fact(mut text, win_sys)
     asked.stop()
     text.push("$REPORT\0")
     if app.sys.C.term_run(text) == 0 { 0 } else { 1 }

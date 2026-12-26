@@ -1,4 +1,4 @@
-/// `upgrade`: runs install.sh of the newest release, and takes it back when the new program does not answer.
+/// `upgrade`: runs install.sh of the newest release, and takes it back when the new program does not answer. On Windows it only points at the PowerShell installer.
 namespace app.upgrade
 
 priv const API: str = "https://api.github.com/repos/galfrevn/typ0/releases/latest"
@@ -13,8 +13,25 @@ sh "$1.sh" >&2 || { rm -f "$1.sh" "$1.old"; echo "nothing was changed"; exit 1; 
 if [ "$("$1" --version)" = "typ0 $3" ]; then rm "$1.sh" "$1.old"; exit; fi
 mv -f "$1.old" "$1"; rm -f "$1.sh"; echo "the new version does not run here, the old one is back"; exit 1"#
 
+/// Where the installer puts this program: ~/.local/bin/typ0, or on Windows %LOCALAPPDATA%\Programs\typ0\typ0.exe.
+priv fn install_place() -> str needs { std.sys.Env } {
+    if std.os.target() is .Windows {
+        let local = std.sys.Env.var_non_empty("LOCALAPPDATA") ?? ""
+        if !local.is_empty() { return "$local/Programs/${app.NAME}/${app.NAME}.exe" }
+        let home = std.sys.home_dir() ?? ""
+        if !home.is_empty() { return "$home/AppData/Local/Programs/${app.NAME}/${app.NAME}.exe" }
+        "Programs/${app.NAME}/${app.NAME}.exe"
+    } else { "${std.sys.home_dir() ?? ""}/.local/bin/${app.NAME}" }
+}
+
+/// How to install where there is nothing yet.
+priv fn install_hint(place: str) -> str {
+    if std.os.target() is .Windows { "$place does not exist; install with: irm $WEB/latest/download/install.ps1 | iex" }
+    else { "$place does not exist; install with: curl -fsSL $WEB/latest/download/install.sh | sh" }
+}
+
 pub fn run() -> u8 needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
-    let place = "${std.sys.home_dir() ?? ""}/.local/bin/${app.NAME}"
+    let place = install_place()
     let why = not_installed(place)
     let text = if why.is_empty() { replace(place, mut why) } else { "" }
     if why.is_empty() { std.sys.Stdio.write_out("$text\n") ?? () } else {
@@ -28,12 +45,15 @@ pub fn run() -> u8 needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
 priv fn not_installed(place: str) -> str needs { std.sys.Fs, std.sys.Env } {
     // Shells say here which file they started.
     let own = std.sys.Env.var("_") ?? ""
-    if !own.ends_with("/${app.NAME}") || !(std.sys.Fs.exists(own) ?? false) { own = place.clone() }
+    let own_name = if std.os.target() is .Windows { own.ends_with("/${app.NAME}.exe") || own.ends_with("\\${app.NAME}.exe") } else { own.ends_with("/${app.NAME}") }
+    if !own_name || !(std.sys.Fs.exists(own) ?? false) { own = place.clone() }
     let real = std.sys.Fs.resolve(own) ?? ""
-    let st = std.sys.Fs.lstat(own)
-        ?? return "$place does not exist; install with: curl -fsSL $WEB/latest/download/install.sh | sh"
+    let st = std.sys.Fs.lstat(own) ?? return install_hint(place)
     if st.kind is .Symlink { return "$own is a link to $real and is not replaced; upgrade where that was built" }
-    if real != (std.sys.Fs.resolve(place) ?? "") { return "install.sh did not put $own there, so it is not replaced; upgrade it the way it came" }
+    if real != (std.sys.Fs.resolve(place) ?? "") {
+        if std.os.target() is .Windows { return "the PowerShell installer did not put $own there, so it is not replaced; upgrade it the way it came" }
+        return "install.sh did not put $own there, so it is not replaced; upgrade it the way it came"
+    }
     ""
 }
 
@@ -60,6 +80,11 @@ priv fn replace(place: str, mut why: str) -> str needs { app.sys.C, std.sys.Fs, 
     let version: str = tag[1..].clone()
     if number(version) <= number(app.VERSION) { return "${app.NAME} ${app.VERSION} is the newest version" }
     std.sys.Stdio.eprintln("fetching ${app.NAME} $version")
+    // Never pipe to sh on Windows: the PowerShell installer does the upgrade there.
+    if std.os.target() is .Windows {
+        why = "${app.NAME} $version is available; upgrade with the PowerShell installer: irm $web/$tag/install.ps1 | iex"
+        return ""
+    }
     let done = app.command.run("${app.sandbox.path_line(".")}sh -c ${app.command.word(REPLACE)} upgrade ${app.command.word(place)} $web/$tag $version ${app.command.word(https)}", "")
     if done.0 != 0 {
         why = done.1.trim()

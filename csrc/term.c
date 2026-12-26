@@ -42,10 +42,6 @@ static int g_ctrl_on;
 static HANDLE std_in(void) { return GetStdHandle(STD_INPUT_HANDLE); }
 static HANDLE std_out(void) { return GetStdHandle(STD_OUTPUT_HANDLE); }
 
-static void wait_dbg(long a, long b) {
-    FILE *f = fopen("C:\\Users\\Plamen-Omen\\AppData\\Local\\Temp\\typ0wait.log", "a");
-    if (f) { fprintf(f, "enter %ld %ld\n", a, b); fclose(f); }
-}
 static void wake_set(void) {
     InterlockedOr(&g_pending, 0);
     if (g_wake_ev) SetEvent(g_wake_ev);
@@ -184,7 +180,6 @@ int32_t sys_stdin_ready(int32_t timeout_ms) {
 }
 
 uint32_t sys_wait(int32_t timeout_ms) {
-    wait_dbg(timeout_ms, 0);
     if (!g_wake_ev) g_wake_ev = CreateEvent(NULL, TRUE, FALSE, NULL);
     uint64_t deadline = timeout_ms < 0 ? 0 : sys_now_ms() + (uint64_t)timeout_ms;
     for (;;) {
@@ -204,10 +199,11 @@ uint32_t sys_wait(int32_t timeout_ms) {
         int32_t fds[MAX_PROC_FDS + MAX_MCP_FDS];
         int children = 0, child_ms = -1;
         if (g_children) {
-            // The timer first: gathering the fds reaps children, and a child reaped here is due a tick, not a long wait.
-            child_ms = sys_proc_timeout_ms();
+            // The fds first, as on unix: gathering them reaps children, and the timer must see that (a just-reaped
+            // child is due its grace tick, not a long wait). There is no SIGCHLD here to end the wait on exit.
             children = sys_proc_fds(fds, MAX_PROC_FDS);
             if (g_mcp_watch > 0) children += sys_mcp_fds(fds + children, MAX_MCP_FDS);
+            child_ms = sys_proc_timeout_ms();
         }
 
         enum { MAX_WAIT = 64 };
@@ -240,12 +236,13 @@ uint32_t sys_wait(int32_t timeout_ms) {
         // No SIGCHLD ends this wait: a child that ends while a grandchild holds its pipe still has to be reaped.
         if (g_children && (slice == INFINITE || slice > 250)) slice = 250;
 
-        int child_due = child_ms >= 0 && slice == (DWORD)child_ms;
         DWORD r = nh ? WaitForMultipleObjects((DWORD)nh, hs, FALSE, slice) : WAIT_TIMEOUT;
         if (r == WAIT_TIMEOUT) {
             if (g_children) sys_proc_tick();
-            // A child timer ran out: hand back so the caller polls its jobs, as a poll timeout does on unix.
-            if (child_due) return 0;
+            // A proc timer drove (or shortened) this slice: hand back so the caller polls its jobs and observes
+            // the reap/EOF the tick may have made, as a poll timeout does on unix. Equality with child_ms is not
+            // the test: the resize/crowded/children caps may cut the slice below it, and the tick can still reap.
+            if (child_ms >= 0) return 0;
             if (timeout_ms >= 0 && sys_now_ms() >= deadline) return 0;
             continue;
         }

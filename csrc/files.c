@@ -313,12 +313,65 @@ int64_t sys_run(const uint8_t *argv, size_t argv_len, const uint8_t *env, size_t
         wcscpy(exe, name_w);
         exe_path = exe;
     } else if (name_w) {
-        DWORD n = SearchPathW(NULL, name_w, L".exe;.cmd;.bat;.com", MAX_PATH, exe, NULL);
-        if (n > 0 && n < MAX_PATH) {
-            exe_path = exe;
-            const wchar_t *dot = wcsrchr(exe, L'.');
-            via_cmd = dot && (_wcsicmp(dot, L".bat") == 0 || _wcsicmp(dot, L".cmd") == 0);
-        } else {
+        // PATH the way the shell searches it: folder by folder, the name with each PATHEXT extension in order.
+        // SearchPathW takes one extension, not the PATHEXT list, so the list is walked here, skipping folders named like the program.
+        wchar_t pathext[1024];
+        const wchar_t *exts = L".exe;.cmd;.bat;.com";
+        DWORD pe = GetEnvironmentVariableW(L"PATHEXT", pathext, (DWORD)(sizeof pathext / sizeof *pathext));
+        if (pe > 0 && pe < sizeof pathext / sizeof *pathext) exts = pathext;
+        const wchar_t *base = name_w;
+        for (const wchar_t *p = name_w; *p; p++) if (*p == L'\\' || *p == L'/') base = p + 1;
+        int has_ext = wcsrchr(base, L'.') != NULL;
+        wchar_t pathbuf[32768];
+        DWORD pn = GetEnvironmentVariableW(L"PATH", pathbuf, (DWORD)(sizeof pathbuf / sizeof *pathbuf));
+        int found = 0;
+        if (pn > 0 && pn < sizeof pathbuf / sizeof *pathbuf) {
+            // Both lists split by hand into tables first: two wcstok_s streams interleaved lose their place in this CRT.
+            wchar_t *dirs[512];
+            size_t ndirs = 0;
+            for (wchar_t *p = pathbuf; *p && ndirs < sizeof dirs / sizeof *dirs;) {
+                if (*p != L';') {
+                    dirs[ndirs++] = p;
+                    while (*p && *p != L';') p++;
+                }
+                if (*p == L';') *p++ = 0;
+            }
+            wchar_t extbuf[1024];
+            wcscpy(extbuf, exts);
+            wchar_t *ext_list[32];
+            size_t nexts = 0;
+            if (has_ext) {
+                ext_list[nexts++] = L"";
+            } else {
+                for (wchar_t *p = extbuf; *p && nexts < sizeof ext_list / sizeof *ext_list;) {
+                    ext_list[nexts++] = p;
+                    while (*p && *p != L';') p++;
+                    if (*p == L';') *p++ = 0;
+                }
+                if (!nexts) ext_list[nexts++] = L".exe";
+            }
+            for (size_t di = 0; di < ndirs && !found; di++) {
+                for (size_t ei = 0; ei < nexts && !found; ei++) {
+                    wchar_t cand[MAX_PATH];
+                    size_t dl = wcslen(dirs[di]), nl = wcslen(name_w), el = wcslen(ext_list[ei]);
+                    if (dl + 1 + nl + el < MAX_PATH) {
+                        wcscpy(cand, dirs[di]);
+                        if (dl && cand[dl - 1] != L'\\' && cand[dl - 1] != L'/') wcscat(cand, L"\\");
+                        wcscat(cand, name_w);
+                        wcscat(cand, ext_list[ei]);
+                        DWORD a = GetFileAttributesW(cand);
+                        if (a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY)) {
+                            wcscpy(exe, cand);
+                            exe_path = exe;
+                            const wchar_t *dot = wcsrchr(exe, L'.');
+                            via_cmd = dot && (_wcsicmp(dot, L".bat") == 0 || _wcsicmp(dot, L".cmd") == 0);
+                            found = 1;
+                        }
+                    }
+                }
+            }
+        }
+        if (!found) {
             wcscpy(exe, name_w);
             exe_path = exe;
         }
@@ -371,9 +424,10 @@ int64_t sys_run(const uint8_t *argv, size_t argv_len, const uint8_t *env, size_t
             TerminateProcess(pi.hProcess, 1);
             why = ETIMEDOUT;
         }
-        reader.stop = 1;
         if (feed_t) { WaitForSingleObject(feed_t, INFINITE); CloseHandle(feed_t); }
         if (in_p[1] >= 0) win_close(in_p[1]);
+        // Let the reader take what the pipe still holds, to its end; only a grandchild holding it open outwaits this.
+        if (read_t && WaitForSingleObject(read_t, 1000) == WAIT_TIMEOUT) reader.stop = 1;
         if (read_t) {
             WaitForSingleObject(read_t, 200);
             CloseHandle(read_t);

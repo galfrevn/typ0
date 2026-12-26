@@ -59,10 +59,6 @@ typedef struct {
 // Set by proc_start_child, read by its caller at once: the last process made, and whether a job holds it.
 static HANDLE g_last_hproc, g_last_hjob;
 static int g_want_job;
-static void proc_dbg(const char *what, long a, long b) {
-    FILE *f = fopen("C:\\Users\\Plamen-Omen\\AppData\\Local\\Temp\\typ0proc.log", "a");
-    if (f) { fprintf(f, "%s %ld %ld\n", what, a, b); fclose(f); }
-}
 static void proc_close_handles(HANDLE *proc, HANDLE *job) {
     if (job && *job) CloseHandle(*job);
     if (proc && *proc) CloseHandle(*proc);
@@ -157,7 +153,6 @@ static void proc_advance(void) {
         Slot *s = &g_slots[i];
         if (!s->used) continue;
         if (!s->reaped && s->hproc && WaitForSingleObject(s->hproc, 0) == WAIT_OBJECT_0) {
-            proc_dbg("reaped", (long)s->pid, 0);
             DWORD code = 0;
             GetExitCodeProcess(s->hproc, &code);
             s->reaped = 1;
@@ -236,6 +231,13 @@ int32_t sys_proc_timeout_ms(void) {
         if (!s->used) continue;
         if (s->killed && !s->kill_done) proc_due(&best, &has, s->kill_ms);
         if (s->reaped && s->fd >= 0) proc_due(&best, &has, s->reaped_ms + PROC_GRACE_MS);
+#if defined(_WIN32)
+        // No SIGCHLD ends the wait on exit, and sys_proc_fds drops a slot whose read end closed: without a timer
+        // here, a child seen at EOF but not yet reaped (or already reaped with its fd gone) would never wake the
+        // caller to collect proc_read/proc_exit. Due now once reaped; poll briefly for the exit while EOF-led.
+        else if (s->reaped) proc_due(&best, &has, now);
+        else if (s->eof) proc_due(&best, &has, now + 50);
+#endif
     }
     for (int i = 0; i < PROC_RETIRED; i++)
         if (g_retired[i].pid > 0) proc_due(&best, &has, g_retired[i].due);
@@ -788,15 +790,14 @@ int64_t sys_proc_read(int32_t h, uint8_t *buf, size_t cap) {
     Slot *s = proc_slot(h);
     if (!s) return -1;
     proc_advance();
-    if (s->reaped && s->eof) { proc_dbg("read-eof", h, s->status); return -1; }
-    if (s->eof || !buf || cap == 0) { proc_dbg("read-zero-state", h, s->reaped); return 0; }
+    if (s->reaped && s->eof) return -1;
+    if (s->eof || !buf || cap == 0) return 0;
     if (s->fd < 0) return -1;
     ssize_t n = read(s->fd, buf, cap);
     if (n > 0) return (int64_t)n;
     if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) return 0;
     proc_close_fd(s);
     s->eof = 1;
-    proc_dbg("read-end", h, s->reaped);
     return s->reaped ? -1 : 0;
 }
 
@@ -804,7 +805,6 @@ int32_t sys_proc_exit(int32_t h) {
     Slot *s = proc_slot(h);
     if (!s) return -1;
     proc_advance();
-    proc_dbg("exit", h, s->reaped ? s->status : -1);
     return s->reaped ? s->status : -1;
 }
 

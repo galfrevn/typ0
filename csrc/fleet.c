@@ -214,7 +214,10 @@ static DWORD WINAPI delete_run_thread(void *vp) {
 void sys_remove_run(const uint8_t *runs, size_t runs_len, const uint8_t *name, size_t name_len) {
     char dir[1024], path[1100];
     // Whatever goes wrong before, this only deletes what the program itself puts there: letters and digits below .typ0/state/<program>/runs.
-    if (!path_of(dir, runs, runs_len) || (!strstr(dir, "/.local/state/") && !strstr(dir, "/.typ0/")) || !strstr(dir, "/runs") || strstr(dir, "/..")) return;
+    if (!path_of(dir, runs, runs_len)) return;
+    // A Windows path here may spell every separator '\', and the clone paths built in Blood mix the two, so the checks below spell them '/' only.
+    for (char *p = dir; *p; p++) if (*p == '\\') *p = '/';
+    if ((!strstr(dir, "/.local/state/") && !strstr(dir, "/.typ0/")) || !strstr(dir, "/runs") || strstr(dir, "/..")) return;
     if (name_len == 0 || name_len > 32) return;
     for (size_t i = 0; i < name_len; i++) {
         uint8_t c = name[i];

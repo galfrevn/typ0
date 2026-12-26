@@ -28,7 +28,10 @@ pub fn open(mut r: Run, cwd: str, copies: bool) -> str needs { app.sys.C, std.sy
     r.root = root.to_owned()
     r.sub = sub.to_owned()
     r.path = app.sandbox.path_line(real)
-    home.push("/.local/state/${app.NAME}/")
+    if std.os.target() is .Windows {
+        let local = std.sys.Env.var_non_empty("LOCALAPPDATA") ?? ""
+        if !local.is_empty() { home = "$local/${app.NAME}/" } else { home.push("/AppData/Local/${app.NAME}/") }
+    } else { home.push("/.local/state/${app.NAME}/") }
     if copies && app.files.inside(home, r.root) { return "${r.root} is too large to copy; start in the folder of a project" }
     r.patches = "${home}patches"
     r.runs = "${home}runs"
@@ -44,13 +47,23 @@ pub fn open(mut r: Run, cwd: str, copies: bool) -> str needs { app.sys.C, std.sy
     ""
 }
 
+/// The last "/" or "\\" in `s`, 0 when there is none.
+priv fn last_sep(s: str) -> u64 {
+    let at: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '/' || c == '\\' { at = i }
+    }
+    at
+}
+
 /// Where in `dir` the folder with .git at or above it ends, else where `dir` ends.
 pub fn project_end(dir: str) -> u64 needs { std.sys.Fs } {
     let end = dir.len()
     while end > 1 {
         let at: view str = dir[..end]
         if std.sys.Fs.exists("$at/.git") ?? false { return end }
-        end = at.rfind("/") ?? 0
+        end = last_sep(at)
     }
     dir.len()
 }
@@ -75,7 +88,7 @@ pub fn Run.close(r: Run) needs { app.sys.C } { app.sys.C.remove_run(r.runs, r.id
 pub fn Run.place(r: Run, n: u64) -> str { "${r.dir}/$n" }
 
 /// The copy for number `n`.
-pub fn Run.folder(r: Run, n: u64) -> str { "${r.dir}/$n${r.root[(r.root.rfind("/") ?? 0)..]}" }
+pub fn Run.folder(r: Run, n: u64) -> str { "${r.dir}/$n${r.root[last_sep(r.root)..]}" }
 
 @overflow(wrap)
 pub fn Run.patch(r: Run, n: u64) -> str { "${r.patches}/${r.id}-${n + 1}.patch" }
