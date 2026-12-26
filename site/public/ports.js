@@ -342,8 +342,7 @@ function details(t) {
     $("#note").textContent = t.note
     $("#step").textContent = "Build from the repository root"
     if (windows) $("#note").textContent = t.note + (t.cpu === "x64" ? " First frame 5.40 ms · idle 4.20 MB." : " First frame 11.81 ms · idle 5.69 MB.")
-    profile.replaceChildren(...titles.map((title,i) => new Option(title,String(i))))
-    profile.value = String(t.n || 0)
+    setProfile(t.n || 0)
     configure()
   } else {
     $("#note").textContent = "Tested means the agent ran on that device. Untested means a build matches the listed platform, but we need a hardware report. Remote runs on another machine. Use Add device to suggest a model or report a result."
@@ -357,31 +356,154 @@ function details(t) {
   modal.scrollTop = 0
   if (device) history.replaceState(null, "", "#device/" + encodeURIComponent(t.name))
 }
-function clear() {
-  search.value = ""
-  for (const [key] of filters) {
-    $("#" + key).selectedIndex = 0
-    $("#" + key).classList.remove("active")
+// Arc UI Select, ported to a single DOM listbox per field. See licenses/arc-ui.txt.
+let openMenu
+function closeMenu() {
+  if (!openMenu) return
+  const { trigger, list } = openMenu
+  openMenu = null
+  trigger.setAttribute("aria-expanded", "false")
+  trigger.removeAttribute("aria-activedescendant")
+  if (list.hidePopover && list.matches(":popover-open")) list.hidePopover()
+  list.hidden = true
+}
+
+function selectField(trigger, options, change) {
+  const label = trigger.getAttribute("aria-label")
+  const list = document.createElement("div")
+  list.className = "options"
+  list.id = trigger.id + "-options"
+  list.setAttribute("role", "listbox")
+  list.setAttribute("aria-label", label)
+  list.hidden = true
+  if (list.showPopover) list.popover = "manual"
+  const parent = trigger.closest("dialog") || document.body
+  parent.append(list)
+  trigger.setAttribute("role", "combobox")
+  trigger.setAttribute("aria-controls", list.id)
+  trigger.setAttribute("aria-expanded", "false")
+  trigger.innerHTML = '<span></span><svg class="chevron" width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m3.5 6 4.5 4.5L12.5 6"/></svg>'
+  let current = 0, active = 0, prefix = "", lastKey = 0
+  const items = options.map(([value,text], i) => {
+    const item = document.createElement("div")
+    item.id = list.id + "-" + i
+    item.setAttribute("role","option")
+    item.setAttribute("aria-selected","false")
+    if (i && trigger.id === "kind") item.innerHTML = deviceIcon(value)
+    if (i && trigger.id === "system") item.innerHTML = glyph(value)
+    if (i && trigger.id === "state") item.className = "result " + value.toLowerCase()
+    item.append(text)
+    item.onpointermove = e => { if (e.pointerType === "mouse") highlight(i, false) }
+    item.onclick = () => choose(i)
+    list.append(item)
+    return item
+  })
+  function set(i) {
+    items[current].setAttribute("aria-selected","false")
+    current = i
+    const [value,text] = options[i]
+    items[i].setAttribute("aria-selected","true")
+    trigger.value = value
+    trigger.firstChild.textContent = text
+    trigger.classList.toggle("active", !!value && trigger !== profile)
   }
+  function choose(i) {
+    closeMenu()
+    set(i)
+    trigger.focus({preventScroll:true})
+    change()
+  }
+  function highlight(i, scroll = true) {
+    if (!scroll && active === i) return
+    items[active].removeAttribute("data-highlighted")
+    active = i
+    items[i].setAttribute("data-highlighted","")
+    trigger.setAttribute("aria-activedescendant", items[i].id)
+    if (scroll) {
+      const top = items[i].offsetTop, bottom = top + items[i].offsetHeight
+      if (top < list.scrollTop) list.scrollTop = top
+      else if (bottom > list.scrollTop + list.clientHeight) list.scrollTop = bottom - list.clientHeight
+    }
+  }
+  function open() {
+    closeMenu()
+    trigger.focus({preventScroll:true})
+    openMenu = { trigger, list }
+    trigger.setAttribute("aria-expanded","true")
+    const r = trigger.getBoundingClientRect()
+    list.hidden = false
+    const width = Math.min(innerWidth - 20, Math.max(r.width, trigger === profile ? 236 : 186))
+    list.style.width = width + "px"
+    list.style.left = Math.max(10, Math.min(r.left, innerWidth - 10 - width)) + "px"
+    if (list.showPopover) list.showPopover()
+    const bottom = innerHeight - r.bottom, up = bottom < Math.min(336, list.scrollHeight + 18) && r.top > bottom
+    list.classList.toggle("up", up)
+    list.style.maxHeight = Math.min(324, (up ? r.top : bottom) - 16) + "px"
+    list.style.top = up ? "auto" : r.bottom + 6 + "px"
+    list.style.bottom = up ? innerHeight - r.top + 6 + "px" : "auto"
+    highlight(current)
+  }
+  list.onmousedown = e => e.preventDefault()
+  trigger.onclick = () => openMenu?.trigger === trigger ? closeMenu() : open()
+  trigger.onkeydown = e => {
+    if (e.altKey || e.ctrlKey || e.metaKey || e.isComposing) return
+    const expanded = openMenu?.trigger === trigger
+    if (e.key === "Tab") { closeMenu(); return }
+    if (e.key === "Escape" && !expanded) return
+    if (e.key.length === 1 && e.key !== " ") {
+      prefix = (e.timeStamp - lastKey < 600 ? prefix : "") + e.key.toLowerCase()
+      lastKey = e.timeStamp
+      const i = options.findIndex(([,text]) => text.toLowerCase().startsWith(prefix))
+      if (i >= 0) { if (!expanded) open(); highlight(i) }
+    } else if (e.key === "Escape") closeMenu()
+    else if (e.key === "Enter" || e.key === " ") expanded ? choose(active) : open()
+    else if (["ArrowDown","ArrowUp","Home","End"].includes(e.key)) {
+      if (!expanded) open()
+      if (e.key === "Home") highlight(0)
+      else if (e.key === "End") highlight(items.length - 1)
+      else if (expanded) highlight(Math.min(items.length - 1, Math.max(0, active + (e.key === "ArrowDown" ? 1 : -1))))
+    } else return
+    e.preventDefault()
+    e.stopPropagation()
+  }
+  set(0)
+  return set
+}
+function dismiss(e) {
+  if (openMenu && !openMenu.trigger.contains(e.target) && !openMenu.list.contains(e.target)) closeMenu()
+}
+document.addEventListener("pointerdown", dismiss, true)
+document.addEventListener("focusin", dismiss)
+window.addEventListener("resize", closeMenu)
+viewport.addEventListener("scroll", closeMenu, {passive:true})
+modal.addEventListener("scroll", closeMenu, {passive:true})
+
+const setProfile = selectField(profile, titles.map((text,i) => [String(i),text]), configure)
+const resetFilters = filters.map(([key,field]) => {
+  const trigger = $("#" + key)
+  const values = [...new Set(devices.map(t => t[field]))].sort()
+  return selectField(trigger, [["",trigger.textContent], ...values.map(v => [v,v])], render)
+})
+
+function clear() {
+  closeMenu()
+  search.value = ""
+  for (const reset of resetFilters) reset(0)
   render()
 }
 function show(i) {
   view = i
+  search.placeholder = "Search " + views[i]
   tabs.forEach((t,n) => t.setAttribute("aria-pressed", String(n === i)))
   $(".picks").hidden = i !== 0
   sort = -1
   clear()
 }
-for (const [key,field] of filters) {
-  const menu = $("#" + key)
-  for (const value of [...new Set(devices.map(t => t[field]))].sort()) menu.add(new Option(value,value))
-  menu.onchange = () => { menu.classList.toggle("active",!!menu.value); render() }
-}
 tabs.forEach((btn,i) => btn.onclick = () => { history.replaceState(null,"","#" + views[i]); show(i) })
-profile.onchange = configure
 $(".cmd .copy").onclick = e => copy(e.currentTarget, $("code").textContent)
 $("#close").onclick = () => modal.close()
 modal.onclose = () => {
+  closeMenu()
   if (location.hash.startsWith("#device/")) history.replaceState(null, "", "#devices")
 }
 modal.onclick = event => {
@@ -392,11 +514,31 @@ modal.onclick = event => {
 $("#share").onclick = e => copy(e.currentTarget, location.href)
 $("#help").onclick = () => details()
 $("#all").onclick = $("#reset").onclick = clear
+// Arc UI Search Field keeps a fixed slot for the shortcut and clear button.
+if (/Mac|iPhone|iPad/.test(navigator.platform)) $("kbd").textContent = "⌘ K"
+$(".search").onclick = () => search.focus()
+$("#erase").onclick = () => {
+  search.value = ""
+  search.focus()
+  render()
+}
 search.oninput = () => render()
 document.addEventListener("keydown", e => {
-  if (modal.open) return
+  if (modal.open || e.isComposing) return
   if (e.key.toLowerCase() === "k" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); search.focus(); search.select() }
-  if (e.key === "Escape" && document.activeElement === search) { search.value = ""; render(); search.blur() }
+  if (document.activeElement !== search) return
+  if (e.key === "Escape") {
+    e.preventDefault()
+    if (search.value) $("#erase").click()
+    else search.blur()
+  }
+  if (e.key === "ArrowDown" || e.key === "Enter") {
+    e.preventDefault()
+    viewport.scrollTop = 0
+    cancelAnimationFrame(frame)
+    paint()
+    body.querySelector("button")?.focus()
+  }
 })
 show(Math.max(0, views.indexOf(location.hash.slice(1))))
 if (location.hash.startsWith("#device/")) {
