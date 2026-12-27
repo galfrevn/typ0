@@ -727,8 +727,9 @@ uint64_t sys_proc_born(int32_t pid) {
     if (pid <= 0) return 0;
     HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)pid);
     if (!h) return 0;
-    FILETIME made;
-    int ok = GetProcessTimes(h, &made, NULL, NULL, NULL);
+    FILETIME made, exit_t, kern_t, user_t;
+    // Windows writes through every FILETIME* here and faults on NULL.
+    int ok = GetProcessTimes(h, &made, &exit_t, &kern_t, &user_t);
     CloseHandle(h);
     if (!ok) return 0;
     return (((uint64_t)made.dwHighDateTime << 32) | made.dwLowDateTime) + 1;
