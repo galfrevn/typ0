@@ -18,6 +18,12 @@ async function stub(name: string, fn: string, code: string) {
   await Bun.write(`${src}/${name}`, [...lines.slice(0, open + 1), code, ...lines.slice(end)].join("\n"))
 }
 
+if (Bun.argv[3] === "embed") {
+  await patch("web.blood", 'PROJECT: str = "/home/you/paperboy"', 'PROJECT: str = "/home/you/project"')
+  // The host needs only the project. An extra file lets it reject a truncated snapshot.
+  await patch("web.blood", "push_tree(HOME, mut left)", "left += 1\n    push_tree(PROJECT, mut left)")
+}
+
 // C becomes a service whose layer forwards to JavaScript, except for the functions that app.web has.
 const own = new Set([...(await read("web.blood")).matchAll(/^pub fn (\w+)/gm)].map(m => m[1]))
 const [head, rest] = (await read("sys.blood")).split("pub extern service C {") as [string, string]
@@ -56,6 +62,7 @@ await stub("main.blood", "pub fn main", `
         app.web.seed()
         app.tui.run(app.cli.parse([]), app.config.load(), app.web.PROJECT)
     }`)
+await patch("config.blood", 'pub model: str = "anthropic/claude-sonnet-5.6"', 'pub model: str = "deepseek/deepseek-v4.1-flash-1214"')
 await patch("config.blood", "make_dir_all(path[0..i])", "make_dir_all(path[0..i].clone())")
 await patch("images.blood", "create_dir_mode(dir[0..dir.len() - 7], 448)", "create_dir_mode(dir[0..dir.len() - 7].clone(), 448)")
 
@@ -63,6 +70,7 @@ await patch("images.blood", "create_dir_mode(dir[0..dir.len() - 7], 448)", "crea
 await patch("session.blood", "    append_locked(dir, id, cwd, msgs, lead)\n}", `    append_locked(dir, id, cwd, msgs, lead) && app.sys.C.file_date(std.path.join(dir, file_name(id)), app.sys.C.unix_ms() * 1_000_000) == 0
 }`)
 await patch("tui.blood", "${app.NAME} --resume ", "/resume ")
+await patch("tui.blood", "help_hint: bool = true", "help_hint: bool = false")
 
 // Visitors come to look around: the key is asked for with the first prompt, which waits for it.
 await patch("tui.blood", "        if ui.a.cfg.key.is_empty() && !args.pick { let _ = app_ready(mut ui) }\n", "")
@@ -137,7 +145,8 @@ await stub("detached.blood", "pub fn call", "    .None")
 await stub("sandbox.blood", "pub fn fence", `    ""`)
 await stub("sandbox.blood", "pub fn note", `    ""`)
 await stub("sandbox.blood", "pub fn warning", `    ""`)
-await patch("sandbox.blood", "not available on this system: commands run as you", "not needed here: commands see nothing but the files of this page")
+await patch("sandbox.blood", "return warning(cfg, cwd)", 'return "commands see only the files of this page"')
+await patch("agent.blood", "if guard == 0 && a.cfg.sandbox == .On { return app.permit.Place {} }", "")
 await stub("snapshot.blood", "pub fn Watch.before", "")
 await stub("snapshot.blood", "pub fn Watch.after", "")
 await patch("checkpoint.blood", "keep(app.shell.paths(command, std.sys.Fs.resolve(cwd) ?? cwd), NAMED_BYTES)", "keep(app.sys.C.touched(command, cwd), NAMED_BYTES)")

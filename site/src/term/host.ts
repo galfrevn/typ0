@@ -6,39 +6,53 @@ import { run, type Change, type Disk } from "./shell"
 export const EV = { stdin: 1, net: 2, proc: 4, resize: 8, quit: 16 }
 
 export interface Terminal { write(data: Uint8Array | string): void; cols: number; rows: number }
-interface Net { status: number; error: string; retry: number; chunks: Uint8Array[]; done: boolean; abort: AbortController }
+interface Net { status: number; error: string; retry: number; chunks: Uint8Array[]; resume?: () => void; done: boolean; abort: AbortController }
 interface Proc { out: Uint8Array; code: number }
 type Jspi = typeof WebAssembly & { Suspending: new (f: Function) => WebAssembly.ImportValue; promising(f: Function): () => Promise<number> }
 
-export const supported = () => typeof WebAssembly === "object" && "Suspending" in WebAssembly
+export const supported = () => typeof WebAssembly === "object" && "Suspending" in WebAssembly && "promising" in WebAssembly
 
 // The gateway allows these from a page. The rest are for its logs.
 const SENT = /^(authorization|content-type|x-title|ai-)/i
 /** Unwinds the program when it asks to end. */
 class Ended { constructor(readonly code: number) {} }
 
-const enc = new TextEncoder(), dec = new TextDecoder()
+const enc = new TextEncoder(), dec = new TextDecoder("utf-8", { ignoreBOM: true })
 /** The page's content policy lets it talk to nobody else. */
 const GATEWAY = "ai-gateway.vercel.sh"
 
 /** When the gateway refuses a key or an empty account, its answer lacks the header that lets a page read it, and `fetch` just fails.
  *  Its answer about credits has that header, so it tells why. */
-async function refusal(url: string, headers: [string, string][]): Promise<{ status: number; body: string } | null> {
+async function refusal(url: string, headers: [string, string][], signal: AbortSignal): Promise<{ status: number; body: string } | null> {
   const auth = headers.filter(([name]) => name.toLowerCase() === "authorization")
   if (!auth.length || !url.endsWith("/chat/completions")) return null
   try {
-    const res = await fetch(url.replace(/chat\/completions$/, "credits"), { headers: auth, credentials: "omit", referrerPolicy: "no-referrer" })
-    const body = await res.text()
+    const res = await fetch(url.replace(/chat\/completions$/, "credits"), { headers: auth, signal, redirect: "error", credentials: "omit", referrerPolicy: "no-referrer" })
+    const reader = res.body?.getReader()
+    if (!reader) return null
+    const decoder = new TextDecoder()
+    let body = "", remaining = 65536
+    for (;;) {
+      const { value, done } = await reader.read()
+      if (done) break
+      remaining -= value.byteLength
+      if (remaining < 0) { await reader.cancel(); return null }
+      body += decoder.decode(value, { stream: true })
+    }
+    body += decoder.decode()
     if (!res.ok) return { status: res.status, body }
     return Number(JSON.parse(body).balance) <= 0 ? { status: 402, body: '{"error":{"message":"add some at https://vercel.com/ai-gateway"}}' } : null
   } catch { return null }
 }
 
-export class Host {
+export type Transport = (url: string, request: RequestInit) => Promise<Response>
+
+export class Runtime {
   /** Every return from sys_wait: which events woke the program. 0 is a timer. */
   onWake: (events: number) => void = () => {}
   private memory!: WebAssembly.Memory
-  private input: number[] = []
+  private input: Uint8Array[] = []
+  private cursor = 0
   private events = 0
   private resized = false
   private wake: (() => void) | null = null
@@ -49,7 +63,10 @@ export class Host {
   private times = new Map<string, number>()
   private change: Change = { kind: 1, path: "", data: "" }
 
-  constructor(private term: Terminal, private changes: Change[] = seed()) {}
+  constructor(
+    private term: Terminal, private changes: Change[], private shell: typeof run,
+    private request?: Transport, private explain?: typeof refusal,
+  ) {}
 
   /** What was on the disk when the program ended, for the next one. */
   left?: Change[]
@@ -58,7 +75,7 @@ export class Host {
     return [...[...dirs].map(path => ({ kind: 2, path, data: "" }) as Change), ...[...files].map(([path, data]) => ({ kind: 1, path, data, time: this.times.get(path) }) as Change)]
   }
 
-  type(text: string) { this.input.push(...enc.encode(text)); this.raise(EV.stdin) }
+  type(text: string) { if (text) { this.input.push(enc.encode(text)); this.raise(EV.stdin) } }
   resize() { this.resized = true; this.raise(EV.resize) }
   quit() { this.raise(EV.quit) }
 
@@ -66,6 +83,7 @@ export class Host {
 
   /** Runs the program once and settles with its exit code. */
   async start(module: WebAssembly.Module): Promise<number> {
+    if (!supported()) throw Error("This runtime requires WebAssembly JSPI")
     const js = WebAssembly as Jspi
     const env = { ...this.imports(), sys_wait: new js.Suspending((ms: number) => this.wait(ms)) }
     const { exports } = await WebAssembly.instantiate(module, { env })
@@ -76,6 +94,10 @@ export class Host {
       if (!(e instanceof Ended)) throw e
       this.left = this.leave()
       return e.code
+    } finally {
+      for (const net of this.nets.values()) net.abort.abort()
+      this.nets.clear()
+      this.procs.clear()
     }
   }
 
@@ -96,9 +118,9 @@ export class Host {
   private bytes(ptr: number, len: number) { return new Uint8Array(this.memory.buffer, ptr >>> 0, len >>> 0) }
   private text(ptr: number, len: number) { return dec.decode(this.bytes(ptr, len)) }
   /** Copies as much as fits and returns how much that was. */
-  private put(data: Uint8Array | number[], ptr: number, cap: number) {
+  private put(data: Uint8Array, ptr: number, cap: number) {
     const n = Math.min(data.length, cap >>> 0)
-    this.bytes(ptr, n).set(data.slice(0, n))
+    this.bytes(ptr, n).set(data.length === n ? data : data.subarray(0, n))
     return n
   }
 
@@ -111,26 +133,44 @@ export class Host {
   private open(url: string, headers: string, body: string): number {
     const h = this.next++, net: Net = { status: 0, error: "", retry: 0, chunks: [], done: false, abort: new AbortController() }
     this.nets.set(h, net)
+    net.abort.signal.addEventListener("abort", () => net.resume?.(), { once: true })
     const push = (chunk: Uint8Array) => { net.chunks.push(chunk); this.raise(EV.net) }
     const sent = headers.split("\n").filter(l => SENT.test(l)).map(l => { const i = l.indexOf(":"); return [l.slice(0, i), l.slice(i + 1).trim()] as [string, string] })
-    const host = URL.canParse(url) ? new URL(url).host : url
+    const host = URL.canParse(url) ? new URL(url).origin : ""
     void (async () => {
-      if (host !== GATEWAY) {
+      if (!this.request || host !== `https://${GATEWAY}`) {
         await null
-        net.error = `this page may only reach ${GATEWAY}, not ${host}`
+        net.error = this.request ? `this page may only reach ${GATEWAY}, not ${host}` : "network access disabled"
         net.status = -1
       } else try {
-        const res = await fetch(url, { method: body ? "POST" : "GET", headers: sent, body: body || undefined, signal: net.abort.signal, credentials: "omit", referrerPolicy: "no-referrer" })
+        const request = this.request
+        const res = await request(url, { redirect: "error", method: body ? "POST" : "GET", headers: sent, body: body || undefined, signal: net.abort.signal, credentials: "omit", referrerPolicy: "no-referrer" })
         net.status = res.status
         net.retry = Number(res.headers.get("retry-after")) || 0
         this.raise(EV.net)
         const reader = res.body?.getReader()
-        for (let r = await reader?.read(); r && !r.done; r = await reader!.read()) push(r.value)
+        let remaining = 32 << 20
+        for (let r = await reader?.read(); r && !r.done; r = await reader!.read()) {
+          if (net.abort.signal.aborted) break
+          remaining -= r.value.byteLength
+          if (remaining < 0) {
+            net.abort.abort()
+            throw new Error("response too large")
+          }
+          if (!r.value.byteLength) continue
+          push(r.value)
+          if (net.chunks.length >= 64) {
+            await new Promise<void>(resume => { net.resume = resume })
+            if (net.abort.signal.aborted) break
+          }
+        }
       } catch (e) {
-        const why = !net.status && !net.abort.signal.aborted ? await refusal(url, sent) : null
+        const why = !net.status && !net.abort.signal.aborted && this.explain ? await this.explain(url, sent, net.abort.signal) : null
         if (why) { net.status = why.status; push(enc.encode(why.body)) }
-        if (!net.status) net.status = -1
-        if (!why) net.error = `this page could not reach ${host}: ${e instanceof Error ? e.message : e}`
+        else {
+          net.status = -1
+          net.error = `this page could not reach ${host}: ${e instanceof Error ? e.message : e}`
+        }
       }
       net.done = true
       this.raise(EV.net)
@@ -139,7 +179,7 @@ export class Host {
   }
 
   private spawn(cmd: string, cwd: string): number {
-    const h = this.next++, { out, code } = run(cmd, cwd, this.disk, this.changes)
+    const h = this.next++, { out, code } = this.shell(cmd, cwd, this.disk, this.changes)
     this.procs.set(h, { out: enc.encode(out), code })
     this.raise(EV.proc)
     return h
@@ -155,8 +195,14 @@ export class Host {
       sys_term_size: () => (this.term.cols << 16) | this.term.rows,
       sys_is_tty: () => 1,
       sys_stdin_read: (p: number, cap: number) => {
-        const n = this.put(this.input, p, cap)
-        this.input.splice(0, n)
+        let n = 0
+        while (n < cap && this.input.length) {
+          const chunk = this.input[0]!
+          const size = this.put(chunk, p + n, cap - n)
+          n += size
+          if (size < chunk.length) this.input[0] = chunk.subarray(size)
+          else this.input.shift()
+        }
         if (this.input.length) this.raise(EV.stdin)
         return BigInt(n)
       },
@@ -170,6 +216,7 @@ export class Host {
         if (!net || !chunk) return !net || net.done ? -1n : 0n
         const n = this.put(chunk, p, cap)
         if (n < chunk.length) net.chunks[0] = chunk.subarray(n); else net.chunks.shift()
+        if (net.resume && net.chunks.length < 32) { net.resume(); delete net.resume }
         if (net.chunks.length || net.done) this.raise(EV.net)
         return BigInt(n)
       },
@@ -229,10 +276,21 @@ export class Host {
         this.disk.files.set(path, this.text(d, dl))
         this.times.set(path, Number(ms))
       },
-      sys_web_kind: () => { const c = this.changes.shift(); if (c) this.change = c; return c?.kind ?? 0 },
-      sys_web_name: (p: number, cap: number) => BigInt(this.put(enc.encode(this.change.path), p, cap)),
-      sys_web_data: (p: number, cap: number) => BigInt(this.put(enc.encode(this.change.data), p, cap)),
+      sys_web_kind: () => {
+        const next = this.changes[this.cursor]
+        if (next) { this.cursor++; this.change = next; return next.kind }
+        this.cursor = this.changes.length = 0
+        return 0
+      },
+      sys_web_name: (p: number, cap: number) => BigInt(enc.encodeInto(this.change.path, this.bytes(p, cap)).written),
+      sys_web_data: (p: number, cap: number) => BigInt(enc.encodeInto(this.change.data, this.bytes(p, cap)).written),
       sys_web_time: () => BigInt(this.change.time ?? Date.now()),
     }
+  }
+}
+
+export class Host extends Runtime {
+  constructor(term: Terminal, changes: Change[] = seed()) {
+    super(term, changes, run, (url, options) => fetch(url, options), refusal)
   }
 }

@@ -355,6 +355,8 @@ int32_t sys_term_run(const uint8_t *cmd, size_t len) {
 #include "mcp.h"
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
+#include <paths.h>
 #include <poll.h>
 #include <signal.h>
 #include <spawn.h>
@@ -571,21 +573,23 @@ int64_t sys_stdin_read(uint8_t *buf, size_t cap) {
 int32_t sys_stdout_write(const uint8_t *data, size_t len) {
     if (len == 0) return 0;
     if (data == NULL) return -1;
+    int wait = !g_raw_on;
     while (len > 0) {
-        ssize_t n = write(STDOUT_FILENO, data, len);
+        if (wait) {
+            if (atomic_load_explicit(&g_pending, memory_order_relaxed) & SIG_QUIT) return -1;
+            struct pollfd p = {STDOUT_FILENO, POLLOUT, 0};
+            int pr = poll(&p, 1, 30000);
+            if (pr < 0 && errno == EINTR) continue;
+            if (pr <= 0 || !(p.revents & POLLOUT)) return -1;
+        }
+        size_t chunk = !g_raw_on && len > PIPE_BUF ? PIPE_BUF : len;
+        ssize_t n = write(STDOUT_FILENO, data, chunk);
         if (n > 0) {
             data += n;
             len -= (size_t)n;
-        } else if (n < 0 && errno == EINTR) {
-            continue;
-        } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-            struct pollfd p = {STDOUT_FILENO, POLLOUT, 0};
-            int pr = poll(&p, 1, -1);
-            if (pr < 0 && errno == EINTR) continue;
-            if (pr <= 0 || (p.revents & (POLLERR | POLLHUP | POLLNVAL))) return -1;
-        } else {
+        } else if (n == 0 || (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK)) {
             return -1;
-        }
+        } else wait = 1;
     }
     return 0;
 }
@@ -671,7 +675,7 @@ int32_t sys_term_run(const uint8_t *cmd, size_t len) {
     term_restore();
     pid_t pid;
     int st = -1;
-    if (posix_spawn(&pid, "/bin/sh", NULL, NULL, argv, environ) == 0) {
+    if (posix_spawn(&pid, _PATH_BSHELL, NULL, NULL, argv, environ) == 0) {
         while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
     }
     if (raw) (void)sys_term_raw();

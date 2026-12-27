@@ -14,6 +14,7 @@
 #else
 #include <errno.h>
 #include <fcntl.h>
+#include <paths.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -302,7 +303,12 @@ static const char *proc_shell(void) {
     cached = "cmd.exe";
     return cached;
 #else
-    cached = access("/bin/bash", X_OK) == 0 ? "/bin/bash" : "/bin/sh";
+#if defined(__ANDROID__)
+    const char *bash = "/data/data/com.termux/files/usr/bin/bash";
+#else
+    const char *bash = "/bin/bash";
+#endif
+    cached = access(bash, X_OK) == 0 ? bash : _PATH_BSHELL;
     return cached;
 #endif
 }

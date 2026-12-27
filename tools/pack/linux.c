@@ -8,7 +8,7 @@
 #if defined(__x86_64__)
 #include "x86.h"
 enum { THREADS = X86_64_THREADS }; /* two of them often share a core, so a fourth costs more than it saves */
-enum { SYS_mmap = 9, SYS_exit = 60, SYS_ftruncate = 77, SYS_futex = 202, SYS_sched_getaffinity = 204, SYS_exit_group = 231, SYS_memfd_create = 319, SYS_execveat = 322 };
+enum { SYS_mmap = 9, SYS_execve = 59, SYS_exit = 60, SYS_ftruncate = 77, SYS_futex = 202, SYS_sched_getaffinity = 204, SYS_exit_group = 231, SYS_memfd_create = 319, SYS_execveat = 322 };
 static long call(long n, long a, long b, long c, long d, long e, long f) {
     register long r10 __asm__("r10") = d, r8 __asm__("r8") = e, r9 __asm__("r9") = f;
     __asm__ volatile("syscall" : "+a"(n) : "D"(a), "S"(b), "d"(c), "r"(r10), "r"(r8), "r"(r9) : "rcx", "r11", "memory");
@@ -203,6 +203,20 @@ __attribute__((noreturn, used)) void start(long argc, char **argv, char **envp) 
     }
     work(s, &s->workers[0]);
     wait_for(&s->done, pack.nblocks - FIRST);
-    call(SYS_execveat, fd, (long)(name + 1), (long)argv, (long)envp, 0x1000, 0);
+    long rc = call(SYS_execveat, fd, (long)(name + 1), (long)argv, (long)envp, 0x1000, 0);
+#if defined(__x86_64__)
+    // Some x86 emulators report ENOENT for an empty path, even with AT_EMPTY_PATH.
+    if (rc == -2) {
+        char path[] = "/proc/self/fd/0000000000";
+        char *p = path + sizeof("/proc/self/fd/") - 1;
+        long place = 1;
+        while (fd / place >= 10) place *= 10;
+        for (; place; place /= 10) *p++ = (char)('0' + fd / place % 10);
+        *p = 0;
+        call(SYS_execve, (long)path, (long)argv, (long)envp, 0, 0, 0);
+    }
+#else
+    (void)rc;
+#endif
     fail();
 }

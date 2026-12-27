@@ -26,6 +26,7 @@ pub struct Undo {
     given: str = ""
     real: str = ""
     seen: Vec<Seen> = []
+    warned: bool = false
     watch: app.snapshot.Watch = app.snapshot.Watch {}
     /// Files that the last command named, as they were before it.
     pub named: Vec<app.checkpoint.Named> = []
@@ -136,7 +137,15 @@ pub fn Undo.try_look(mut u: Undo, command: str, cwd: str) -> str needs { app.sys
 }
 
 /// What the user should know about it, once.
-pub fn Undo.notice(mut u: Undo) -> str { std.mem.take(mut u.watch.notice) }
+pub fn Undo.notice(mut u: Undo) -> str {
+    let notice = std.mem.take(mut u.watch.notice)
+    if !u.warned && (!u.log.late.is_empty() || u.log.held.any { h => h.keep == 1 }) {
+        u.warned = true
+        if !notice.is_empty() { notice.push("\n") }
+        notice.push("Could not save all undo history. Some changes can only be undone now.")
+    }
+    notice
+}
 
 /// Never 0, not even for an empty text: that means something else in Seen.
 priv fn sum_of(text: str) -> u64 { std.hash.wyhash(text, 0) | 1 }

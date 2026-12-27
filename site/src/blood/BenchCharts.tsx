@@ -19,6 +19,7 @@ export type NumVal = MetricVal
 
 export interface RowSpec extends BarDatum {
   label: string
+  icon?: string
   gain: NumVal
   bloodVal: NumVal
   rivalVal: NumVal
@@ -850,7 +851,9 @@ export function ChartDeck<Id extends string>({
                 style={{ height: row.rowH, top: i * row.rowH, pointerEvents: visible ? "auto" : "none" }}
                 aria-hidden={!visible}
               >
-                <BloodRoll pool={pool} value={r.label} dir={dir} motion={SITE_MOTION} delay={delay} className="bs-lbl" />
+                {r.icon
+                  ? <span className="bs-lbl agent-name"><img src={r.icon} width="19" height="19" alt=""/>{r.label}</span>
+                  : <BloodRoll pool={pool} value={r.label} dir={dir} motion={SITE_MOTION} delay={delay} className="bs-lbl" />}
                 <span aria-hidden="true" />
                 <span className={`bs-cell-right ${r.loss || r.muted ? "bs-gain-muted" : "bs-gain"}`}>
                   <BloodMetricVal value={r.gain} />
