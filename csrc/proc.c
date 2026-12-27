@@ -690,9 +690,9 @@ int32_t sys_proc_spawn(const uint8_t *cmd, size_t cmd_len, const uint8_t *cwd, s
     return sys_proc_spawn_in(cmd, cmd_len, cwd, cwd_len, NULL, 0);
 }
 
+#if defined(_WIN32)
 int32_t sys_proc_detach(const uint8_t *cmd, size_t cmd_len, const uint8_t *cwd, size_t cwd_len, const uint8_t *fence, size_t fence_len,
                         const uint8_t *log, size_t log_len) {
-#if defined(_WIN32)
     wchar_t *w = win_wide(log, log_len);
     HANDLE h = w ? CreateFileW(w, FILE_APPEND_DATA, FILE_SHARE_READ, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL) : NULL;
     free(w);
@@ -722,8 +722,8 @@ int32_t sys_proc_detach(const uint8_t *cmd, size_t cmd_len, const uint8_t *cwd, 
 
 #endif
 
-uint64_t sys_proc_born(int32_t pid) {
 #if defined(_WIN32)
+uint64_t sys_proc_born(int32_t pid) {
     if (pid <= 0) return 0;
     HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)pid);
     if (!h) return 0;
@@ -765,8 +765,8 @@ uint64_t sys_proc_born(int32_t pid) {
 
 #endif
 
-int32_t sys_proc_stop(int32_t pid, uint64_t born) {
 #if defined(_WIN32)
+int32_t sys_proc_stop(int32_t pid, uint64_t born) {
     static int32_t asked;
     if (born == 0 || sys_proc_born(pid) != born) return -1;
     int hard = asked == pid;

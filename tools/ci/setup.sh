@@ -4,11 +4,11 @@
 set -euo pipefail
 llvm=23
 llvm_key=8b2a587ffd672c4687e7581dad4b2f6c1bb2ad6b480cd9771ba2ff48e0b8c75d
-blood=0.0.20
+blood=0.0.23
 case "$(uname -sm)" in
-    "Darwin arm64") host=macos-arm64 blood_sum=37dc883a2d77a5331526331da3afc10ed796ebaae739c5d676e05614f3cd4d92 ;;
-    "Linux x86_64") host=linux-x86_64 blood_sum=84c56ebaf9043debfb346ecb1e1463bfe58f95ad533884f2b26b890d7d7d91c7 ;;
-    "Linux aarch64") host=linux-arm64 blood_sum=0a743a752bc9577bb88f3b4a73ca159025f5397d893754c868adaec1799b280c ;;
+    "Darwin arm64") host=macos-arm64 blood_sum=f211878a859e2c230a952092a10b07979783afc18d68ab321f4ea927c3e34355 ;;
+    "Linux x86_64") host=linux-x86_64 blood_sum=22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a ;;
+    "Linux aarch64") host=linux-arm64 blood_sum=d91624e00ac7560d213b17b6e0e44bd147710971a15a4fbd6985bf6efb506d7e ;;
     *) echo "unsupported platform: $(uname -sm)" >&2; exit 1 ;;
 esac
 tmp="$(mktemp -d)"
