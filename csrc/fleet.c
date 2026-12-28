@@ -69,9 +69,14 @@ void sys_remove_run(const uint8_t *runs, size_t runs_len, const uint8_t *name, s
     posix_spawnattr_t attr;
     posix_spawn_file_actions_t fa;
     if (posix_spawnattr_init(&attr) != 0 || posix_spawn_file_actions_init(&fa) != 0) return;
+#if defined(__ANDROID__)
+    const char *program = "/system/bin/rm";
+#else
+    const char *program = "/bin/rm";
+#endif
     // In a session of its own it goes on when this program ends first.
     if (posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSID) == 0 && posix_spawn_file_actions_addopen(&fa, 2, "/dev/null", O_WRONLY, 0) == 0)
-        (void)posix_spawn(&pid, "/bin/rm", &fa, &attr, argv, envp);
+        (void)posix_spawn(&pid, program, &fa, &attr, argv, envp);
     posix_spawn_file_actions_destroy(&fa);
     posix_spawnattr_destroy(&attr);
 }

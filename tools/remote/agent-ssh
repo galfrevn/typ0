@@ -1,0 +1,149 @@
+#!/bin/sh
+# shellcheck disable=SC2016
+# The basename selects the transport.
+set -eu
+cmd=${0##*/}
+die() { printf '%s: %s\n' "$cmd" "$*" >&2; exit 2; }
+usage() {
+    printf 'Usage: %s [--cwd DIR] [--bin FILE]' "$cmd"
+    [ "$cmd" != agent-kubectl ] || printf ' [-n NAMESPACE] [-c CONTAINER]'
+    printf ' TARGET [AGENT_ARGS...]\n'
+    printf 'Use the remote installation or stage a temporary executable. --bin forces upload.\n'
+}
+
+cwd='' bin='' namespace='' container=''
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        -h|--help) usage; exit 0 ;;
+        --cwd|--bin|-n|-c)
+            [ -n "${2:-}" ] || die "missing value for $1"
+            case "$1" in
+                --cwd) cwd=$2 ;;
+                --bin) bin=$2 ;;
+                -n) namespace=$2 ;;
+                -c) container=$2 ;;
+            esac
+            shift 2 ;;
+        -*) die "unknown option $1" ;;
+        *) break ;;
+    esac
+done
+[ "$#" -gt 0 ] && [ -n "$1" ] || { usage >&2; exit 2; }
+target=$1
+shift
+[ "$cmd" = agent-kubectl ] || [ -z "$namespace$container" ] || die "-n and -c require agent-kubectl"
+case "$cwd" in -*) die "prefix relative paths that start with - with ./" ;; esac
+
+# SSH concatenates arguments into one command interpreted by the login shell.
+remote() {
+    case "$cmd" in
+        agent-ssh|agent-vm)
+            line='sh -c'
+            for arg do
+                case "$arg" in
+                    *"'"*)
+                        arg=$(printf '%s.' "$arg" | LC_ALL=C sed "s/'/'\\\\''/g")
+                        arg=${arg%.} ;;
+                esac
+                line="$line '$arg'"
+            done
+            ssh -a -x -o ClearAllForwardings=yes "${tty:--T}" -- "$target" "$line" ;;
+        agent-docker)
+            docker exec -i ${tty:+"$tty"} "$target" sh -c "$@" ;;
+        agent-kubectl)
+            set -- "$target" -- sh -c "$@"
+            [ -z "$container" ] || set -- -c "$container" "$@"
+            [ -z "$namespace" ] || set -- -n "$namespace" "$@"
+            kubectl exec -i ${tty:+"$tty"} "$@" ;;
+        *) die "unsupported transport" ;;
+    esac
+}
+
+# Run the same platform check at both ends before copying a local executable.
+probe='
+    if [ "$#" -gt 0 ]; then
+        path=$(command -v "$1") || path=
+        case "$path" in /*) printf "%s\n" "$path"; exit ;; esac
+        if [ -n "$HOME" ] && [ -x "$HOME/.local/bin/$1" ]; then
+            printf "%s\n" "$HOME/.local/bin/$1"
+            exit
+        fi
+    fi
+    case "$(uname -sm)" in
+        "Darwin arm64") echo macos-arm64; exit ;;
+        "Linux arm64"|"Linux aarch64") cpu=arm64; musl=aarch64 ;;
+        "Linux x86_64") cpu=x86_64; musl=x86_64 ;;
+        *) echo unsupported; exit ;;
+    esac
+    if [ -f /etc/alpine-release ]; then
+        echo "musl-$musl"
+    elif [ -e /system/bin/linker64 ]; then
+        echo unsupported
+    else
+        case "$(ldd --version 2>&1)" in
+            *musl*) echo "musl-$musl" ;;
+            *GLIBC*|*GNU*) echo "linux-$cpu" ;;
+            *)
+                if [ -e "/lib/ld-musl-$musl.so.1" ]; then echo "musl-$musl"
+                elif [ -e /lib64/ld-linux-x86-64.so.2 ] || [ -e /lib/ld-linux-aarch64.so.1 ]; then echo "linux-$cpu"
+                else echo unsupported; fi ;;
+        esac
+    fi
+'
+
+tty='' stage=''
+if [ -z "$bin" ]; then
+    if [ -n "${AGENT_BIN:-}" ]; then
+        name=${AGENT_BIN##*/}
+    else
+        main=$(dirname "$0")/../../src/main.blood
+        [ -f "$main" ] || die "set AGENT_BIN to the local executable or pass --bin FILE"
+        name=$(sed -n 's/^pub const NAME: str = "\([^"]*\)"$/\1/p' "$main")
+    fi
+    case "$name" in ''|-*|.|..|*[!a-zA-Z0-9_.-]*) die "invalid executable name" ;; esac
+    host=$(remote "$probe" sh "$name" </dev/null)
+    case "$host" in
+        /*) name=$host ;;
+        macos-arm64|linux-arm64|linux-x86_64|musl-aarch64|musl-x86_64)
+            if [ -n "${AGENT_BIN:-}" ] && [ "$host" = "$(sh -c "$probe" sh)" ]; then
+                bin=$AGENT_BIN
+            else
+                [ -n "${AGENT_ASSETS:-}" ] || die "set AGENT_ASSETS to a directory containing $name-$host or pass --bin FILE"
+                bin=$AGENT_ASSETS/$name-$host
+            fi ;;
+        *) die "unrecognized remote platform, supply --bin FILE" ;;
+    esac
+fi
+
+if [ -n "$bin" ]; then
+    [ -f "$bin" ] && [ -s "$bin" ] && [ -r "$bin" ] || die "cannot read executable $bin"
+    size=$(wc -c <"$bin")
+    stage=$(remote '
+        set -eu
+        umask 077
+        dir=$(mktemp -d /tmp/agent.XXXXXXXXXX)
+        trap '\''rm -f "$dir/bin"; rmdir "$dir"'\'' EXIT
+        cat >"$dir/bin"
+        [ "$(wc -c <"$dir/bin")" -eq "$1" ]
+        chmod 700 "$dir/bin"
+        printf "%s\n" "$dir"
+        trap - EXIT
+    ' sh "$size" <"$bin") || die "could not stage executable"
+    case "$stage" in /tmp/agent.??????????) ;; *) die "invalid staging directory" ;; esac
+    case "${stage#/tmp/agent.}" in *[!a-zA-Z0-9]*) die "invalid staging directory" ;; esac
+    name=$stage/bin
+fi
+
+if [ -t 0 ] && [ -t 1 ]; then tty=-t; fi
+remote '
+    set -eu
+    stage=$1 cwd=$2
+    shift 2
+    if [ -n "$stage" ]; then
+        trap '\''rm -f "$stage/bin"; rmdir "$stage"'\'' EXIT
+        trap "exit 129" HUP
+        trap "exit 143" TERM
+    fi
+    if [ -n "$cwd" ]; then CDPATH= cd "$cwd"; fi
+    "$@"
+' sh "$stage" "$cwd" "$name" "$@"

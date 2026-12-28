@@ -17,3 +17,31 @@ jobs:
     permissions:
       contents: read
     uses: ./.github/workflows/build.yml
+
+  packages:
+    if: github.event_name == 'workflow_dispatch'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Prepare local packages and the Dev Container Feature
+        run: |
+          (cd dist && sha256sum -- * > SHA256SUMS)
+          python3 tools/distribution/build.py dist
+          AGENT_ASSETS=dist tools/container/prepare.sh
+          tar -czf build/distribution/devcontainer-feature.tar.gz -C build/container \
+            devcontainer-feature.json install.sh name agent-amd64 agent-arm64 glibc-amd64 glibc-arm64
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: local-packages
+          path: build/distribution/
+          if-no-files-found: error
+          retention-days: 7

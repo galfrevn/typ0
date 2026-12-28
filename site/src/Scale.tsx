@@ -5,15 +5,15 @@ import { BloodMetricVal, BloodStamp } from "./blood/bloodUi"
 import data from "./data.json"
 
 const UNIT = 8192 // bytes a square stands for
-const things = {
-  fx: { tab: "fx", bytes: data.size.disk.fx, text: "of fx." },
-  floppy: { tab: "floppy", bytes: 1_474_560, text: "of a floppy disk." },
-  node: { tab: "node", bytes: data.node.bytes, text: "of Node.js alone." },
-}
-type Thing = keyof typeof things
-const tabs = Object.entries(things).map(([id, t]) => [id, t.tab] as [Thing, string])
+const [project, ...rivals] = data.comparison.agents
+const things = [
+  ...rivals.map(a => ({ tab: a.name, bytes: a.size, text: `of the ${a.name} binary.` })),
+  { tab: "floppy", bytes: 1_474_560, text: "of a floppy disk." },
+  { tab: "node", bytes: data.node.bytes, text: "of Node.js alone." },
+]
+const tabs = things.map(({ tab }): [string, string] => [tab, tab])
 const squares = (bytes: number) => Math.ceil(bytes / UNIT)
-const mine = squares(data.size.disk.typ0)
+const mine = squares(project.size)
 
 /** The largest pitch at which n squares fit in w by h. */
 function pitch(n: number, w: number, h: number) {
@@ -23,9 +23,10 @@ function pitch(n: number, w: number, h: number) {
 }
 
 export function Scale() {
-  const [thing, choose] = useState<Thing>("fx")
-  const ref = useRef<HTMLCanvasElement>(null), goal = useRef(squares(things.fx.bytes)), kick = useRef(() => {})
-  useEffect(() => { goal.current = squares(things[thing].bytes); kick.current() }, [thing])
+  const [tab, choose] = useState(things[0].tab)
+  const thing = things.find(t => t.tab === tab)!
+  const ref = useRef<HTMLCanvasElement>(null), goal = useRef(squares(thing.bytes)), kick = useRef(() => {})
+  useEffect(() => { goal.current = squares(thing.bytes); kick.current() }, [thing])
   useEffect(() => {
     const canvas = ref.current!, c = canvas.getContext("2d")!, still = matchMedia("(prefers-reduced-motion: reduce)")
     // The count moves on a log scale, so every zoom takes the same time.
@@ -57,16 +58,16 @@ export function Scale() {
     ro.observe(canvas)
     return () => { cancelAnimationFrame(raf); ro.disconnect() }
   }, [])
-  const share = data.size.disk.typ0 / things[thing].bytes * 100
+  const share = project.size / thing.bytes * 100
   return <section id="scale" className="bs-band" aria-label="Size to scale">
     <div className="bs-rail">
       <h2>to scale</h2>
-      <p><BloodStamp className="speed-stamp"><BloodMetricVal value={{ n: share, d: share < 1 ? 2 : 1, suffix: "%" }}/></BloodStamp> {things[thing].text}</p>
+      <p><BloodStamp className="speed-stamp"><BloodMetricVal value={{ n: share, d: share < 1 ? 2 : 1, suffix: "%" }}/></BloodStamp> {thing.text}</p>
     </div>
     <div className="bs-body">
-      <Tabs items={tabs} value={thing} onChange={choose} label="Compare with"/>
-      <p className="try scale-key">each square is 8 KB.</p>
-      <canvas ref={ref} className="scale-field" role="img" aria-label={`${mine} red squares beside ${squares(things[thing].bytes)} for ${things[thing].tab}`}/>
+      <Tabs items={tabs} value={tab} onChange={choose} label="Compare with"/>
+      <p className="try scale-key">each square is 8 KiB. red marks {project.name}.</p>
+      <canvas ref={ref} className="scale-field" role="img" aria-label={`${mine} red squares out of ${squares(thing.bytes)} for ${thing.tab}`}/>
     </div>
   </section>
 }

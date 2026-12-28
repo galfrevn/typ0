@@ -1,23 +1,27 @@
-/// `upgrade`: runs install.sh of the newest release, and takes it back when the new program does not answer.
+/// Validate a pinned installer and its candidate before replacing the running program.
 namespace app.upgrade
 
 priv const API: str = "https://api.github.com/repos/galfrevn/typ0/releases/latest"
 priv const WEB: str = "https://github.com/galfrevn/typ0/releases"
-/// $1 is the installed file, $2 the folder of the release, $3 its version, $4 how curl may connect. install.sh finds the
-/// newest release itself, checks SHA256SUMS and renames.
 priv const REPLACE: str = r#"set -eu
-curl -q -fsSL $4 "$2/install.sh" -o "$1.sh" || { rm -f "$1.sh"; echo "nothing was changed"; exit 1; }
-cp -p "$1" "$1.old"
-[ -n "$4" ] || export TYP0_RELEASE_URL="$2"
-sh "$1.sh" >&2 || { rm -f "$1.sh" "$1.old"; echo "nothing was changed"; exit 1; }
-if [ "$("$1" --version)" = "typ0 $3" ]; then rm "$1.sh" "$1.old"; exit; fi
-mv -f "$1.old" "$1"; rm -f "$1.sh"; echo "the new version does not run here, the old one is back"; exit 1"#
+dir=$(mktemp -d "$1.XXXXXX")
+trap 'rm -rf "$dir"' EXIT
+cd "$dir"
+curl -q -fsSL $4 --max-time 60 --max-filesize 65536 "$2/install.sh" -o install.sh
+if command -v sha256sum >/dev/null; then sum=$(sha256sum install.sh); else sum=$(shasum -a 256 install.sh); fi
+[ "sha256:${sum%% *}" = "$5" ] || exit 1
+key=$(echo "${1##*/}" | tr a-z A-Z)
+export "${key}_RELEASE_URL=$2" HOME="$dir"
+sh install.sh >/dev/null
+new=".local/bin/${1##*/}"
+[ "$("$new" --version)" = "${1##*/} $3" ]
+mv -f "$new" "$1""#
 
 pub fn run() -> u8 needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     let place = "${std.sys.home_dir() ?? ""}/.local/bin/${app.NAME}"
     let why = not_installed(place)
     let text = if why.is_empty() { replace(place, mut why) } else { "" }
-    if why.is_empty() { std.sys.Stdio.write_out("$text\n") ?? () } else {
+    if why.is_empty() { std.sys.Stdio.write_out("$text\n") ?? return 1 } else {
         // It can hold what a server said.
         for line in why.split("\n") { std.sys.Stdio.eprintln("${app.NAME}: ${app.picker.clean(line)}") }
     }
@@ -51,7 +55,7 @@ priv fn replace(place: str, mut why: str) -> str needs { app.sys.C, std.sys.Fs, 
         web = api.replace("/latest", "/download")
         https = ""
     }
-    let latest = app.command.run("${app.sandbox.path_line(".")}curl -q -fsSL $https --connect-timeout 30 --max-time 60 $api", "")
+    let latest = app.command.run("${app.sandbox.path_line(".")}curl -q -fsSL $https --connect-timeout 30 --max-time 60 ${app.command.word(api)}", "")
     let tag = app.json.text_at(latest.1, "tag_name") ?? ""
     if latest.0 != 0 || !is_tag(tag) {
         why = "could not ask for the newest release: ${app.command.first_line(latest.1)}"
@@ -59,10 +63,17 @@ priv fn replace(place: str, mut why: str) -> str needs { app.sys.C, std.sys.Fs, 
     }
     let version: str = tag[1..].clone()
     if number(version) <= number(app.VERSION) { return "${app.NAME} ${app.VERSION} is the newest version" }
+    let assets = app.json.raw_at(latest.1, "assets")
+    let digest = ""
+    for span in app.json.array_items(assets, 0, assets.len()) ?? [] {
+        let asset = assets[span.0..span.1].clone()
+        if app.json.text_at(asset, "name") == .Some("install.sh") { digest = app.json.text_at(asset, "digest") ?? "" }
+    }
+    if !digest.starts_with("sha256:") || digest.len() != 71 { why = "Missing installer digest, nothing was changed"; return "" }
     std.sys.Stdio.eprintln("fetching ${app.NAME} $version")
-    let done = app.command.run("${app.sandbox.path_line(".")}sh -c ${app.command.word(REPLACE)} upgrade ${app.command.word(place)} $web/$tag $version ${app.command.word(https)}", "")
+    let done = app.command.run("${app.sandbox.path_line(".")}sh -c ${app.command.word(REPLACE)} upgrade ${app.command.word(place)} ${app.command.word("$web/$tag")} $version ${app.command.word(https)} ${app.command.word(digest)}", "")
     if done.0 != 0 {
-        why = done.1.trim()
+        why = "Upgrade failed, nothing was changed. ${done.1.trim()}"
         return ""
     }
     let notes = "${app.NAME} $version is in place of ${app.VERSION}\n"
@@ -70,18 +81,18 @@ priv fn replace(place: str, mut why: str) -> str needs { app.sys.C, std.sys.Fs, 
     notes
 }
 
-/// "v0.0.5": it becomes part of a command.
 priv fn is_tag(tag: str) -> bool {
-    for i in 0..tag.len() {
-        let c = tag.byte(i)
-        if (c < '0' || c > '9') && c != '.' && (i > 0 || c != 'v') { return false }
-    }
-    tag.starts_with("v") && tag.len() < 24
+    tag.starts_with("v") && tag.len() <= 12 && number(tag[1..]) > 0
 }
 
-/// "0.1.12" as 1012.
 priv fn number(version: str) -> u64 {
+    let parts = version.split(".")
+    if parts.len() != 3 { return 0 }
     let n: u64 = 0
-    for part in version.split(".") { n = n * 1000 + std.num.min(std.text.parse_u64(part) ?? 0, 999) }
+    for part in parts {
+        let v = std.text.parse_u64(part) ?? return 0
+        if v > 999 || "$v" != part { return 0 }
+        n = n * 1000 + v
+    }
     n
 }

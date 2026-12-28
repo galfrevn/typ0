@@ -459,13 +459,18 @@ priv fn app_build_frame(mut ui: App, now: u64) -> app.screen.Frame needs { app.s
         app_live_add(mut live, move stream_tail)
         has_body = true
     }
-    let calls = app_model_calls(ui)
-    if (ui.a.phase == .Tools || ui.a.phase == .Approval) && calls.len() > 0 {
-        if has_body { app_live_gap(mut live) }
-        let skip = if ui.has_approval { ui.approval_call.id.clone() } else { "" }
-        let group = app.activity.live_group(calls, ui.step_calls.clone(), ui.step_results.clone(), ui.a.printed(), skip, cols)
-        app_live_add(mut live, move group)
-    } else if ui.step_results.len() > 0 {
+    let showing = false
+    if ui.a.phase == .Tools || ui.a.phase == .Approval {
+        let calls = app_model_calls(ui)
+        if !calls.is_empty() {
+            showing = true
+            if has_body { app_live_gap(mut live) }
+            let skip = if ui.has_approval { ui.approval_call.id.clone() } else { "" }
+            let group = app.activity.live_group(calls, ui.step_calls, ui.step_results, ui.a.printed(), skip, cols)
+            app_live_add(mut live, move group)
+        }
+    }
+    if !showing && ui.step_results.len() > 0 {
         if has_body { app_live_gap(mut live) }
         let group = app.activity.tool_group(ui.step_results, true, cols)
         app_live_add(mut live, move group)
@@ -1057,7 +1062,9 @@ priv fn app_open_undo_menu(mut ui: App) needs { app.sys.C, std.sys.Fs, std.sys.E
         items.push(app.menu.Item { name: t.title.clone(), about: app.search.counted(t.files, "file", "files"), tail: app.session.ago(t.id, now), value: "${items.len() + 1}" })
     }
     if items.is_empty() {
-        app_notice_block(mut ui, "Nothing to undo in this session", false)
+        let why = ui.a.undo.log.unread.clone()
+        if why.is_empty() { why = "Nothing to undo in this session" }
+        app_notice_block(mut ui, why, false)
         return
     }
     app_show_menu(mut ui, "undo", move items, "↑↓ navigate    enter back to before this turn    esc close", 8, MENU_UNDO)
@@ -2438,7 +2445,7 @@ priv fn app_aside(mut ui: App, line: str, now: u64) needs { app.sys.C, std.sys.F
     app_flush_out(mut ui, false)
     ui.out.clear()
     app.sys.C.term_cooked()
-    let _ = if args.action is .Doctor { app.doctor.run(args, ui.a.cfg.clone(), ui.cwd, ui.a.mcp_trusted) } else { app.fleet.run(args, ui.a.cfg.clone(), ui.cwd) }
+    let _ = if args.action is .Doctor { app.doctor.run(args, ui.a.cfg.clone(), ui.cwd, false) } else { app.fleet.run(args, ui.a.cfg.clone(), ui.cwd) }
     let _ = app.sys.C.term_raw()
     app_take_terminal(mut ui)
 }
@@ -2626,18 +2633,18 @@ priv fn app_fix_result(ui: App, move r0: app.types.ToolResult) -> app.types.Tool
     r
 }
 
-priv fn app_model_calls(ui: App) -> Vec<app.types.ToolCall> {
+priv fn app_model_calls(ui: App) -> view Vec<app.types.ToolCall> {
     let n = ui.a.msgs.len()
     let i = n
     while i > 0 {
         i -= 1
         if ui.a.msgs.get_view(i) is .Some(m) {
             if m.role == .Assistant && m.calls.len() > 0 {
-                return m.calls.clone()
+                return m.calls
             }
         }
     }
-    ui.step_calls.clone()
+    ui.step_calls
 }
 
 priv fn app_order_results(calls: Vec<app.types.ToolCall>, results: Vec<app.types.ToolResult>) -> Vec<app.types.ToolResult> {

@@ -155,7 +155,11 @@ export function Try() {
   }, [big])
 
   return <section id="try" className="bs-band bs-band-first" aria-label="Try it">
-    <div className="bs-rail"><h2>try it</h2></div>
+    <div className="bs-rail">
+      <h2>try it</h2>
+      <p>Try <code>!ls</code> or <code>!cat README.md</code> in the sample project without an API key.</p>
+      <p>AI prompts here need a Vercel AI Gateway key. The CLI also supports local models via Ollama and LM Studio.</p>
+    </div>
     <div className="bs-body">
       <div className="term" ref={box} data-big={big ? "" : undefined} data-state={state}>
         <div className="term-bar">

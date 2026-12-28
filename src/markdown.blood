@@ -955,6 +955,11 @@ pub struct Live {
     /// Some rows went out.
     have: bool = false
     ready: Vec<str> = []
+    // Cached rows of plain prose and their byte boundary in md.
+    priv stable: Vec<str> = []
+    priv resume: u64 = 0
+    // Up to this byte we know no inline markup starts.
+    priv checked: u64 = 0
     cols: u64 = 0
     /// No more text comes: what is open now stays as it was written.
     pub ended: bool = false
@@ -1010,9 +1015,48 @@ pub fn Live.push(mut l: Live, text: str) {
     if l.long { live_advance(mut l) }
 }
 
+// An underline on the next line can still turn the whole paragraph into a heading.
+@overflow(wrap)
+priv fn live_prose(mut l: Live) -> bool {
+    let md: view str = l.md
+    let n = md.len()
+    if l.long || l.cols < 4 || l.pos >= n || (n - l.pos) / 4 < l.cols { return false }
+    let first = md.byte(l.pos)
+    if first < 128 && (!is_alnum(first) || first <= '9') { return false }
+    let i = std.num.max(l.checked, l.pos)
+    while i < n {
+        let c = md.byte(i)
+        let zero = c >= 128 && (i == l.pos || md.byte(i - 1) == ' ') && app.width.char_cells(std.text.decode_char(md, i).c) == 0
+        if zero || c < ' ' || c == 127 || (c < 'a' || c == '~') && is_in(c, "\\&`$$[<*_~:") {
+            l.checked = i
+            return false
+        }
+        i += 1
+    }
+    l.checked = n
+    if l.stable.is_empty() { l.resume = l.pos }
+    if (n - l.resume) / 4 < l.cols { return true }
+    // Balancing a final single word can change the two last rows.
+    let g = "  "
+    let rows = app.width.wrap(md[l.resume..].trim_end_view(), l.cols, g, g)
+    rows.truncate(rows.len().saturating_sub(2))
+    for row in move rows {
+        if l.have && l.stable.is_empty() { l.stable.push("") }
+        if !row.starts_with(g) || !std.text.matches_at(md, l.resume, row[g.len()..]) { return false }
+        l.resume += row.len() - g.len()
+        while l.resume < n && md.byte(l.resume) == ' ' { l.resume += 1 }
+        l.stable.push(move row)
+    }
+    true
+}
+
 pub fn Live.take(mut l: Live, cols: u64) -> Vec<str> {
+    if l.cols != cols { l.stable.clear() }
     l.cols = cols
-    live_advance(mut l)
+    if !live_prose(mut l) {
+        l.stable.clear()
+        live_advance(mut l)
+    }
     std.mem.take(mut l.ready)
 }
 
@@ -1071,6 +1115,11 @@ pub fn Live.tail(l: Live, cols: u64) -> Vec<str> {
     let out: Vec<str> = []
     let md: view str = l.md
     if l.pos >= md.len() { return out }
+    if cols == l.cols && !l.stable.is_empty() && l.checked == md.len() {
+        out = l.stable.clone()
+        wrap_rows(md[l.resume..], cols, "  ", "  ", mut out)
+        return out
+    }
     if l.at > 0 && cols == l.cols && fence_run(line_at(md, l.pos)) > 0 {
         let at = l.at
         let state = l.state

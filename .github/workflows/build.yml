@@ -38,6 +38,13 @@ jobs:
       - name: Connections without libcurl
         if: runner.os == 'macOS'
         run: TYP0_WIRE=1 build/typ0 doctor --json | grep '"network","text":"own connections'
+      - name: Measure first frame and idle RSS
+        if: runner.os == 'Linux'
+        run: |
+          name=$(awk -F'"' '/^pub const NAME: str/ {print $2}' src/main.blood)
+          python3 tools/benchmark.py "build/$name" | tee benchmark.json
+          jq -r '"### \(.platform), \(.bytes) bytes, 11 warm launches\n* First prompt, median \(.medianMs) ms\n* Idle RSS at 2 s, median \(.medianBytes) bytes"' benchmark.json >> "$GITHUB_STEP_SUMMARY"
+          jq -e '.medianBytes < 8000000' benchmark.json
       - name: Smoke test on other distributions
         if: runner.os == 'Linux'
         run: |
@@ -58,6 +65,21 @@ jobs:
         run: |
           mkdir dist
           install -m 0755 build/typ0 "dist/typ0-$TARGET"
+      - name: Build and exercise the native Alpine binary
+        if: runner.os == 'Linux'
+        run: |
+          name=$(awk -F'"' '/^pub const NAME: str/ {print $2}' src/main.blood)
+          tools/musl.sh
+          file="$name-musl-$(uname -m)"
+          test "$(wc -c < "build/$file")" -lt 307200
+          docker run --rm -v "$PWD/build/$file:/agent:ro" -v "$PWD/tools/ci/smoke.c:/smoke.c:ro" alpine:3.22 sh -ec '
+            apk add --no-cache gcc musl-dev git bash libcurl ca-certificates
+            /agent --version
+            cc -o /tmp/smoke /smoke.c
+            /tmp/smoke /agent headless
+            /tmp/smoke /agent interactive
+          '
+          install -m 0755 "build/$file" "dist/$file"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: typ0-${{ matrix.target }}

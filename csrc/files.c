@@ -101,9 +101,13 @@ static int open_file(const uint8_t *path, size_t len) {
 #if defined(__APPLE__)
     return open(name, O_RDONLY | O_NOFOLLOW_ANY | O_NONBLOCK | O_CLOEXEC);
 #else
+#if defined(__ANDROID__)
+    int fd;  // Android app seccomp can kill the process on openat2.
+#else
     const struct { uint64_t flags, mode, resolve; } how = {O_RDONLY | O_NONBLOCK | O_CLOEXEC, 0, 4};  // RESOLVE_NO_SYMLINKS
     int fd = (int)syscall(437, AT_FDCWD, name, &how, sizeof how);  // openat2, since Linux 5.6
     if (fd >= 0 || (errno != ENOSYS && errno != EPERM)) return fd;
+#endif
     char *leaf;
     int dir = folder_of(path, len, 0, &leaf);
     if (dir < 0) return -1;

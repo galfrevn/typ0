@@ -83,7 +83,10 @@ pub fn noted(id: str) -> (str, u64) needs { std.sys.Fs, std.sys.Env } {
 
 /// Writes the messages of a session anew. False when they are not saved.
 pub fn replace(id: str, cwd: str, msgs: [app.types.Msg]) -> bool needs { app.sys.C, std.sys.Fs, std.sys.Env } {
-    if info(id) is .None { append(id, cwd, msgs, "") } else { renew(id, msgs, 0) }
+    if bad_id(id) { return false }
+    // Only when there is nothing yet: added to a file that merely cannot be read now, they would stand there twice.
+    let path = file_path(id) ?? return false
+    if !(std.sys.Fs.exists(path) ?? return false) || (std.sys.Fs.stat(path) ?? return false).len == 0 { append(id, cwd, msgs, "") } else { renew(id, msgs, 0) }
 }
 
 /// With a `size` only while the file has it: then no other window has added something.
@@ -164,6 +167,8 @@ pub fn load(id: str) -> Option<Vec<app.types.Msg>> needs { std.sys.Fs, std.sys.E
                 msgs.push(m)
             } else {
                 dirty = true
+                // A crash came before what append() writes last: nothing from here on was finished.
+                if line.contains("\0") { break }
             }
         }
     }
@@ -293,9 +298,10 @@ pub fn rename(id: str, title: str) -> bool needs { std.sys.Fs, std.sys.Env } {
 pub fn remove(id: str) -> bool needs { std.sys.Fs, std.sys.Env } {
     if bad_id(id) { return false }
     let .Some(path) = file_path(id) else { return false }
+    if (try std.sys.Fs.remove(path)).is_err() { return false }
     app.spill.drop(id)
     app.checkpoint.forget(id)
-    (try std.sys.Fs.remove(path)).is_ok()
+    true
 }
 
 @inline(never)
@@ -340,10 +346,7 @@ priv fn file_name(id: str) -> str {
 
 @overflow(wrap)
 priv fn file_path(id: str) -> Option<str> needs { std.sys.Env } {
-    match sessions_dir() {
-        .Some(dir) => .Some(std.path.join(dir, file_name(id))),
-        .None => .None,
-    }
+    .Some(std.path.join(sessions_dir()?, file_name(id)))
 }
 
 @overflow(wrap)
