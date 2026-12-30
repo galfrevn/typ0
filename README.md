@@ -1,5 +1,7 @@
 # [![typ0](.github/assets/banner.webp)](https://typ0.sh)
 
+[![BloodPkg](https://bloodpkg.org/badge/galfrevn/typ0.svg)](https://bloodpkg.org/pkg/galfrevn/typ0/)
+
 <p align="center">
   <b>A lightweight, open-source coding agent for your terminal.</b><br>
   Explore your code, try fixes in parallel and review the changes before you commit.
