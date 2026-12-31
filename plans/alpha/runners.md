@@ -1,0 +1,7 @@
+# Alpha runners plan
+
+Use the existing in-memory RunnerRegistry protocol without shell execution. The host must supply trusted registered identities through principal, project and runner_id. It must also supply a durable monotonic epoch across restarts and revocation, and one serialized registry per authority term. Keep exact pinned version, capabilities and effective limits within runner and lease bounds.
+
+Registry behavior covers stale identity, epoch, generation, deadline and state checks. It deduplicates receipt and finalization, expires deadlines, prevents concurrent active work and blocks reassignment until verified teardown. Snapshots are validated scoped manifest metadata, including paths, sizes, hashes and configured byte limits. Receipt and teardown callbacks are trusted local functions. Remote results stay untrusted. The registry stores only a result digest. The host must independently verify results and map callbacks to actual runner and teardown proof.
+
+Not provided are durable persistence, restart or multi-process coordination, per-authority serialization, network transport, byte content transfer or isolation, runner execution, callback implementations and independent result verification. The in-memory registry alone cannot enforce durable epoch monotonicity across restarts or revocation. Do not add shell access or invent persistence guarantees before these host duties exist.
