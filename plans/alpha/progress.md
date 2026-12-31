@@ -53,3 +53,5 @@ F05 passed [resource ledger](resources.md) review after replacing the draft's sc
 F01 (journal, tools/factory/journal.py) and C07 (lifecycle, plans/alpha/lifecycle.md) use detached trees at 07d5eec. F03 (snapshots, tools/factory/snapshot.py) uses 01794aa. DeepSeek drafts, lead review, no worker credentials, external tests or activation.
 
 C08 passed [product facts](product.md) review after a rewrite of the draft. A temporary Git squash and revert and an independent local two-fragment scenario verified exact confirmation, replay, withdrawal and grouping. The reducer stores no raw fragments and grants no learning consent.
+
+F11 passed [isolation review](isolation.md) for the documented Darwin build and portable byte-range operation. DeepSeek returned the same implementation after taking over the candidate. Additional OpenRouter-generated range checks passed on both Python versions. The kernel profile forbids child creation. Other native hosts and direct network access remain unsupported.
