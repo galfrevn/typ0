@@ -107,3 +107,5 @@ DeepSeek owns F09 local artifacts (productfacts, tools/factory/delivery.py) and 
 L03 passed 41 policy checks on Python 3.9 and 3.15. The host replays authenticated project rules in memory. A task answer cannot become an invariant in a later revision. Tied conflicting decisions and suspended applicable constraints yield no value. Exceptions expire on invariant replacement. Resolution grants no permissions.
 
 DeepSeek owns L00 (warnings, tools/learning/warnings.py). Use the public command study with authenticated visibility and a confirmed correction. An activation decision must remain revocable and separate from the original correction.
+
+L02 [file ranking](history.md) evaluated every eligible seed before updating the co-edit counts. The combined selector improved the per-revision hit rate on multi-file changes by 3.724 percentage points while reducing pooled precision by 2.242 points against frequency. Python 3.9 and 3.15 agreed at reported precision. The earlier exploratory combined score was not reproduced. No test or authorization can depend on this hint.
