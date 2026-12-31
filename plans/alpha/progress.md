@@ -103,3 +103,7 @@ DeepSeek owns the deterministic F06 runner (lifecycle, tools/factory/runner.py) 
 V03 passed 19 command-study verdict cases and the 15 F13 checks on both interpreters. Three adversarial constructions had reached success by substituting a stale input, worker view or metadata together with a self-consistent digest. The host now retains the exact selected inputs and independently rebuilds the full materialization. Only the minimal view goes to the worker. A success identifies the exact delivery. A protected reader failure or nondeterminism prevents acceptance. A verdict never grants publication.
 
 DeepSeek owns F09 local artifacts (productfacts, tools/factory/delivery.py) and V05 live drift exercise (authority review in security, plans/alpha/drift.md). The operator must supply current authorization even when a snapshot was verified previously.
+
+L03 passed 41 policy checks on Python 3.9 and 3.15. The host replays authenticated project rules in memory. A task answer cannot become an invariant in a later revision. Tied conflicting decisions and suspended applicable constraints yield no value. Exceptions expire on invariant replacement. Resolution grants no permissions.
+
+DeepSeek owns L00 (warnings, tools/learning/warnings.py). Use the public command study with authenticated visibility and a confirmed correction. An activation decision must remain revocable and separate from the original correction.
