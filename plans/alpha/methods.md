@@ -1,0 +1,39 @@
+# E01 · Development comparison protocol, revision 1
+
+Frozen 2026-12-31 UTC before Alpha synthesis and selection. Source baseline `bfb6daa534b2dd88b8367db5b3311a541aa86d83`. This protocol uses development data only. The existing audit has already revealed both local families. A replay here tests feasibility and cannot support a generalization claim.
+
+## Assignment
+
+The first estimand is the difference in total cost per independently verified success between F and F0 over all assigned tickets. Compare F also with the best viable automatic baseline fixed during selection. Choose that control from A, B, C, D, E and F0 by highest independent development success rate, then lowest total cost per success, then alphabetical arm. Use the same comparator throughout the measured window. If success counts differ, report paired outcomes alongside cost. No success means an undefined ratio with total spend reported.
+
+* For local recurrence use consecutive first-parent revisions through the source baseline. Split at incompatible schema changes. Identify opportunities from the incoming declaration, existing registry and permitted consumer, before opening target labels. Include additions, intentional omissions, alias collisions, helpers and schema removals. Keep the complete assigned revision ledger including tickets with no applicable operation. Never assign by selector output. Score exact added pairs separately from behavior. A pair match alone is insufficient for task success.
+* For C09 use the most recent 300 consecutive first-parent changes ending at a preregistered revision in each of at least six authorized development projects. Record missing history, excluded material and reasons before scoring. No substitution based on results. Report each family, schema and project separately, including zero remaining opportunities.
+* One logical request is the assignment unit. Group its revisions, fragments, continuations, repeated notifications, replicas, retries and alternative branches. Compare arms on immutable copies of the same input. Preserve whole project histories in order. Never share mutable caches, solutions or feedback across arms. Reveal permitted feedback only after scoring the full revision. Group related forks under the original project.
+* For each operation freeze the adapter and executor before the replay. Synthesize after three independent positives spanning two values. Freeze each version before shadow selection. Require five subsequent independent positives and ten subsequent natural near negatives with preservation intact. Start counting residual opportunities strictly after the later qualifying observation. Record a separate activation date and count actual uses strictly after it. Stop at incompatibility or withdrawal. Report incomplete follow-up. Without a qualifying cutoff, report no eligibility, no activation and unknown realized return. Keep optimistic positive-only counts separate.
+* Integration uses six disjoint development requests with three fixed continuations per request (stable contract, unrelated documentation, removed structure). A, B, E, F0 and F receive all three from identical checkpoints, 90 episodes before retries. The primary joint success requires all three. Never reuse integration material for an external exam.
+
+## Frozen contrasts
+
+| Arm | Capability |
+| --- | --- |
+| A | Ordinary agent with the same tool permissions |
+| B | A plus a curated textual skill |
+| C | Exact validated patch replay |
+| D | Script generated once from the same demonstrations |
+| E | Existing project generator or manual generator |
+| F0 | Same runtime, adapters, generators, policy and selector as F with synthesis and all learned derivatives disabled |
+| F | F0 plus the frozen synthesized programs |
+
+Give both F arms every hand-written condition, including consumer detection. Record the origin of parameters, templates and all selection logic. Charge script and skill creation. Compare immediate warnings independently against silence, a note and manual validation on matched, previously unseen changes. Count nuisance alerts, omissions, confirmations, prevented errors and human review minutes separately.
+
+For the first local replay pin Python 3.15.2, Blood 0.0.26 and macOS arm64. One local worker per arm, one deterministic attempt per ticket, no repair or human hints, 60 seconds, 256 MiB resident and 16 MiB of input per ticket, zero network, models, tokens or USD authorized. Mark unavailable arms explicitly. Limits apply to the whole attempt including verification. Record actual consumption and mark unavailable instrumentation. The engineering allowance is separate. Before a new comparison freeze a signed-off manifest with project cutoffs, artifact hashes, independent oracle, hardware, versions, cache state, region, model IDs, dated prices, hard token and resource limits, retries and approved total. Without it, withhold the new run. Alternate arm order by rotating the listed sequence one place per ticket.
+
+## Scoring and uncertainty
+
+Count autonomous success only for a complete independently accepted result including preservation. Score a required abstention as correct only when the oracle requires it. Otherwise follow the assigned fallback and include all its costs. Count assisted success separately. Retain failures, cancellations, unstarted tickets, timeouts, missing prices and infrastructure errors in the assigned population. Indeterminate results earn no verified success. Report the sensitivity if every censored outcome instead succeeded. Never impute a missing price as zero.
+
+The primary numerator is cash paid to providers plus attributable billed infrastructure. Where both arms have zero cash cost, report no measurable cash advantage and undefined relative savings. Missing billing data makes the contrast indeterminate. Record direct model charges, cache, earlier parameter calls, preparation, verification, discarded work, retries, storage, compute, recovery, maintenance and human minutes. Allocate shared costs once in equal shares to assigned tickets using the common artifact, including failures. Report uncompensated acquisition separately for artifacts with no users. Show cash, CPU seconds, peak resident bytes, byte-hours and human time separately. For sensitivity use USD 60 per human hour and the measured platform tariff if available. Keep known, estimated and missing components separate. Log skipped checks, silent failures, unnecessary invalidations and tasks to restore coverage. Time the full task through acceptance. Report median and nearest-rank p95, model-free whole tasks, model-free subtasks and mechanical execution with earlier model help separately.
+
+Use paired resampling of entire project clusters retaining all chronological sequences, 10,000 draws with seed 1245. Report percentile 95% intervals, paired discordance, per-project and per-ticket omission sensitivity and traffic-weighted coverage. Report undefined ratios and draws with no successes. Fewer than six independent projects, missing costs, uncertain independence or insufficient precision leave results exploratory. E03 must calibrate sample size on development data before any sealed evaluation. No optional stopping or reusing disclosed cases.
+
+For a product claim require observed success at least equal to the primary control, paired lower limit above minus two percentage points and no observed deterioration under change. Require at least 20% lower cost per success in the designated family with an interval excluding zero savings, improvement across the full population and against F0, at least 30% positive subtask coverage without inference, and p95 growth at most 10%. A scope violation, stale acceptance, missed external failure or improper acceptance of a negative suspends the version. Report real and synthetic negatives separately. These criteria never grant permission to run an operation.
