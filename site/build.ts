@@ -1,4 +1,5 @@
 import { cp, mkdir, rm } from "node:fs/promises"
+import { search } from "./render/search"
 import { render } from "./render"
 import { commands, crest } from "./src/Wave"
 import { fetchStars } from "./src/stars"
@@ -29,14 +30,13 @@ const client = await Bun.build({
   outdir: out, target: "browser", minify: true, splitting: true, external: ["/fonts/*", "/sky.webp"],
 })
 if (!client.success) throw new AggregateError(client.logs)
-// Point crawlers and embedded players directly at the host served by Vercel.
-const cardSite = pages.site.replace(/^https:\/\/(?!www\.)/, "https://www.")
+const manual = await Bun.build({ entrypoints: ["src/Guides.ts"], outdir: out, target: "browser", minify: true })
+if (!manual.success) throw new AggregateError(manual.logs)
 const hash = async (name: string) => Bun.hash(await Bun.file(`${out}/${name}`).bytes()).toString(36)
 const preview = pages.preview.replaceAll("/og.jpg", "/og.jpg?v=" + await hash("og.jpg"))
 const favicon = "favicon.svg?v=" + await hash("favicon.svg")
 const withPreview = (page: string) => page.replaceAll("favicon.svg", favicon).replace("</head>", () => preview + "\n</head>")
 const css = "Home.css?v=" + await hash("Home.css")
-const styles = `<link rel="stylesheet" href="../${css}">`
 const inline = (await Bun.file(out + "/Home.css").text()).replaceAll("/fonts/", "./fonts/")
 // Match the canvas at time zero even before the module has loaded.
 const strips = Array.from({length:50}, (_,i) => `<use href="#strip" x="${i*8}" y="${10+crest(i*8)}"/>`).join("")
@@ -55,16 +55,8 @@ const page = pages.home.replace("<!-- styles -->", () => `<style>${inline}</styl
   .replace("<!-- crest -->", () => wave)
   .replace("./Home.js", "./Home.js?v=" + await hash("Home.js"))
   .replace(`./${name}.wasm`, `./${name}.wasm?v=${Bun.hash(agent).toString(36)}`)
-await Bun.write(out + "/index.html", withPreview(page))
-await Bun.write(out + "/benchmarks/index.html", withPreview(pages.report.replace("<!-- styles -->", styles)))
-await Bun.write(out + "/robots.txt", `User-agent: *\nAllow: /\nSitemap: ${pages.site}/sitemap.xml\n`)
-await Bun.write(out + "/sitemap.xml", `<?xml version="1.0" encoding="UTF-8"?>
-<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
-  <url><loc>${pages.site}/</loc></url>
-  <url><loc>${pages.site}/benchmarks/</loc></url>
-  <url><loc>${pages.site}/play/</loc></url>
-</urlset>
-`)
+const metadata = await search(out, pages, name, version, css, withPreview)
+await Bun.write(out + "/index.html", withPreview(page.replace("</head>", () => metadata + "\n</head>")))
 
 const play = await Bun.build({
   entrypoints: ["src/play/sonar.ts", "src/play/sonar.css", "src/play/callback.ts"],
@@ -75,8 +67,8 @@ if (!play.success) throw new AggregateError(play.logs)
 
 const [head, panel, foot] = (await Bun.file("play.html").text())
   .replace("/favicon.svg", "/" + favicon).replaceAll("%NAME%", name).replaceAll("%VERSION%", version).split("<!-- panel -->")
-const url = `${cardSite}/play/`
-const poster = `${cardSite}/sonar-og.png`
+const url = `${pages.site}/play/`
+const poster = `${pages.site}/sonar-og.png`
 const description = "Dive 1,680 meters. Ask the AI agent to rewrite the game while you swim."
 const alt = "Sonar · A diver faces an anglerfish while the AI agent fixes the relay in dive.js."
 const card = `<link rel="canonical" href="${url}">

@@ -190,7 +190,8 @@ if ("WebGL2RenderingContext" in window) {
   visible.observe(power.parentElement!)
 }
 
-if (!still.matches) {
+// Touch devices already have the SVG icons and CSS feedback.
+if (!still.matches && matchMedia("(hover: hover) and (pointer: fine)").matches) {
   const header = new IntersectionObserver(([entry]) => {
     if (!entry.isIntersecting) return
     header.disconnect()
