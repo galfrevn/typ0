@@ -257,6 +257,40 @@ class Journal:
             return True
 
 
+    def purge_retired(self, tenant, project, path):
+        if not (type(tenant) is str and protocol._id(tenant)
+                and type(project) is str and protocol._id(project)):
+            raise ValueError("invalid tenant or project")
+        if project != self.project_id:
+            raise ValueError("project mismatch")
+        if not isinstance(path, pathlib.Path) or path != self.path:
+            raise ValueError("path mismatch")
+        if not self.path.is_absolute():
+            raise ValueError("path must be absolute")
+        tenant_hex = tenant.encode("utf-8").hex()
+        project_hex = project.encode("utf-8").hex()
+        project_dir = self.path.parent
+        tenant_dir = project_dir.parent
+        root_dir = tenant_dir.parent
+        if project_dir.name != project_hex or tenant_dir.name != tenant_hex:
+            raise PermissionError("unsafe path")
+        import stat
+        for directory in (root_dir, tenant_dir, project_dir):
+            st = os.lstat(directory)
+            if (not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid()
+                    or (st.st_mode & 0o077) != 0):
+                raise PermissionError("unsafe directory")
+        with self._tx() as db:
+            unresolved = db.execute(
+                "SELECT 1 FROM intents WHERE receipt IS NULL LIMIT 1"
+            ).fetchone()
+            if unresolved is not None:
+                raise ValueError("unresolved intents")
+            db.execute("DELETE FROM events")
+            db.execute("DELETE FROM intents")
+        return True
+
+
 def stat_is_regular(st):
     import stat
     return stat.S_ISREG(st.st_mode)
