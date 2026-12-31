@@ -1,118 +1,153 @@
-# Programa de ejecución por dependencias
+# Programa de ejecución en paralelo
 
-La unidad de planificación es una entrega verificable. Lanzar cualquier tarea cuyas dependencias estén aceptadas y cuyo ámbito tenga un responsable libre. El [CSV](tareas.csv) es la fuente de verdad de las dependencias. Las agrupaciones de este documento sirven para orientar la integración. No hay sprints de duración fija ni obligación de acabar un bloque entero para abrir otro.
+El [backlog](tareas.csv) define 106 entregas de trabajo. Hay siete entradas independientes y ocho canales que pueden publicar versiones diferentes. El hito combinado exige evidencia de las piezas que consume. Una versión del agente básico, una comprobación local y una instalación de Factory tienen criterios de salida propios.
 
 ## Primer despacho
 
-| ID | Responsable | Primer artefacto para desbloquear a otros |
-|---|---|---|
-| C01 | Integración | Manifiesto de revisión base, compilador, plataformas, tamaño, uso de memoria, latencia, comandos de reproducción y resultados sin componentes opcionales. |
-| C02 | Protocolo | Contratos v1 de [arquitectura](arquitectura.md) y [operaciones](aprendizaje.md), con ejemplos de éxito, abstención, cancelación, precio desconocido, evento duplicado y revisión obsoleta. |
-| C03 | Seguridad | Matriz actor × recurso × acción, mapa de fronteras, política de consentimiento, presupuesto, retención y denegación por defecto. |
-| C04 | Evaluación independiente | Partición por repositorio y tiempo, manifiesto de escenarios, verificador separado, etiquetas de origen y acceso solo para el equipo evaluador. |
-| C05 | Producto | [Recorrido](producto.md) con estados de error, acciones y decisiones, revisado sin depender de un backend operativo. |
-| C06 | Investigación | Medición de frecuencia, inventario de generadores y variantes de estructuras sobre proyectos de desarrollo autorizados. |
+Asignar estos siete encargos al inicio. Abrir los demás en cuanto estén aceptados sus prerrequisitos, sin esperar a que cierre una tanda.
 
-Por ejemplo, F02 puede arrancar en cuanto se aprueba C02. F01, F03, L01, L04, V04 y R02 necesitan C02 y C03. U04 necesita C02 y C05. El muestreo de C06 no bloquea la cola local ni la interfaz. Los equipos pueden preparar prototipos contra ejemplos del contrato antes de reclamar integración.
+| ID | Responsable | Artefacto de salida | Desbloquea |
+|---|---|---|---|
+| C01 | Integración | Inventario reproducible de base, primer frame, memoria, tamaños y provisión confiable de instrucciones para copias nuevas. | Puente de terminal y preparación de plataforma. |
+| C02 | Protocolo | Objetos y mensajes de [arquitectura](arquitectura.md), casos válidos, incompletos, repetidos, obsoletos y sin Job. | Adaptador del proceso, interfaces y contratos por componente. |
+| C03 | Seguridad | Actores, fronteras y permisos por propósito. Incluir denegación, revocación y retención. | Aislamiento, control de recursos, aprendizaje consentido e integraciones. |
+| C04 | Evaluación independiente | Custodia de selección amplia y examen final por proyecto, tiempo y familia. | Solo estudio ampliado. La selección de una receta local tiene datos propios. |
+| C05 | Producto | Prototipos independientes de aviso, memoria, delegación y web con casos de error. | Terminal y web sobre datos rotulados. |
+| C06 | Investigación | Repetición temporal local de los [dos registros](auditoria/revision.md). Incluir vida útil, negativos y oportunidades restantes. | Piloto de síntesis, familias y muestreo amplio. G00 funciona incluso sin historial. |
+| E01 | Métodos | Protocolo previo a selección, controles incluidos F y F0, costes, unidad de independencia y regla ante datos insuficientes. | L14 con datos locales y C09 sobre repositorios adicionales. |
 
-### Obtener los paquetes listos
+**C01 es también una condición de trabajo.** Antes de modificar código en un worktree nuevo, el integrador proporciona desde la fuente autorizada las instrucciones de `AGENTS.md`, `docs/blood/SKILL.md`, `language.md` y `traps.md` de esa carpeta, con revisión y huella comprobadas. Están ignoradas por Git. Verificar con una copia limpia sin acceso al directorio original. Si faltan, avanzar en diseño y revisión de contratos, manteniendo la escritura de código pendiente. Completar C01 en el checkout de referencia. No copiar directorios personales ni configuración privada al workspace del candidato.
 
-Desde la raíz, esta consulta de solo lectura muestra IDs que se pueden asignar. Requiere Python 3.9 o posterior. Si se utiliza un tablero externo, exportar primero el mismo esquema de estados a una copia local y apuntar la consulta a esa copia. El resultado indica disponibilidad por dependencias. Comprobar también propiedad de archivos, permisos y presupuesto antes de iniciar procesos.
+### Contratos listos para repartir
+
+Al cerrar C02 y C03 se pueden asignar en paralelo F03, F05, F11, F14, V01, V04, L04, L06, L07, C08 e I00. F02 solo necesita C02. U04 requiere C02 y C05. Se puede diseñar cualquier adaptador contra datos simulados desde que exista el contrato. Su certificación exige la combinación real. La lista es ilustrativa. El cálculo siguiente resuelve las dependencias transitivas de cualquier objetivo.
+
+### Consulta de tareas listas
+
+Ejecutar desde la raíz con Python 3.9 o posterior. El CSV inicial es una semilla. Para un tablero externo, usar su exportación con el mismo esquema. La variable opcional `OBJETIVO` limita la consulta a una entrega y sus prerrequisitos, por ejemplo `PA1`. Solo lee el archivo. El resultado no reserva archivos ni concede acceso o gasto.
 
 ```sh
 python3 - <<'PYTHON'
 import csv
+import os
+from collections import Counter
 from graphlib import TopologicalSorter
 
 with open("plans/alpha/tareas.csv", encoding="utf-8") as source:
-    jobs = list(csv.DictReader(source))
-
-deps = {job["id"]: set(job["requiere"].split()) for job in jobs}
-if len(deps) != len(jobs) or set().union(*deps.values()) - deps.keys():
-    raise ValueError("IDs repetidos o dependencias inexistentes")
-TopologicalSorter(deps).prepare()
-done = {job["id"] for job in jobs if job["estado"] == "aceptada"}
-for job in jobs:
-    if job["estado"] == "pendiente" and deps[job["id"]] <= done:
-        print(job["id"], job["responsable"], job["entrega"])
+    rows = list(csv.DictReader(source))
+jobs = {r["id"]: r for r in rows}
+deps = {k: set(r["requiere"].split()) for k, r in jobs.items()}
+if len(jobs) != len(rows) or set().union(*deps.values()) - jobs.keys():
+    raise ValueError("IDs duplicados o dependencias inexistentes")
+closure = {}
+done = set()
+for k in TopologicalSorter(deps).static_order():
+    closure[k] = deps[k].union(*(closure[j] for j in deps[k]))
+    if jobs[k]["estado"] == "aceptada":
+        if not deps[k] <= done:
+            raise ValueError("Revisar aceptación sin prerrequisitos en " + k)
+        done.add(k)
+target = os.environ.get("OBJETIVO")
+scope = closure[target] | {target} if target else set(jobs)
+busy = {r["ambito"] for r in rows if r["estado"] in {"en_curso", "en_revision"}}
+ready = {k for k, r in jobs.items() if r["estado"] == "pendiente" and deps[k] <= done}
+per_area = Counter(jobs[k]["ambito"] for k in ready)
+for k in sorted(ready & scope):
+    r = jobs[k]
+    area = r["ambito"]
+    status = "coordinar escritor" if area in busy or per_area[area] > 1 else "disponible"
+    if "C01" not in done and k not in {"C01", "C02", "C03", "C04", "C05", "C06", "E01"}:
+        status = "solo diseño hasta C01 · " + status
+    print(k, r["responsable"], area, status, r["entrega"])
 PYTHON
 ```
 
-### Encargo por agente
+## División del trabajo
 
-```text
-Paquete e ID secundario
-Revisión base y contratos que ya pasaron revisión
-Archivos permitidos y superficies ajenas de solo lectura
-Objetivo verificable tomado de la columna entrega
-Escenario positivo, excepción y fallo esperado
-Presupuesto, permisos y destino de los artefactos
-Evidencia requerida según la columna aceptacion
-Responsable de integración y revisor independiente
-```
+`requiere` contiene IDs separados por espacios, todos obligatorios para aceptar la entrega. `ambito` es una clave de coordinación, no una ruta ni un permiso. Dos encargos con el mismo ámbito pueden tener investigadores y revisores concurrentes. Solo uno integra escrituras compartidas. Comprobar además colisiones físicas entre ámbitos distintos. Un único integrador mantiene el estado vivo en el tablero o en una copia del CSV. Los implementadores trabajan fuera de ese archivo.
 
-Ejemplo para F02. Partir de la revisión aprobada de C02. Limitar el cambio al adaptador de proceso nuevo en el controlador. Consumir el protocolo documentado del SDK sin tocar archivos de la CLI. Usar respuestas locales simuladas, sin claves ni gasto. Entregar una traza saneada de terminación normal, stream truncado, salida incompatible, señal, coste desconocido y cancelación. El revisor debe poder determinar qué verá la cola en cada caso.
-
-## Cómo repartir el trabajo
-
-Cada ID representa una responsabilidad, no una persona. Se puede subdividir por caso, proveedor, sistema operativo, repositorio o mecanismo. Un coordinador de integración asigna IDs secundarios y consolida evidencia. Separar equipos de generación, evaluación reservada y publicación. Aumentar agentes de un frente no les da acceso a los recursos de otro.
-
-| Paquetes | Superficie propuesta de implementación | División paralela |
+| Frente | Superficie sugerida | Qué se puede dividir |
 |---|---|---|
-| C01 a C07 | Contratos, guía de contribución, CI y mediciones en entornos aislados | Una medición por plataforma, una revisión por contrato y un equipo independiente para el muestreo. |
-| F01 a F09 | `tools/factory/` para coordinación, adaptador sobre `tools/sdk/` | Separar diario, planificación, reservas, transporte, cancelación y publicación. Un dueño de migraciones. |
-| V01 a V05 | Verificador de confianza fuera del workspace del candidato, manifiestos y datos reservados fuera de la distribución | Un agente por escenario, mutación y entorno. El árbitro tiene una identidad independiente. |
-| L01 a L13 | `tools/learning/` para captura y síntesis, ejecutor Blood separado, biblioteca privada por proyecto | Separar mapa, reglas, intérprete, familias, búsqueda de desacuerdos, promoción y compilador. |
-| S01 a S03 | Planificador de candidatos y validez de evidencia dentro del controlador | Un grupo por mecanismo. Compartir el libro de reservas y el contrato de resultado. |
-| U01 a U05 | Puente privado en `src/tui.blood`, vista de monitor, cliente web en `site/src/` | Un integrador de TUI mantiene los cambios compartidos. Probar estados y accesibilidad fuera de la ruta crítica. |
-| I01 a I05 | Adaptadores aislados por fuente y clientes en `tools/sdk/` | Un responsable por proveedor, otro para detección de eventos duplicados y bucles entre fuentes. |
-| R01 a R06 | Transporte sobre `tools/remote/`, `tools/worker/` y servicio separado de la CLI | Un equipo por destino y otro para el plano de control. Misma batería de conformidad para todos. |
-| E01, E02 y G01 a G04 | Instrumentación de ejecución, almacenamiento de evidencia saneada e informes | Paralelizar réplicas con cuotas. Serializar las secuencias donde el aprendizaje de una tarea cambia la siguiente. |
-| P01 a P04 | Empaquetado, guía, sitio, materiales públicos, operación y reversión | Evidencia de plataformas y revisión editorial separadas. Una única autoridad de publicación. |
+| C y E | Contratos, guía de contribución, datos de desarrollo y protocolo reservado fuera del checkout | Un responsable por contrato. El custodio del examen no ayuda a los autores a ajustar soluciones. |
+| F01 a F15 | Controlador en `tools/factory/` y adaptación sobre `tools/sdk/` | Diario, árboles, límites, mediador, decisiones, cancelación y publicación. Un único dueño de las migraciones. F05, F11, F13 y F14 son reutilizables sin cola. |
+| V01 a V05 | Evaluador operativo separado y manifiestos públicos | Por oráculo, mutación y destino aislado. Las pruebas de producto protegidas quedan fuera del proceso del candidato. |
+| L00 a L14 | Captura y síntesis en `tools/learning/`, comprobador local, intérprete Blood y registro por proyecto | Separar avisos, familias, síntesis, controles, compilador y portabilidad. Los adaptadores de L06 a L08 no ven el examen. |
+| S01 a S03 | Planificador y evidencia de candidatos | Probar cada optimización por separado. Medir la combinación en G08 sin bloquear ningún canal local. |
+| U01 a U07 | Puente privado en `src/tui.blood` y vistas en `site/src/` | Un integrador por terminal y web. Separar presentaciones y probarlas sobre eventos simulados antes de conectar. |
+| I00 a I14 | Adaptadores por fuente y clientes de `tools/sdk/` | Un dueño por proveedor o protocolo. Contrato de conformidad común y aislamiento entre conectores. |
+| R01 a R10 | Transporte en `tools/remote/`, `tools/worker/` y servicio de equipo externo al agente | Una rama por destino. Servicio autogestionado con runner propio de referencia. Sin credenciales de terceros puede avanzar toda su ejecución local. |
+| G, P y canales | Integración, informes, soporte, web y distribución | Paralelizar réplicas independientes. Respetar el orden temporal cuando una salida cambie el siguiente ejemplo. |
 
-Las rutas nuevas son destinos propuestos. Antes de cada implementación, delimitar los archivos en su encargo y consultar las instrucciones del repositorio. No crear paquetes, dependencias ni archivos C adicionales. No modificar contratos públicos en `src/`. Si falta una capacidad de plataforma, registrar la limitación y mantener disponible la ruta soportada.
+Los nombres de carpetas nuevas son propuestas. En cada encargo especificar los archivos exactos que se pueden cambiar. Mantener firmas públicas y helpers privados, sin dependencias, paquetes ni archivos C nuevos. Conservar el bucle de espera no bloqueante. Declarar y probar las capacidades opcionales del entorno, incluido Python con SQLite donde corresponda.
 
-### Disciplina de integración
+### Encargo y cierre por agente
 
-1. Al iniciar un paquete, fijar ID, revisión de partida, rutas exclusivas, contrato consumido, pruebas de salida, presupuesto y revisor. Crear rama y worktree separados para el ejecutor. Los agentes de lectura no necesitan copia editable.
-2. Un único escritor por archivo compartido. Entregar cambios de contratos primero y mantener consumidores compatibles con la versión previa. Si varios equipos deben tocar `src/tui.blood`, integrarlos en serie mediante su responsable. Las demás superficies pueden avanzar en paralelo.
-3. Registrar en el coordinador de trabajo el estado, dueño y evidencia. El CSV es una semilla importable. Para evitar conflictos masivos, un solo integrador actualiza su estado si se usa como registro vivo. Estados sugeridos `pendiente`, `en_curso`, `bloqueada`, `en_revision`, `aceptada`, `rechazada`. Las dependencias se separan por espacios y todas son obligatorias.
-4. Una entrega incluye diff mínimo, evidencia de aceptación, consumo, fallos reproducibles, compatibilidad, impacto en datos y ruta de reversión. Usar comprobaciones temporales sin confirmar pruebas ni registros privados en Git. Ejecutar la verificación de integración sobre el árbol combinado. Si cambia la base, renovar la evidencia correspondiente.
-5. Si falta un proveedor, credenciales, cuota o acceso autorizado a un proyecto, avanzar con simuladores declarados. Mantener la certificación real como pendiente. Sustituir un proveedor o cambiar un umbral exige registrar la decisión y volver a ejecutar los controles pertinentes.
-6. Regular el paralelismo por capacidad de revisión, cuotas, saturación de disco, errores de proveedor y colas de integración. Aumentar trabajadores solo mientras mejore la tasa de tareas correctas por unidad de coste. Cancelar ramas duplicadas y medir trabajo desperdiciado.
+1. El integrador registra ID y subtarea, base, worktree, versión del contrato, archivos exclusivos, responsable, revisor distinto del autor, presupuesto y permisos. Separar implementación de arbitraje y publicación.
+2. Entregar ejemplos válidos y fallos esperables. Se permite avanzar con un simulador aislado contra un contrato propuesto. No marcar integración aceptada hasta usar la versión acordada. Coordinar las modificaciones de contratos antes de integrar consumidores.
+3. Reportar diff mínimo, comando de reproducción, evidencia saneada, coste, impacto de versión, resultados negativos y reversión. No confirmar pruebas temporales, datos privados ni claves en Git. Volver a verificar el árbol combinado ante cambios de base.
+4. Usar estados `pendiente`, `en_curso`, `en_revision`, `bloqueada`, `rechazada`, `aceptada`. Una investigación con conclusión negativa puede entregar un informe aceptado. Una prueba simulada no satisface un encargo de certificación real. Ante un cambio incompatible, reabrir las aceptaciones dependientes y suspender habilitaciones afectadas.
+5. Ampliar paralelismo según cuota, tasa de revisión y capacidad del equipo. No usar más workers para ocultar incertidumbre. Las tareas que requieren datos, infraestructura o permisos ausentes conservan su motivo de bloqueo, sin cerrar otras rutas.
 
-## Hitos de integración
+**Ejemplo F02.** Limitar el cambio al adaptador de proceso. Reproducir localmente salida parcial, señal, pregunta, rechazo, precio desconocido y resultado incompatible. El revisor compara contra C02. F12 verifica aparte que ninguna herramienta pueda escribir durante la fase inicial. La respuesta final con esquema por sí sola no protege el árbol.
+
+## Rutas independientes
 
 ```mermaid
 flowchart LR
-  A[Contratos y políticas] --> B[Controlador y verificación]
-  A --> C[Memoria y operaciones]
-  A --> D[Interfaces y conectores]
-  B --> G1[G01 Flujo local]
-  C --> G1
-  D --> G1
-  G1 --> G2[G02 Evaluación integrada]
-  E[Especulación y controles] --> G2
-  G1 --> G3[G03 Flujo de equipo]
-  F[Runners y servicio] --> G3
-  G2 --> G4[G04 Estudio ampliado]
-  G2 --> P1[P01 Resiliencia]
-  G3 --> P1
-  G4 --> P2[P02 Reproducción]
-  P2 --> P3[P03 Comunicación]
-  P1 --> P3
-  P3 --> P4[P04 Distribución]
+  A[Corrección autorizada] --> B[G00 Aviso local]
+  B --> PA1[PA1 Avisos]
+  D[Desarrollo y control F0] --> E[G01 Operación local]
+  E --> PA2[PA2 Operaciones]
+  F[Cola y runner aislado] --> J[G05 Factory local]
+  J --> PF0[PF0 Factory]
+  E --> K[G06 Combinación]
+  J --> K
+  K --> PF1[PF1 Ambas capacidades]
+  K --> G02[G02 Contraste integrado]
+  G02 --> G04[G04 Estudio sellado]
+  J --> G03[G03 Equipo con GitHub]
 ```
 
-| Hito | Prueba que debe presenciar el revisor |
-|---|---|
-| G01 · local | En un proyecto sin configuración se puede programar. Se activa observación, se aprende y revisa una operación, se cambia de modelo, se resuelve un caso inédito, se frena uno ambiguo y se revoca la automatización. El usuario conserva el parche. |
-| G02 · comportamiento integrado | En el mismo punto guardado se bifurcan tres futuros. Se contrastan cuatro configuraciones, los mecanismos optimistas y especulativos, la evolución y el binario opcional. Se publican los costes de todas las variantes en el informe interno. |
-| G03 · equipo | Una tarea externa se procesa con la terminal cerrada. Se pierde un worker, se recupera la tarea, se responde una duda desde otra vista y se produce un único PR. Un intento con permisos revocados falla antes de escribir. |
-| G04 · generalización | El equipo independiente registra resultados sobre repositorios reservados y modelos diferentes. La muestra y los intervalos permiten decidir qué promover, mantener experimental o retirar. Este trabajo puede avanzar mientras se certifica el alojamiento. |
-| P01 a P04 · entrega | Se verifican plataformas y reversión, se permite reproducir resultados, se revisan claims contra evidencia y se decide el canal de cada capacidad. Publicación externa únicamente con aprobación. |
+El diagrama muestra recorridos de producto. El CSV incluye los demás contratos y criterios requeridos. El número de predecesores indica paquetes distintos, sin contar el propio objetivo. No representa horas, personas ni pasos en serie.
 
-Un resultado negativo puede cerrar una investigación con evidencia. No equivale a que la función haya pasado su criterio ni autoriza anunciarla. Cada capacidad del alcance conserva estado, motivo, dueño y acción para desbloquearla. Los datos longitudinales requieren observar revisiones sucesivas. Mil ejecuciones correlacionadas del mismo cambio no sustituyen esa evidencia.
+| Hito | Predecesores | Demostración y límite |
+|---|---:|---|
+| G00 | 11 | Una corrección, un aviso aprobado para el siguiente diff, un caso donde calla y revocación. Sin historial, modelo, intérprete de edición ni cola. |
+| G01 | 27 | Operación local frente a F0, abstención y deriva. Sin mapa estadístico, nube, avisos, exportador ni cola. El usuario puede gestionar permisos y borrado en U02 sin U06. |
+| G05 | 24 | Delegación offline, respuesta en intento nuevo, cancelación y revisión del árbol exacto. Funciona sin aprendizaje. |
+| G06 | 38 | Operación y cola combinadas. Un cambio de contrato invalida la propuesta en vuelo sin conceder permisos nuevos. |
+| G02 y G04 | 43 y 47 | Primero contraste integrado, después evaluación de producto. El equipo que aplica L14 usa una selección temporal de desarrollo sin consultar C04. Ver [validación](validacion.md). |
+| G03, G07 y G09 | Por combinación | GitHub con equipo autogestionado, extensión con Board y aprendizaje compartido con web se certifican según las combinaciones exactas del CSV. |
+
+### Condiciones que dependen del modo de ejecución
+
+El grafo identifica dependencias de implementación. Además, el coordinador comprueba las siguientes condiciones en cada ejecución. Aunque falten, el equipo puede usar entradas locales o simulaciones identificadas para los trabajos que las admitan.
+
+- Ninguna inferencia externa de los auxiliares, incluida una llamada gratuita, sin F10 verificado y autorización de datos y gasto. Si pasa por la cola también requiere F15. Rige para evaluaciones, pruebas de conectores y optimizaciones. El agente ordinario fuera de esos componentes conserva su funcionamiento.
+- G10 y G11 son las pruebas por primera vez en sus respectivos entornos autorizados. No requieren certificarse a sí mismas antes de ensayar. Para ofrecer una combinación en producción exigir su propia evidencia vigente. En I14, un editor ACP exige además I13. Un cliente de terminal necesita el perfil base compatible.
+- El permiso de un proveedor, un contrato aprobado y la identificación del propietario de la cola son condiciones independientes. Nunca enviar información a un destino alternativo por falta de credenciales. Para cada perfil remoto, ejecutar su verificación externa y comprobar la destrucción de los recursos en el destino real.
+- Los casos sintéticos y los controles históricos permiten demostrar un mecanismo. Solo la evidencia natural posterior, verificada y aprobada para ese proyecto, habilita una operación aprendida. Los umbrales del examen global regulan afirmaciones generales de producto.
+
+## Distribución y certificación
+
+P04 mantiene el inventario global de cada fila del CSV y sus excepciones. No hay una barrera universal de salida. C07 define el método de instalación y P01 el protocolo de calidad antes de que existan todos los artefactos. Cada canal los ejecuta **sobre la versión que pretende entregar**. P02 y P03 reúnen investigación y campaña globales. Cada canal trae su propia documentación, evidencia y soporte sin esperar la campaña.
+
+| Canal | Qué probar en su entorno de destino |
+|---|---|
+| PA0 · base | Sin componentes instalados. Usar chat y SDK. Confirmar nombre canónico, arranque, tamaño, memoria, skills y compatibilidad de comandos. |
+| PA1 · avisos | G00 desde una instalación limpia. Persistencia mínima, retirada y borrado sin controlador ni automatización. |
+| PA2 · operaciones | G01 con ejecución aislada y controles de consentimiento propios. Sin evidencia natural suficiente, entregar solo modo de observación experimental, sin activar recetas ni prometer eficacia. |
+| PF0 · fábrica | G05 sin memoria. Comprobar Python y SQLite, denegar si faltan, reanudar intentos e inspeccionar diff tras reiniciar. |
+| PF1 · combinación | G06, derechos diferenciados, asociación del producto aceptado y suspensión de derivados. Para incluir avisos en el mismo paquete comprobar también PA1 y la combinación real. |
+| PT0 · autogestionado | Instalación y baja por equipo, pérdida de runner y restauración con terminal cerrada. Sin exigir interfaz web ni proveedor específico. |
+| PW0 · web | Dos usuarios, dos vistas y una única decisión aplicable. Recuperar eventos, permisos y accesibilidad. Biblioteca compartida solo si se certificó G09. |
+| PS0 · gestionado | Entorno de prueba autorizado con separación de organizaciones, cuotas, operación, soporte, restauración y exportación. Validar región y revocaciones. |
+
+En perfiles locales hacer instalación, uso, reinicio y desinstalación sin red en una máquina limpia con los requisitos declarados. Medir el tamaño de todo lo necesario y distinguir dependencias preexistentes. Simular también ausencia de requisitos, migración y reversión. En servicios, probar pérdida de conectividad, cierre de sesión, coste de recursos, recuperación y destino de datos. Llevar evidencia de preparación por versión. Una modificación del núcleo también exige repetir las comprobaciones del agente base.
+
+**Registro operativo de P04.** Mantener por separado el estado de implementación, el resultado experimental, la conformidad técnica y la autorización de activación. En cada entrada incluir ID de tarea, componente y versión exacta, revisión del núcleo, perfil, combinación, sistema y arquitectura, política y permisos, revisión del verificador, evidencia, responsable, revisor, fecha y caducidad. Estados de conformidad `pendiente`, `simulada`, `certificada`, `bloqueada`, `revocada`. La aprobación para distribuir o activar se registra por actor, destino y versión. Una fila aceptada del backlog nunca concede por sí misma esa aprobación.
+
+I00 normaliza las pruebas externas. I01 a I03, I05 a I07 y los clientes I09 a I14 acreditan superficies independientes. R03, R04 y R07 a R10 acreditan destinos independientes. I08 prueba un espejo de dos fuentes. Dos certificados individuales no prueban interoperabilidad. Para anunciar una combinación adicional, abrir una subtarea específica que reproduzca su flujo, caída y revocación sobre las versiones concretas. Revalidar solo lo afectado por cambios de contrato, política, versión o plataforma. Ante duda, suspender la combinación y recuperar el último conjunto válido sin revivir permisos.
 
 ## Comprobaciones de repositorio
 

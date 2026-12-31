@@ -1,8 +1,10 @@
 # Alpha · Inteligencia que se convierte en software
 
-**Plan de implementación completo.** Rama `alpha`, base `bfb6daa534b2dd88b8367db5b3311a541aa86d83`. Este directorio documenta el diseño, la evidencia previa y el trabajo pendiente. La presencia de un contrato o una pantalla aquí no significa que ya esté implementado.
+**Plan de implementación revisado.** Rama `alpha`, plan auditado `df47b85`, base de producto `bfb6daa534b2dd88b8367db5b3311a541aa86d83`. Este directorio documenta el diseño, la evidencia previa y el trabajo pendiente. La presencia de un contrato o una pantalla aquí no significa que ya esté implementado.
 
 Queremos que una corrección hecha hoy evite trabajo y errores en tickets futuros, incluso cuando cambien la sesión, el modelo o el agente. El proyecto conserva las operaciones que demostraron ser útiles y sabe retirar las que perdieron validez. El usuario empieza programando en la terminal y puede delegar un backlog con los mismos criterios de calidad.
+
+**Primer resultado para el usuario.** Una sola corrección explícita permite proponer un aviso de solo lectura. El usuario revisa la condición, el caso que debe ignorar y el permiso. La próxima vez puede detectar el error sin abrir una fábrica ni habilitar ediciones automáticas.
 
 **La unidad de valor es una tarea nueva resuelta correctamente.** Una entrega puede producir dos cambios independientes. Uno modifica el producto. El otro propone mejorar la manera de construirlo. Aceptar el primero nunca habilita el segundo.
 
@@ -16,9 +18,22 @@ Queremos que una corrección hecha hoy evite trabajo y errores en tickets futuro
 | [Programa de ejecución](programa.md) | Cómo abrir los primeros frentes, repartir archivos, integrar y resolver bloqueos. |
 | [Backlog importable](tareas.csv) | Una fila por paquete de trabajo con ID, dependencias, superficie, responsabilidad, resultado y prueba de aceptación. |
 | [Validación y lanzamiento](validacion.md) | Ensayos, comparaciones, economía, seguridad, criterios de promoción y retirada. |
+| [Resolución de la auditoría](auditoria/resolucion.md) | Trazabilidad de seis bloqueos y diez correcciones, decisiones de revisión y pruebas pendientes. Incluye el [informe original](auditoria/revision.md) con los datos del historial. |
 | [Estudio de memoria](investigacion/memoria.md) y [estudio de fábricas](investigacion/fabrica.md) | Papers, competidores, pilotos locales, datos, límites y referencias originales. |
 
-**Para empezar**, abrir el [primer despacho](programa.md#primer-despacho). Los seis paquetes iniciales cubren base técnica, protocolo, seguridad, evaluación, producto y frecuencia de oportunidades. Los demás se habilitan al aceptar sus dependencias.
+## Primer despacho
+
+El [programa](programa.md#primer-despacho) tiene **106 paquetes de trabajo, siete puntos de partida y ocho canales de entrega**. C01 prepara copias y mediciones. C02 fija el protocolo. C03 define permisos. C04 custodia el examen. C05 prueba la experiencia. C06 mide recurrencia local. E01 fija cómo comparar. Se pueden distribuir ahora mismo. La consulta incluida en el programa calcula qué queda desbloqueado, detecta ámbitos de escritura compartidos y permite filtrar por objetivo.
+
+| Resultado independiente | Objetivo para el equipo | Qué no lo bloquea |
+|---|---|---|
+| Primer aviso local | G00 → PA1 | Historial, síntesis, proveedores y cola. |
+| Operación en copia | G01 → PA2 | Fábrica, avisos, exportación nativa y estudio global. |
+| Delegación local | G05 → PF0 | Aprendizaje, credenciales externas y conectores. |
+| Aprendizaje y delegación juntos | G06 → PF1 | Cloud, tablero, especulación y comparación pública. |
+| Agente base, equipo, web y servicio gestionado | PA0, PT0, PW0 y PS0 | Certificaciones de destinos ajenos al perfil que se entrega. |
+
+El alcance contiene asimismo conectores, optimizaciones, estudios y material de lanzamiento. Cada certificación cubre la combinación ensayada. **Estar implementado, estar autorizado para actuar y haber demostrado ahorro son tres estados distintos.** P04 conserva el inventario completo y los resultados negativos. Los responsables de cada canal deciden qué versión pueden distribuir con evidencia vigente.
 
 ## Decisiones que gobiernan el trabajo
 
@@ -31,9 +46,9 @@ Queremos que una corrección hecha hoy evite trabajo y errores en tickets futuro
 
 ## Qué tiene que pasar de punta a punta
 
-Un equipo corrige la visibilidad de un comando. El agente aprende de ese ejemplo y de otros cambios aprobados. Una operación candidata supera casos independientes, se autoriza en ese proyecto y se reutiliza en tickets inéditos. Otro modelo puede usarla. En una tarea ambigua pide una sola decisión. Si desaparece una tabla a mitad del trabajo, descarta el parche dependiente, conserva evidencia aún válida y vuelve a verificar. El revisor recibe el diff, sus pruebas y el coste real. Puede aprobar el producto, revocar la regla y reconstruir toda la decisión.
+En una copia de estudio, un equipo corrige la visibilidad de un comando. El usuario aprueba un aviso local. En una familia con suficientes usos futuros, el agente aprende de cambios finales aceptados y casos independientes. Una operación candidata supera casos independientes, se autoriza en ese proyecto y se reutiliza en tickets inéditos. Otro modelo puede usarla. Ante una ambigüedad, la fábrica termina el intento de lectura y pide el dato que falta. Solo una respuesta vigente permite un nuevo intento de edición. Si desaparece una tabla a mitad del trabajo, descarta el parche dependiente, conserva evidencia aún válida y vuelve a verificar. El revisor recibe el diff, sus pruebas y el coste real. Puede aprobar el producto, revocar la regla y reconstruir toda la decisión.
 
-El mismo recorrido debe funcionar desde una terminal, desde la cola local y desde un entorno remoto autorizado. El [programa](programa.md) distingue la primera integración de la cobertura completa. **El alcance incluye web, servicio gestionado, ejecución remota, interoperabilidad y evaluación pública.** Ningún hito depende de un número de horas. Se avanza cuando pasan las pruebas correspondientes.
+Demostrar el recorrido combinado desde la terminal, la cola local y un entorno remoto autorizado. Probar también cada capacidad aislada. El historial de comandos sirve para invalidación y el registro de pruebas para contrastar una regla manual. La evidencia de ahorro debe proceder de tareas nuevas. El [programa](programa.md) distingue la primera integración de la cobertura completa. **El alcance incluye web, servicio gestionado, ejecución remota, interoperabilidad y evaluación pública.** Ningún hito depende de un número de horas. Se avanza cuando pasan las pruebas correspondientes.
 
 ## Punto de partida
 
