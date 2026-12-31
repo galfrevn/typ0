@@ -153,3 +153,9 @@ R02 [authenticated team API](team.md) passed six checks per Python version with 
 L09 identifies a minimal disagreement on observed command tuples and checks the caller's exact request separately. Twenty joint synthesis and disagreement tests passed on Python 3.9 and 3.15 with live SQLite capture. The internal command stayed out of the menu. A self-review, missing visibility, non-Boolean approval or withdrawn fact at use prevented selection. Host-owned independent scenarios remain mandatory for contested proposals.
 
 R01 [runner registry](runners.md) now also verifies actual received bytes against bounded manifests via confirm_bytes. Ten local development exercises passed on both Python versions. A second review found a quarantine leak under runner-wide retirement and expired leases consuming slots. Both corrections passed targeted reassignment tests. This checks a serialized in-memory authority term with trusted receipt and cleanup callbacks. No external runner deployment, network transport or physical teardown is certified.
+
+L10 local version lifecycle assigned to the learning worktree after L09. The worker has no access to reserved evaluation material.
+
+I09 and I10 [local clients](adapters.md) completed a real TeamAPI round trip on this host. Four Python scenarios passed on 3.9 and 3.15. Node 24.14.1 also drove a separate Python coordinator over pipes, including receipt replay, catch-up, cancellation and rejection. The coordinator recorded transitions in disposable journals. Neither run certifies independent deployment or third-party provider support.
+
+I11 assigned to the protocol worker for review of the existing POSIX header and an additive bounded control interface.
