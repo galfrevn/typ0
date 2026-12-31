@@ -143,3 +143,5 @@ F06 unlocks F08 composition, F15 delegated mediation, S01 speculation and R01 ru
 I09 Python and I10 Node clients assigned to productfacts and methods. Certification remains pending until independent end-to-end review on the exact transports.
 
 P01 reusable [quality gates](quality.md) are paired with the C07 disposable installation exercise. Eleven checks passed on Python 3.9 and 3.15 across eight profiles including exact ceilings, drift, missing or expired evidence, duplicates and self-review. No platform or package is approved by this result.
+
+L12 [isolated native trial](native.md) completed with no qualifying gain. Keep the interpreter. Both specialized releases of the template matched 12 development fixtures each and rejected the opposite opcode. Cold compilation used a private scratch store after the compiler reported shared cache lease and prune unavailable. The loaded benchmark used a readiness marker in all three instruments, with 41 alternating runs per arm. This is an offline experiment only.
