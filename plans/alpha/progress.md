@@ -87,3 +87,7 @@ F12 passed eight preflight checks and two adversarial regressions on both Python
 V02 passed 18 checks per interpreter for the command study. Only inert candidate bytes enter the evaluator. It holds the verifier and suite outside the candidate, checks the pinned digest and exact artifact manifest and uses a fresh service fixture per invocation. A service crash, unhealthy base or changed protected suite prevents a positive result. The trusted host supplies the service and suite reader. No executable candidate or reserved exam is loaded.
 
 DeepSeek owns V03 (evidence, tools/factory/verdict.py). The independent operational evaluator must bind base, preservation, new behavior, repeatability and the actual delivery identity. No candidate-chosen oracle.
+
+L01 passed ten consent checks and nine additional lineage scenarios on both Python versions. [Local capture](capture.md) retains metadata only. Permission and actor are checked throughout the ancestry. Child retention cannot outlast a parent. Correction-only observations cannot authorize operations. SQL inspection confirmed withdrawal removed dependent rows and links. Only the host may pass confirmed product effects or request withdrawal. After any restore, replay the independent live deletion ledger before access. This does not certify physical erasure.
+
+DeepSeek owns L03 (policies, tools/learning/policies.py) and L02 (research, tools/alpha/history.py). Use development history only. Do not promote a history score to permission.
