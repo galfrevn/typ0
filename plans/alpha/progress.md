@@ -25,3 +25,7 @@ The lead owns mission accounting and the live backlog. The engineering allowance
 An eight-hour local heartbeat was enabled on the integration device. Each due report goes under reports/ and must distinguish verified measurements, unknowns and holds. Recover from Git and the ledger before dispatching after a restart. No releases or deployments.
 
 C03 passed independent review on 2026-12-31. See [purpose grants](policy.md). The security owner tested 13 purposes and 3,152 denials on Python 3.9 and 3.15. Integration repeated 13 approvals and 143 denials including identity substitution, authority uncertainty, expiry and overrun. This is the single-action contract. F14 still owns durable revocation and F05 owns aggregate limits.
+
+C02 passed independent review on 2026-12-31. See [v1 records](protocol.md). Python and Bun agreed across 3,295 frames during development. Integration replayed the two documented jobless events and checked gaps, duplicates, stale events, malformed JSON, escaped duplicate keys, scope, versions and excessive nesting with both consumers. The architecture example passed Job validation. F01 must enforce durable event identity and legal state transitions.
+
+F02 and F14 use the original protocol and security worktrees with the reviewed v1 contracts. Protocol owns tools/factory/process.py and plans/alpha/process.md. Security owns tools/factory/authority.py and plans/alpha/authority.md. Lead reviews both. Local verification only, no spending or destinations.
