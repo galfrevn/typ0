@@ -107,8 +107,12 @@ header{flex:none;display:flex;align-items:center;gap:10px;padding:12px 18px;bord
 .hcwd{color:var(--faint);font:11px var(--mono);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:26vw}
 .hspace{flex:1}
 .meter{font:11px var(--mono);color:var(--faint);white-space:nowrap}
-#scroller{flex:1;overflow-y:auto;min-height:0;scroll-behavior:smooth}
+#scroller{flex:1;overflow-y:auto;min-height:0;scroll-behavior:smooth;overflow-anchor:none}
 #messages{max-width:860px;margin:0 auto;padding:26px 22px 20px;display:flex;flex-direction:column;gap:6px}
+.older-wrap{max-width:860px;margin:14px auto 0;padding:0 22px;text-align:center}
+.older-btn{background:var(--panel);border:1px solid var(--line);color:var(--muted);border-radius:999px;padding:6px 14px;font-size:12px;transition:.15s}
+.older-btn:hover:not(:disabled){border-color:rgba(240,179,91,.45);color:var(--text)}
+.older-btn:disabled{opacity:.55;cursor:default}
 .hero{max-width:860px;margin:0 auto;padding:9vh 24px 0;text-align:center;color:var(--muted)}
 .hero .big{width:56px;height:56px;border-radius:16px;background:#151920;border:1px solid var(--line);display:grid;place-items:center;margin:0 auto 18px}
 .hero .big svg{width:30px;height:30px}
@@ -383,6 +387,7 @@ header{flex:none;display:flex;align-items:center;gap:10px;padding:12px 18px;bord
           <button class="chip" data-say="/compact">Compact context</button>
         </div>
       </div>
+      <div class="older-wrap" id="olderBar" hidden><button class="older-btn" id="olderBtn" type="button">Load older messages</button></div>
       <div id="messages"></div>
     </div>
     <div class="composer-wrap">
@@ -508,7 +513,8 @@ let state={
   favs:favs, commands:[], commandsLoaded:false,
   slashOpen:false, slashItems:[], slashIdx:0, slashPrefix:'',
   pop:null, modelQuery:'', modelIdx:0, modelRows:[],
-  es:null, opened:false, listTimer:0, renderTimer:0
+  es:null, opened:false, listTimer:0, renderTimer:0,
+  olderBefore:0, olderTotal:0, loadingOlder:false, historyGen:0
 };
 try{ state.token=localStorage.getItem(STORE+'_token')||''; }catch(e){}
 
@@ -1188,10 +1194,44 @@ function applySlash(c,submitIfExact){
 // ---- view
 function closeSide(){ $('#side').classList.remove('open'); $('#shade').classList.remove('on'); }
 function resetView(){
+  state.historyGen=(state.historyGen||0)+1;
+  state.olderBefore=0; state.olderTotal=0; state.loadingOlder=false;
+  const ob=$('#olderBar'); if(ob) ob.hidden=true;
   $('#messages').innerHTML=''; state.turnEl=null; state.stream=null; state.calls.clear();
   state.pending=null; state.usage=null; state.running=false; hideModal();
   closePops(); closeSlash();
   updateMeter(); setRunning(false); showHero(true);
+}
+function updateOlderBar(){
+  const bar=$('#olderBar'), btn=$('#olderBtn'); if(!bar||!btn) return;
+  if(!state.olderBefore){ bar.hidden=true; return; }
+  bar.hidden=false;
+  btn.disabled=!!state.loadingOlder;
+  btn.textContent=state.loadingOlder?'Loading older messages…':('Load older messages ('+state.olderBefore+' older)');
+}
+async function loadOlder(){
+  const id=state.sessionId, before=state.olderBefore, gen=state.historyGen;
+  if(!id||!before||state.loadingOlder) return;
+  state.loadingOlder=true; updateOlderBar();
+  const sc=$('#scroller');
+  const oldTop=sc.scrollTop, oldH=sc.scrollHeight;
+  const prevBehavior=sc.style.scrollBehavior;
+  sc.style.scrollBehavior='auto';
+  let moved=false;
+  try{
+    const data=await api('/api/sessions/'+id+'?limit=80&before='+before);
+    if(state.sessionId!==id || gen!==state.historyGen) return;
+    await renderHistory(data.messages||[], true, gen);
+    if(state.sessionId!==id || gen!==state.historyGen) return;
+    state.olderBefore=data.messages_before||0; state.olderTotal=data.message_total||state.olderTotal;
+    state.loadingOlder=false; updateOlderBar();
+    sc.scrollTop=oldTop+Math.max(0, sc.scrollHeight-oldH);
+    moved=true;
+  }catch(e){ if(gen===state.historyGen && e.message!=='Unauthorized') toast(e.message); }
+  finally{
+    if(prevBehavior!==null) sc.style.scrollBehavior=prevBehavior;
+    if(!moved && state.sessionId===id && gen===state.historyGen){ state.loadingOlder=false; updateOlderBar(); }
+  }
 }
 function showHero(on){ $('#hero').style.display=on?'block':'none'; }
 function scrollDown(force){
@@ -1247,6 +1287,24 @@ function addThinking(parent,text,open){
   const b=el('div','body'); b.textContent=text; d.appendChild(b);
   parent.appendChild(d); return b;
 }
+function fillToolBody(rec){
+  const body=rec.body; body.innerHTML='';
+  const start=rec.start||{};
+  const args=typeof start.args==='string'?start.args:JSON.stringify(start.args);
+  let pretty=args; try{ pretty=JSON.stringify(JSON.parse(args),null,2); }catch(e){}
+  if(pretty && pretty!=='{}' && pretty!=='null'){ body.appendChild(el('div','lbl','Input')); body.appendChild(el('pre','args',pretty)); }
+  body.appendChild(el('div','lbl','Output'));
+  const out=el('pre','out');
+  const r=rec.result;
+  if(r) out.textContent=(r.output||'')||(r.ok?'Done.':'Failed.');
+  else out.textContent='Running…';
+  body.appendChild(out);
+  rec.out=out; rec.filled=true;
+}
+function setToolOpen(rec,on){
+  rec.card.classList.toggle('open',on);
+  if(on && !rec.filled) fillToolBody(rec);
+}
 function addToolCard(parent,start,result){
   const card=el('div','tool');
   const head=el('div','thead');
@@ -1259,29 +1317,26 @@ function addToolCard(parent,start,result){
   head.appendChild(tog);
   card.appendChild(head);
   const body=el('div','tbody');
-  const args=typeof start.args==='string'?start.args:JSON.stringify(start.args);
-  let pretty=args; try{ pretty=JSON.stringify(JSON.parse(args),null,2); }catch(e){}
-  if(pretty && pretty!=='{}' && pretty!=='null'){ body.appendChild(el('div','lbl','Input')); body.appendChild(el('pre','args',pretty)); }
-  body.appendChild(el('div','lbl','Output'));
-  const out=el('pre','out'); body.appendChild(out);
   card.appendChild(body);
-  tog.onclick=()=>card.classList.toggle('open');
-  head.onclick=e=>{ if(e.target!==tog) card.classList.toggle('open'); };
   parent.appendChild(card);
-  const rec={card,meta,out,open:false};
+  const rec={card,meta,body,out:null,start,result:null,filled:false,open:false};
+  const toggle=()=>setToolOpen(rec,!card.classList.contains('open'));
+  tog.onclick=toggle;
+  head.onclick=e=>{ if(e.target!==tog) toggle(); };
   if(result) finishCard(rec,result);
   return rec;
 }
 function finishCard(rec,r){
+  rec.result=r;
   const c=rec.card;
   c.classList.remove('running'); c.classList.add(r.ok?'ok':'err');
   let parts=[];
   if(r.label) parts.push(esc(r.label));
   if(r.added||r.removed){ parts.push('<span class="add">+'+ (r.added||0) +'</span> <span class="del">−'+ (r.removed||0) +'</span>'); }
   if(parts.length) rec.meta.innerHTML=parts.join(' ');
-  const text=r.output||'';
-  rec.out.textContent=text|| (r.ok?'Done.':'Failed.');
-  if(!r.ok){ c.classList.add('open'); }
+  if(!r.ok){ rec.card.classList.add('open'); rec.filled=false; }
+  if(rec.filled) fillToolBody(rec);
+  if(c.classList.contains('open') && !rec.filled) fillToolBody(rec);
 }
 function toolResultOf(msg){
   let row={};
@@ -1295,12 +1350,25 @@ function appendUser(text){
   const m=el('div','msg user'); m.appendChild(el('div','bubble',text));
   $('#messages').appendChild(m); scrollDown();
 }
-function renderHistory(msgs){
+const yieldToUI=()=>new Promise(r=>setTimeout(r,0));
+async function renderHistory(msgs,prepend,gen){
   const results={};
   for(const m of msgs) if(m.role==='tool') results[m.call_id]=toolResultOf(m);
+  const container=$('#messages');
+  const anchor=prepend?container.firstChild:null;
+  const appendNode=(node)=>{
+    if(anchor && anchor.parentNode===container) container.insertBefore(node,anchor);
+    else container.appendChild(node);
+  };
+  let batch=0;
   for(const m of msgs){
-    if(m.role==='user') appendUser(m.text||'');
-    else if(m.role==='assistant'){
+    if(gen!==undefined && gen!==state.historyGen) return;
+    if(m.role==='user'){
+      showHero(false);
+      const node=el('div','msg user'); node.appendChild(el('div','bubble',m.text||''));
+      appendNode(node);
+      batch++;
+    } else if(m.role==='assistant'){
       const calls=m.calls||[];
       if(!(m.text&&m.text.trim()) && !(m.reasoning&&m.reasoning.trim()) && !calls.length) continue;
       showHero(false);
@@ -1311,7 +1379,13 @@ function renderHistory(msgs){
         const result=results[call.id];
         addToolCard(turn,{tool_name:call.name,title:callTitle(call.name,call.args,call.args),args:call.args},result||null);
       }
-      $('#messages').appendChild(turn);
+      appendNode(turn);
+      batch++;
+    }
+    if(batch>=12){
+      batch=0;
+      await yieldToUI();
+      if(gen!==undefined && gen!==state.historyGen) return;
     }
   }
 }
@@ -1578,13 +1652,16 @@ async function openSession(id,push){
   if(push!==false) history.pushState({},'', '/s/'+id);
   resetView();
   try{
-    const data=await api('/api/sessions/'+id);
+    const data=await api('/api/sessions/'+id+'?limit=80');
     if(state.sessionId!==id) return;
     state.current=data;
     if(data.cwd){ state.rootCwd=state.rootCwd||data.cwd; chooseProject(data.cwd); }
     setSessionConfigFromData(data);
     updateHeader(); updateControls(); updateMeter();
-    renderHistory(data.messages||[]);
+    state.olderBefore=data.messages_before||0; state.olderTotal=data.message_total||0;
+    await renderHistory(data.messages||[], false, state.historyGen);
+    if(state.sessionId!==id) return;
+    updateOlderBar();
     setRunning(!!data.running);
     if(data.pending){
       if(data.pending.kind==='question') showQuestion(data.pending);
@@ -1602,14 +1679,16 @@ async function reloadCurrent(){
   if(!state.sessionId) return;
   const id=state.sessionId;
   try{
-    const data=await api('/api/sessions/'+id);
+    const data=await api('/api/sessions/'+id+'?limit=80');
     if(state.sessionId!==id) return;
     resetView();
     state.current=data;
     if(data.cwd){ state.rootCwd=state.rootCwd||data.cwd; chooseProject(data.cwd); }
     setSessionConfigFromData(data);
     state.usage={used:data.used||0,size:data.context||0,cost:data.cost||0};
-    renderHistory(data.messages||[]); updateHeader(); updateControls(); updateMeter();
+    state.olderBefore=data.messages_before||0; state.olderTotal=data.message_total||0;
+    await renderHistory(data.messages||[], false, state.historyGen);
+    updateOlderBar(); updateHeader(); updateControls(); updateMeter();
     setRunning(!!data.running);
     if(data.pending){ if(data.pending.kind==='question') showQuestion(data.pending); else showPermission(data.pending); }
     scrollDown(true);
@@ -1718,6 +1797,7 @@ $('#addproj').onclick=()=>{
   });
 };
 $('#fsCancel').onclick=closeFs;
+$('#olderBtn').onclick=loadOlder;
 $('#fsPick').onclick=useFsFolder;
 $('#fsUp').onclick=()=>{ if(state.fsListing&&state.fsListing.parent) loadFs(state.fsListing.parent); };
 $('#fsGo').onclick=()=>loadFs($('#fsPath').value.trim()||'~');

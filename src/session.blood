@@ -197,6 +197,98 @@ pub fn load(id: str) -> Option<Vec<app.types.Msg>> needs { std.sys.Fs, std.sys.E
     .Some(msgs)
 }
 
+/// One page of a saved session, read without parsing messages outside it.
+pub struct Page {
+    pub messages: Vec<app.types.Msg>
+    pub total: u64
+    pub before: u64
+    pub model: str
+    pub spent: u64
+    pub tokens: u64
+}
+
+/// Reads at most `limit` display messages before `before` (or the newest when !use_before), counting without parsing the rest.
+@overflow(wrap)
+pub fn page(id: str, limit: u64, before: u64, use_before: bool) -> Option<Page> needs { std.sys.Fs, std.sys.Env } {
+    if bad_id(id) { return .None }
+    let .Some(path) = file_path(id) else { return .None }
+    let bytes: Vec<u8> = std.sys.Fs.read(path) ?? return .None
+    let all: str = std.text.from_utf8_lossy(bytes.view_of())
+    let total: u64 = 0
+    let bytes_total: u64 = 0
+    let model = ""
+    let spent: u64 = 0
+    let first = true
+    for line in all.split("\n") {
+        if first {
+            first = false
+            continue
+        }
+        if "$line\n" == RESTART {
+            total = 0
+            bytes_total = 0
+        } else if line.is_empty() {
+            continue
+        } else if line.starts_with(NOTE) {
+            if app.json.text_at(line, "model") is .Some(v) { model = v.clone() }
+            if app.json.num_at(line, "spent") is .Some(v) { spent = v }
+        } else if line.contains("\0") {
+            break
+        } else {
+            total += 1
+            bytes_total += line.len()
+        }
+    }
+    let end: u64 = if use_before && before < total { before } else { total }
+    let start0: u64 = if limit > 0 && end > limit { end - limit } else { 0 }
+    let start: u64 = start0
+    let moving = true
+    while moving && start > 0 {
+        let want = start
+        let idx: u64 = 0
+        let first = true
+        let role = ""
+        for line in all.split("\n") {
+            if first {
+                first = false
+                continue
+            }
+            if "$line\n" == RESTART {
+                idx = 0
+                continue
+            }
+            if line.is_empty() || line.starts_with(NOTE) { continue }
+            if line.contains("\0") { break }
+            if idx == want {
+                role = app.json.text_at(line, "role") ?? ""
+                break
+            }
+            idx += 1
+        }
+        if role == "tool" { start -= 1 } else { moving = false }
+    }
+    let msgs: Vec<app.types.Msg> = []
+    let idx2: u64 = 0
+    let first = true
+    for line in all.split("\n") {
+        if first {
+            first = false
+            continue
+        }
+        if "$line\n" == RESTART {
+            idx2 = 0
+            continue
+        }
+        if line.is_empty() || line.starts_with(NOTE) { continue }
+        if line.contains("\0") { break }
+        if idx2 >= start && idx2 < end {
+            if parse_line(line) is .Some(m) { msgs.push(m) }
+        }
+        idx2 += 1
+    }
+    .Some(Page { messages: msgs, total: total, before: start, model: model, spent: spent, tokens: bytes_total * 10 / 36 })
+}
+
 /// When the session was saved last, in nanoseconds.
 pub fn saved_at(id: str) -> u64 needs { std.sys.Fs, std.sys.Env } {
     let st = std.sys.Fs.stat(file_path(id) ?? return 0) ?? return 0

@@ -208,7 +208,7 @@ priv fn handle(mut s: Server, rid: i32) needs { app.sys.C, std.sys.Fs, std.sys.E
             let id = rest[0..rest.len() - 7].clone()
             set_config(mut s, rid, id)
         } else if method == "GET" && !rest.contains("/") {
-            session_state(mut s, rid, rest.clone())
+            session_state(mut s, rid, rest.clone(), query)
         } else {
             respond_error(rid, 404, "not found")
         }
@@ -864,13 +864,63 @@ priv fn create_session(mut s: Server, rid: i32) needs { app.sys.C, std.sys.Fs, s
 }
 
 @overflow(wrap)
-priv fn session_state(mut s: Server, rid: i32, id: str) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
-    let .Some(i) = open_live(mut s, id) else {
-        respond_error(rid, 404, "no such session")
+priv fn session_state(mut s: Server, rid: i32, id: str, query: str) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    let limit_raw = query_value(query, "limit")
+    let limited = !limit_raw.is_empty()
+    let limit: u64 = if limited {
+        let n = std.text.parse_u64(limit_raw) ?? 80
+        if n < 1 { 1 } else if n > 400 { 400 } else { n }
+    } else { 0 }
+    let before_raw = query_value(query, "before")
+    let use_before = limited && !before_raw.is_empty()
+    let before = if use_before { std.text.parse_u64(before_raw) ?? 0 } else { 0 }
+    if find_live(s, id) is .None {
+        if !valid_id(id) { respond_error(rid, 404, "no such session"); return }
+        let .Some(pg) = app.session.page(id, limit, before, use_before) else {
+            respond_error(rid, 404, "no such session")
+            return
+        }
+        let .Some(info) = app.session.info(id) else {
+            respond_error(rid, 404, "no such session")
+            return
+        }
+        let model = if pg.model.is_empty() { s.cfg.model.clone() } else { pg.model.clone() }
+        let out = app.record.open()
+        app.record.text(mut out, "id", info.id)
+        app.record.text(mut out, "title", info.title)
+        app.record.text(mut out, "cwd", info.cwd)
+        app.record.flag(mut out, "running", false)
+        app.record.text(mut out, "model", model)
+        app.record.text(mut out, "effort", s.cfg.effort)
+        app.record.text(mut out, "mode", mode_choice(s.cfg.mode))
+        app.record.number(mut out, "context", s.catalog.context_of(model))
+        app.record.number(mut out, "used", pg.tokens)
+        app.record.number(mut out, "cost", pg.spent)
+        app.record.number(mut out, "message_total", pg.total)
+        app.record.number(mut out, "messages_before", pg.before)
+        app.record.flag(mut out, "has_more", pg.before > 0)
+        let msgs = messages_list(pg.messages, 0, pg.messages.len())
+        app.record.raw(mut out, "messages", msgs)
+        respond_json(rid, 200, mut out)
         return
     }
+    let .Some(i) = find_live(s, id) else { return }
     let x = s.sessions[i]
     let title = live_title(x)
+    let total = display_total(x)
+    let eff_limit: u64 = if limited { limit } else { total }
+    let end: u64 = if use_before && before < total { before } else { total }
+    let start0: u64 = if end > eff_limit { end - eff_limit } else { 0 }
+    let start: u64 = start0
+    if limited {
+        let moving = true
+        while moving && start > 0 {
+            match role_at(x, start) {
+                .Some(r) => { if r == .Tool { start -= 1 } else { moving = false } }
+                .None => { moving = false }
+            }
+        }
+    }
     let out = app.record.open()
     app.record.text(mut out, "id", x.agent.session)
     app.record.text(mut out, "title", title)
@@ -882,8 +932,11 @@ priv fn session_state(mut s: Server, rid: i32, id: str) needs { app.sys.C, std.s
     app.record.number(mut out, "context", x.agent.context)
     app.record.number(mut out, "used", app.compact.estimate(x.agent.msgs))
     app.record.number(mut out, "cost", x.cost + x.agent.used.cost)
+    app.record.number(mut out, "message_total", total)
+    app.record.number(mut out, "messages_before", start)
+    app.record.flag(mut out, "has_more", start > 0)
     if !x.pending_json.is_empty() { app.record.raw(mut out, "pending", x.pending_json) }
-    let msgs = messages_json(x)
+    let msgs = messages_list(x.agent.msgs, start, end)
     app.record.raw(mut out, "messages", msgs)
     respond_json(rid, 200, mut out)
 }
@@ -899,13 +952,35 @@ priv fn live_title(x: Live) -> str {
     ""
 }
 
+priv fn display_total(x: Live) -> u64 {
+    let n: u64 = 0
+    for m in x.agent.msgs {
+        if m.role != .System { n += 1 }
+    }
+    n
+}
+
+priv fn role_at(x: Live, want: u64) -> Option<app.types.Role> {
+    let n: u64 = 0
+    for m in x.agent.msgs {
+        if m.role == .System { continue }
+        if n == want { return .Some(m.role) }
+        n += 1
+    }
+    .None
+}
+
 @overflow(wrap)
-priv fn messages_json(x: Live) -> str {
+priv fn messages_list(msgs: Vec<app.types.Msg>, start: u64, end: u64) -> str {
     let out = std.bytes.Bytes.with_capacity(1024)
     out.push_byte('[')
     let first = true
-    for m in x.agent.msgs {
+    let idx: u64 = 0
+    for m in msgs {
         if m.role == .System { continue }
+        let here = idx
+        idx += 1
+        if here < start || here >= end { continue }
         if !first { out.push_byte(',') }
         first = false
         let item = app.record.open()
