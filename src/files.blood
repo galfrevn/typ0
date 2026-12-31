@@ -308,6 +308,11 @@ priv fn Undo.show(mut u: Undo, j: Job) -> app.types.ToolResult needs { std.sys.F
             out.push_str("[outline]\n${rows}[first 80 lines]\n")
         }
     }
+    // Keep line numbers for ranges and partial reads.
+    if out.len() == 0 && spans.is_empty() && offset == 1 && total > 3 && total <= limit &&
+        body.len() + 32 <= READ_MAX_BYTES && !body.contains("\r") {
+        return j.done("$total lines\n$body", j.label.clone())
+    }
     let pos: u64 = 0
     let line: u64 = 0
     let shown: u64 = 0
@@ -416,9 +421,12 @@ priv fn Undo.change(mut u: Undo, mut j: Job) -> app.types.ToolResult needs { app
     let stat = app.diff.stat(j.old, j.next)
     let label = "${if writes { "Wrote" } else { "Edited" }} ${j.rel}"
     let out = "${if writes { j.note } else { "" }}$label\n${app.diff.unified(j.old, j.next, j.rel)}"
-    if !writes && !j.note.is_empty() { out = "$out${j.note}The edit is done, these changes are kept.\n" }
     let warning = app.syntax.quick(j.rel, j.old, j.next)
-    if !warning.is_empty() { out = "$out${if out.ends_with("\n") { "" } else { "\n" }}$warning\n" }
+    if (!writes && !j.note.is_empty()) || !warning.is_empty() {
+        out.push("\n")
+        if !writes && !j.note.is_empty() { out.push("${j.note}The edit is done, these changes are kept.\n") }
+        if !warning.is_empty() { out.push("$warning\n") }
+    }
     label = if existed { "$label +${stat.added}/-${stat.removed}" } else { "$label +${stat.added}" }
     app.types.ToolResult { ok: true, output: out, act: j.act, label: label, added: stat.added, removed: stat.removed, path: j.target.clone() }
 }

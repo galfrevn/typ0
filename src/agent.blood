@@ -1364,11 +1364,11 @@ priv fn agent_append_tool_results(mut a: Agent) needs { app.sys.C } {
             "Interrupted by the user".clone()
         }
         if a.calls[i].follows {
-            let command = app.json.text_at(a.calls[i].args, "command") ?? ""
             let at = a.msgs.len() - 1
             let text = std.mem.take(mut a.msgs[at].text)
             if !text.ends_with("\n") { text.push("\n") }
-            text.push("$$ $command\n$output")
+            text.push("then:\n")
+            text.push(output)
             a.msgs[at].text = text
             continue
         }
@@ -1382,19 +1382,14 @@ priv fn agent_append_tool_results(mut a: Agent) needs { app.sys.C } {
     }
 }
 
-/// The diff of a written file is for the screen: the model has just sent that text.
+/// The model sent the change. Keep the diff for the screen and send back any notes.
 priv fn agent_model_output(r: app.types.ToolResult) -> str {
-    if r.ok && r.act == .Edit { return app.shell.brief(r.output) }
-    if !r.ok || r.act != .Write { return r.output.clone() }
+    if !r.ok || (r.act != .Write && r.act != .Edit) { return r.output.clone() }
     let from = r.output.find("\n--- ") ?? return r.output.clone()
     let out = "${r.output[0..from]} (+${r.added} -${r.removed})"
-    // A syntax warning comes after the diff, and no line of a diff starts with a letter.
-    let end = r.output.len() - (if r.output.ends_with("\n") { 1 } else { 0 })
-    let last: view str = r.output[(r.output[0..end].rfind("\n") ?? 0) + 1..end]
-    if last.len() > 0 && last.byte(0) != '+' && last.byte(0) != '-' && last.byte(0) != ' ' && last.byte(0) != '@' && last.byte(0) != '\\' {
-        out.push("\n")
-        out.push(last)
-    }
+    // Every line of a unified diff has a prefix, even an empty one.
+    let at = r.output.find_from("\n\n", from) ?? return out
+    out.push(app.shell.brief(r.output[at + 1..].clone()))
     out
 }
 
