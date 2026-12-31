@@ -125,3 +125,9 @@ L05 belongs to runtime (tools/learning/synthesis.py) and L12 to performance (too
 I00 and I04 assigned to independent OpenRouter workers in custody and protocol. External certifications require real evidence for each exact combination.
 
 I04 defines the common [client contract](clients.md) for the v1 protocol and native supervised requests. Seven temporary client simulations passed on Python 3.9 and 3.15 for create and cancel, jobless abstention, denial, unsupported versions and actions, forged scope, cursor recovery and conflicting replay. External adapters remain uncertified.
+
+P04 inventory and R02 authenticated team ingress are assigned to the methods and journal worktrees. The team boundary will be tested locally with independent tenant stores.
+
+P01 assigned to the product worktree for the profile matrix and independent clean-install criteria.
+
+P04 inventory reads the current backlog and a separate optional trusted evidence array. Run `python3 -I -B tools/alpha/inventory.py plans/alpha/tareas.csv` to see all 106 IDs and eight profile closures. The 13 checks passed under Python 3.9 and 3.15, including cyclic or incomplete inputs, adverse results and two platforms for one task. No signed distribution decisions have been supplied. The default view therefore flags all 106 as missing release evidence and confers no authority.
