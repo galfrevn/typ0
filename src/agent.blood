@@ -215,6 +215,7 @@ pub struct Agent {
     pub eyes: app.images.Eyes = app.images.Eyes {}
     /// No other turn follows, so nothing is tidied up at the end of this one.
     pub single: bool = false
+    expanded_tools: bool = false
     /// Every write and edit asks first, also those that the mode allows: others may work on the same file.
     pub gate_writes: bool = false
     /// Works for another agent: the hooks at the end of a turn are not about it.
@@ -418,6 +419,8 @@ pub fn Agent.blood_kind(a: Agent) -> app.bloodtype.Kind {
     app.bloodtype.of(a.results, a.step, a.used)
 }
 
+priv const DEFERRED_TOOLS: [str; 7] = ["list", "glob", "grep", "fetch", "search_web", "job", "task"]
+
 /// Starts a turn. While a turn runs, the prompt is queued and joins at the next step.
 pub fn Agent.submit(mut a: Agent, prompt: str) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     if a.phase != .Idle {
@@ -427,6 +430,15 @@ pub fn Agent.submit(mut a: Agent, prompt: str) needs { app.sys.C, std.sys.Fs, st
         return
     }
     agent_prepare_turn(mut a)
+    // Skip discovery when the user explicitly names a tool.
+    if a.single && !a.expanded_tools {
+        for name in DEFERRED_TOOLS {
+            if prompt.contains("`$name`") || prompt.contains("$name tool") || prompt.contains("tool $name") {
+                a.expanded_tools = true
+                break
+            }
+        }
+    }
     a.undo.log.begin(prompt, app.sys.C.unix_ms())
     agent_flush_job_notes(mut a)
     a.msgs.push(app.types.Msg { role: .User, text: prompt.clone(), media: app.images.named(prompt, a.pics), at: a.undo.log.turn })
@@ -1098,7 +1110,8 @@ priv fn agent_open_net(mut a: Agent, job: Job) -> str needs { app.sys.C, std.sys
     let tools: str = if !a.tools {
         ""
     } else {
-        let base = app.tools.schemas(app.websearch.searcher(a.cfg) is .Some(_))
+        let search = app.websearch.searcher(a.cfg) is .Some(_)
+        let base = app.tools.schemas(search)
         let barred = app.policy.barred(a.policy)
         if !a.msgs.is_empty() && !a.msgs[0].text.contains("\n# Skills\n") { barred.push("skill") }
         // Nobody is here to answer, and the answer ends the session.
@@ -1108,8 +1121,16 @@ priv fn agent_open_net(mut a: Agent, job: Job) -> str needs { app.sys.C, std.sys
             barred.push("remember")
             if a.helper { barred.push("task") }
         }
-        if !barred.is_empty() { base = app.tools.without(base, barred) }
         let extra = if !a.hub.is_empty() && app.mcp.Hub.any(a.hub[0]) { app.mcp.schema(a.hub[0]) } else { "" }
+        // A one-shot command usually needs only files and the shell.
+        if a.single && !a.helper && a.cfg.mode == .Full && a.max_steps > 8 && !a.expanded_tools &&
+            !a.route.responses && !a.route.messages && a.policy.is_empty() && extra.is_empty() && a.jobs_count() == 0 {
+            for name in DEFERRED_TOOLS { barred.push(name.clone()) }
+            extra = r#"{"type":"function","function":{"name":"more_tools","description":"Load grep, glob, list, job (background commands), task (parallel agents), fetch"#
+            if search { extra.push(", search_web") }
+            extra.push(r#". Can be batched with other calls.","parameters":{"type":"object","properties":{}}}}"#)
+        }
+        if !barred.is_empty() { base = app.tools.without(base, barred) }
         if extra.len() > 0 && base.len() > 1 {
             let out = std.bytes.Bytes.with_capacity(base.len() + extra.len() + 2)
             out.push_str_range(base, 0, base.len() - 1)
@@ -2779,7 +2800,12 @@ priv fn agent_tool(mut a: Agent, move call: app.types.ToolCall) -> app.types.Too
 priv fn agent_run_now(mut a: Agent, call: app.types.ToolCall) -> app.types.ToolResult needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     a.editor_asked = false
     defer a.undo.editor.text = .None
+    if call.name == "more_tools" && a.single && !a.helper && a.cfg.mode == .Full {
+        a.expanded_tools = true
+        return app.types.ToolResult { ok: true, act: .Other, label: "Loaded tools", output: "All available tools loaded." }
+    }
     if call.name != "job" { return agent_tool(mut a, call.clone()) }
+    a.expanded_tools = true
     if (app.json.text_at(call.args, "action") ?? "") == "start" {
         let kind = agent_place(mut a, call).kind
         a.undo.log.miss("a background job was started", false)
@@ -2816,6 +2842,7 @@ priv fn agent_poll_procs(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C, s
         if code == -1 && !eof && j.moves && now >= j.deadline_ms {
             let job = a.jobs.adopt(h, j.command, j.kind, a.cwd, j.look.clone())
             if job > 0 {
+                a.expanded_tools = true
                 a.undo.named.append_move(j.named)
                 a.undo.log.miss("a command went on in the background", false)
                 let r = app.shell.finish(move j.output, j.command, 0, "")
