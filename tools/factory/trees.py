@@ -13,6 +13,9 @@ class Build:
     view: tuple
     delivery: tuple
     identity: tuple
+    paths: frozenset = None
+    hunks: tuple = None
+    patches: tuple = None
 
 
 def _digest(domain, value):
@@ -174,4 +177,24 @@ def build(base, paths, hunks, patches, *, head, destination, policy, verifier):
         _digest("patches", patches),
         _digest("delivery", full_delivery),
     )
-    return Build(view_tree, full_delivery, identity)
+    return Build(view_tree, full_delivery, identity, paths, hunks, patches)
+
+
+def reproduce(base, candidate):
+    if not isinstance(candidate, Build):
+        return False
+    try:
+        head, destination, policy, verifier = candidate.identity[:4]
+        rebuilt = build(
+            base,
+            candidate.paths,
+            candidate.hunks,
+            candidate.patches,
+            head=head,
+            destination=destination,
+            policy=policy,
+            verifier=verifier,
+        )
+        return rebuilt == candidate
+    except BaseException:
+        return False
