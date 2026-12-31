@@ -1,0 +1,200 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Project decisions</title>
+<style>
+:root{--ink:#16211b;--ink2:#44514a;--ivory:#f7f4ea;--card:#fffdf6;--line:#d9d4c3;--green:#1c6b4f;--green2:#e4f2ea;--warn:#8a5a12;--warnbg:#fbf0da;--bad:#9a2b2b;--badbg:#fbe9e9}
+*{box-sizing:border-box}
+body{margin:0;background:var(--ivory);color:var(--ink);font:16px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+header{border-bottom:1px solid var(--line);padding:24px 20px 16px;max-width:960px;margin:0 auto}
+h1{font-size:1.9rem;margin:0 0 4px;letter-spacing:-.02em}
+.sub{color:var(--ink2);font-size:.95rem}
+.badge{display:inline-block;background:var(--green);color:#fff;font-size:.72rem;font-weight:700;letter-spacing:.08em;text-transform:uppercase;padding:3px 10px;border-radius:999px;margin-bottom:8px}
+main{max-width:960px;margin:0 auto;padding:0 20px 48px}
+nav{display:flex;flex-wrap:wrap;gap:8px;margin:18px 0;border-bottom:1px solid var(--line);padding-bottom:14px}
+nav button{font:inherit;font-weight:600;background:var(--card);border:1px solid var(--line);color:var(--ink);padding:8px 16px;border-radius:8px;cursor:pointer}
+nav button[aria-selected="true"]{background:var(--ink);color:var(--ivory);border-color:var(--ink)}
+nav button:focus-visible,button:focus-visible,select:focus-visible,textarea:focus-visible{outline:3px solid var(--green);outline-offset:2px}
+section[role="tabpanel"]{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:24px}
+h2{font-size:1.25rem;margin:0 0 4px}
+h3{font-size:.95rem;margin:20px 0 6px;text-transform:uppercase;letter-spacing:.06em;color:var(--ink2)}
+p{margin:8px 0}
+code,pre{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:.88em}
+pre{background:var(--ivory);border:1px solid var(--line);border-radius:8px;padding:10px 12px;overflow-x:auto;margin:8px 0;white-space:pre-wrap}
+.actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:14px}
+button.act{font:inherit;font-weight:600;background:var(--green);color:#fff;border:0;padding:8px 16px;border-radius:8px;cursor:pointer}
+button.act.ghost{background:transparent;color:var(--green);border:1px solid var(--green)}
+button.act.danger{background:transparent;color:var(--bad);border:1px solid var(--bad)}
+.act:disabled{opacity:.45;cursor:not-allowed}
+.status{border-left:4px solid var(--green);background:var(--green2);padding:10px 14px;border-radius:0 8px 8px 0;margin:14px 0}
+.status.warn{border-color:var(--warn);background:var(--warnbg)}
+.status.bad{border-color:var(--bad);background:var(--badbg)}
+.status.neutral{border-color:var(--line);background:var(--ivory);color:var(--ink2)}
+.muted{color:var(--ink2);font-size:.9rem}
+fieldset{border:1px solid var(--line);border-radius:8px;padding:12px 14px;margin:12px 0}
+legend{font-weight:600;padding:0 6px}
+label.opt{display:block;padding:5px 0;cursor:pointer}
+textarea{width:100%;font:inherit;border:1px solid var(--line);border-radius:8px;padding:10px;background:var(--ivory);color:var(--ink);resize:vertical;min-height:72px}
+select{font:inherit;padding:7px 10px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:var(--ink)}
+.row{display:flex;gap:8px;margin-top:10px}
+.add{color:var(--green)}.del{color:var(--bad)}
+</style>
+</head>
+<body>
+<header>
+<span class="badge">Local simulation</span>
+<h1>Project decisions</h1>
+<p class="sub">Four independent offline journeys for a coding assistant. Nothing leaves this page. Each tab keeps its own state and can be reset.</p>
+</header>
+<main>
+<nav role="tablist" aria-label="Journeys">
+<button role="tab" id="t1" aria-controls="p1" aria-selected="true">1 Correction</button>
+<button role="tab" id="t2" aria-controls="p2" aria-selected="false">2 Operations</button>
+<button role="tab" id="t3" aria-controls="p3" aria-selected="false">3 Delegate</button>
+<button role="tab" id="t4" aria-controls="p4" aria-selected="false">4 Team inbox</button>
+</nav>
+<section role="tabpanel" id="p1" aria-labelledby="t1" tabindex="0"></section>
+<section role="tabpanel" id="p2" aria-labelledby="t2" hidden tabindex="0"></section>
+<section role="tabpanel" id="p3" aria-labelledby="t3" hidden tabindex="0"></section>
+<section role="tabpanel" id="p4" aria-labelledby="t4" hidden tabindex="0"></section>
+</main>
+<script>
+const el=(t,c,x)=>{const n=document.createElement(t);if(c)n.className=c;if(x!=null)n.textContent=x;return n};
+const btn=(l,a,cl='act')=>{const b=el('button',cl,l);b.type='button';b.addEventListener('click',a);return b};
+const act=(p,list)=>{const d=el('div','actions');list.forEach(x=>d.appendChild(x));p.appendChild(d)};
+const S={
+ corr:{s:'review'},
+ ops:{s:'shadow'},
+ del:{s:'edit',mem:false,sum:'register /inspect',askMode:null,stale:false},
+ team:{s:'offline'}
+};
+const set=(k,v)=>{Object.assign(S[k],v);render(k)};
+function traceDiff(p){
+ p.appendChild(el('p',null,'Help lists /trace marked internal.'));
+ const pre=el('pre');pre.appendChild(el('span','del','- /trace (internal, preview only)'));pre.appendChild(document.createTextNode('\n'));pre.appendChild(el('span','add','+ /report (public)'));p.appendChild(pre);
+}
+function render(k){
+ const p=document.getElementById('p'+(k=='corr'?1:k=='ops'?2:k=='del'?3:4));p.textContent='';
+ const st=S[k];
+ if(k=='corr'){
+  p.appendChild(el('h2',null,'Correction'));p.appendChild(el('p','muted','Fix a wrong internal listing before alerts can be enabled.'));
+  if(st.s=='review'||st.s=='rejected'){
+   traceDiff(p);
+   if(st.s=='rejected')p.appendChild(el('div','status warn','Correction rejected. Item stays as listed.'));
+   act(p,[btn('Accept correction (product only)',()=>set('corr',{s:'accepted'})),btn('Reject correction',()=>set('corr',{s:'rejected'}),'act ghost')]);
+  }
+  if(st.s=='accepted'){
+   p.appendChild(el('div','status','Correction accepted for product only. Help now lists /report.'));
+   p.appendChild(el('h3',null,'Read only alert preview'));
+   p.appendChild(el('p',null,'Predicate: alert when help text marks a command as internal.'));
+   p.appendChild(el('h3',null,'Safe case'));
+   p.appendChild(el('pre',null,'/report public, alerts stay silent'));
+   p.appendChild(el('h3',null,'Triggering case'));
+   p.appendChild(el('pre',null,'/audit (internal, help line 14) is flagged by the predicate'));
+   act(p,[btn('Enable for this project',()=>set('corr',{s:'enabled'})),btn('Dismiss preview',()=>set('corr',{s:'dismissed'}),'act ghost')]);
+  }
+  if(st.s=='dismissed'){p.appendChild(el('div','status neutral','Preview dismissed. Alerts remain off.'));act(p,[btn('Restart',()=>set('corr',{s:'review'}),'act ghost')])}
+  if(st.s=='enabled'){
+   p.appendChild(el('div','status warn','Alerts active for this project.'));
+   p.appendChild(el('h3',null,'Next diff conditions'));
+   const fs=el('fieldset');fs.appendChild(el('legend',null,'Select a condition to simulate'));
+   [['internal','Internal /audit in help alerts line 14 origin trace'],['public','Correct public /report stays silent'],['missing','Missing visibility inconclusive'],['drift','Schema drift suspends']].forEach(([v,l])=>{const lab=el('label','opt');const r=el('input');r.type='radio';r.name='cc';r.value=v;r.checked=st.cond==v;r.addEventListener('change',()=>set('corr',{cond:v}));lab.appendChild(r);lab.appendChild(document.createTextNode(' '+l));fs.appendChild(lab)});
+   p.appendChild(fs);
+   if(st.cond) p.appendChild(el('div','status '+(st.cond=='public'?'neutral':'warn'),{internal:'Alert fires. Internal /audit surfaced at line 14.',public:'Silent. Public /report is correct.',missing:'Inconclusive. Visibility field missing.',drift:'Alerts suspended. Schema drift detected. No further simulation.'}[st.cond]));
+   act(p,[btn('Revoke alerts',()=>set('corr',{s:'stopped'}),'act danger'),btn('Delete alert config',()=>set('corr',{s:'stopped'}),'act danger')]);
+  }
+  if(st.s=='stopped'){p.appendChild(el('div','status neutral','Alerts stopped and config removed.'));act(p,[btn('Restart',()=>set('corr',{s:'review'}),'act ghost')])}
+ }
+ if(k=='ops'){
+  p.appendChild(el('h2',null,'Operations'));p.appendChild(el('p','muted','Promotion requires evidence, independent review and cost comparison.'));
+  if(st.s=='shadow'){
+   p.appendChild(el('div','status warn','register_command v1 in shadow mode.'));
+   p.appendChild(el('p',null,'Evidence: 3 of 5 later positives, 2 of 10 required negatives.'));
+   p.appendChild(el('p',null,'Cost: unknown, no dollar value.'));
+   p.appendChild(el('pre',null,'wrong alias: /trace -> /audit'));
+   const b=btn('Promote',null,'act ghost');b.disabled=true;act(p,[b]);
+   p.appendChild(el('p','muted','Promotion blocked.'));
+   act(p,[btn('Switch to separate simulated qualified v2',()=>set('ops',{s:'v2'})),btn('Restart',()=>set('ops',{s:'shadow'}),'act ghost')]);
+  }
+  if(st.s=='v2'){
+   p.appendChild(el('div','status','Separate qualified v2. Simulated data: five positives and ten real negatives. Independent review passed. Cost 0.00 vs manual control 1.20 per run.'));
+   act(p,[btn('Allow proposals',()=>set('ops',{s:'allowed'})),btn('Restart',()=>set('ops',{s:'shadow'}),'act ghost')]);
+  }
+  if(st.s=='allowed'){
+   p.appendChild(el('div','status warn','Proposals allowed. No publication.'));
+   act(p,[btn('Run in copy',()=>set('ops',{s:'running'})),btn('Pause',()=>set('ops',{s:'paused'}),'act ghost'),btn('Revoke',()=>set('ops',{s:'revoked'}),'act danger'),btn('Delete',()=>set('ops',{s:'stopped'}),'act danger')]);
+  }
+  if(st.s=='running'){p.appendChild(el('div','status','Running in copy. No publication.'));act(p,[btn('Pause',()=>set('ops',{s:'paused'}),'act ghost'),btn('Revoke',()=>set('ops',{s:'revoked'}),'act danger'),btn('Delete',()=>set('ops',{s:'stopped'}),'act danger')])}
+  if(st.s=='paused'||st.s=='revoked'||st.s=='stopped'){p.appendChild(el('div','status neutral',{paused:'Paused. No publication. Run stopped in copy.',revoked:'Revoked. Operations halted and config kept.',stopped:'Deleted. Config removed.'}[st.s]));act(p,[btn('Restart',()=>set('ops',{s:'shadow'}),'act ghost')])}
+ }
+ if(k=='del'){
+  p.appendChild(el('h2',null,'Delegate'));p.appendChild(el('p','muted','Local only. No publication and no model budget.'));
+  if(st.s=='edit'){
+   p.appendChild(el('h3',null,'Editable summary'));
+   const ta=el('textarea');ta.setAttribute('aria-label','Summary');ta.value=st.sum;ta.addEventListener('input',()=>{st.sum=ta.value});p.appendChild(ta);
+   const fs=el('fieldset');fs.appendChild(el('legend',null,'Memory'));
+   [['without','Without memory'],['with','With memory']].forEach(([v,l])=>{const lab=el('label','opt');const r=el('input');r.type='radio';r.name='dm';r.value=v;r.checked=(st.mem? 'with':'without')==v;r.addEventListener('change',()=>set('del',{mem:v=='with'}));lab.appendChild(r);lab.appendChild(document.createTextNode(' '+l));fs.appendChild(lab)});p.appendChild(fs);
+   p.appendChild(el('h3',null,'Selected registry file'));
+   p.appendChild(el('pre',null,'registry.txt (simulation data)'));
+   p.appendChild(el('p',null,'/inspect (help, visibility unresolved). Model budget: 0.'));
+   act(p,[btn('Delegate',()=>set('del',{s:'asking',askMode:null})),btn('Cancel',()=>set('del',{s:'cancelled'}),'act ghost'),btn('Simulate stale base',()=>set('del',{s:'stale'}),'act ghost')]);
+  }
+  if(st.s=='stale'){
+   p.appendChild(el('div','status bad','Stale base detected. Answer is blocked. Restart is required.'));
+   act(p,[btn('Restart',()=>set('del',{s:'edit'}),'act ghost')]);
+  }
+  if(st.s=='asking'){
+   p.appendChild(el('div','status warn','Attempt 1 ended read-only.'));
+   p.appendChild(el('p',null,'Exactly who sees /inspect in help?'));
+   if(st.stale){
+    p.appendChild(el('div','status bad','Stale base during asking. Next action is blocked until restart.'));
+    act(p,[btn('Restart',()=>set('del',{s:'edit',stale:false}),'act ghost')]);
+   }else{
+    act(p,[btn('Internal',()=>set('del',{s:'answerInternal'})),btn('Public',()=>set('del',{s:'answerPublic'})),btn('Cancel',()=>set('del',{s:'cancelled'}),'act ghost'),btn('Simulate stale base',()=>set('del',{stale:true}),'act ghost')]);
+   }
+  }
+  if(st.s=='answerInternal'||st.s=='answerPublic'){
+   p.appendChild(el('div','status','Attempt 2 created. Visibility set to '+ (st.s=='answerInternal'?'internal':'public') +'.'));
+p.appendChild(el('pre',null,'- /inspect (unresolved)\n'+(st.s=='answerInternal'?'+ /inspect (internal)':'+ /inspect (public)')));
+   p.appendChild(el('h3',null,'After delegation'));
+   p.appendChild(el('p','muted','Selected summary:'));
+   p.appendChild(el('pre',null,st.sum||'(empty)'));
+   p.appendChild(el('p','muted','Memory choice: '+(st.mem?'with memory':'without memory')));
+   p.appendChild(el('p','muted','No further attempt is created.'));
+   act(p,[btn('Restart',()=>set('del',{s:'edit',askMode:null,stale:false}),'act ghost')])
+  }
+  if(st.s=='cancelled'){p.appendChild(el('div','status neutral','Delegation cancelled. Local only.'));act(p,[btn('Restart',()=>set('del',{s:'edit',askMode:null,stale:false}),'act ghost')])}
+ }
+ if(k=='team'){
+  p.appendChild(el('h2',null,'Team inbox'));p.appendChild(el('p','muted','Start offline, then reconnect.'));
+  if(st.s=='offline'){
+   p.appendChild(el('div','status warn','Offline. No revision is shown.'));
+   act(p,[btn('Reconnect as viewer',()=>set('team',{s:'viewer'}))]);
+  }
+  if(st.s=='viewer'||st.s=='reviewer'){
+   p.appendChild(el('div','status warn','Online. Currently viewing revision r12.'));
+   const row=el('div','row');const sel=el('select');sel.setAttribute('aria-label','Role');[['viewer','Viewer'],['reviewer','Reviewer']].forEach(([v,l])=>{const o=el('option',null,l);o.value=v;o.selected=st.s==v;sel.appendChild(o)});sel.addEventListener('change',()=>set('team',{s:sel.value=='reviewer'?'reviewer':'viewer'}));row.appendChild(sel);p.appendChild(row);
+   if(st.s=='viewer')p.appendChild(el('p',null,'Review denied for viewer role.'));
+   if(st.s=='reviewer')p.appendChild(el('p',null,'Reviewer role active. Old revision approval will be refused.'));
+  }
+  if(st.s=='staleApproval')p.appendChild(el('div','status bad','Stale approval refused. Refresh required.'));
+  if(st.s=='fresh'){
+   p.appendChild(el('div','status','Online. Latest revision r13.'));
+   const pre=el('pre');pre.appendChild(el('span','del','- /inspect visibility unresolved'));pre.appendChild(document.createTextNode('\n'));pre.appendChild(el('span','add','+ /inspect visibility public'));p.appendChild(pre);
+  }
+  if(st.s=='approved')p.appendChild(el('div','status','Online. Revision r13. Change approved. Publication stays unavailable.'));
+  const a=[];
+  if(st.s=='reviewer')a.push(btn('Attempt approve old revision',()=>set('team',{s:'staleApproval'})),btn('Refresh to r13',()=>set('team',{s:'fresh'}),'act ghost'));
+  if(st.s=='staleApproval')a.push(btn('Refresh to r13',()=>set('team',{s:'fresh'})));
+  if(st.s=='fresh')a.push(btn('Approve change only',()=>set('team',{s:'approved'})),btn('Refresh to r13',()=>set('team',{s:'fresh'}),'act ghost'));
+  a.push(btn('Reset scenario',()=>set('team',{s:'offline'}),'act ghost'));
+  act(p,a);
+ }
+}
+['t1','t2','t3','t4'].forEach((id,i)=>{const b=document.getElementById(id);b.addEventListener('click',()=>{['t1','t2','t3','t4'].forEach((x,j)=>{document.getElementById(x).setAttribute('aria-selected',j==i);document.getElementById('p'+(j+1)).hidden=j!=i});const p=document.getElementById('p'+(i+1));p.focus&&p.focus()})});
+['corr','ops','del','team'].forEach(render);
+</script>
+</body>
+</html>
