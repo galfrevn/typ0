@@ -51,3 +51,5 @@ F02 passed [process adapter](process.md) review. Independent checks used seven s
 F05 passed [resource ledger](resources.md) review after replacing the draft's scope accounting and fixing two adversarial findings. A run now binds an exact account including the optional Job. An overrun permanently suspends dispatch pending operator reconciliation. The controller covers admission and settlement. Unverified runtime limits still block execution.
 
 F01 (journal, tools/factory/journal.py) and C07 (lifecycle, plans/alpha/lifecycle.md) use detached trees at 07d5eec. F03 (snapshots, tools/factory/snapshot.py) uses 01794aa. DeepSeek drafts, lead review, no worker credentials, external tests or activation.
+
+C08 passed [product facts](product.md) review after a rewrite of the draft. A temporary Git squash and revert and an independent local two-fragment scenario verified exact confirmation, replay, withdrawal and grouping. The reducer stores no raw fragments and grants no learning consent.
