@@ -1,0 +1,25 @@
+# Alpha integration log
+
+Integration owner is Codex lead. The starting revision is `bb9c4ebf6e695c9b75e5bf34e27ef32c130f6cc5`, identical outside plans to product baseline `bfb6daa`. Only the owner pushes, from a detached worktree to `HEAD:refs/heads/alpha` with a normal fast-forward. Leave other checkouts alone. Check the remote head before resuming. The seed CSV keeps its existing status vocabulary for compatibility with the dependency query in programa.md. A completed row requires independent review. It never grants release, data access or execution rights.
+
+## Dispatch on 2026-12-31 UTC
+
+For this dispatch each isolated worktree is named `alpha-bb9c4eb-<role>` under the system temporary directory. All seven have the trusted instructions and Blood documentation verified byte for byte. All start from the revision above. Worktrees are disposable. Only reviewed changes are copied to integration. No worker holds credentials or a spending allowance.
+
+| Task | Role | Exclusive files | Reviewer |
+| --- | --- | --- | --- |
+| C01 | performance | tools/alpha/{baseline,provision}.py and plans/alpha/baseline.md | lead |
+| C02 | protocol | tools/factory/protocol.py, tools/sdk/events.ts and plans/alpha/protocol.md | lead |
+| C03 | security | tools/factory/policy.py and plans/alpha/policy.md | lead |
+| C04 | custody | plans/alpha/custody.md | security |
+| C05 | product | plans/alpha/prototypes.html | independent user |
+| C06 | research | tools/alpha/recurrence.py and plans/alpha/recurrence.md | methods |
+| E01 | methods | plans/alpha/methods.md | independent methods reviewer |
+
+Protocol and policy target v1. C04 needs independent custody outside developer access. No reserved evaluation data belongs in these trees. C06 uses only the already inspected development history. Record any lack of natural evidence. C05 needs an actual comprehension check.
+
+## Operating limits
+
+The lead owns mission accounting and the live backlog. The engineering allowance is USD 200, with USD 50 protected for final validation. The shared local ledger is authoritative across worktrees and restarts. Never recreate missing state after a request. Reconcile unknown charges before releasing any hold. No provider credentials, private runtime data or test files belong in Git. Product inference still requires its separate F10 and F15 gates.
+
+An eight-hour local heartbeat was enabled on the integration device. Each due report goes under reports/ and must distinguish verified measurements, unknowns and holds. Recover from Git and the ledger before dispatching after a restart. No releases or deployments.
