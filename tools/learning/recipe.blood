@@ -1,0 +1,302 @@
+namespace recipe
+
+priv struct Row {
+    name: str
+    alias: str
+    category: str
+    description: str
+}
+
+priv fn emit(s: str) -> u8 needs { std.sys.Stdio } {
+    let ok = std.sys.Stdio.write_out_or_broken_pipe(s) ?? false
+    if ok { 0 } else { 1 }
+}
+
+priv fn fail_out() -> u8 needs { std.sys.Stdio } {
+    return emit("abstain\n")
+}
+
+priv fn is_name(s: str) -> bool {
+    let n = s.len()
+    if n == 0 || n > 31 { return false }
+    let c0 = s.byte(0)
+    if c0 < 'a' || c0 > 'z' { return false }
+    for i in 1..n {
+        let c = s.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn is_desc(s: str) -> bool {
+    if s.ends_with("[commands]") || s.ends_with("[menu]") || s.ends_with("[end]") { return false }
+    let n = s.len()
+    if n == 0 || n > 80 { return false }
+    for i in 0..n {
+        let c = s.byte(i)
+        if c < ' ' || c > '~' || c == '|' { return false }
+    }
+    true
+}
+
+priv fn is_category(s: str) -> bool {
+    s == "basic" || s == "advanced"
+}
+
+priv fn is_visibility(s: str) -> bool {
+    s == "public" || s == "internal"
+}
+
+priv fn is_decimal(s: str) -> bool {
+    if s.len() == 0 { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < '0' || c > '9' { return false }
+    }
+    true
+}
+
+priv fn is_canonical_decimal(s: str) -> bool {
+    if s.len() > 3 { return false }
+    if !is_decimal(s) { return false }
+    if s.len() > 19 { return false }
+    if s.len() > 1 && s.byte(0) == '0' { return false }
+    true
+}
+
+priv fn menu_contains(menu: Vec<u64>, idx: u64) -> bool {
+    for m in menu {
+        if m == idx { return true }
+    }
+    false
+}
+
+priv fn join_lines(lines: Vec<str>, from: u64, to: u64) -> str {
+    let out: str = ""
+    for i in from..to {
+        if i > from { out.push("\n") }
+        out.push(lines[i])
+    }
+    out
+}
+
+priv fn row_line(name: str, alias: str, category: str, description: str) -> str {
+    "${name}|${alias}|${category}|${description}\n"
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let bytes = std.sys.Stdio.read_all_bytes(65537) catch {
+        std.sys.IoError { .. } => { return fail_out() }
+    }
+    if bytes.len() > 65536 { return fail_out() }
+
+    let text = std.text.from_utf8_slice(bytes) catch {
+        std.Malformed {} => { return fail_out() }
+    }
+    let nl: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b < 32 {
+            if b == 10 {
+                nl += 1
+                if nl > 1024 { return fail_out() }
+            } else {
+                return fail_out()
+            }
+        } else if b >= 127 {
+            return fail_out()
+        }
+    }
+    let all = text.split("\n")
+    if all.len() < 2 { return fail_out() }
+
+    let cp = all[0].split("|")
+    if cp.len() != 7 { return fail_out() }
+    if cp[0] != "v1" { return fail_out() }
+    let op = cp[1].clone()
+    if op != "insert" && op != "replace" { return fail_out() }
+    if !is_canonical_decimal(cp[2]) { return fail_out() }
+    let cmd_index = cp[2].parse_u64() ?? 999_999
+    let vis = cp[3].clone()
+    if !is_visibility(vis) { return fail_out() }
+    let name = cp[4].clone()
+    if !is_name(name) { return fail_out() }
+    let category = cp[5].clone()
+    if !is_category(category) { return fail_out() }
+    let description = cp[6].clone()
+    if !is_desc(description) { return fail_out() }
+    let is_public = vis == "public"
+
+    let c_cnt: u64 = 0
+    let m_cnt: u64 = 0
+    let e_cnt: u64 = 0
+    let c_idx: u64 = 999_999
+    let m_idx: u64 = 999_999
+    let e_idx: u64 = 999_999
+    for i in 1..all.len() {
+        let line = all[i]
+        if line == "[commands]" {
+            c_cnt += 1
+            c_idx = i
+        } else if line == "[menu]" {
+            m_cnt += 1
+            m_idx = i
+        } else if line == "[end]" {
+            e_cnt += 1
+            e_idx = i
+        }
+    }
+    if c_cnt != 1 || m_cnt != 1 || e_cnt != 1 { return fail_out() }
+    if !(c_idx < m_idx && m_idx < e_idx) { return fail_out() }
+    if e_idx + 1 >= all.len() { return fail_out() }
+
+    let rows = Vec.new<Row>()
+    for li in c_idx+1..m_idx {
+        if rows.len() >= 256 { return fail_out() }
+        let f = all[li].split("|")
+        if f.len() != 4 { return fail_out() }
+        let rname = f[0]
+        let ralias = f[1]
+        let rcat = f[2]
+        let rdesc = f[3]
+        if !is_name(rname) || !is_category(rcat) || !is_desc(rdesc) { return fail_out() }
+        if ralias.len() > 0 && !is_name(ralias) { return fail_out() }
+        if ralias.len() > 0 && ralias == rname { return fail_out() }
+        for row in rows {
+            if rname == row.name || (row.alias.len() > 0 && rname == row.alias) { return fail_out() }
+            if ralias.len() > 0 {
+                if ralias == row.name || (row.alias.len() > 0 && ralias == row.alias) { return fail_out() }
+            }
+        }
+        rows.push(Row {
+            name: rname.clone()
+            alias: ralias.clone()
+            category: rcat.clone()
+            description: rdesc.clone()
+        })
+    }
+
+    let menu = Vec.new<u64>()
+    let prev: u64 = 0
+    let have_prev: bool = false
+    for li in m_idx+1..e_idx {
+        let line = all[li]
+        if !is_canonical_decimal(line) { return fail_out() }
+        let idx = line.parse_u64() ?? 999_999
+        if idx >= rows.len() { return fail_out() }
+        if have_prev && idx <= prev { return fail_out() }
+        prev = idx
+        have_prev = true
+        menu.push(idx)
+    }
+
+    if op == "insert" {
+        if cmd_index > rows.len() { return fail_out() }
+        if cmd_index < rows.len() && rows[cmd_index].name == name {
+            let existing_public = menu_contains(menu, cmd_index)
+            let eq = rows[cmd_index].alias.len() == 0 &&
+                rows[cmd_index].category == category &&
+                rows[cmd_index].description == description &&
+                existing_public == is_public
+            if !eq { return fail_out() }
+            return emit("unchanged\n")
+        }
+        for row in rows {
+            if name == row.name || (row.alias.len() > 0 && name == row.alias) { return fail_out() }
+        }
+
+        if rows.len() >= 256 { return fail_out() }
+        if nl + 1 > 1024 { return fail_out() }
+        if is_public && nl + 2 > 1024 { return fail_out() }
+        let new_menu = Vec.new<u64>()
+        let added: bool = false
+        for m in menu {
+            let nm = m
+            if m >= cmd_index { nm = m + 1 }
+            if is_public && !added && nm > cmd_index {
+                new_menu.push(cmd_index)
+                added = true
+            }
+            new_menu.push(nm)
+        }
+        if is_public && !added {
+            new_menu.push(cmd_index)
+        }
+
+        let prefix = join_lines(all, 1, c_idx)
+        if c_idx > 1 { prefix.push("\n") }
+        let suffix = join_lines(all, e_idx + 1, all.len())
+
+        let out: str = "proposed\n"
+        out.push(prefix)
+        out.push("[commands]\n")
+        for i in 0..rows.len() {
+            if i == cmd_index {
+                out.push(row_line(name, "", category, description))
+            }
+            out.push(row_line(rows[i].name, rows[i].alias, rows[i].category, rows[i].description))
+        }
+        if cmd_index == rows.len() {
+            out.push(row_line(name, "", category, description))
+        }
+        out.push("[menu]\n")
+        for m in new_menu { out.push("${m}\n") }
+        out.push("[end]\n")
+        out.push(suffix)
+        if out.len() + all[0].len() + 1 > 65536 { return fail_out() }
+        return emit(out)
+    }
+
+    if cmd_index >= rows.len() { return fail_out() }
+    if rows[cmd_index].name != name { return fail_out() }
+    let existing_public = menu_contains(menu, cmd_index)
+    let eq = rows[cmd_index].category == category &&
+        rows[cmd_index].description == description &&
+        existing_public == is_public
+    if eq {
+        return emit("unchanged\n")
+    }
+
+    if is_public && !existing_public && nl >= 1024 { return fail_out() }
+    let new_menu = Vec.new<u64>()
+    let added: bool = false
+    for m in menu {
+        if m == cmd_index {
+            if is_public {
+                new_menu.push(m)
+                added = true
+            }
+        } else {
+            if is_public && !added && m > cmd_index {
+                new_menu.push(cmd_index)
+                added = true
+            }
+            new_menu.push(m)
+        }
+    }
+    if is_public && !added {
+        new_menu.push(cmd_index)
+    }
+
+    let prefix = join_lines(all, 1, c_idx)
+    if c_idx > 1 { prefix.push("\n") }
+    let suffix = join_lines(all, e_idx + 1, all.len())
+
+    let out: str = "proposed\n"
+    out.push(prefix)
+    out.push("[commands]\n")
+    for i in 0..rows.len() {
+        if i == cmd_index {
+            out.push(row_line(rows[i].name, rows[i].alias, category, description))
+        } else {
+            out.push(row_line(rows[i].name, rows[i].alias, rows[i].category, rows[i].description))
+        }
+    }
+    out.push("[menu]\n")
+    for m in new_menu { out.push("${m}\n") }
+    out.push("[end]\n")
+    out.push(suffix)
+    if out.len() + all[0].len() + 1 > 65536 { return fail_out() }
+    return emit(out)
+}
