@@ -37,7 +37,8 @@ priv struct Run {
     repairs: u64 = 0
     reviewed: bool = false
     edited: bool = false
-    ran_after_edit: bool = false
+    checked: bool = false
+    retried: bool = false
     failed_command: u64 = 0
     /// It has heard that its jobs end with it.
     parted: bool = false
@@ -244,8 +245,9 @@ priv fn Run.review(mut x: Run) -> bool needs { app.sys.C, std.sys.Fs, std.sys.En
     let running = !x.parted && x.agent.jobs_count() > 0
     let many = x.agent.step > 3
     // A check may need a tool call and a final answer.
-    let clean = x.ran_after_edit && x.agent.meter.failed == 0 && !running && x.schema.is_empty()
-    let difficult = (task.len() >= LONG_TASK && !clean) || (many && x.agent.meter.failed > 1) || x.failed_command != 0
+    let failures = x.agent.meter.failed
+    let clean = x.checked && (failures == 0 || (failures == 1 && x.retried)) && !running && x.schema.is_empty()
+    let difficult = (task.len() >= LONG_TASK && !clean) || (many && failures > 1) || x.failed_command != 0
     let check = !x.reviewed && difficult && x.agent.max_steps - x.agent.step >= 2 && x.agent.results.any({ r =>
         r.act == .Write || r.act == .Edit || (r.act == .Run && many)
     })
@@ -268,7 +270,7 @@ priv fn Run.review(mut x: Run) -> bool needs { app.sys.C, std.sys.Fs, std.sys.En
         x.reviewed = true
         x.say(std.text.from_utf8_lossy(x.text.view_of()).trim_end())
         x.say("checking the work against the task")
-        if x.failed_command != 0 { ask.push(" A command failed after an edit. Check whether the failure matters before claiming success.") }
+        if x.failed_command != 0 { ask.push(" A command failed. Check whether the failure matters before claiming success.") }
         ask.push(VERIFY)
     }
     ask.push(" Reply OK to keep your answer, or replace it in full.")
@@ -283,6 +285,8 @@ priv fn is_ok(text: str) -> bool { let t = text.trim_view(); t == "OK" || t == "
 /// Goes on in a new turn, with what is left of the limits.
 priv fn Run.again(mut x: Run, move text: str) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     x.count_turn()
+    x.retried = false
+    x.checked = false
     x.text.clear()
     x.agent.max_steps -= x.agent.step
     x.agent.max_cost = x.args.max_cost.saturating_sub(x.used.cost)
@@ -333,19 +337,82 @@ priv fn Run.speak(mut x: Run, mut spoken: str) needs { app.sys.C, std.sys.Fs, st
     spoken = ""
 }
 
-priv fn Run.tool_done(mut x: Run, r: app.types.ToolResult) needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
-    if r.ok && (r.act == .Edit || r.act == .Write) { x.edited = true }
-    // A final file listing or diff is not a run of the changed code.
-    x.ran_after_edit = r.act == .Run && r.ok && x.edited && x.args.prompt.len() >= LONG_TASK && x.args.check.is_empty() &&
-        r.label.starts_with("Ran ") && !r.command.is_empty() && !app.shell.read_only(r.command)
-    // A successful diagnostic does not clear a different command's failure.
-    if x.edited && x.args.check.is_empty() && r.act == .Run && !r.command.is_empty() {
-        if !r.ok && r.label.starts_with("Exited ") {
-            x.failed_command = std.hash.wyhash(r.command, 0) | 1
-        } else if x.failed_command != 0 && r.ok && r.label.starts_with("Ran ") && (std.hash.wyhash(r.command, 0) | 1) == x.failed_command {
-            x.failed_command = 0
-        }
+priv fn ends_in_assert(text: str) -> bool {
+    let code = text.trim_view()
+    let line = if (try code.rfind("\n")) is .Ok(i) { i + 1 } else { 0u64 }
+    let sep = if (try code.rfind(";")) is .Ok(i) { i + 1 } else { 0u64 }
+    let pos = std.num.max(line, sep)
+    let last = code[pos..].trim_view()
+    if last.starts_with("assert ") { return pos == line }
+    // Some checks print a short status after the final assertion.
+    if pos == 0 || !last.starts_with("print(") || !last.ends_with(")") || last[6..last.len() - 1].contains("(") { return false }
+    let before = code[0..pos - 1].trim_view()
+    let from = if (try before.rfind("\n")) is .Ok(i) { i + 1 } else { 0u64 }
+    before[from..].starts_with("assert ") && !before[from..].contains(";")
+}
+
+priv fn checks_stdin(cmd: str) -> bool {
+    let line = cmd.find("\n") ?? return false
+    let start = cmd[0..line].find("<<") ?? return false
+    let head = cmd[0..start].trim_view()
+    if head.contains("|") || head.contains(";") { return false }
+    let begin = if (try head.rfind("&&")) is .Ok(i) { i + 2 } else { 0u64 }
+    let program = head[begin..].trim_view()
+    if program != "python" && program != "python -" && program != "python3" && program != "python3 -" { return false }
+    let end = cmd[start + 2..line].trim().replace("'", "").replace("\"", "")
+    if end.is_empty() || !cmd.ends_with("\n$end") { return false }
+    let at = cmd.len() - end.len() - 1
+    at > line && ends_in_assert(cmd[line + 1..at])
+}
+
+/// Evidence for skipping the optional second opinion, never a replacement for --check.
+priv fn runs_check(command: str, previous: bool) -> bool {
+    let cmd = command.trim_view()
+    let .Some(parts) = app.shell.clear_parts(cmd) else { return checks_stdin(cmd) }
+    if parts.is_empty() { return false }
+    if !parts.any({ p => !p.reads }) { return previous }
+    if parts.len() > 1 && (cmd.contains(";") || cmd.contains("|") || cmd.contains("\n")) { return false }
+    let words = parts[parts.len() - 1].words
+    if words.is_empty() { return false }
+    let program = words[0]
+    if program == "test" || program == "[" { return words.len() >= 3 }
+    for word in words {
+        if word == "-h" || word == "-V" || word == "--help" || word == "--version" || word == "--list" ||
+            word == "-N" || word == "--no-run" || word == "--dry-run" || word.starts_with("--collect") { return false }
     }
+    if program == "pytest" || program == "ctest" || program == "jest" || program == "vitest" { return true }
+    if words.len() < 2 { return false }
+    if program == "python" || program == "python3" {
+        if words[1] == "-c" { return words.len() == 3 && ends_in_assert(words[2]) }
+        if words[1] == "-m" { return words.len() > 2 && (words[2] == "pytest" || words[2] == "unittest") }
+        let file = std.path.file_name(words[1]) ?? return false
+        return file == "test.py" || file == "tests.py" || file.starts_with("test_") || file.ends_with("_test.py")
+    }
+    if program == "node" { return words[1] == "--test" }
+    words[1] == "test" && (program == "make" || program == "npm" || program == "bun" || program == "cargo" || program == "go" || program == "blood")
+}
+
+priv fn Run.evidence(mut x: Run, r: app.types.ToolResult) {
+    if !x.args.check.is_empty() || x.reviewed { return }
+    if r.ok && (r.act == .Read || r.act == .Search || r.act == .List) { return }
+    if r.act != .Run || r.command.is_empty() || !r.ok || !r.label.starts_with("Ran ") {
+        x.checked = false
+        if r.ok && (r.act == .Edit || r.act == .Write) { x.edited = true }
+        if (x.edited || x.args.prompt.len() >= LONG_TASK) && !r.ok && r.act == .Run && !r.command.is_empty() && r.label.starts_with("Exited ") {
+            x.failed_command = std.hash.wyhash(r.command, 0) | 1
+        }
+        return
+    }
+    // Only a successful retry of the same command resolves its failure.
+    if x.failed_command != 0 && (std.hash.wyhash(r.command, 0) | 1) == x.failed_command {
+        x.failed_command = 0
+        x.retried = true
+    }
+    if x.args.prompt.len() >= LONG_TASK { x.checked = runs_check(r.command, x.checked) }
+}
+
+priv fn Run.tool_done(mut x: Run, r: app.types.ToolResult) needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    x.evidence(r)
     if x.args.stream {
         let out = app.record.open()
         app.record.text(mut out, "type", "tool_end")
