@@ -109,3 +109,5 @@ L03 passed 41 policy checks on Python 3.9 and 3.15. The host replays authenticat
 DeepSeek owns L00 (warnings, tools/learning/warnings.py). Use the public command study with authenticated visibility and a confirmed correction. An activation decision must remain revocable and separate from the original correction.
 
 L02 [file ranking](history.md) evaluated every eligible seed before updating the co-edit counts. The combined selector improved the per-revision hit rate on multi-file changes by 3.724 percentage points while reducing pooled precision by 2.242 points against frequency. Python 3.9 and 3.15 agreed at reported precision. The earlier exploratory combined score was not reproduced. No test or authorization can depend on this hint.
+
+V05 passed [six drift checks](drift.md) per interpreter. Synthetic evidence changed differently for an unrelated input, a missing table and a changed verifier. A separate real SQLite withdrawal after assessment prevented entering the delivery guard. Concurrent and distributed revocation remain unverified.
