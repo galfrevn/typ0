@@ -121,3 +121,7 @@ F09 passed eight local storage exercises on each Python version with a real jour
 L04 [interpreter manifest](interpreter.md) covers the standalone Blood command study. Blood 0.0.26 executed 44 differential cases against the study adapter and a second script covering replacement, preserved aliases, repeat application, malformed records, input size and row limits. The first run had nine failures, including version acceptance and extra unchanged output. The corrected run passed all 44 and the additional script. The interpreter uses only the standard I/O service. The host supplies a trusted read-only input, live scope, build identity and independent validation. Treat process or write failure as infrastructure error. The core remains byte-for-byte unchanged in source.
 
 L05 belongs to runtime (tools/learning/synthesis.py) and L12 to performance (tools/learning/export.py). A fixed template exporter must preserve abstention and account for compilation, startup, installed size and isolated execution. No automatically selected native specialization is authorized.
+
+I00 and I04 assigned to independent OpenRouter workers in custody and protocol. External certifications require real evidence for each exact combination.
+
+I04 defines the common [client contract](clients.md) for the v1 protocol and native supervised requests. Seven temporary client simulations passed on Python 3.9 and 3.15 for create and cancel, jobless abstention, denial, unsupported versions and actions, forged scope, cursor recovery and conflicting replay. External adapters remain uncertified.
