@@ -165,3 +165,14 @@ F15 verified six delegated scenarios on Python 3.9 and 3.15, including a real sc
 S01 passes 18 disposable checks on Python 3.9 and 3.15, including two signature changes, descendant retirement, authority loss and sequential fallback. Instrumented local tree preparation discarded 156 and 132 microseconds CPU respectively. Measured single-pair deltas of 6.1 and 9.1 microseconds are noise, with no product gain claimed. Trusted host memory only, no execution or publication.
 
 I11 compiles with strict C99 POSIX warnings as errors. A real create, replay and cancel pipeline into TeamAPI passed with Python 3.9 and 3.15 after correcting the initial expected revision and a duplicate test idempotency key. Only printable ASCII objectives up to 8192 bytes and 128 byte identifiers. The caller supplies create scratch space and validates replies. Certification remains pending.
+
+S02 assigned to scheduler for local variants and performance for comparison. L08 assigned to research for public development cases. C05 retains its pending human validation. The user delegated project selection on December 31, 2026. C09 preregisters six open source CLI projects across Python, Rust, C and Go for development only. Exclude all six from any reserved evaluation. Measure the last 300 consecutive first-parent changes per pin. Review manifest to companion lockfile updates by schema and source to test cochanges as descriptive screens. Exclude no revision by outcome. Never infer intent, independent natural negatives or technical eligibility from a path alone. No code from these checkouts will be executed or sent to providers. GitHub owner and repository names follow.
+
+```
+click pallets/click fb0a8e1a6283e5267478120a6cc0a01909fff3b0
+httpie httpie/cli 5b604c37c6c67e18e7c3e9aee6c88a8c22b98345
+fd sharkdp/fd 5affead914165b146cfc7d2e0a8a571906e6c892
+ripgrep BurntSushi/ripgrep 496a9db8afade4e21334133af92fabff15f7cf4e
+jq jqlang/jq d5574cd7ce3ce9b0705c30246cdab317aa0b35e2
+github cli/cli fea3a83c6647560cbab9245ac8c3056a7c78e646
+```
