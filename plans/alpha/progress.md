@@ -131,3 +131,5 @@ P04 inventory and R02 authenticated team ingress are assigned to the methods and
 P01 assigned to the product worktree for the profile matrix and independent clean-install criteria.
 
 P04 inventory reads the current backlog and a separate optional trusted evidence array. Run `python3 -I -B tools/alpha/inventory.py plans/alpha/tareas.csv` to see all 106 IDs and eight profile closures. The 13 checks passed under Python 3.9 and 3.15, including cyclic or incomplete inputs, adverse results and two platforms for one task. No signed distribution decisions have been supplied. The default view therefore flags all 106 as missing release evidence and confers no authority.
+
+I00 registry checks ten common cases plus a distinct cross-adapter case for combinations. Thirteen checks passed on Python 3.9 and 3.15, including expiry, supersession, altered replay, independent review, withdrawal and each field of the exact surface. The trusted host retains immutable events and verifies live proof on reconstruction. No live external service is certified.
