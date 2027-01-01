@@ -171,3 +171,18 @@ if jumped is None:
 v1 stores replacement blobs in `patches`. New v2 stores delivery content in `files` and omits `patches.replacement`. Logical artifact hashes remain exact for both versions, with patch integrity reconstructed and verified from delivery content. The database path must be private and absolute, with private parent and file modes, ownership and link checks. Schema checks use SQLite `PRAGMA table_xinfo(patches)` and require exactly the expected columns. The database project must match the configured project and ledger, with separate ledger storage.
 
 There is no automatic conversion. New databases use v2. Rollback must not restore a revoked approval or replay a delivery. v1 remains readable and writable by the new binary. Old binaries refuse v2 databases.
+
+## Offline staging at 451292b
+
+Unsigned Darwin arm64 temporary install, label 451292b, both Python 3.9 and 3.15. Includes 340528 byte core. Measured file sums exclude filesystem overhead, interpreter, runtime data, installed dependencies, and manifest. Manifest verifier byte equality fixture only, no authorization or publication.
+
+| Profile | Files | Payload bytes | Manifest bytes |
+|---|---|---|---|
+| PA0 | 1 | 340528 | 204 |
+| PA1 | 11 | 456377 | 1569 |
+| PA2 | 13 | 504127 | 1848 |
+| PF0 | 25 | 681586 | 3486 |
+| PF1 | 30 | 740351 | 4177 |
+| PT0 | 29 | 749240 | 4035 |
+| PW0 | 29 | 820389 | 4029 |
+| PS0 | 31 | 846217 | 4304 |

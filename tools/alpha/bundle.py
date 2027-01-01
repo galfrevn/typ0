@@ -215,7 +215,8 @@ def verify(
         raise BundleError("core basename mismatch")
     core_rel = _CORE_PREFIX + doc_core_base
     expected_paths = _expected_paths(profile, doc_core_base)
-    entries = _scan_tree(root, expected_paths, core_rel)
+    sizes = {f["path"]: f["bytes"] for f in doc["files"]}
+    entries = _scan_tree(root, expected_paths, core_rel, sizes)
 
     actual = _build_manifest(
         profile, version, doc["platform"], doc["arch"], entries
@@ -483,6 +484,33 @@ def _write_all(fd, data):
         view = view[written:]
 
 
+def _iter_bounded(fd, size):
+    remaining = size
+    while remaining:
+        chunk = os.read(fd, min(remaining, 1 << 17))
+        if not chunk:
+            raise BundleError("short read")
+        remaining -= len(chunk)
+        yield chunk
+        del chunk
+
+
+def _identity(st):
+    return (
+        st.st_dev, st.st_ino, st.st_mode, st.st_uid, st.st_nlink,
+        st.st_size, st.st_mtime_ns, st.st_ctime_ns,
+    )
+
+
+def _check_same(path, st):
+    try:
+        cur = os.lstat(path)
+    except OSError as exc:
+        raise BundleError("file changed") from exc
+    if _identity(cur) != _identity(st):
+        raise BundleError("file changed")
+
+
 def _copy_regular(src, dst, mode):
     nofollow = getattr(os, "O_NOFOLLOW", 0)
     in_fd = os.open(src, os.O_RDONLY | nofollow | getattr(os, "O_NONBLOCK", 0))
@@ -496,11 +524,10 @@ def _copy_regular(src, dst, mode):
             0o600,
         )
         try:
-            while True:
-                chunk = os.read(in_fd, 1 << 20)
-                if not chunk:
-                    break
+            for chunk in _iter_bounded(in_fd, st.st_size):
                 _write_all(out_fd, chunk)
+                del chunk
+            _check_same(src, st)
             os.fchmod(out_fd, mode)
         finally:
             os.close(out_fd)
@@ -508,22 +535,21 @@ def _copy_regular(src, dst, mode):
         os.close(in_fd)
 
 
-def _hash_regular(path):
+def _hash_regular(path, expected=None):
     nofollow = getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(path, os.O_RDONLY | nofollow | getattr(os, "O_NONBLOCK", 0))
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
             raise BundleError("payload file is not a single regular file")
+        if expected is not None and _identity(st) != _identity(expected):
+            raise BundleError("payload file changed")
         digest = hashlib.sha256()
-        size = 0
-        while True:
-            chunk = os.read(fd, 1 << 20)
-            if not chunk:
-                break
-            size += len(chunk)
+        for chunk in _iter_bounded(fd, st.st_size):
             digest.update(chunk)
-        return size, digest.hexdigest()
+            del chunk
+        _check_same(path, st)
+        return st.st_size, digest.hexdigest()
     finally:
         os.close(fd)
 
@@ -535,7 +561,7 @@ def _check_core_size(size):
         raise BundleError("core file exceeds size limit")
 
 
-def _scan_tree(root, expected_paths, core_rel):
+def _scan_tree(root, expected_paths, core_rel, sizes=None):
     raw = os.fspath(root)
     if not isinstance(raw, str):
         raise BundleError("invalid installed root")
@@ -584,7 +610,11 @@ def _scan_tree(root, expected_paths, core_rel):
                 )
                 if stat.S_IMODE(item.st_mode) != expected_mode:
                     raise BundleError("installed file mode mismatch")
-                size, digest = _hash_regular(path)
+                if sizes is not None and item.st_size != sizes.get(rel):
+                    raise BundleError("installed file size mismatch")
+                if rel == core_rel:
+                    _check_core_size(item.st_size)
+                size, digest = _hash_regular(path, item)
                 entries[rel] = (size, digest, expected_mode)
             else:
                 raise BundleError("installed tree contains a special file")
@@ -594,7 +624,6 @@ def _scan_tree(root, expected_paths, core_rel):
         raise BundleError("missing or stale files")
     if seen_dirs != expected_dirs:
         raise BundleError("missing or stale directories")
-    _check_core_size(entries[core_rel][0])
     return entries
 
 
