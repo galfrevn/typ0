@@ -1,0 +1,344 @@
+"""Foreground loopback console for a pre-provisioned Service.
+
+Setup:
+  Provision Service state and a coordinator credential with the trusted
+  Service API before running this tool. The config must be an absolute path
+  to a user-owned single-link regular 0600 JSON file under a 0700 parent
+  outside the project. Keys: root, tenant, project, quota_microusd,
+  coordinator_token, and optional port. No token belongs in arguments.
+
+Usage:
+  python -I -B tools/factory/serve.py --config /absolute/private/config.json
+"""
+
+import sys
+
+if not sys.flags.isolated or not sys.dont_write_bytecode:
+    raise SystemExit("isolated flags required")
+
+import argparse
+import json
+import os
+import signal
+import stat
+import threading
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_TOOLS = os.path.dirname(_HERE)
+_ROOT = os.path.dirname(_TOOLS)
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
+
+from tools.factory import protocol, web
+from tools.factory.service import Service
+from tools.factory.team import Denied
+
+class _SerializedService(Service):
+    """Serialize process and request within this process."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._local_lock = threading.Lock()
+
+    def request(self, credential, tenant, project, line):
+        with self._local_lock:
+            return super().request(credential, tenant, project, line)
+
+    def process(self, credential, tenant, project, limit=64):
+        with self._local_lock:
+            return super().process(credential, tenant, project, limit)
+
+_MAX_CONFIG = 16384
+_PROCESS_LIMIT = 64
+_IDLE_INTERVAL = 1.0
+_BUSY_INTERVAL = 0.05
+_LOOPBACK = "127.0.0.1"
+
+
+def _fail(message="invalid"):
+    raise SystemExit(message)
+
+
+def _reject_constant(_value):
+    raise ValueError
+
+
+def _unique_pairs(pairs):
+    out = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError
+        out[key] = value
+    return out
+
+
+def _outside_project(path):
+    project = os.path.realpath(_ROOT)
+    real = os.path.realpath(path)
+    return real != project and not real.startswith(project + os.sep)
+
+
+def _validate_parent(path):
+    parent = os.path.dirname(path)
+    try:
+        st = os.lstat(parent)
+    except OSError:
+        _fail("invalid config parent")
+    if not stat.S_ISDIR(st.st_mode):
+        _fail("invalid config parent")
+    if st.st_uid != os.geteuid():
+        _fail("invalid config parent")
+    if (st.st_mode & 0o777) != 0o700:
+        _fail("invalid config parent")
+
+
+def _read_config(path):
+    if not os.path.isabs(path):
+        _fail("config path must be absolute")
+    _validate_parent(path)
+    if not _outside_project(path):
+        _fail("config must be outside project")
+    try:
+        st = os.lstat(path)
+    except OSError:
+        _fail("invalid config file")
+    if not stat.S_ISREG(st.st_mode):
+        _fail("invalid config file")
+    if st.st_uid != os.geteuid() or st.st_nlink != 1:
+        _fail("invalid config file")
+    if (st.st_mode & 0o777) != 0o600:
+        _fail("invalid config file")
+    if st.st_size > _MAX_CONFIG:
+        _fail("config too large")
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError:
+        _fail("invalid config file")
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            _fail("invalid config file")
+        if fst.st_uid != os.geteuid() or fst.st_nlink != 1:
+            _fail("invalid config file")
+        if (fst.st_mode & 0o777) != 0o600:
+            _fail("invalid config file")
+        if fst.st_size > _MAX_CONFIG:
+            _fail("config too large")
+        chunks = []
+        remaining = _MAX_CONFIG + 1
+        while remaining > 0:
+            chunk = os.read(fd, remaining)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        raw = b"".join(chunks)
+    finally:
+        os.close(fd)
+    if len(raw) > _MAX_CONFIG:
+        _fail("config too large")
+    try:
+        data = json.loads(
+            raw.decode("utf-8"),
+            object_pairs_hook=_unique_pairs,
+            parse_constant=_reject_constant,
+        )
+    except (UnicodeError, json.JSONDecodeError, ValueError, RecursionError):
+        _fail("invalid config json")
+    if type(data) is not dict:
+        _fail("invalid config")
+    required = {
+        "root",
+        "tenant",
+        "project",
+        "quota_microusd",
+        "coordinator_token",
+    }
+    allowed = required | {"port"}
+    keys = set(data.keys())
+    if not (required <= keys <= allowed):
+        _fail("invalid config keys")
+    for key in ("root", "tenant", "project", "coordinator_token"):
+        if type(data[key]) is not str or not data[key]:
+            _fail("invalid config value")
+    if not os.path.isabs(data["root"]):
+        _fail("root must be absolute")
+    quota = data["quota_microusd"]
+    if type(quota) is not int or quota < 0:
+        _fail("invalid quota")
+    token = data["coordinator_token"]
+    if len(token.encode("utf-8")) > 4096:
+        _fail("invalid token")
+    if "port" in data:
+        port = data["port"]
+        if type(port) is not int or port < 0 or port > 65535 or port == 80:
+            _fail("invalid port")
+    return data
+
+
+def _require_existing_state(root, tenant, project):
+    try:
+        st = os.lstat(root)
+    except OSError:
+        _fail("missing service state")
+    if not stat.S_ISDIR(st.st_mode):
+        _fail("missing service state")
+    authority = os.path.join(root, "authority.sqlite")
+    try:
+        st = os.lstat(authority)
+    except OSError:
+        _fail("missing service state")
+    if not stat.S_ISREG(st.st_mode):
+        _fail("missing service state")
+    tenant_hex = tenant.encode("utf-8").hex()
+    project_hex = project.encode("utf-8").hex()
+    queue = os.path.join(root, tenant_hex, project_hex, "queue.sqlite")
+    try:
+        st = os.lstat(queue)
+    except OSError:
+        _fail("missing service state")
+    if not stat.S_ISREG(st.st_mode):
+        _fail("missing service state")
+
+
+def _require_console():
+    path = os.path.join(_HERE, "console.html")
+    try:
+        st = os.lstat(path)
+    except OSError:
+        _fail("missing console")
+    if not stat.S_ISREG(st.st_mode):
+        _fail("missing console")
+    return path
+
+
+def _serve(server, stop, failed):
+    try:
+        server.serve_forever(poll_interval=0.2)
+    except Exception:
+        failed.set()
+        stop.set()
+
+
+def _run(server, service, token, tenant, project):
+    stop = threading.Event()
+    failed = threading.Event()
+    reason = [None]
+
+    def _signal(_signum, _frame):
+        stop.set()
+
+    signal.signal(signal.SIGTERM, _signal)
+    signal.signal(signal.SIGINT, _signal)
+
+    thread = threading.Thread(
+        target=_serve,
+        args=(server, stop, failed),
+        daemon=False,
+    )
+    thread.start()
+    host, bound_port = server.server_address[0], server.server_address[1]
+    print("Listening on http://%s:%d" % (host, bound_port), flush=True)
+    try:
+        while not stop.is_set() and thread.is_alive():
+            try:
+                processed = service.process(
+                    token, tenant, project, _PROCESS_LIMIT
+                )
+            except Denied:
+                reason[0] = "denied"
+                failed.set()
+                break
+            except protocol.ProtocolError as exc:
+                if exc.code in ("conflict", "stale", "indeterminate"):
+                    reason[0] = (
+                        "blocked receipt (%s): admin must resolve through "
+                        "Service.admin_reject with exact id and reason code"
+                        % exc.code
+                    )
+                else:
+                    reason[0] = "error"
+                failed.set()
+                break
+            except Exception:
+                reason[0] = "error"
+                failed.set()
+                break
+            if not processed:
+                stop.wait(_IDLE_INTERVAL)
+            else:
+                stop.wait(_BUSY_INTERVAL)
+    except KeyboardInterrupt:
+        stop.set()
+    finally:
+        stop.set()
+        server.shutdown()
+        thread.join()
+        server.server_close()
+    if failed.is_set():
+        print(reason[0] or "error", file=sys.stderr, flush=True)
+        return 1
+    return 0
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--config", required=True)
+    args = parser.parse_args(argv)
+    data = _read_config(args.config)
+    root = data["root"]
+    tenant = data["tenant"]
+    project = data["project"]
+    quota = data["quota_microusd"]
+    token = data["coordinator_token"]
+    port = data.get("port", 0)
+
+    _require_existing_state(root, tenant, project)
+    console_path = _require_console()
+
+    try:
+        service = _SerializedService(root)
+    except Exception:
+        _fail("invalid service state")
+
+    try:
+        _actor, role = service._api._authenticate_request(
+            token, tenant, project
+        )
+    except Denied:
+        _fail("denied")
+    except Exception:
+        _fail("denied")
+    if role != "coordinator":
+        _fail("denied")
+
+    try:
+        actual_quota = service._project_quota(tenant, project)
+    except Exception:
+        _fail("invalid service state")
+    if actual_quota != quota:
+        _fail("conflict")
+
+    try:
+        server = web.make_server(
+            service.web_api,
+            tenant,
+            project,
+            service.queue,
+            console_path,
+            port=port,
+        )
+    except Exception:
+        _fail("invalid server")
+
+    addr = server.server_address
+    if not (isinstance(addr, tuple) and len(addr) >= 2
+            and addr[0] == _LOOPBACK):
+        server.server_close()
+        _fail("invalid server")
+
+    return _run(server, service, token, tenant, project)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

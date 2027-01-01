@@ -242,3 +242,5 @@ Opened optional learning controls and issue mirroring for local validation. Both
 I08 exercised two linked issue identities against one canonical job in eight checks on each Python version. Local SQLite and injected callbacks covered ordering, delivery drops, reconciliation, self-events and cancellation. No hosted writes or external certification.
 
 G00 installed alerts profile exercised 16 explicit actions with synthetic fixtures. Review took 132.516 ms, two repeated checks warned and all three negatives stayed silent. See alerts.md for scope and limits. Independent review and human timings remain open.
+
+R05 foreground service runs against an existing private configuration and pinned project. A restart exposed an intermittent HTTP 409 when a command raced with the coordinator. Serialized those two operations inside the process and passed six restart cycles across both Python versions including cursor replay, cancellation, wrong Origin and coordinator revocation. Multi-project restoration and worker execution remain separate checks. R07 and R09 entered development with external certification still outstanding.
