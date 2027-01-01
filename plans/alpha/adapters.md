@@ -76,8 +76,8 @@ Use the conformance registry. Each exact platform version requires independently
 | I09 | Python 3.9.6 and 3.15.2 local stdio clients against real Service verified. See local control evidence. External certification pending. |
 | I10 | Node 24.14.1 local stdio client against real Service verified. See local control evidence. External certification pending. |
 | I11 | Apple clang 21.0.0 C11 POSIX callback mutations only against real Service verified. Host reads history. See local control evidence. External certification pending. |
-| I12 MCP v2025-06-18 stdio subset | Local interoperability verified with synthetic identities and the Node 24.14.1 official MCP SDK 1.32.3 client on 2027-01-01. External certification pending. No live editor or certified clients. |
-| I13 ACP v1 stdio subset | Local interoperability verified with synthetic identities and the Node 24.14.1 ACP SDK 2.16.1 stable v1 client on 2027-01-01. External certification pending. No live editor or certified external clients. |
+| I12 MCP v2025-06-18 stdio subset | Local development conformance approved at revision 25e2079 with Node 24.14.1 official MCP SDK 1.32.3. Hosted and editor releases pending. See [evidence](rpc-evidence.json) and [review](rpc-review.json). |
+| I13 ACP v1 stdio subset | Local development conformance approved at revision 25e2079 with Node 24.14.1 ACP SDK 2.16.1 stable v1. Hosted and editor releases pending. See [evidence](rpc-evidence.json) and [review](rpc-review.json). |
 | I14 | Local interoperability verified for Vim terminal integration only, external certification pending. Other editors pending. |
 | R03 | Docker 28.3.3 Alpine 3.22 digest and cancellation locally, daemon costs unknown. External certification pending. |
 | R04 | Pending |
@@ -103,3 +103,9 @@ Local development only at commit c9b0a82 on Darwin 25.3.0 arm64. Actual local st
 Reproduction uses a temporary private service root with random credentials, an isolated operator project, and a coordinator as queue owner. First create, kill the client after processing but before receipt, reopen the service, then retry twice with the same idempotency key to yield one receipt. Cancel rev1. Actual follow runs only for Python and Node. C performs POSIX callback mutations only and the host reads history.
 
 Cases cover wrong tenant and project, reader denial, revoked token, and 50ms real expiry enforced only in host transport. Malformed input and unsupported version are checked at boundary and per client. Registry replay is checked with different version and expiry. No automatic inheritance.
+
+## I12 to I13 local control evidence
+
+Local development only at revision `25e2079002fc8d6f385bd71e01e9e0cf5c9089af` and core `1df50d46636f4f0cc4113fadcf761c4cdcbb3940` on Darwin 25.3.0 arm64. Evidence issued 1798773708 and expires 1798802508. Timestamps are Unix seconds. Node 24.14.1 exercised the reduced local stdio servers with official `@modelcontextprotocol/sdk` 1.32.3 for I12 and `@agentclientprotocol/sdk` 2.16.1 stable v1 for I13 against a real Service coordinator with private synthetic jobs. Independent DeepSeek role reviews for I12 security and I13 custody used OpenRouter for local development only. See [evidence](rpc-evidence.json) and [review](rpc-review.json).
+
+Linked evidence and review bind revision and core, issuance, OS, and listed file digests. I12 covers invoke, denial, retry deduplication, job cancellation, revocation, host TTL expiry, recovery, and isolation. I13 covers invoke, restart receipt replay, follow, job cancellation, denial, revocation, expiry, and wrong-project isolation. Official client coverage does not exercise every I12 tool or notification cancellation. Local development only. Hosted and editor release validation remain pending. No network, shell, or production claim is made.
