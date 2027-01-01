@@ -137,7 +137,6 @@ class Delegated:
         ctx = _ACTIVE.get()
         if ctx is None:
             return False
-        ctx["last_scope"] = scope
         if scope.get("request_id") != ctx["request_id"]:
             return False
         if scope.get("account") is not ctx["account"]:
@@ -220,21 +219,15 @@ class Delegated:
             "job_revision": job_revision,
             "attempt_id": attempt_id,
             "generation": generation,
-            "last_scope": None,
         }
         marker = _ACTIVE.set(ctx)
         try:
             if not self._live(ctx):
                 raise PermissionError("attempt_not_live")
-            result = self._mediator.invoke(
+            # Mediator rechecks authority after billing.
+            return self._mediator.invoke(
                 request_id, account, generation, prompt,
                 data_permission, max_output_tokens)
-            last_scope = ctx.get("last_scope")
-            if not isinstance(last_scope, dict):
-                raise PermissionError("missing_scope")
-            if not self._authorize(**last_scope):
-                raise PermissionError("authorization_revoked")
-            return result
         finally:
             _ACTIVE.reset(marker)
 

@@ -155,6 +155,21 @@ class Budget:
                        (request, *astuple(account), *astuple(maximum)))
             self._adjust(db, account, tuple(-v for v in astuple(maximum)))
 
+    def _suspend_overrun(self, request, receipt, actual):
+        if not _identifier(request) or type(actual) is not int or not 0 <= actual < 2**63:
+            raise PermissionError("unconfirmed")
+        receipt = receipt if _identifier(receipt) else None
+        with self._write() as db:
+            row = db.execute("SELECT * FROM holds WHERE id=?", (request,)).fetchone()
+            if not row:
+                raise PermissionError("unknown_reservation")
+            money = row[7]
+            if actual <= money:
+                raise PermissionError("unconfirmed")
+            db.execute("INSERT OR IGNORE INTO breaches VALUES (?,?,?,?,?,?,?,?,?)",
+                       (request, receipt, actual, 0, 0, 0, 0, 0, 0))
+        raise PermissionError("suspended")
+
     def settle(self, request, receipt, actual, *, retired):
         """Release capacity only with complete usage and confirmed teardown."""
         if (not _identifier(request) or not _identifier(receipt)

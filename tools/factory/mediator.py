@@ -5,6 +5,7 @@ from hashlib import sha256
 from typing import Callable
 from urllib.parse import urlsplit
 
+from .policy import _identifier
 from .resources import Account, Budget, Resources
 
 _MAX = (1 << 63) - 1
@@ -158,12 +159,17 @@ class TrustedInferenceMediator:
         if type(result) is not tuple or len(result) != 3:
             raise PermissionError("invalid_provider_result")
         text, actual, receipt = result
+        actual = _money(actual)
+        # Suspend overrun before parsing output.
+        if actual > spend:
+            self._budget._suspend_overrun(request_id, receipt, actual)
         if type(text) is not bytes or len(text) > spec.max_output_bytes:
             raise PermissionError("oversized_or_invalid_result")
-        _money(actual)
         if not _token(receipt):
             raise PermissionError("missing_receipt")
         self._budget.settle(request_id, receipt, _resources(actual), retired=True)
+        if self._authority(**scope) is not True:
+            raise PermissionError("authorization_revoked")
         return result
 
     def reconcile(self, request_id, receipt, actual_microusd, evidence):
@@ -172,5 +178,8 @@ class TrustedInferenceMediator:
         actual = _money(actual_microusd)
         if self._receipt_verifier(request_id, receipt, actual, evidence) is not True:
             raise PermissionError("unverified_receipt")
+        # Overrun takes precedence over receipt mismatch.
+        if actual >= 1 << 53 or not _identifier(receipt):
+            self._budget._suspend_overrun(request_id, receipt, actual)
         return self._budget.settle(
             request_id, receipt, _resources(actual), retired=True)
