@@ -186,3 +186,5 @@ L10 passed 23 disposable SQLite lifecycle checks on both Python versions, with a
 L11 assigned to evidence for local selection. L13 assigned to custody for reviewed quarantine. R03 assigned to resources for bounded local Docker snapshot verification. The daemon is available at version 28.3.3. No remote credentials or execution grants are inferred.
 
 L11 passed 11 disposable checks under Python 3.9 and 3.15. Local selection filters by structural eligibility and fresh host authority before comparing full declared costs, risk and latency. Equivalent candidates deduplicate. Conflicting intents return a question without executing work or sending the catalog. No network or queue dependency.
+
+L13 exports reviewed declarative data to project-bound quarantine. Both Python versions passed seven disposable checks invoking the real Blood interpreter, including wrong expected output, digest changes, disallowed content, strict grants, project isolation, model changes and immediate revocation. Live interpreter output exposed and corrected a mistaken header requirement on proposed bodies. Host review and revocation are mandatory. No execution authority crosses the boundary.
