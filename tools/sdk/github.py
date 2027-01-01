@@ -425,19 +425,21 @@ class GitHubConnector:
         owner, _ = self._pin(iid, rid)
         query = {"state": "all", "head": owner + ":" + branch,
                  "base": base, "per_page": 100}
-        status, _, data = self._call(
+        status, headers, data = self._call(
             "GET", self._path(iid, rid, "/pulls"), query, None)
         _require(status == 200, "indeterminate")
         items = self._json(data)
         _require(type(items) is list, "indeterminate")
-        candidates = [p for p in items if type(p) is dict
-                      and self._candidate(p, rid, branch, base)]
-        exact = [p for p in candidates if p.get("head", {}).get("sha") == sha]
-        if len(exact) == 1:
-            return "match", exact[0]
-        if len(exact) > 1 or candidates or len(items) >= 100:
-            return "uncertain", None
-        return "none", None
+        if headers:
+            for k in headers:
+                if (type(k) is not str or not k or k.lower() == "link"
+                        or any(c.isspace() for c in k)):
+                    return "uncertain", None
+        if not items:
+            return "none", None
+        if len(items) == 1 and self._pr_matches(items[0], rid, branch, base, sha):
+            return "match", items[0]
+        return "uncertain", None
 
     def _pr_matches(self, pr, rid, branch, base, sha):
         return (type(pr) is dict and _pos(pr.get("number"))
