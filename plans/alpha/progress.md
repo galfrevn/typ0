@@ -214,3 +214,7 @@ Opened development comparisons and frozen version competition after L14. Local M
 E02 accepted for comparison design. Eleven checks on each Python 3.9 and 3.15 covered 90 integration episodes, withheld inputs, tampering, manifest and script hashes, control selection, fixation and external classification. No credentials used. No external comparisons executed.
 
 I12 passed two stdio exercises per interpreter with Monitor, TeamAPI, a temporary journal and a test coordinator after correcting a malformed create fixture. Checked response cancellation separately from job cancellation. Local reduced profile only. No external client certification.
+
+I13 reduced local ACP lifecycle passed on Python 3.9 and 3.15 with real processes and a project-bound Monitor, temporary TeamBackend and test coordinator. No external editor certification. Request cancellation suppresses the update while a running mutation can still finish.
+
+G05 disposable local trial passed nine cases per Python version. Killed a real child after leasing, kept its reservation through confirmed exit, charged the full authorized maximum, expired the lease and obtained the only candidate on a fresh generation. Child peak RSS was 10878976 bytes on Python 3.9 and 13221888 on 3.15, with 74 and 75 ms to reap. Separate flow handled a durable answer, rejected the wrong delivery actor and reloaded the verified five bytes from a new artifact store before writing to an exclusive temporary destination. Synthetic ticket, trusted host guard. Integrated terminal journey and independent acceptance pending.
