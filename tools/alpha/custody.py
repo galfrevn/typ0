@@ -52,6 +52,9 @@ def _load(path):
             raw = f.read(st.st_size)
         if len(raw) != st.st_size or _fingerprint(os.fstat(fd)) != fp:
             raise ValueError
+        visible = os.stat(path, follow_symlinks=False)
+        if not os.path.samestat(st, visible) or _fingerprint(visible) != fp:
+            raise ValueError
     finally:
         os.close(fd)
     try:

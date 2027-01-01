@@ -40,7 +40,7 @@ The validator also enforces these checks on top of the fields above
 python3 tools/alpha/custody.py /path/to/manifest.json
 ```
 
-The manifest file must be owned by the current user, have mode `0600`, be a regular file, not a symlink, and have link count `1`. Size limit is 4 MiB. No other limits apply beyond those field checks.
+The manifest file must be owned by the current user, have mode `0600`, be a regular file, not a symlink, and have link count `1`. Size limit is 4 MiB. No other limits apply beyond those field checks. After a bounded read, the validator compares descriptor metadata and rechecks visible file identity (device and inode and size, mode, link count, owner, modification and metadata timestamps) using nofollow on the final component. No guarantee is made about intermediate symlinks or a later change after the check, and no ACL proof is provided.
 
 ## Output
 
