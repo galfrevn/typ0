@@ -65,11 +65,14 @@ priv fn app_component(word: view str) -> bool {
 }
 
 priv fn app_control_line(line: str) -> bool needs { std.sys.Env } {
-    if !line.starts_with("/") || std.sys.Env.var_non_empty("AGENT_CONTROL") is .None { return false }
-    if line.starts_with("/control:") { return true }
+    if !line.starts_with("/") { return false }
+    if line.starts_with("/control:") {
+        return std.sys.Env.var_non_empty("AGENT_CONTROL") is .Some(_)
+    }
     let end: u64 = 1
     while end < line.len() && !app_is_space(line.byte(end)) { end += 1 }
-    app_component(line[1..end])
+    if !app_component(line[1..end]) { return false }
+    std.sys.Env.var_non_empty("AGENT_CONTROL") is .Some(_)
 }
 
 priv fn app_take_line(mut ui: App) -> str needs { std.sys.Env } {
@@ -127,7 +130,6 @@ priv fn app_control(mut ui: App, path: str, name: view str, args: str, now: u64)
     ui.control = Control { handle, deadline: now.saturating_add(5000), hello: "{\"v\":1,\"component\":\"$name\"}\n", request }
 }
 
-@inline(never)
 priv fn app_control_text(raw: [u8]) -> Option<str> {
     let head = "{\"v\":1,\"text\":"
     if !std.bytes.starts_with(raw, head) || !std.bytes.ends_with(raw, b"}\n") { return .None }
@@ -143,7 +145,6 @@ priv fn app_control_text(raw: [u8]) -> Option<str> {
     .Some(text)
 }
 
-@inline(never)
 priv fn Control.poll(mut c: Control, now: u64) -> Option<(str, bool)> needs { app.sys.C } {
     if now >= c.deadline {
         c.close()
@@ -153,8 +154,9 @@ priv fn Control.poll(mut c: Control, now: u64) -> Option<(str, bool)> needs { ap
     let n = app.sys.C.mcp_read(c.handle, mut buf)
     if n == 0 { return .None }
     if n > 0 {
-        if c.input.len() + n.to_u64() <= CONTROL_MAX {
-            c.input.push_bytes(buf[..n.to_u64()])
+        let n64 = n.to_u64()
+        if c.input.len() + n64 <= CONTROL_MAX {
+            c.input.push_bytes(buf[..n64])
             if c.hello.is_empty() || c.input.len() < c.hello.len() { return .None }
             if c.input.len() == c.hello.len() && std.bytes.eq(c.input, c.hello) &&
                 app.sys.C.mcp_write(c.handle, c.request) == c.request.len().to_i64() {
@@ -2768,8 +2770,8 @@ priv fn app_handle_key(mut ui: App, k: app.keys.Key, now: u64) needs { app.sys.C
     }
     ui.help_hint = false
     if !ui.warmed && !(k is .Ctrl(_)) &&
-        !(std.sys.Env.var_non_empty("AGENT_CONTROL") is .Some(_) &&
-          (ui.comp.text.starts_with("/") || ((k is .Text(t) | .Paste(t)) && t.starts_with("/")))) {
+        !((ui.comp.text.starts_with("/") || ((k is .Text(t) | .Paste(t)) && t.starts_with("/"))) &&
+          std.sys.Env.var_non_empty("AGENT_CONTROL") is .Some(_)) {
         // Connect while the user types, not at start.
         ui.warmed = true
         let base = app.providers.route(ui.a.cfg, ui.a.cfg.model).base
