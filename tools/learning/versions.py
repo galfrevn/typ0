@@ -108,6 +108,7 @@ class Versions:
         except Exception:
             raise PermissionError("denied")
         self._need(ok is True)
+        return self._future(exp)
 
     def _future(self, value, now=None):
         if now is None:
@@ -340,7 +341,8 @@ class Versions:
                 "freeze", self.project_id, version_id, digest, schema_ref,
                 author, policy_ref, epoch, cutoff, expires,
             ))
-            self._auth("freeze", exact, actor, exp)
+            now = self._auth("freeze", exact, actor, exp)
+            self._future(expires, now)
             old = con.execute(
                 "SELECT project_id,digest,schema_ref,author,policy_ref,epoch,"
                 "cutoff,expires FROM versions WHERE version_id=?",
@@ -401,7 +403,8 @@ class Versions:
                 sample_id, kind, ticket_id, observed_at, True, False, False,
                 attested,
             ))
-            self._auth("shadow_" + kind, d, actor, exp)
+            now = self._auth("shadow_" + kind, d, actor, exp)
+            self._future(ver[8], now)
             old = con.execute(
                 "SELECT version_id,version_epoch,kind,ticket_id,observed_at,"
                 "host_verified,natural,simulated,tuning,digest FROM evidence "
@@ -527,7 +530,11 @@ class Versions:
                 candidate_cost, pres,
             )
             self._auth("decision", d, reviewer, expires_at)
-            self._auth("decide_" + purpose, decision_id, actor, exp)
+            now = self._auth("decide_" + purpose, decision_id, actor, exp)
+            if purpose == "propose":
+                self._future(min(expires_at, ver[8]), now)
+            else:
+                self._future(min(expires_at, ver[8], live_dec[6]), now)
             old = con.execute(
                 "SELECT decision_id,version_id,version_epoch,reviewer,grantee,"
                 "purpose,expires_at,evidence_digest,generation,control_ref,"
@@ -596,7 +603,8 @@ class Versions:
                 "promote", self.project_id, version_id, ver[2], ver[6],
                 dec[15], root, expected,
             ))
-            self._auth("promote", exact, actor, exp)
+            now = self._auth("promote", exact, actor, exp)
+            self._future(min(ver[8], dec[6]), now)
             return self._activate(
                 con, version_id, decision_id, expected, now
             )
@@ -615,7 +623,7 @@ class Versions:
             self._need(act is not None and act[1] == expected_generation)
             if expected_active is not None:
                 self._need(act[0] == expected_active)
-            self._live_proposal(
+            live_dec, live_ver = self._live_proposal(
                 con, act[0], act[1], now, host=True
             )
             target = self._version(con, target_version_id)
@@ -652,7 +660,8 @@ class Versions:
                 "rollback", self.project_id, target_version_id, target[2],
                 target[6], dec[15], root, expected_generation,
             ))
-            self._auth("rollback", exact, actor, exp)
+            now = self._auth("rollback", exact, actor, exp)
+            self._future(min(live_ver[8], live_dec[6], target[8], dec[6]), now)
             return self._activate(
                 con, target_version_id, target[12],
                 expected_generation, now,
@@ -684,7 +693,7 @@ class Versions:
             self._need(act is not None and act[0] == version_id)
             generation = act[1]
             self._need(dec[8] == generation)
-            self._live_proposal(
+            live_dec, _ = self._live_proposal(
                 con, version_id, generation, now, actor=actor, host=True
             )
             self._auth("decision", dec[15], dec[3], dec[6])
@@ -692,7 +701,8 @@ class Versions:
                 "execute_copy", self.project_id, version_id, ver[2], ver[6],
                 dec[15], root, generation,
             ))
-            self._auth("execute_copy", exact, actor, exp)
+            now = self._auth("execute_copy", exact, actor, exp)
+            self._future(min(ver[8], dec[6], live_dec[6]), now)
             return generation
 
     def pause(self, version_id, actor, exp):
@@ -787,7 +797,8 @@ class Versions:
                 "start", self.project_id, ticket_id, version_id, ver[2],
                 ver[6], act[1], actor, expires_at, live_dec[15],
             ))
-            self._auth("start", d, actor, exp)
+            now = self._auth("start", d, actor, exp)
+            self._future(min(expires_at, ver[8], live_dec[6]), now)
             con.execute(
                 "INSERT INTO tickets VALUES(?,?,?,?,?,?)",
                 (ticket_id, version_id, act[1], actor, expires_at, "open"),
@@ -822,7 +833,8 @@ class Versions:
                 "resume", self.project_id, ticket_id, row[0], ver[2],
                 ver[6], row[1], actor, dec[15],
             ))
-            self._auth("resume", d, actor, exp)
+            now = self._auth("resume", d, actor, exp)
+            self._future(min(row[3], ver[8], dec[6]), now)
             return row[1]
 
     def apply_ticket(self, ticket_id, actor, exp):
@@ -836,7 +848,8 @@ class Versions:
                 "apply", self.project_id, ticket_id, row[0], ver[2],
                 ver[6], row[1], actor, dec[15],
             ))
-            self._auth("apply", d, actor, exp)
+            now = self._auth("apply", d, actor, exp)
+            self._future(min(row[3], ver[8], dec[6]), now)
             con.execute(
                 "UPDATE tickets SET state='applied' WHERE ticket_id=? "
                 "AND state='open'",
