@@ -349,11 +349,9 @@ class IssueAdapter:
         db.execute("BEGIN IMMEDIATE")
         try:
             taken = db.execute(
-                "SELECT 1 FROM adapter_bindings WHERE "
-                "(issue_id=? AND workspace_id=? AND team_id=?) OR "
+                "SELECT 1 FROM adapter_bindings WHERE issue_id=? OR "
                 "(workspace_id=? AND team_id=? AND job_id=?)",
-                (issue_id, self.workspace_id, self.team_id,
-                 self.workspace_id, self.team_id, job_id),
+                (issue_id, self.workspace_id, self.team_id, job_id),
             ).fetchone()
             _need(taken is None, "conflict")
             revision = self._revision(
@@ -423,6 +421,9 @@ class IssueAdapter:
         except Exception:
             raise AdapterError("denied") from None
         _need(approved is True, "denied")
+        issue = self._fetch(issue_id)
+        _need(issue["version"] == bound_version, "stale")
+        _need(self._map(issue) == job_id, "conflict")
         self._consume_decision(issue_id, bound_version)
         try:
             result = self.graphql(
@@ -482,11 +483,14 @@ class IssueAdapter:
         db = self.db
         db.execute("BEGIN IMMEDIATE")
         try:
-            db.execute(
+            cur = db.execute(
                 "UPDATE adapter_bindings SET decision_version=0 "
-                "WHERE job_id=? AND workspace_id=? AND team_id=?",
-                (job_id, self.workspace_id, self.team_id),
+                "WHERE job_id=? AND issue_id=? AND issue_version=? "
+                "AND job_revision=? AND workspace_id=? AND team_id=?",
+                (job_id, issue_id, bound_version, revision,
+                 self.workspace_id, self.team_id),
             )
+            _need(cur.rowcount == 1, "stale")
             db.execute("COMMIT")
         except Exception:
             db.execute("ROLLBACK")
