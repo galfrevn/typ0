@@ -303,7 +303,7 @@ class DeliveryStore:
             else:
                 db.execute("COMMIT")
 
-    def _read(self, db, approval_id):
+    def _read(self, db, approval_id, *, expected_actor=None, expected_identity=None):
         row = db.execute(
             "SELECT actor, destination, identity, evidence_id, verification, "
             "artifact_hash FROM artifacts WHERE approval_id=?",
@@ -316,6 +316,10 @@ class DeliveryStore:
             raise ValueError("artifact")
         identity = _dec_identity(ident_text)
         verification = _dec_identity(ver_text)
+        if expected_actor is not None and actor != expected_actor:
+            raise PermissionError("approval actor")
+        if expected_identity is not None and identity != expected_identity:
+            return None
 
         file_map = {}
         for path, content in db.execute(
@@ -597,16 +601,14 @@ class DeliveryStore:
             raise ValueError("approval id")
         if type(identity) is not tuple or len(identity) != 10:
             raise ValueError("identity")
+        if not all(type(x) is str for x in identity):
+            raise ValueError("identity")
         with guard as actor:
             if not _valid_id(actor):
                 raise PermissionError("guard actor")
             with self._tx() as db:
-                revision = self._read(db, approval_id)
+                revision = self._read(db, approval_id, expected_actor=actor, expected_identity=identity)
             if revision is None:
-                return None
-            if revision.actor != actor:
-                raise PermissionError("approval actor")
-            if revision.identity != identity:
                 return None
             self._verify(revision, base)
             return revision
