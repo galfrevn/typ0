@@ -52,9 +52,11 @@ def _record_cost(cost, process_costs):
     if cost is None:
         return
     if isinstance(cost, dict):
+        if type(cost) is not dict:
+            process_costs = dict(process_costs)
         cost.update(process_costs)
         return
-    cost(process_costs)
+    cost(dict(process_costs))
 
 
 def _host(value):
@@ -468,6 +470,13 @@ def _reap(child):
             pass
 
 
+def _revoke(registry, grant):
+    try:
+        registry.revoke(grant.lease_id)
+    except Exception:
+        pass
+
+
 def verify_snapshot(
     endpoint, registry, grant, snapshot, host_authorize, *, cost=None,
     defer_finalize=False,
@@ -572,12 +581,13 @@ def verify_snapshot(
         if defer_finalize:
             _require(registry, grant, "active", deadline)
             process_costs = _costs(usage_before)
-            deferred_ok = True
-            return {
+            result = {
                 "digest": expected,
                 "wall_ns": _now() - started,
                 "process_costs": process_costs,
             }
+            deferred_ok = True
+            return result
 
         _require(registry, grant, "active", deadline)
         try:
@@ -599,10 +609,17 @@ def verify_snapshot(
         if child is not None:
             _reap(child)
         if engaged and not finalized and not deferred_ok:
-            try:
-                registry.revoke(grant.lease_id)
-            except Exception:
-                pass
-        if process_costs is None:
-            process_costs = _costs(usage_before)
-        _record_cost(cost, process_costs)
+            _revoke(registry, grant)
+        try:
+            if process_costs is None:
+                process_costs = _costs(usage_before)
+            _record_cost(cost, process_costs)
+            if deferred_ok:
+                _require(registry, grant, "active", deadline)
+        except BaseException:
+            if deferred_ok and engaged and not finalized:
+                try:
+                    _revoke(registry, grant)
+                except BaseException:
+                    pass
+            raise
