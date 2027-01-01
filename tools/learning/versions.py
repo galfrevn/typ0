@@ -42,10 +42,15 @@ class Versions(_PrivateStore):
             raise PermissionError("denied")
 
     @contextlib.contextmanager
-    def _tx(self):
+    def _tx(self, *, read=False):
         con = self._connect()
         try:
-            con.execute("BEGIN IMMEDIATE")
+            if read:
+                con.execute("PRAGMA busy_timeout=0")
+                con.execute("PRAGMA query_only=ON")
+                con.execute("BEGIN")
+            else:
+                con.execute("BEGIN IMMEDIATE")
             row = con.execute(
                 "SELECT v FROM meta WHERE k='project'"
             ).fetchone()

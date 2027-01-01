@@ -559,82 +559,92 @@ class Memory:
         self._need(result is True)
         return "Paused version %s." % reference
 
-    def _cmd_status(self):
+    def _snapshot_active(self, con, active):
+        self._need(active is not None)
+        vid, generation = active
+        self._need(_id(vid) and _uint(generation) and generation >= 1)
         project = self.versions.project_id
-        try:
-            with self.versions._tx() as con:
-                active = con.execute(
-                    "SELECT version_id,generation FROM active "
-                    "WHERE project_id=?",
-                    (project,),
-                ).fetchone()
-                state = None
-                if active is not None:
-                    row = con.execute(
-                        "SELECT state FROM versions "
-                        "WHERE version_id=? AND project_id=?",
-                        (active[0], project),
-                    ).fetchone()
-                    self._need(row is not None)
-                    state = row[0]
-        except PermissionError:
-            raise
-        except Exception:
-            raise PermissionError("denied")
+        row = con.execute(
+            "SELECT version_id,generation FROM history "
+            "WHERE project_id=? ORDER BY seq DESC LIMIT 1", (project,)
+        ).fetchone()
+        self._need(row == active)
+        row = con.execute(
+            "SELECT v.expires,d.expires_at,d.decision_id FROM versions v "
+            "JOIN decisions d ON d.decision_id=v.decision_id "
+            "AND d.version_id=v.version_id AND d.version_epoch=v.epoch "
+            "WHERE v.state='active' AND d.purpose='propose' "
+            "AND v.project_id=? AND v.version_id=?", (project, vid)
+        ).fetchone()
+        self._need(row is not None)
+        v_expires, d_expires, decision_id = row
+        self._need(_uint(v_expires) and _uint(d_expires) and _id(decision_id))
+        deadline = min(v_expires, d_expires)
+        return active, deadline, row
+
+    def _auth_snapshot(self, name, label, reader):
+        with self.versions._tx(read=True) as con:
+            snap = reader(con)
+        deadline = snap[2]
+        if deadline is not None:
+            self._need(deadline > int(time.time()))
+        digest_input = snap[0]
+        self._auth(name, label, _digest(digest_input))
+        with self.versions._tx(read=True) as con:
+            again = reader(con)
+        self._need(again == snap)
+        deadline = again[2]
+        if deadline is not None:
+            self._need(deadline > int(time.time()))
+        return again
+
+    def _cmd_status(self):
+        def read(con):
+            active = self.versions._active(con)
+            if active is None:
+                return (("status", None), None, None, None)
+            active2, deadline, binding = self._snapshot_active(con, active)
+            return (("status", active[0], active[1], "active"),
+                    active2, deadline, binding)
+        snap = self._auth_snapshot("memory_status", "status", read)
+        active = snap[1]
         if active is None:
-            self._auth(
-                "memory_status",
-                "status",
-                _digest(("status", None)),
-            )
             return "No active version."
-        version_id, generation = active
-        self._need(_id(version_id) and _uint(generation) and generation >= 1)
-        state = state if state in _STATES else "unknown"
-        self._auth(
-            "memory_status",
-            "status",
-            _digest(("status", version_id, generation, state)),
-        )
-        return "Active version %s, generation %d, state %s." % (
-            version_id,
-            generation,
-            state,
-        )
+        vid, generation = active
+        return "Active version %s, generation %d, state active." % (
+            vid, generation)
 
     def _cmd_list(self):
         project = self.versions.project_id
-        try:
-            with self.versions._tx() as con:
-                total = con.execute(
-                    "SELECT COUNT(*) FROM versions WHERE project_id=?",
-                    (project,),
-                ).fetchone()[0]
-                rows = con.execute(
-                    "SELECT version_id,state FROM versions "
-                    "WHERE project_id=? ORDER BY version_id LIMIT ?",
-                    (project, _LIMIT),
-                ).fetchall()
-        except PermissionError:
-            raise
-        except Exception:
-            raise PermissionError("denied")
-        self._need(_uint(total))
-        shown = []
-        for version_id, state in rows:
-            self._need(_id(version_id))
-            shown.append(
-                (version_id, state if state in _STATES else "unknown")
-            )
-        self._need(len(shown) <= total)
-        self._auth(
-            "memory_list",
-            "list",
-            _digest(("list", total, shown)),
-        )
+        def read(con):
+            total = con.execute(
+                "SELECT COUNT(*) FROM versions WHERE project_id=?", (project,)
+            ).fetchone()[0]
+            rows = con.execute(
+                "SELECT version_id,state FROM versions WHERE project_id=? "
+                "ORDER BY version_id LIMIT ?", (project, _LIMIT)
+            ).fetchall()
+            self._need(_uint(total))
+            shown = []
+            for version_id, state in rows:
+                self._need(_id(version_id))
+                shown.append((version_id, state if state in _STATES else "unknown"))
+            self._need(len(shown) <= total)
+            act = [v for v, s in shown if s == "active"]
+            self._need(len(act) <= 1)
+            snap_active = deadline = binding = None
+            if act:
+                disp_vid = act[0]
+                active = self.versions._active(con)
+                self._need(active is not None and active[0] == disp_vid)
+                snap_active, deadline, binding = self._snapshot_active(con, active)
+            return (("list", total, shown), snap_active, deadline, binding)
+        snap = self._auth_snapshot("memory_list", "list", read)
+        total = snap[0][1]
+        shown = snap[0][2]
         if total == 0:
             return "No versions."
-        parts = ["%s=%s" % (version_id, state) for version_id, state in shown]
+        parts = ["%s=%s" % (v, s) for v, s in shown]
         more = total - len(shown)
         if more > 0:
             parts.append("more=%d" % more)
