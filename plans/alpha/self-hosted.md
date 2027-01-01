@@ -98,3 +98,7 @@ On ambiguity, spend drift, missing file, failed callback, timeout, or conflictin
 ## Host costs
 
 Host costs include authentication integration, private storage, isolation, transport, authorization, result verification, retirement callbacks, backups, retained evidence, incident response, and ongoing support. No measured performance claim is made.
+
+## Recovering an uncertain submission
+
+The offline loopback console retains the control command and original idempotency key only in the live page session. This applies when the request is interrupted, returns a malformed 2xx, or returns a 5xx. On reconnect, wait for replay of the selected job event. Select **Retry same submission**. Do not issue a new command until the uncertainty is resolved. Follow events for the actual outcome. After reloading or signing out, the safety record is gone. Reconcile with the trusted host first. Learning changes and shared digest revocations use a separate surface. They have no automatic retry. An unknown notification should be cleared only to check status or consult the host before any new mutation.

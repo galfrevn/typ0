@@ -436,6 +436,7 @@ pre {
     jobView: 0,
     job: null,
     mutationBusy: false,
+    inFlight: null,
     unknown: null,
     learning: { req: 0, pending: false, confirm: null, unknown: null, unavailable: false, inFlight: null }
   };
@@ -568,8 +569,8 @@ pre {
 
   function plainAscii(v) {
     if (typeof v !== "string") return null;
-    const t = v.length > 8000 ? v.slice(0, 8000) : v;
-    return /[^\x09\x0A\x20-\x7E]/.test(t) ? null : t;
+    if (v.length < 1 || v.length > 3500) return null;
+    return /[^\x09\x0A\x20-\x7E]/.test(v) ? null : v;
   }
 
   function parseLearning(raw) {
@@ -585,6 +586,11 @@ pre {
     }
     const m = /^(pause|revoke|promote|rollback) ([A-Za-z0-9][A-Za-z0-9._:-]{0,127})(?: ([A-Za-z0-9][A-Za-z0-9._:-]{0,127}))?$/.exec(s);
     if (!m || (m[1] === "rollback" ? !m[3] : Boolean(m[3]))) return null;
+    if (m[1] === "rollback") {
+      if (!/^[1-9][0-9]*$/.test(m[3])) return null;
+      const gen = Number(m[3]);
+      if (!Number.isSafeInteger(gen) || gen <= 0) return null;
+    }
     return { text: m[1] + " " + m[2] + (m[3] ? " " + m[3] : ""), mut: true };
   }
 
@@ -634,12 +640,13 @@ pre {
           ? { actor: state.actor, project_id: state.project, digest: parsed.digest, expected_revision: parsed.revision, action: "revoke" }
           : { actor: state.actor, project_id: state.project, args: parsed.text }, conn);
       if (conn !== state.conn || req !== l.req || !state.connected) return;
+      if (!isPlainObject(data) || Object.keys(data).length !== 1) throw new ApiError("invalid", 200);
       if (shared) {
-        if (!data || data.ok !== true) throw new ApiError("invalid", 200);
+        if (data.ok !== true) throw new ApiError("invalid", 200);
         l.unavailable = false;
         showLearningResult("ok", "Shared digest revoked", "Shared digest revoked.");
       } else {
-        const text = plainAscii(data && data.text);
+        const text = plainAscii(data.text);
         if (text === null) throw new ApiError("invalid", 200);
         l.unavailable = false;
         showLearningResult("ok", "Memory response", text);
@@ -660,7 +667,7 @@ pre {
         return;
       }
       if (err instanceof ApiError) {
-        if (parsed.mut && err.status >= 500) l.unknown = parsed.text;
+        if (parsed.mut && ((err.status >= 200 && err.status < 300) || err.status >= 500)) l.unknown = parsed.text;
         else if (parsed.action === "revoke-shared") showLearningResult("error", "Shared digest revoke refused", "Revoke revision " + parsed.revision + " of shared recipe " + parsed.digest + " refused.");
         else if (err.status === 404 || err.code === "invalid") { l.unavailable = true; showLearningResult("warn", "", "Optional learning service unavailable."); }
         else showLearningResult("error", "Command refused", "Command refused: " + err.code + ".");
@@ -680,6 +687,7 @@ pre {
       "Authorization": "Bearer " + state.credential
     };
     let response;
+    let text;
     try {
       response = await fetch(path, {
         method: "POST",
@@ -691,21 +699,16 @@ pre {
         redirect: "error",
         referrerPolicy: "same-origin"
       });
-    } catch (err) {
-      if (err && err.name === "AbortError") throw err;
-      throw new NetworkError();
-    } finally {
-      state.aborters.delete(controller);
-    }
-    if (!isSameOriginUrl(response.url || path)) {
-      throw new ApiError("origin", response.status);
-    }
-    let text;
-    try {
+      if (!isSameOriginUrl(response.url || path)) {
+        throw new ApiError("origin", response.status);
+      }
       text = await response.text();
     } catch (err) {
       if (err && err.name === "AbortError") throw err;
+      if (err instanceof ApiError) throw err;
       throw new NetworkError();
+    } finally {
+      state.aborters.delete(controller);
     }
     if (response.status === 401 || response.status === 403) {
       const refused = response.headers.get("X-Command-Refused") === "denied";
@@ -733,6 +736,8 @@ pre {
 
   function goOffline(message) {
     if (!state.credential) return;
+    if (state.inFlight && !state.unknown) state.unknown = state.inFlight;
+    state.inFlight = null;
     state.conn += 1;
     state.connected = false;
     state.connecting = false;
@@ -798,6 +803,7 @@ pre {
     state.connecting = false;
     state.mutationBusy = false;
     state.unknown = null;
+    state.inFlight = null;
     state.queueReq += 1;
     state.jobView += 1;
     state.queue = { jobs: [], cursor: 0, hasMore: false, loading: false };
@@ -826,6 +832,7 @@ pre {
     state.project = "";
     state.mutationBusy = false;
     state.unknown = null;
+    state.inFlight = null;
     state.queueReq += 1;
     state.jobView += 1;
     state.queue = { jobs: [], cursor: 0, hasMore: false, loading: false };
@@ -1560,6 +1567,8 @@ pre {
     state.mutationBusy = true;
     renderJob();
 
+    const flight = { record: record, seq: observedSeq, action: action };
+    state.inFlight = flight;
     try {
       const receipt = await apiPost("/v1/control", record, conn);
       if (!isCurrent(conn, view, job.jobId)) return;
@@ -1572,18 +1581,11 @@ pre {
       scheduleFollow(800);
       setMessage("Receipt recorded. Waiting for job events.", "info");
     } catch (err) {
-      if (isAbort(err)) {
-        if (state.credential && conn !== state.conn && view === state.jobView &&
-            state.job && state.job.jobId === record.object_id && !state.unknown) {
-          state.unknown = { record: record, seq: observedSeq, action: action };
-          renderJob();
-        }
-        return;
-      }
       if (!isCurrent(conn, view, job.jobId)) return;
-      if (err instanceof NetworkError) {
-        state.unknown = { record: record, seq: observedSeq, action: action };
-        goOffline("Connection lost while sending a command. Reconnect, then retry the same submission.");
+      if (isAbort(err) || err instanceof NetworkError ||
+          (err instanceof ApiError &&
+           ((err.status >= 200 && err.status < 300) || err.status >= 500))) {
+        goOffline("Submission outcome unknown. Reconnect and retry the same submission.");
         return;
       }
       if (err instanceof ApiError) {
@@ -1597,6 +1599,7 @@ pre {
       }
     } finally {
       if (conn === state.conn && view === state.jobView) {
+        if (state.inFlight === flight) state.inFlight = null;
         state.mutationBusy = false;
         renderJob();
         updateAnswerControls();
@@ -1633,14 +1636,15 @@ pre {
       scheduleFollow(800);
       setMessage("Receipt recorded. Waiting for job events.", "info");
     } catch (err) {
-      if (isAbort(err)) return;
       if (!isCurrent(conn, view, record.object_id)) return;
-      if (err instanceof NetworkError) {
-        goOffline("Connection lost again. Reconnect and retry the same submission.");
+      if (isAbort(err) || err instanceof NetworkError ||
+          (err instanceof ApiError &&
+           ((err.status >= 200 && err.status < 300) || err.status >= 500))) {
+        goOffline("Outcome still unknown. Reconnect and retry the same submission.");
         return;
       }
       if (err instanceof ApiError) {
-        if (err.code === "conflict" || err.code === "stale") {
+        if (err.status === 409 && (err.code === "conflict" || err.code === "stale")) {
           state.unknown = null;
           if (err.code === "stale") {
             markStaleRefusal(state.job, record.action);
