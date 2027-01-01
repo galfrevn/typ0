@@ -136,3 +136,32 @@ Historical staging pass for `60feef3-web` in isolated temporary roots. Matched 1
 | PW0 | 28 | 775898 | 3895 | 28 |
 
 See [results](staging-web.json).
+
+## Inspect a delivered change after restart
+
+`inspect_change` is read-only. Use a fresh guard context manager for every call. Trusted guard authorization failure raises `PermissionError` and is fatal. Stop on missing or mismatched approval. Never derive authorization from displayed data.
+
+Guarded load runs on every page. Jump directly to relevant offsets. Repeated full scans can be costly.
+Offsets are byte offsets. `limit` is 1 to 256. `index` and `offset` are nonnegative. `index > 0` or `offset > 0` requires `expected_artifact_hash`. Path length bound is 1024.
+
+
+An invalid index, offset, limit, hash or path raises `ValueError`. `None` means absent.
+
+`before` and `after` are ASCII Python literals from `repr`. Do not evaluate them. `first_changed`, `before_end`, and `after_end` define byte replacement spans with exclusive ends. For the original byte sequences, these spans are `before[first_changed:before_end]` and `after[first_changed:after_end]`. `next_offset` is `None` at the end.
+
+```python
+first = store.inspect_change(
+    base, approval_id=approval_id, identity=identity,
+    guard=first_guard, index=0, limit=128,
+)
+if first is None:
+    raise RuntimeError("inspect_change returned None")
+jumped = store.inspect_change(
+    base, approval_id=approval_id, identity=identity,
+    guard=jump_guard, index=first["index"],
+    offset=first["first_changed"], limit=128,
+    expected_artifact_hash=first["artifact_hash"],
+)
+if jumped is None:
+    raise RuntimeError("inspect_change returned None")
+```

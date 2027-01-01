@@ -564,6 +564,66 @@ class DeliveryStore:
             self._verify(revision, base)
             return revision
 
+    def inspect_change(
+        self, base, *, approval_id, identity, guard, index,
+        offset=0, limit=128, expected_artifact_hash=None,
+    ):
+        if type(index) is not int or index < 0:
+            raise ValueError("index")
+        if type(offset) is not int or offset < 0:
+            raise ValueError("offset")
+        if type(limit) is not int or not 1 <= limit <= 256:
+            raise ValueError("limit")
+        if expected_artifact_hash is not None and type(expected_artifact_hash) is not str:
+            raise ValueError("artifact hash")
+        if (index > 0 or offset > 0) and expected_artifact_hash is None:
+            raise ValueError("expected artifact hash")
+        revision = self.load(base, approval_id=approval_id, identity=identity, guard=guard)
+        if revision is None:
+            return None
+        if expected_artifact_hash is not None and revision.artifact_hash != expected_artifact_hash:
+            raise ValueError("artifact hash mismatch")
+        count = len(revision.patches)
+        if index >= count:
+            raise ValueError("index")
+        path, _, after = revision.patches[index]
+        if len(path) > 1024:
+            raise ValueError("path")
+        before = next((c for p, c in base if p == path), None)
+        if before is None:
+            raise ValueError("base path")
+        bsize, asize = len(before), len(after)
+        longest = max(bsize, asize)
+        if offset >= longest:
+            raise ValueError("offset")
+        va = memoryview(after)
+        n, first = min(bsize, asize), 0
+        for block in (16384, 256, 16, 1):
+            while first + block <= n and before.startswith(va[first:first + block], first):
+                first += block
+        rem, suffix = min(bsize - first, asize - first), 0
+        for block in (16384, 256, 16, 1):
+            while suffix + block <= rem and before.startswith(
+                va[asize - suffix - block:asize - suffix], bsize - suffix - block
+            ):
+                suffix += block
+        end = offset + limit
+        return {
+            "artifact_hash": revision.artifact_hash,
+            "index": index,
+            "count": count,
+            "path": ascii(path),
+            "before_size": bsize,
+            "after_size": asize,
+            "offset": offset,
+            "before": repr(before[offset:end]),
+            "after": repr(after[offset:end]),
+            "next_offset": end if end < longest else None,
+            "first_changed": first,
+            "before_end": bsize - suffix,
+            "after_end": asize - suffix,
+        }
+
     def add_review(self, approval_id, review_ref, *, guard):
         if not _valid_id(approval_id) or not _valid_id(review_ref):
             raise ValueError("identifier")
