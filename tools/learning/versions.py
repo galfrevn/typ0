@@ -601,7 +601,8 @@ class Versions:
                 con, version_id, decision_id, expected, now
             )
 
-    def rollback(self, target_version_id, expected_generation, actor, exp):
+    def rollback(self, target_version_id, expected_generation, actor, exp, *,
+                 expected_active=None):
         """Rollback to a still live previously active version atomically."""
         self._need(
             _id(target_version_id) and _uint(expected_generation)
@@ -612,6 +613,8 @@ class Versions:
             self._future(exp, now)
             act = self._active(con)
             self._need(act is not None and act[1] == expected_generation)
+            if expected_active is not None:
+                self._need(act[0] == expected_active)
             self._live_proposal(
                 con, act[0], act[1], now, host=True
             )
@@ -736,6 +739,30 @@ class Versions:
             )
             self._invalidate(con, version_id)
             self._drop(con, version_id)
+        return True
+
+    def suspend(self, version_id, actor, exp, *, expected_generation=None):
+        """Suspend the currently active version with optional generation binding."""
+        self._need(_id(version_id) and _id(actor))
+        with self._tx() as con:
+            now = int(time.time())
+            self._future(exp, now)
+            ver = self._version(con, version_id)
+            self._need(ver[10] not in ("suspended", "revoked"))
+            act = self._active(con)
+            self._need(act is not None and act[0] == version_id)
+            if expected_generation is not None:
+                self._need(
+                    _uint(expected_generation)
+                    and expected_generation >= 1
+                    and act[1] == expected_generation
+                )
+            exact = _digest((
+                "suspend", self.project_id, version_id, ver[2], ver[6],
+                ver[10], ver[11], act[1], actor,
+            ))
+            self._auth("suspend", exact, actor, exp)
+            self._suspend(con, version_id)
         return True
 
     def start_ticket(self, ticket_id, version_id, actor, expires_at, exp):
