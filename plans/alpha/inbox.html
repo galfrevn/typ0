@@ -146,6 +146,7 @@ h1{
   color:#fff;
 }
 .queue-list{display:grid;gap:8px}
+.queue-list[hidden]{display:none}
 .queue-item{
   width:100%;
   display:grid;
@@ -798,8 +799,6 @@ select{
       addActivity(message);
     }
     renderAll();
-    const liveEl = document.getElementById('live');
-    if (liveEl) liveEl.textContent = state.live;
     if (focusId){
       const target = document.querySelector('[data-focus="' + focusId + '"]');
       if (target) target.focus();
@@ -823,23 +822,28 @@ select{
   function renderQueue(){
     const list = document.getElementById('queueList');
     list.textContent = '';
+    list.hidden = false;
 
     document.querySelectorAll('.filter-btn').forEach(b => {
       b.setAttribute('aria-pressed', String(b.dataset.filter === state.filter));
     });
 
     const items = getVisibleJobs();
-    if (!items.some(j => j.id === state.selectedJobId) && items.length){
+    if (!items.length){
+      state.selectedJobId = null;
+      list.hidden = true;
+      state.live = 'No items match this filter.';
+      const count = document.getElementById('queueCount');
+      if (count) count.textContent = items.length + ' shown of ' + state.jobs.length;
+      return;
+    }
+    if (!items.some(j => j.id === state.selectedJobId)){
       state.selectedJobId = items[0].id;
     }
 
     const count = document.getElementById('queueCount');
     if (count) count.textContent = items.length + ' shown of ' + state.jobs.length;
 
-    if (!items.length){
-      list.appendChild(el('p', 'muted', 'No items match this filter.'));
-      return;
-    }
 
     items.forEach(job => {
       const b = el('button', 'queue-item');
@@ -907,6 +911,9 @@ select{
       input.setAttribute('aria-label', ROLE_LABELS[type]);
       input.addEventListener('change', () => {
         state.roles[type] = input.checked;
+        if (!input.checked){
+          state.jobs.forEach(job => withdrawDecision(job, type));
+        }
         const text = ROLE_LABELS[type] + ' role ' + (input.checked ? 'trusted' : 'untrusted') + ' in simulation.';
         rerender('role-' + type, text);
       });
@@ -1202,48 +1209,89 @@ select{
     return list;
   }
 
+  function setOperationVersion(job, version){
+    job.decisions = { proposal: false, copy: false };
+    job.decisionNote = '';
+    job.stale = false;
+    if (version === 'v2'){
+      job.stage = 'v2';
+      job.version = 'v2';
+      job.status = 'Evidence ready';
+      job.tone = 'warn';
+      job.need = true;
+      job.blocked = false;
+      job.summary = 'Separate qualified v2 uses simulated evidence. Proposal and copy decisions remain independent.';
+      job.evidence = job.qualifiedEvidence.slice();
+    } else {
+      job.stage = 'shadow';
+      job.version = 'v1';
+      job.status = 'Blocked in shadow';
+      job.tone = 'bad';
+      job.need = false;
+      job.blocked = true;
+      job.summary = 'Shadow data is insufficient. Cost is unknown. Promotion is blocked until a separate qualified version is simulated.';
+      job.evidence = job.shadowEvidence.slice();
+    }
+  }
+
   function selectVersion(jobId, versionId){
     const job = getJob(jobId);
     if (!job) return;
+
+    if (jobId === 'j4' && (job.stage === 'offline' || job.teamRole !== 'reviewer')){
+      rerender('version-' + jobId + '-' + versionId, 'Reconnect as reviewer first.');
+      return;
+    }
+
+    if (jobId === 'j2' && (job.stage === 'revoked' || job.stage === 'stopped')){
+      rerender('version-' + jobId + '-' + versionId, 'Restart required.');
+      return;
+    }
+
+    const changed = job.version !== versionId;
+    if (jobId !== 'j5' && !changed){
+      const v = job.versions.find(x => x.id === versionId);
+      rerender('version-' + jobId + '-' + versionId, 'Viewing ' + (v ? v.label : versionId) + ' in simulation.');
+      return;
+    }
+
     job.version = versionId;
 
     if (jobId === 'j4'){
+      job.decisions = { product: false };
+      job.decisionNote = '';
+      job.need = true;
+      job.blocked = false;
       if (versionId === 'r12'){
         job.stale = true;
-        if (job.stage !== 'offline'){
-          job.stage = 'reviewer';
-          job.teamRole = 'reviewer';
-          job.status = 'Reviewer: old revision';
-          job.tone = 'warn';
-          job.blocked = false;
-        }
+        job.stage = 'reviewer';
+        job.status = 'Reviewer: old revision';
+        job.tone = 'warn';
       } else {
         job.stale = false;
-        if (job.stage !== 'offline' && job.stage !== 'approved'){
-          job.stage = 'fresh';
-          job.status = 'Latest revision r13';
-          job.tone = 'ok';
-          job.blocked = false;
-        }
+        job.stage = 'fresh';
+        job.status = 'Latest revision r13';
+        job.tone = 'ok';
       }
+    }
+
+    if (jobId === 'j1'){
+      job.decisions = { product: false, alert: false };
+      job.decisionNote = '';
+      job.stage = 'review';
+      job.stale = versionId === 'r11';
+      job.blocked = versionId === 'r11';
+      job.need = true;
+      job.status = versionId === 'r11' ? 'Blocked in review' : 'Review needed';
+      job.tone = versionId === 'r11' ? 'bad' : 'warn';
     }
 
     if (jobId === 'j2'){
       if (versionId === 'v2' && job.stage === 'shadow'){
-        job.stage = 'v2';
-        job.status = 'Evidence ready';
-        job.tone = 'warn';
-        job.need = true;
-        job.blocked = false;
-        job.evidence = job.qualifiedEvidence.slice();
+        setOperationVersion(job, 'v2');
       }
       if (versionId === 'v1' && (job.stage === 'v2' || job.stage === 'running' || job.stage === 'paused')){
-        job.stage = 'shadow';
-        job.status = 'Blocked in shadow';
-        job.tone = 'bad';
-        job.need = false;
-        job.blocked = true;
-        job.evidence = job.shadowEvidence.slice();
+        setOperationVersion(job, 'v1');
       }
     }
 
@@ -1287,11 +1335,7 @@ select{
       card.appendChild(el('strong', null, meta.label));
       card.appendChild(el('p', 'muted', meta.desc));
 
-      let stateText = approved ? 'Approved in simulation. No publication.' : 'Not approved.';
-      if (!approved && job.stale) stateText = 'Stale revision: approval will be refused.';
-      if (!approved && !state.roles[type]) stateText = 'Role not trusted: approval will be denied.';
-      if (job.id === 'j4' && !approved && job.stage === 'offline') stateText = 'Offline: reconnect first.';
-      if (job.id === 'j4' && !approved && job.stage === 'viewer') stateText = 'Viewer role: review denied.';
+      let stateText = approved ? 'Approved in simulation. No publication.' : approvalBlock(job, type) || 'Not approved.';
       card.appendChild(el('span', 'decision-state', stateText));
 
       const b = makeBtn(
@@ -1309,6 +1353,42 @@ select{
     return sec;
   }
 
+  function approvalBlock(job, type){
+    if (job.stale) return 'Refused. Stale revision. Refresh required.';
+    if (!state.roles[type]) return 'Denied. ' + ROLE_LABELS[type] + ' role is not trusted in simulation.';
+    if (job.id === 'j4' && (job.stage !== 'fresh' || job.teamRole !== 'reviewer' || job.version !== 'r13')) return 'Denied. Review requires fresh r13 and reviewer role.';
+    if (job.id === 'j2' && (job.version !== 'v2' || !['v2','running','paused'].includes(job.stage))) return 'Refused. A v2 base and valid stage are required.';
+    if (job.id === 'j1' && type === 'alert' && job.stage === 'stopped') return 'Refused. Alert is stopped.';
+    return '';
+  }
+
+  function withdrawDecision(job, type){
+    if (!job.decisions[type]) return;
+    job.decisions[type] = false;
+    job.decisionNote = DECISION_META[type].label + ' approval withdrawn in simulation.';
+    if ((job.id === 'j1' && type === 'product' && ['enabled','stopped'].includes(job.stage)) ||
+        (job.id === 'j2' && type === 'proposal' && ['running','paused'].includes(job.stage))) return;
+    job.need = true;
+    job.status = 'Approval pending';
+    job.tone = 'warn';
+    if (job.id === 'j1' && type === 'alert' && job.stage === 'enabled'){
+      job.stage = 'stopped';
+      job.alertDeleted = false;
+    }
+    if (job.id === 'j2' && type === 'copy' && (job.stage === 'running' || job.stage === 'paused')){
+      job.stage = 'v2';
+      job.blocked = false;
+      job.status = 'Evidence ready';
+      job.tone = 'ok';
+    }
+    if (job.id === 'j4' && type === 'product' && job.stage === 'approved'){
+      job.stage = 'fresh';
+      job.blocked = false;
+      job.status = 'Latest revision r13';
+      job.tone = 'ok';
+    }
+  }
+
   function toggleDecision(jobId, type){
     const job = getJob(jobId);
     if (!job) return;
@@ -1317,42 +1397,25 @@ select{
     const approved = !!job.decisions[type];
 
     if (approved){
-      job.decisions[type] = false;
-      job.decisionNote = meta.label + ' approval withdrawn in simulation.';
-      if (jobId === 'j4' && job.stage === 'approved'){
-        job.stage = 'fresh';
-        job.status = 'Latest revision r13';
-        job.tone = 'ok';
-        job.need = true;
-        job.blocked = false;
-      }
+      withdrawDecision(job, type);
       rerender(focusId, job.decisionNote);
       return;
     }
 
-    if (job.stale){
-      job.decisionNote = 'Refused: stale revision. Refresh required.';
-      rerender(focusId, job.decisionNote);
-      return;
-    }
-    if (!state.roles[type]){
-      job.decisionNote = 'Denied: ' + ROLE_LABELS[type] + ' role is not trusted in simulation.';
-      rerender(focusId, job.decisionNote);
-      return;
-    }
-    if (jobId === 'j4' && job.stage === 'offline'){
-      job.decisionNote = 'Refused: offline. Reconnect first.';
-      rerender(focusId, job.decisionNote);
-      return;
-    }
-    if (jobId === 'j4' && job.stage === 'viewer'){
-      job.decisionNote = 'Denied: viewer role cannot approve.';
+    const block = approvalBlock(job, type);
+    if (block){
+      job.decisionNote = block;
       rerender(focusId, job.decisionNote);
       return;
     }
 
     job.decisions[type] = true;
     job.decisionNote = meta.label + ' approved in simulation. No publication.';
+    if ((jobId === 'j1' && type === 'product' && ['enabled','stopped'].includes(job.stage)) ||
+        (jobId === 'j2' && type === 'proposal' && ['running','paused'].includes(job.stage))){
+      rerender(focusId, job.decisionNote);
+      return;
+    }
 
     if (jobId === 'j1'){
       if (job.decisions.product && !job.decisions.alert){
@@ -1397,14 +1460,7 @@ select{
     const focusId = 'stale-refresh-' + jobId;
 
     if (jobId === 'j4'){
-      job.version = 'r13';
-      job.stale = false;
-      job.stage = 'fresh';
-      job.status = 'Latest revision r13';
-      job.tone = 'ok';
-      job.blocked = false;
-      job.need = true;
-      rerender(focusId, 'Revision r13 loaded in simulation. Approvals may proceed.');
+      refreshTeam(job, focusId);
       return;
     }
 
@@ -1432,7 +1488,13 @@ select{
     }
 
     job.stale = false;
-    if (jobId === 'j1') job.version = 'r12';
+    if (jobId === 'j1'){
+      job.version = 'r12';
+      job.decisions.product = false;
+      job.decisions.alert = false;
+      job.stage = 'review';
+      job.status = 'Needs review';
+    }
     job.blocked = false;
     job.need = true;
     rerender(focusId, 'Revision refreshed in simulation. Approvals may proceed.');
@@ -1440,6 +1502,17 @@ select{
 
   function workflowCorrection(job){
     const sec = section('Correction workflow');
+    function stopAlerts(deleted){
+      job.alertDeleted = deleted;
+      job.stage = 'stopped';
+      job.decisions.alert = false;
+      job.decisionNote = '';
+      job.status = deleted ? 'Alert config removed' : 'Alerts stopped in simulation';
+      job.tone = 'neutral';
+      job.need = false;
+      job.blocked = false;
+      rerender('j1-restart', deleted ? 'Alert config removed in simulation.' : 'Alerts revoked in simulation.');
+    }
 
     if (job.stage === 'review'){
       sec.appendChild(el('p', 'muted', 'Review the correction. Product and alert decisions are independent.'));
@@ -1452,6 +1525,9 @@ select{
           rerender('j1-enable', 'Alert preview opened in simulation. No alerts enabled.');
         }),
         makeBtn('Simulate stale base', 'j1-stale', () => {
+          job.decisions.product = false;
+          job.decisions.alert = false;
+          job.decisionNote = '';
           job.stale = true;
           job.blocked = true;
           job.need = true;
@@ -1499,35 +1575,30 @@ select{
     if (job.stage === 'enabled'){
       sec.appendChild(statusBox('Alerts active for this project in simulation. No publication.', 'ok'));
       sec.appendChild(actionRow([
-        makeBtn('Revoke alerts', 'j1-revoke', () => {
-          job.stage = 'stopped';
-          job.status = 'Alerts stopped in simulation';
-          job.tone = 'neutral';
-          job.need = false;
-          job.blocked = false;
-          rerender('j1-restart', 'Alerts revoked in simulation.');
-        }, 'btn danger'),
-        makeBtn('Delete alert config', 'j1-delete', () => {
-          job.stage = 'stopped';
-          job.decisions.alert = false;
-          job.status = 'Alert config removed';
-          job.tone = 'neutral';
-          job.need = false;
-          job.blocked = false;
-          rerender('j1-restart', 'Alert config removed in simulation.');
-        }, 'btn danger')
+        makeBtn('Revoke alerts', 'j1-revoke', () => stopAlerts(false), 'btn danger'),
+        makeBtn('Delete alert config', 'j1-delete', () => stopAlerts(true), 'btn danger')
       ]));
     }
 
     if (job.stage === 'stopped'){
-      sec.appendChild(statusBox('Alerts stopped and configuration removed in simulation.', 'neutral'));
+      sec.appendChild(statusBox(
+        job.alertDeleted
+          ? 'Alerts stopped and configuration removed in simulation.'
+          : 'Alerts stopped and configuration retained in simulation.',
+        'neutral'
+      ));
       sec.appendChild(actionRow([
+        ...(job.alertDeleted ? [] : [
+          makeBtn('Delete alert config', 'j1-delete', () => stopAlerts(true), 'btn danger')
+        ]),
         makeBtn('Restart review', 'j1-restart', () => {
           job.stage = 'review';
           job.status = 'Needs product decision';
           job.tone = 'warn';
           job.need = true;
           job.blocked = false;
+          job.alertDeleted = false;
+          job.decisionNote = '';
           rerender('j1-preview', 'Review restarted in simulation.');
         }, 'btn ghost')
       ]));
@@ -1543,26 +1614,11 @@ select{
       sec.appendChild(statusBox('Shadow mode. Promotion is blocked. Evidence is insufficient and cost is unknown in simulation.', 'bad'));
       sec.appendChild(actionRow([
         makeBtn('Prepare separate simulated qualified v2', 'j2-v2', () => {
-          job.stage = 'v2';
-          job.version = 'v2';
-          job.status = 'Evidence ready';
-          job.tone = 'warn';
-          job.need = true;
-          job.blocked = false;
-          job.evidence = job.qualifiedEvidence.slice();
-          job.summary = 'Separate qualified v2 uses simulated evidence. Proposal and copy decisions remain independent.';
+          setOperationVersion(job, 'v2');
           rerender('j2-run', 'Qualified v2 prepared in simulation. Promotion still requires decisions.');
         }),
         makeBtn('Restart shadow', 'j2-reset', () => {
-          job.stage = 'shadow';
-          job.version = 'v1';
-          job.status = 'Blocked in shadow';
-          job.tone = 'bad';
-          job.need = false;
-          job.blocked = true;
-          job.evidence = job.shadowEvidence.slice();
-          job.decisions = {proposal:false, copy:false};
-          job.decisionNote = '';
+          setOperationVersion(job, 'v1');
           rerender('j2-v2', 'Shadow data restored in simulation.');
         }, 'btn ghost')
       ]));
@@ -1579,22 +1635,21 @@ select{
         sec.appendChild(statusBox('Paused in copy. No publication. Run stopped in copy.', 'warn'));
       }
 
+      const validateRun = () => {
+        if (job.stale) return 'Refused. Stale revision. Refresh required.';
+        if (job.version !== 'v2') return 'Refused. Current version is not v2.';
+        if (!state.roles.copy) return 'Denied. Copy role is not trusted in simulation.';
+        if (!job.decisions.copy) return 'Copy approval required. Use Approve copy only first.';
+        return '';
+      };
+
       const buttons = [];
-      if (job.stage === 'v2' || job.stage === 'paused'){
+      if (job.stage === 'v2'){
         buttons.push(makeBtn('Run in copy', 'j2-run', () => {
-          if (job.stale){
-            job.decisionNote = 'Refused: stale revision. Refresh required.';
-            rerender('j2-run', job.decisionNote);
-            return;
-          }
-          if (!state.roles.copy){
-            job.decisionNote = 'Denied: copy role is not trusted in simulation.';
-            rerender('j2-run', job.decisionNote);
-            return;
-          }
-          if (!job.decisions.copy){
-            job.decisionNote = 'Copy approval required. Use Approve copy only first.';
-            rerender('j2-run', job.decisionNote);
+          const note = validateRun();
+          if (note){
+            job.decisionNote = note;
+            rerender('j2-run', note);
             return;
           }
           job.stage = 'running';
@@ -1619,6 +1674,12 @@ select{
 
       if (job.stage === 'paused'){
         buttons.push(makeBtn('Resume copy run', 'j2-resume', () => {
+          const note = validateRun();
+          if (note){
+            job.decisionNote = note;
+            rerender('j2-resume', note);
+            return;
+          }
           job.stage = 'running';
           job.status = 'Running in copy (simulated)';
           job.tone = 'teal';
@@ -1634,6 +1695,8 @@ select{
         job.tone = 'neutral';
         job.need = false;
         job.blocked = false;
+        job.decisions = {proposal:false, copy:false};
+        job.decisionNote = '';
         rerender('j2-restart', 'Operations revoked in simulation. Configuration kept.');
       }, 'btn danger'));
 
@@ -1643,7 +1706,8 @@ select{
         job.tone = 'neutral';
         job.need = false;
         job.blocked = false;
-        job.decisions.copy = false;
+        job.decisions = {proposal:false, copy:false};
+        job.decisionNote = '';
         rerender('j2-restart', 'Configuration removed in simulation.');
       }, 'btn danger'));
 
@@ -1654,15 +1718,7 @@ select{
       sec.appendChild(statusBox(job.stage === 'revoked' ? 'Revoked. Operations halted and configuration kept in simulation.' : 'Deleted. Configuration removed in simulation.', 'neutral'));
       sec.appendChild(actionRow([
         makeBtn('Restart shadow', 'j2-restart', () => {
-          job.stage = 'shadow';
-          job.version = 'v1';
-          job.status = 'Blocked in shadow';
-          job.tone = 'bad';
-          job.need = false;
-          job.blocked = true;
-          job.evidence = job.shadowEvidence.slice();
-          job.decisions = {proposal:false, copy:false};
-          job.decisionNote = '';
+          setOperationVersion(job, 'v1');
           rerender('j2-v2', 'Operations restarted in shadow for simulation.');
         }, 'btn ghost')
       ]));
@@ -1815,6 +1871,14 @@ select{
   }
 
   function refreshTeam(job, focusId){
+    if (job.stage === 'offline' || job.teamRole !== 'reviewer'){
+      job.status = 'Refresh denied. Online reviewer required.';
+      job.tone = 'bad';
+      job.blocked = true;
+      job.need = true;
+      rerender(focusId, 'Refresh denied. Online reviewer required in simulation.');
+      return;
+    }
     job.version = 'r13';
     job.stale = false;
     job.stage = 'fresh';
@@ -1822,6 +1886,8 @@ select{
     job.tone = 'ok';
     job.blocked = false;
     job.need = true;
+    job.decisions = {product:false};
+    job.decisionNote = '';
     rerender(focusId, 'Revision r13 loaded in simulation. Approvals may proceed.');
   }
 
@@ -1864,6 +1930,8 @@ select{
       sel.addEventListener('change', () => {
         job.teamRole = sel.value;
         job.stage = sel.value;
+        job.version = 'r12';
+        job.stale = sel.value === 'reviewer';
         if (sel.value === 'reviewer'){
           job.status = 'Reviewer: old revision';
           job.tone = 'warn';
@@ -1908,8 +1976,8 @@ select{
       sec.appendChild(statusBox('Online in simulation. Latest revision r13. Approval applies to the change only.', 'ok'));
       sec.appendChild(actionRow([
         makeBtn('Approve change only', 'j4-approve', () => {
-          if (job.stale){
-            job.decisionNote = 'Refused: stale revision. Refresh required.';
+          if (job.teamRole !== 'reviewer' || job.version !== 'r13' || job.stale){
+            job.decisionNote = 'Refused. Online reviewer on fresh r13 required.';
             rerender('j4-approve', job.decisionNote);
             return;
           }
@@ -1919,6 +1987,7 @@ select{
             return;
           }
           job.decisions.product = true;
+          job.decisionNote = 'Product approved in simulation. No publication.';
           job.stage = 'approved';
           job.status = 'Approved in simulation';
           job.tone = 'ok';
@@ -1973,7 +2042,16 @@ select{
     const root = document.getElementById('detail');
     root.textContent = '';
     const job = getJob(state.selectedJobId);
-    if (!job) return;
+    if (!job) {
+      const heading = el('h2', null, 'No items match this filter.');
+      heading.id = 'jobTitle';
+      root.appendChild(heading);
+      root.appendChild(makeBtn('Show all items', 'empty-all', () => {
+        state.filter = 'all';
+        rerender('filter-all', 'Showing all items.');
+      }, 'btn small'));
+      return;
+    }
 
     const head = el('div', 'detail-head');
     const eyebrow = el('div', 'eyebrow');
