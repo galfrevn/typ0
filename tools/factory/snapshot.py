@@ -3,6 +3,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import os
+import re
 import stat
 from typing import Any
 
@@ -61,40 +62,61 @@ def _check_path(p: Any, ignored: frozenset[str]) -> list[str]:
     return parts
 
 
+_CONTROL_B = re.compile(rb'[\x00-\x08\x0b-\x1f\x7f]')
+_CONTROL_S = re.compile(r'[\x00-\x08\x0b-\x1f\x7f\x80-\x9f]')
+_TAIL_B = re.compile(b"[A-Za-z0-9_-]+")
+_WORDS = ("api_key", "apikey", "access_key", "secret_key", "auth_token", "password")
+_WORDS_B = tuple(w.encode("ascii") for w in _WORDS)
+_KEY_PREFIXES_B = tuple(p.encode("ascii") for p in KEY_PREFIXES)
+
+
 def _check_content(data: bytes) -> None:
     if type(data) is not bytes or len(data) > MAX_FILE_BYTES:
         _bad("content")
-    try:
-        text = data.decode("utf-8")
-    except UnicodeDecodeError:
-        _bad("utf8")
-    for c in text:
-        o = ord(c)
-        if (o < 32 and c not in ("\t", "\n")) or o == 127 or 0x80 <= o <= 0x9F:
+    is_ascii = data.isascii()
+    if is_ascii:
+        if _CONTROL_B.search(data):
             _bad("control char")
-    for pref in KEY_PREFIXES:
+        seq = data
+    else:
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError:
+            _bad("utf8")
+        if _CONTROL_S.search(text):
+            _bad("control char")
+        seq = text
+    prefixes = _KEY_PREFIXES_B if is_ascii else KEY_PREFIXES
+    for pref, pref_seq in zip(KEY_PREFIXES, prefixes):
         idx = 0
         while True:
-            idx = text.find(pref, idx)
+            idx = seq.find(pref_seq, idx)
             if idx < 0:
                 break
-            end = idx + len(pref)
-            tail = text[end:end + 40]
+            end = idx + len(pref_seq)
             need = 20 if pref in ("sk-", "pk-") else 10
-            if len(tail) >= need and all(c.isalnum() or c in "-_" for c in tail[:need]):
-                _bad("secret key")
+            tail = seq[end:end + need]
+            if len(tail) == need:
+                if is_ascii:
+                    if _TAIL_B.fullmatch(tail):
+                        _bad("secret key")
+                elif all(c.isalnum() or c in "-_" for c in tail):
+                    _bad("secret key")
             idx = end
-    low = text.casefold()
-    for w in ("api_key", "apikey", "access_key", "secret_key", "auth_token", "password"):
+    low = data.lower() if is_ascii else seq.casefold()
+    words = _WORDS_B if is_ascii else _WORDS
+    spaces = (32, 9) if is_ascii else " \t"
+    equals = (61, 58) if is_ascii else ("=", ":")
+    for w in words:
         pos = 0
         while True:
             pos = low.find(w, pos)
             if pos < 0:
                 break
             end = pos + len(w)
-            while end < len(low) and low[end] in " \t":
+            while end < len(low) and low[end] in spaces:
                 end += 1
-            if end < len(low) and low[end] in ("=", ":"):
+            if end < len(low) and low[end] in equals:
                 _bad("secret assignment")
             pos = pos + len(w)
 
