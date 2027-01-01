@@ -263,9 +263,11 @@ def _record_cost(cost, process_costs):
     if cost is None:
         return
     if isinstance(cost, dict):
+        if type(cost) is not dict:
+            process_costs = dict(process_costs)
         cost.update(process_costs)
         return
-    cost(process_costs)
+    cost(dict(process_costs))
 
 
 def _costs(before):
@@ -466,11 +468,12 @@ def verify_snapshot(image_id, registry, grant, snapshot, *, cost=None, journal=N
             "process_costs": process_costs,
             "teardown": teardown,
         }
-        return result
     finally:
         if process_costs is None:
             process_costs = _costs(usage_before)
         _record_cost(cost, process_costs)
+    _require(registry, grant, "active", deadline)
+    return result
 
 
 def _snapshot_target(image_id, name, owner, cid):
