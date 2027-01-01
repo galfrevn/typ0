@@ -70,7 +70,7 @@ Use the conformance registry. Each exact platform version requires independently
 | I02 | Local interoperability verified with synthetic identities, external certification pending. No live provider execution. |
 | I03 | Local interoperability verified with synthetic identities, external certification pending. No live board transport. |
 | I05 | Local development conformance approved at revision `37aec3ec5384bf92d64a15416a76af4c8f9188c1` with Node 24.14.1 and `@ai-sdk/harness` 2.0.17. External certification pending. Hosted and editor releases pending. See [evidence](harness-evidence.json) and [review](harness-review.json). |
-| I06 | reduced factory spec mapping 7 local checks. External certification pending. |
+| I06 | Narrow local development approval at 3ba5e3e only for the two-file JSON subset. [evidence](factory-spec-evidence.json), [review](factory-spec-review.json) |
 | I07 | generic Python process fallback 9 local checks, no confirmed native Agent Factory protocol. External certification pending. |
 | I08 | SQLite mirror of two synthetic issue identities 8 local checks, no hosted write. External certification pending. |
 | I09 | Python 3.9.6 and 3.15.2 local stdio clients against real Service verified. See local control evidence. External certification pending. |
