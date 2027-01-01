@@ -1,4 +1,4 @@
-#!/usr/bin/python3 -IB
+#!/usr/bin/python3 -IBS
 """Optional terminal-v1 factory component host.
 
 Policy:

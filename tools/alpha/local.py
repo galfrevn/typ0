@@ -1,4 +1,4 @@
-#!/usr/bin/python3 -IB
+#!/usr/bin/python3 -IBS
 """Installable terminal-v1 host for exact local project routes.
 
 Setup

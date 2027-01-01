@@ -13,7 +13,6 @@ import hashlib
 import time
 
 from . import protocol, team
-from .dispatch import dispatch_pending
 from .scheduler import Scheduler
 from .service import Service
 from .team import Denied
@@ -110,6 +109,7 @@ class ExecutionService(Service):
                         tenant, project, record["actor"], action):
                     raise Denied("denied")
                 if action == "answer":
+                    from .dispatch import dispatch_pending
                     done = dispatch_pending(
                         self._api, credential, tenant, project, runner,
                         self._coordinator, resolve_answer, limit=1
