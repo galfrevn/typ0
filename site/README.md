@@ -40,7 +40,7 @@ To repeat on Apple silicon, use Python 3.11+ and the native arm64 binaries liste
 python3 bench/compare.py "$AGENT_BIN" "$FX_BIN" "$PI_BIN" "$OPENCODE_BIN" "$CODEX_BIN" "$CLAUDE_BIN" > /tmp/compare.json
 ```
 
-Check versions, SHA-256 digests and samples before replacing `bench/compare.json`. Run `bun run build` to regenerate the charts and report, then update the root README table from the same run.
+Check versions, SHA-256 digests and samples before replacing `bench/compare.json`. Run `bun run build` to regenerate the charts and report, then update the root README summary from the same run.
 
 The [earlier fx run](bench/results.md) uses version 0.2.0 and a different setup. Its stream, shell, request and long-session numbers apply only to those two builds.
 
@@ -48,11 +48,13 @@ The [native preview benchmark](../tools/benchmark.py) runs separately on Windows
 
 ## Coding tasks
 
-The Tasks and Solves tabs compare seven Linux x86-64 agents on [1,092 attempts](bench/tasks.csv) with `deepseek/deepseek-v4.1-flash-1214` via OpenRouter. Every agent ran the same 26 tasks six times in two batches of three passes. We used the published v0.2.10 executable for this project. The [previous five-agent sample](https://github.com/galfrevn/typ0/blob/v0.2.10/site/bench/tasks.csv) is separate.
+The Tasks and Solves tabs compare seven Linux x86-64 agents on [546 attempts](bench/tasks.csv) with `deepseek/deepseek-v4.1-flash-1214` via OpenRouter. Every agent ran the same 26 tasks three times. The chart uses the v0.2.11 candidate before the version bump. We selected it using this run, so the comparison is exploratory. The lead in solves is one attempt. It may change on a repeat run.
+
+Two other builds ran alongside the seven agents. The [156 control attempts](bench/controls.csv) cover v0.2.10 and an alternate build with the new instructions and the previous history policy. The previous release solved 75/78 with a 16.96 s median and cost $0.002322 per solve. The alternate solved 75/78 with a 17.52 s median and cost $0.002944 per solve. The candidate used 58,732 tokens per attempt on average, up from 49,492 in v0.2.10. This includes input tokens (including cache hits) and generated tokens. Token reporting varies by API.
 
 | Agent | Version | SHA-256 |
 | --- | --- | --- |
-| typ0 (`self`) | 0.2.10 | `162fc67d12decbe81056aaade66c3a45e4055243f68da6955927cd24dee5bb94` |
+| typ0 (`self`) | 0.2.11 candidate | `10156dd073bf2603ea629cf82e7e3e4f5eea96cc44f76443c88e08a310d0d91a` |
 | Pikachu | 1.1.2 | `53879bd03ca52fee130778855c884b51241346e85d6506c5a9f2404076991ae3` |
 | Pi | 1.12.0 | `2d007aff676b071f630ec3e4f9aa8a2cff265a284cc83eac3a421e041bac6dbe` |
 | OpenCode | 2.7.0 | `bf3ddd8cf109662af4653847461b6e557dc3cf5b1595af72bfea8dbc837f9f6a` |
@@ -60,14 +62,15 @@ The Tasks and Solves tabs compare seven Linux x86-64 agents on [1,092 attempts](
 | Codex | 0.174.0 | `3ad531ae35b6619a9a6545d8d337aefb6efe9a63c7595da813a2c1e837944c1f` |
 | Claude Code | 2.1.358 | `b4867406bbf4053e627d466a46dde08b509962e4f0cd240deefc08ed440617d5` |
 
+Control binary SHA-256 values are `162fc67d12decbe81056aaade66c3a45e4055243f68da6955927cd24dee5bb94` for v0.2.10 and `3f04e1b49999ffc09622f79ded318a528af68686381127e1526ea67ea91b69c1` for the alternate.
+
 We used 21 local coding exercises and five Terminal-Bench 2.1 environments (`constraints-scheduling`, `fix-git`, `multi-source-data-merger`, `prove-plus-comm` and `raman-fitting`). The local exercises make up most of this sample. These numbers do not represent a full Terminal-Bench run or an official leaderboard score.
 
 - **Execution.** We shuffled runs and ran up to nine at once. Each container had one CPU, 2 GB of memory and no direct network access. A host proxy relayed completed model responses. We used automatic routing and requested high reasoning effort where supported. Codex used Responses, Claude Code used Messages with an 8,192-token thinking budget for tool requests, and the others used Chat Completions. Their prompts and tool schemas differ. Codex and Claude Code used DeepSeek here, so these results do not measure their usual OpenAI and Anthropic models. Limits were 32 requests per attempt, 12,288 output tokens per request and a 305-second watchdog. Agent limits could end an attempt sooner.
 - **Solved.** A solve required a successful exit and passing task checks. Missing verdicts count as failures.
-- **Median time.** Sort elapsed seconds for all attempts per agent, including failures, then average the middle two values. Timing includes process startup and model calls. It excludes environment setup and grading. Provider load, routing and caching can affect time and cost.
+- **Median time.** Sort elapsed seconds for all attempts per agent, including failures, then take the middle value or average the middle pair for an even count. Timing includes process startup and model calls. It excludes environment setup and grading. Provider load, routing and caching can affect time and cost.
 - **Cost per solve.** Divide total reported USD charges, including auxiliary requests and failed attempts, by the number of solves. This excludes local compute.
-- **Incomplete durations.** 20 attempts reached the request cap before grading. Their recorded times are lower bounds from the summed request durations. The checkbox removes all six passes of `raman-fitting` for every agent, leaving 150 attempts each.
-- **Reruns.** A library mismatch prevented the first `raman-fitting` run from reaching the model for one agent. We fixed the Debian library set, reran that group for all seven agents and discarded the original seven results. Setup probes and pilots are excluded.
+- **Incomplete durations.** Six attempts reached the request cap before grading. Times marked `lower-bound` sum their request durations. One OpenCode response arrived after the process timed out. Its row is marked `watchdog` and records the 305-second limit. All seven count as failures with their charges included. Removing the spectrum-fitting task for every agent leaves 75 attempts each.
 
 The time axis is logarithmic. The red line marks the Pareto frontier for time and cost. An agent is on it if no other agent improves one measure while matching or improving the other. Select a point or choose an agent from the red menu to see its solve count and success rate.
 

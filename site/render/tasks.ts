@@ -3,14 +3,14 @@ export function taskCharts(name: string, csv: string) {
   const agents = new Map(Object.entries({ self: Bun.escapeHTML(name), pikachu: "Pikachu", pi: "Pi", opencode: "OpenCode", fx: "fx", codex: "Codex", claude: "Claude Code" }))
   const attempts = csv.trim().split("\n").slice(1).map(line => {
     const [pass, task, id, solved, seconds, usd, duration] = line.split(",")
-    if (!agents.has(id) || !/^[1-6]$/.test(pass) || !/^[01]$/.test(solved) || !(+seconds > 0 && +usd > 0)
-        || !["measured", "lower-bound"].includes(duration)) throw Error("Invalid coding task result")
+    if (!agents.has(id) || !/^[1-3]$/.test(pass) || !/^[01]$/.test(solved) || !(+seconds > 0 && +usd > 0)
+        || !["measured", "lower-bound", "watchdog"].includes(duration)) throw Error("Invalid coding task result")
     return { group: pass + "/" + task, id, solved: +solved, time: +seconds, cost: +usd, measured: duration === "measured" }
   })
   const groups = new Set(attempts.map(a => a.group))
   const cases = new Set(attempts.map(a => a.group.split("/")[1]))
   const pairs = new Set(attempts.map(a => a.group + "/" + a.id))
-  if (cases.size !== 26 || !cases.has("raman-fitting") || groups.size !== 156 ||
+  if (cases.size !== 26 || !cases.has("raman-fitting") || groups.size !== 78 ||
       attempts.length !== groups.size * agents.size || pairs.size !== attempts.length ||
       attempts.some(a => !a.measured && (a.solved || !a.group.endsWith("/raman-fitting")))) throw Error("Unpaired coding task results")
 
@@ -23,7 +23,7 @@ export function taskCharts(name: string, csv: string) {
       const solves = counts.at(-1)!
       const cost = rows.reduce((sum, a) => sum + a.cost, 0) / solves
       const mid = rows.length / 2
-      const time = (rows[mid - 1].time + rows[mid].time) / 2
+      const time = (rows[Math.ceil(mid) - 1].time + rows[Math.floor(mid)].time) / 2
       const rate = (solves * 100 / rows.length).toFixed(1) + "%"
       return { id, label, time, cost, score: solves + "/" + rows.length, rate, counts, solves, total: rows.length }
     })

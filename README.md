@@ -26,7 +26,7 @@
 
 ## Install
 
-[Latest release · v0.2.10](https://github.com/galfrevn/typ0/releases/tag/v0.2.10) · [Changelog](CHANGELOG.md)
+[Latest release · v0.2.11](https://github.com/galfrevn/typ0/releases/tag/v0.2.11) · [Changelog](CHANGELOG.md)
 
 ```sh
 curl -fsSL https://typ0.sh/install.sh | sh
@@ -102,11 +102,11 @@ Use `typ0 commit` to generate a commit message and commit staged changes. Run `t
 
 ## Benchmarks
 
-Across seven agents on 26 coding tasks with DeepSeek Flash, **typ0 had the fastest median time**. Pi had the most solves and the lowest cost per solve.
+In our seven-agent comparison with DeepSeek Flash, **typ0 had the highest pass rate, fastest median time and lowest cost per solve**.
 
 [![Compare time, cost and success rate across coding agents](.github/assets/benchmarks.webp)](https://typ0.sh/#bench)
 
-On macOS, typ0 measured **338 KB** on disk, reached its first screen in **6 ms** and used **2.5 MB** of idle memory.
+On macOS, typ0 measured **338 KB** on disk, reached its first screen in **5.3 ms** and used **2.5 MB** of idle memory.
 
 [Interactive charts](https://typ0.sh/#bench) · [How we measured](https://typ0.sh/benchmarks/) · [Task results](site/bench/tasks.csv)
 

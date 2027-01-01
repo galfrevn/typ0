@@ -1,5 +1,18 @@
 # Changelog
 
+## v0.2.11
+
+### Coding tasks
+
+- The instructions now ask the model to preserve field names, types and units, verify interfaces with small examples and run project tests last. Shorter reminders focus follow-up calls on remaining gaps.
+- Long, eligible one-shot runs keep at least four recent tool rounds intact. They condense earlier results less often so repeated calls can reuse more of the same prefix.
+- In our three-pass DeepSeek comparison, the release candidate solved 76/78 attempts, up from 75/78 for v0.2.10. Median time fell from 16.96 s to 15.44 s. Cost per solve increased from $0.002322 to $0.002341. Keeping more history can increase token usage on long tasks.
+
+### Website
+
+- Compare seven agents, including Codex and Claude Code, on the same model. The [interactive charts](https://www.typ0.sh/#bench) show time, cost and verified solves at different deadlines. [Method and controls](site/README.md#coding-tasks)
+- Holding the computer power button on mobile no longer selects the surrounding headline.
+
 ## v0.2.10
 
 ### Faster coding workflows
