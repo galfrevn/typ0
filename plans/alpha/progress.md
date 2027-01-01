@@ -240,3 +240,5 @@ U05 verified locally via authenticated loopback HTTP. Four service contract test
 Opened optional learning controls and issue mirroring for local validation. Both require live host authorization. External certifications remain pending.
 
 I08 exercised two linked issue identities against one canonical job in eight checks on each Python version. Local SQLite and injected callbacks covered ordering, delivery drops, reconciliation, self-events and cancellation. No hosted writes or external certification.
+
+G00 installed alerts profile exercised 16 explicit actions with synthetic fixtures. Review took 132.516 ms, two repeated checks warned and all three negatives stayed silent. See alerts.md for scope and limits. Independent review and human timings remain open.
