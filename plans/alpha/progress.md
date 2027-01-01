@@ -230,3 +230,5 @@ U01 U02 U06 now have an optional executable local host. Temporary private policy
 I14 verified the terminal route with a real Vim 9.1 PTY on macOS arm64, launched the base executable without a shell, rejected the relative executable path and retained the existing buffer. No other editor or ACP client certification.
 
 G01 six development checks passed on Python 3.9 and 3.15 with a real Blood recipe invocation compared to F0. Covered ambiguity, changed schema, authorization withdrawal and rollback in a private copy. Model identities were simulated and this does not establish transfer to a live second model.
+
+I01 eight checks per interpreter with signed synthetic issues, a real local TeamAPI backend and an injected REST transport. Lost PR response, changed delivery ID, mismatched head and trusted squash and revert observations verified locally. No live issues, branches or PRs changed. Independent certification remains open.

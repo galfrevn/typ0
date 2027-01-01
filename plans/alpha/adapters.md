@@ -35,6 +35,7 @@ Executed with Python 3.9 and 3.15, plus Node 24.14.1 with `--experimental-transf
 The disposable `mcpcheck.py` executed two checks on Python 3.9 and 3.15. Both succeeded with temporary `TeamBackend`, a test coordinator, and synthetic identities. Cases included MCP initialization gating, `ping`, `tools/list`, parse errors, duplicate JSON keys, invalid tool arguments, delegate, follow, cancel, receipt deduplication, `get` pagination, cancelled slow `get`, worker completion, and clean exit. No live editor or certified clients were used.
 
 The disposable `acpcheck.py` executed one lifecycle test on Python 3.9 and 3.15. Both passed with temporary `TeamBackend`, a test coordinator, and synthetic identities. Cases included initialization, unauthorized cwd, session creation, queue pagination, delegate, follow, cancel, empty queue, cancelled slow queue, invalid session, and clean exit. No live editor or certified external clients were used.
+The disposable `github-test.py` executed eight local checks under Python 3.9 and 3.15 with a real temporary `TeamAPI` backed by `TeamBackend`, a fake GitHub REST transport, and signed synthetic webhooks. Entry points exercised were `GitHubConnector.handle_issue`, `deliver_pull_request`, `reconcile_delivery`, and `handle_pull_request`. Cases covered issue queuing and deduplication, signature and scope denial, TeamAPI authorization denial, PR approval denial, lost POST response reconciliation across restart with no repost, mismatched head uncertainty, stale branch failure, and merge/revert callback recording.
 
 ### Terminal Vim integration
 
@@ -50,7 +51,7 @@ Use the conformance registry. Each exact platform version requires independently
 
 | Adapter | Status |
 |---|---|
-| I01 | Pending |
+| I01 | Local interoperability verified with synthetic identities, external certification pending. No live GitHub REST calls or actual GitHub changes. |
 | I02 | Pending |
 | I03 | Pending |
 | I05 | Pending |
