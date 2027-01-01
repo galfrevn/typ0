@@ -415,11 +415,11 @@ class KubernetesAdapter:
     """Optional adapter over RunnerRegistry with a host-supplied transport.
 
     Disabled unless a trusted authenticated transport is supplied. The
-    transport is the sole cluster boundary. The adapter never shells out,
-    never caches pod state, and never creates cluster resources. It confirms
-    live authorization before transport calls, performs exact metadata GETs
-    before and after the fixed sha256sum exec, and revokes on any error
-    after confirmation.
+    transport is the sole cluster boundary. It never shells out or creates
+    cluster resources. It confirms live authorization before transport
+    calls, performs exact metadata GETs before and after the fixed
+    sha256sum exec, and revokes on any error after confirmation. Pending
+    cleanup is process-local and not persisted.
     """
 
     def __init__(self, registry, transport=None, *, now=None):
@@ -433,6 +433,7 @@ class KubernetesAdapter:
         self._clock = clock
         self._unknown = set()
         self._selected = {}
+        self._pending_prune_at = 64
 
     @property
     def enabled(self):
@@ -495,54 +496,67 @@ class KubernetesAdapter:
         )
 
     def _prune_selected(self):
-        live = {
-            s.lease_id for s in self._registry.status()
-            if s.status in ("issued", "active")
-        }
         for lease_id in tuple(self._selected):
-            if lease_id not in live:
+            try:
+                s = self._registry.status_for(lease_id)
+            except Rejected:
+                self._selected.pop(lease_id, None)
+                continue
+            if s.status not in ("issued", "active"):
                 self._selected.pop(lease_id, None)
 
     def _remember_selection(self, grant, binding):
+        if len(self._unknown) >= self._pending_prune_at:
+            self._prune_pending()
+            self._pending_prune_at = max(64, len(self._unknown) * 2)
         self._prune_selected()
         self._selected[grant.lease_id] = (
             self._grant_identity(grant), binding,
         )
 
     def _require_live_active(self, grant):
-        for s in self._registry.status():
-            if s.lease_id == grant.lease_id:
-                if (
-                    s.principal != grant.principal
-                    or s.project != grant.project
-                    or s.work_id != grant.work_id
-                    or s.runner_id != grant.runner_id
-                    or s.epoch != grant.epoch
-                    or s.generation != grant.generation
-                    or s.deadline_ns != grant.deadline_ns
-                    or s.status != "active"
-                ):
-                    raise Stale("lease not active")
-                self._check_deadline(grant.deadline_ns)
-                return
-        raise Stale("lease not active")
+        try:
+            s = self._registry.status_for(grant.lease_id)
+        except Rejected:
+            raise Stale("lease not active") from None
+        if (
+            s.principal != grant.principal
+            or s.project != grant.project
+            or s.work_id != grant.work_id
+            or s.runner_id != grant.runner_id
+            or s.epoch != grant.epoch
+            or s.generation != grant.generation
+            or s.deadline_ns != grant.deadline_ns
+            or s.status != "active"
+        ):
+            raise Stale("lease not active")
+        self._check_deadline(grant.deadline_ns)
+
+    def _status_for(self, lease_id):
+        try:
+            return self._registry.status_for(lease_id)
+        except Rejected as exc:
+            raise Stale("lease_id") from exc
+
+    def _prune_pending(self):
+        for tupl in tuple(self._unknown):
+            try:
+                s = self._registry.status_for(tupl[4])
+            except Rejected:
+                self._unknown.discard(tupl)
+                continue
+            if s.status in ("torn_down", "finalized"):
+                self._unknown.discard(tupl)
+
+    def _mark_pending(self, s):
+        self._unknown.add(_status_tuple(s))
+        self._selected.pop(s.lease_id, None)
 
     def _revoke_confirmed(self, lease_id):
-        found = None
-        try:
-            for s in self._registry.status():
-                if s.lease_id == lease_id:
-                    found = s
-                    break
-            self._registry.revoke(lease_id)
-        except BaseException:
-            pass
-        self._selected.pop(lease_id, None)
         try:
             self.revoke(lease_id)
         except BaseException:
-            if found is not None:
-                self._unknown.add(_status_tuple(found))
+            pass
 
     def register(self, principal, project, runner_id, epoch,
                  capabilities, version, limits):
@@ -618,6 +632,7 @@ class KubernetesAdapter:
             self._check_argv(pinned)
             pre = self._metadata(pinned)
             _check_meta_matches(pre, pinned)
+            self._check_kubectl(self._transport)
             if self._binding() != pinned:
                 raise Rejected("binding changed")
             self._check_argv(pinned)
@@ -636,12 +651,20 @@ class KubernetesAdapter:
             reply, raw_metrics = result
             _parse_sha256_reply(reply, expected_hex)
             metrics = _parse_metrics(raw_metrics)
+            if metrics["output_bytes"] is not None:
+                # Supplied output_bytes is exact raw command stdout bytes.
+                if metrics["output_bytes"] != len(reply):
+                    raise Rejected("output_bytes")
             self._check_deadline(grant.deadline_ns)
             post = self._metadata(pinned)
             _check_meta_matches(post, pinned)
             for key in ("pod_uid", "resource_version", "container_id", "image_id"):
                 if pre[key] != post[key]:
                     raise Rejected("pod changed")
+            self._check_kubectl(self._transport)
+            if self._binding() != pinned:
+                raise Rejected("binding changed")
+            self._check_argv(pinned)
             self._require_live_active(grant)
             return ExecMetrics(
                 principal=grant.principal,
@@ -665,43 +688,38 @@ class KubernetesAdapter:
     def revoke(self, lease_id):
         self._require_enabled()
         lease_id = _hex64(lease_id, "lease_id")
-        found = None
-        for s in self._registry.status():
-            if s.lease_id == lease_id:
-                found = s
-                break
-        if found is None:
-            raise Stale("lease_id")
+        found = self._status_for(lease_id)
         tupl = _status_tuple(found)
-        if found.status in ("issued", "active"):
-            self._registry.revoke(lease_id)
-        self._selected.pop(lease_id, None)
+        if found.status == "torn_down":
+            self._selected.pop(lease_id, None)
+            self._unknown.discard(tupl)
+            raise Stale("lease torn down")
+        self._registry.revoke(lease_id)
+        self._mark_pending(found)
         self._check_kubectl(self._transport)
         request = _attr(self._transport, "request_revocation", callable_needed=True)
         try:
             accepted = request(tupl, found.deadline_ns)
         except Exception:
             accepted = False
-        if accepted is True:
-            return True
-        self._unknown.add(tupl)
-        return False
+        return accepted is True
 
     def disconnect(self, principal, project, runner_id, epoch):
         self._require_enabled()
-        self._check_kubectl(self._transport)
-        live = []
-        for s in self._registry.status():
+        live = [
+            s for s in self._registry.status()
             if (
-                s.project == project
+                s.principal == principal
+                and s.project == project
                 and s.runner_id == runner_id
                 and s.epoch == epoch
                 and s.status in ("issued", "active")
-            ):
-                live.append(s)
+            )
+        ]
         self._registry.disconnect(principal, project, runner_id, epoch)
         for s in live:
-            self._selected.pop(s.lease_id, None)
+            self._mark_pending(s)
+        self._check_kubectl(self._transport)
         request = _attr(self._transport, "request_revocation", callable_needed=True)
         all_ok = True
         for s in live:
@@ -713,25 +731,28 @@ class KubernetesAdapter:
             if accepted is True:
                 continue
             all_ok = False
-            self._unknown.add(tupl)
         return all_ok
 
     def observe_teardown(self, principal, project, runner_id, epoch, lease_id):
         self._require_enabled()
-        self._check_kubectl(self._transport)
         lease_id = _hex64(lease_id, "lease_id")
-        found = None
-        for s in self._registry.status():
-            if s.lease_id == lease_id:
-                found = s
-                break
-        if found is None:
-            raise Stale("lease_id")
+        found = self._status_for(lease_id)
         if (
             found.principal, found.project, found.runner_id, found.epoch
         ) != (principal, project, runner_id, epoch):
             raise Stale("lease identity")
         tupl = _status_tuple(found)
+        if found.status == "torn_down":
+            self._selected.pop(lease_id, None)
+            self._unknown.discard(tupl)
+            return True
+        if found.status == "finalized":
+            self._selected.pop(lease_id, None)
+            raise Rejected("lease finalized")
+        if found.status not in ("revoked", "expired"):
+            raise Rejected("lease not revoked")
+        self._mark_pending(found)
+        self._check_kubectl(self._transport)
         observe = _attr(
             self._transport, "observe_termination", callable_needed=True
         )
@@ -740,7 +761,6 @@ class KubernetesAdapter:
         except Exception as exc:
             raise Rejected("observe transport") from exc
         if obs is None:
-            self._unknown.add(tupl)
             return False
         norm = _validate_observation(obs, tupl)
         proof = _observation_proof(norm)
@@ -752,6 +772,12 @@ class KubernetesAdapter:
         return True
 
     def pending_cleanup(self):
+        """Return process-local pending cleanup entries.
+
+        Pending entries are process-local and not persisted. A transport ACK
+        alone is not teardown proof. The host serializes registry access.
+        """
+        self._prune_pending()
         return tuple(sorted(self._unknown))
 
     def status(self):
