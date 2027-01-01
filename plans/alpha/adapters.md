@@ -36,6 +36,12 @@ The disposable `mcpcheck.py` executed two checks on Python 3.9 and 3.15. Both su
 
 The disposable `acpcheck.py` executed one lifecycle test on Python 3.9 and 3.15. Both passed with temporary `TeamBackend`, a test coordinator, and synthetic identities. Cases included initialization, unauthorized cwd, session creation, queue pagination, delegate, follow, cancel, empty queue, cancelled slow queue, invalid session, and clean exit. No live editor or certified external clients were used.
 
+### Terminal Vim integration
+
+The terminal integration is manual and source-only. Source `tools/sdk/terminal.vim`, set `g:agent_terminal_path` to an absolute canonical executable outside the current working directory, then run `:AgentTerminal`. It requires Vim 9.1 with `+terminal`, `+job`, and `+channel`. This is terminal only. Other editors remain pending. No external certification is claimed.
+
+One private PTY run on macOS ARM64 with Vim 9.1 patches 1-1752, `+terminal`, `+channel`, `+job`, empty `HOME`, and the base binary passed. The run included relative path refusal and unchanged prior buffer.
+
 ## Certification
 
 Use the conformance registry. Each exact platform version requires independently certified live evidence before advertising support. Registry review and replay do not replace platform evidence. MCP stdio support remains pending external certification and certified client evidence.
@@ -56,7 +62,7 @@ Use the conformance registry. Each exact platform version requires independently
 | I11 | Local interoperability verified, independent certification pending |
 | I12 MCP v2025-06-18 stdio subset | Local interoperability verified with synthetic identities, external certification pending. No live editor or certified clients. |
 | I13 ACP v1 stdio subset | Local interoperability verified with synthetic identities, external certification pending. No live editor or certified external clients. |
-| I14 | Pending |
+| I14 | Local interoperability verified for Vim terminal integration only, external certification pending. Other editors pending. |
 | R03 | Pending |
 | R04 | Pending |
 | R07 | Pending |
