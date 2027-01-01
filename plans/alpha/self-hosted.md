@@ -75,6 +75,10 @@ For `ExecutionService`, `recover_attempt` requires coordinator authentication, a
 
 For migration, take the host offline and hold exclusive use. Call `migrate_v2` with `confirm_offline` and `verified_spent`. Both are callbacks. `confirm_offline` takes no arguments and must return literal `True`. `verified_spent(tenant, project)` returns trusted external spend as an integer equal to the queue sum and not exceeding quota. Preserve history. Block mismatch and escalate. Keep external authority and attested totals after purge. Version 2 requires offline reconciliation from trusted external evidence.
 
+### Interrupted authority upgrade
+
+A journal from an earlier attempt blocked retry. The private copy and staging rollback journal need extra disk space. Run only on an exclusive host with no simultaneous writers. Power loss durability is unverified. An abrupt crash may leave private `.migrate-*` staging directories containing sensitive copies. Inspect them explicitly and retire them safely only on an exclusive host. Never restore them. If replace completes without a delivered acknowledgement, check the trusted version and evidence before resuming. Version 3 must not migrate twice. Version 2 may retry only under normal conditions. Existing authority and sidecar checks and spend checks remain in force.
+
 For backup, take the host offline. Fail if `-wal`, `-shm`, or `-journal` sidecars exist. Do not ignore them. Capture `queue.sqlite`, `inbox.sqlite`, and `journal.sqlite`. Preserve live external anti-rollback state, authority, retired markers, and exports.
 
 ## Recovery, offboarding, and removal

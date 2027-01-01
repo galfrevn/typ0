@@ -1,7 +1,9 @@
 import contextlib
 import os
 import pathlib
+import shutil
 import sqlite3
+import tempfile
 import stat
 
 from . import protocol, team
@@ -163,6 +165,42 @@ def migrate_v2(root, *, confirm_offline, verified_spent):
     _dir(base)
     authority = base / "authority.sqlite"
     _file(authority)
+
+    st = os.stat(authority)
+    pin = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+    # The private staging directory can remain after abrupt process death.
+    with tempfile.TemporaryDirectory(dir=base, prefix=".migrate-") as td:
+        staged = pathlib.Path(td) / "authority.sqlite"
+        fd = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as dst, authority.open("rb") as src:
+            shutil.copyfileobj(src, dst)
+        _upgrade(base, staged, confirm_offline, verified_spent)
+        _file(authority)
+        st = os.stat(authority)
+        if (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns,
+                st.st_ctime_ns) != pin:
+            raise RuntimeError("authority changed during migration")
+        _file(staged)
+        fd = os.open(staged, os.O_RDWR | os.O_NOFOLLOW)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(staged, authority)
+        _sync_dir(base)
+        _sync_dir(td)
+    _sync_dir(base)
+
+
+def _sync_dir(path):
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _upgrade(base, authority, confirm_offline, verified_spent):
     db = sqlite3.connect(authority.as_uri() + "?mode=rw", uri=True,
                          isolation_level=None)
     with contextlib.closing(db):
