@@ -77,12 +77,25 @@ class ExecutionService(Service):
         if (type(limit) is not int or limit < 1
                 or limit > team._MAX_PENDING):
             raise protocol.ProtocolError("limit")
-        self._coordinator(credential, tenant, project)
+        coordinator = self._coordinator(credential, tenant, project)
         self._resolve(tenant, project)
         with self._coordinator_lock(tenant, project):
             runner, resolve_job, resolve_answer, sched = self._binding(
                 tenant, project
             )
+
+            def guarded_resolve_answer(record, receipt_id, coordinator_arg):
+                plan = resolve_answer(
+                    dict(record), receipt_id, coordinator_arg
+                )
+                if self._coordinator(
+                        credential, tenant, project) != coordinator:
+                    raise Denied("denied")
+                if not self._authorize_actor(
+                        tenant, project, record["actor"], "answer"):
+                    raise Denied("denied")
+                return plan
+
             processed = []
             for _ in range(limit):
                 batch = self._api.pending(credential, tenant, project, 1)
@@ -112,7 +125,7 @@ class ExecutionService(Service):
                     from .dispatch import dispatch_pending
                     done = dispatch_pending(
                         self._api, credential, tenant, project, runner,
-                        self._coordinator, resolve_answer, limit=1
+                        self._coordinator, guarded_resolve_answer, limit=1
                     )
                     if done != [receipt]:
                         raise protocol.ProtocolError("invalid")
@@ -124,7 +137,7 @@ class ExecutionService(Service):
                 if action == "create":
                     self._process_create(
                         credential, tenant, project, record, receipt,
-                        sched, resolve_job
+                        sched, resolve_job, coordinator
                     )
                 elif action in ("pause", "cancel", "resume"):
                     waiting = self._require_no_lease(
@@ -290,12 +303,16 @@ class ExecutionService(Service):
         return False
 
     def _process_create(self, credential, tenant, project, record, receipt,
-                        sched, resolve_job):
+                        sched, resolve_job, coordinator):
         if record.get("expected_revision") != 0:
             raise protocol.ProtocolError("conflict")
-        job = protocol.validate(
-            resolve_job(tenant, project, record, receipt), "job"
-        )
+        job = resolve_job(tenant, project, dict(record), receipt)
+        job = protocol.validate(job, "job")
+        if self._coordinator(credential, tenant, project) != coordinator:
+            raise Denied("denied")
+        if not self._authorize_actor(
+                tenant, project, record["actor"], "create"):
+            raise Denied("denied")
         origin = job.get("origin")
         base = job.get("base")
         if (job.get("project_id") != project
@@ -432,15 +449,27 @@ class ExecutionService(Service):
             if sched._job_record(job_id, latest) is None:
                 raise protocol.ProtocolError("invalid")
             creator = None
+            queued_owner = None
+            queued_revision = event.get("job_revision")
             for projection in sched._stream(job_id):
                 stored = (projection.get("event")
                           if isinstance(projection, dict) else None)
                 if (isinstance(stored, dict)
                         and stored.get("type") == "job.accepted"):
-                    creator = stored.get("actor")
-                    break
+                    actor = stored.get("actor")
+                    if creator is None:
+                        creator = actor
+                        if not protocol._id(creator):
+                            raise protocol.ProtocolError("invalid")
+                    if stored.get("job_revision") == queued_revision:
+                        queued_owner = actor
+                        break
             if not protocol._id(creator):
                 raise protocol.ProtocolError("invalid")
+            if (queued_owner is None
+                    or not protocol._id(queued_owner)
+                    or queued_owner != creator):
+                raise protocol.ProtocolError("conflict")
             if not self._authorize_actor(
                     tenant, project, creator, "create"):
                 raise Denied("denied")
@@ -452,7 +481,17 @@ class ExecutionService(Service):
             if lease_event.get("actor") != creator:
                 raise protocol.ProtocolError("conflict")
             revision = kwargs.get("job_revision")
-            if type(revision) is not int or revision != event.get("job_revision"):
+            if (not protocol._positive(revision)
+                    or revision != queued_revision):
+                raise protocol.ProtocolError("conflict")
+            authority_state = self._authority_state(tenant, project)
+            with self._queue_tx(tenant, project) as db:
+                self._check_queue_sync(tenant, project, db, authority_state)
+                row = db.execute(
+                    "SELECT job_revision FROM jobs WHERE job_id=?",
+                    (job_id,),
+                ).fetchone()
+            if row is None or row[0] != revision:
                 raise protocol.ProtocolError("conflict")
             try:
                 return runner.run_attempt(**kwargs)
