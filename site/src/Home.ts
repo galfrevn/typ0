@@ -18,22 +18,44 @@ function taskChart() {
   filter.onchange = update
   update()
   const views = Array.from(samples, sample => ({
-    stats: sample.querySelectorAll<HTMLElement>(".task-stats :is(b,strong)"),
+    stats: sample.querySelectorAll<HTMLElement>(".task-stats :is(b,em,strong)"),
+    limits: sample.querySelectorAll<HTMLButtonElement>(".solve-head button"),
+    rows: sample.querySelectorAll<HTMLElement>(".solve-row"),
+    picker: sample.querySelector<HTMLSelectElement>("select")!,
     points: sample.querySelectorAll<HTMLButtonElement>(".task-point"),
   }))
+  function cutoff(index: number) {
+    for (const { limits, rows } of views) {
+      limits.forEach((b, i) => b.setAttribute("aria-pressed", String(i === index)))
+      for (const row of rows) {
+        const count = row.dataset.counts!.split(",")[index]
+        const total = row.dataset.total!
+        row.querySelector<HTMLElement>(".solve-cells")!.style.setProperty("--count", count)
+        row.querySelector(".solve-count")!.textContent = count + "/" + total
+        row.querySelector("strong")!.textContent = (+count * 100 / +total).toFixed(1) + "%"
+      }
+    }
+  }
   function select(index: number) {
-    for (const { points, stats } of views) {
+    for (const { points, stats, picker } of views) {
+      picker.selectedIndex = index
       const point = points[index]
       points.forEach((p, i) => p.setAttribute("aria-pressed", String(i === index)))
-      const values = [point.textContent!, point.dataset.score!, point.dataset.time!, point.dataset.cost!]
+      const values = [point.querySelector("span")!.textContent!, point.dataset.score!, point.dataset.rate!, point.dataset.time!, point.dataset.cost!]
       stats.forEach((el, i) => el.textContent = values[i])
     }
   }
-  for (const { points } of views) points.forEach((p, i) => p.onclick = () => select(i))
+  for (const { points, limits, picker } of views) {
+    points.forEach((p, i) => p.onclick = () => select(i))
+    limits.forEach((b, i) => b.onclick = () => cutoff(i))
+    picker.onchange = () => select(picker.selectedIndex)
+    picker.selectedIndex = 0
+  }
 }
 
 function tabs() {
   taskChart()
+  const nativeStart = 2
   const zoom = scale(document.querySelector<HTMLCanvasElement>(".scale-field")!)
   const values = Array.from(document.querySelectorAll<HTMLElement>("#bench [data-values], #bench [data-widths]"), el => {
     const bar = el.dataset.widths
@@ -69,9 +91,11 @@ function tabs() {
       button.tabIndex = 0
       button.ariaSelected = "true"
       if (section.id === "bench") {
-        section.querySelectorAll<HTMLElement>(".native-copy,.native-metrics").forEach(el => el.hidden = next === 0)
-        section.querySelectorAll<HTMLElement>(".task-copy,.task-metrics").forEach(el => el.hidden = next !== 0)
-        if (next) values.forEach(set => set(next - 1))
+        section.querySelectorAll<HTMLElement>(".native-copy,.native-metrics").forEach(el => el.hidden = next < nativeStart)
+        section.querySelectorAll<HTMLElement>(".task-copy,.task-metrics").forEach(el => el.hidden = next >= nativeStart)
+        section.querySelectorAll<HTMLElement>(".pareto-view").forEach(el => el.hidden = next !== 0)
+        section.querySelectorAll<HTMLElement>(".solves-view").forEach(el => el.hidden = next !== 1)
+        if (next >= nativeStart) values.forEach(set => set(next - nativeStart))
       }
       if (section.id === "scale") zoom(button)
       if (pages.length) {
@@ -86,13 +110,13 @@ function tabs() {
     }
     controls.forEach((button, i) => button.onclick = () => choose(i))
     if (section.id === "bench") document.querySelectorAll<HTMLElement>(".bs-hero .wave a").forEach((link, i) => {
-      link.onclick = () => choose(i + 1)
+      link.onclick = () => choose(i + nativeStart)
     })
   }
   window.addEventListener("blood-section", e => { active = (e as CustomEvent<HTMLElement>).detail })
   window.addEventListener("pointerdown", e => { active = (e.target as Element).closest("header,section") })
   window.addEventListener("keydown", e => {
-    if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || (e.target as Element).closest("textarea,input")) return
+    if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || (e.target as Element).closest("textarea,input,select")) return
     const step = e.key === "ArrowLeft" ? -1 : e.key === "ArrowRight" ? 1 : 0
     const focused = (e.target as Element).closest<HTMLElement>("[role=tablist]")
     if (!step && !(focused && (e.key === "Home" || e.key === "End"))) return

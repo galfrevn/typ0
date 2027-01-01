@@ -66,4 +66,6 @@ We used 21 local coding exercises and five Terminal-Bench 2.1 environments (`con
 - **Cost per solve.** Divide total reported USD charges, including auxiliary requests and failed attempts, by the number of solves. This excludes local compute.
 - **Incomplete durations.** Eleven attempts on `raman-fitting` hit the request cap before grading. Their duration is a lower bound from summed request times. No agent solved this task. The checkbox removes all six passes of that task for every agent. On the remaining 150 attempts per agent, Pi costs least per solve ($0.001743).
 
-The dashed line marks the Pareto frontier for time and cost. An agent is on it if no other agent improves one measure while matching or improving the other. Select a point to inspect its solve count separately. Run `bun run build` in this directory to recompute the table and plot from the CSV.
+The red line marks the Pareto frontier for time and cost. An agent is on it if no other agent improves one measure while matching or improving the other. Select a point or choose an agent from the red menu to see its solve count and success rate.
+
+The Solves tab applies a time cutoff to the same attempts. A square is red when the agent passed within the selected time, light gray for a later solve and dark gray for a failure. Percentages use all attempts for that agent in the selected sample. Select All to remove the cutoff. Run `bun run build` in this directory to recompute both charts and the table from the CSV.

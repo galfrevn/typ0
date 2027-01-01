@@ -13,14 +13,18 @@ export function taskCharts(name: string, csv: string) {
       Array.from(limited).some(group => !group.endsWith("/raman-fitting")) ||
       new Set(attempts.map(a => a.group + "/" + a.id)).size !== attempts.length) throw Error("Unpaired coding task results")
 
+  const defaultLimit = 30
+  const limits = [15, 30, 60, 120, Infinity]
   function summarize(complete: boolean) {
     return Array.from(agents, ([id, label]) => {
       const rows = attempts.filter(a => a.id === id && !(complete && limited.has(a.group))).sort((a, b) => a.time - b.time)
-      const solves = rows.reduce((sum, a) => sum + a.solved, 0)
+      const counts = limits.map(limit => rows.filter(a => a.solved && a.time <= limit).length)
+      const solves = counts.at(-1)!
       const cost = rows.reduce((sum, a) => sum + a.cost, 0) / solves
       const mid = rows.length / 2
       const time = (rows[mid - 1].time + rows[mid].time) / 2
-      return { id, label, time, cost, score: solves + "/" + rows.length }
+      const rate = (solves * 100 / rows.length).toFixed(1) + "%"
+      return { id, label, time, cost, score: solves + "/" + rows.length, rate, counts, solves, total: rows.length }
     })
   }
 
@@ -28,6 +32,32 @@ export function taskCharts(name: string, csv: string) {
   function table(rows: typeof all) {
     return `<table aria-label="Task results"><thead><tr><th scope="col">agent</th><th scope="col">solved</th><th scope="col">median</th><th scope="col">USD/solve</th></tr></thead>
       <tbody>${rows.map(a => `<tr><th scope="row">${a.label}</th><td>${a.score}</td><td>${a.time.toFixed(2)} s</td><td>$${a.cost.toFixed(6)}</td></tr>`).join("")}</tbody></table>`
+  }
+
+  function icon(id: string) {
+    if (id === "self") return '<svg viewBox="-341 -1776 1792 1792" fill="currentColor" aria-hidden="true"><use href="#zero"/></svg>'
+    if (id === "pikachu") return '<svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 0h6L9 6h5L4 16l2-7H2z"/></svg>'
+    return `<img src="./agents/${id}.svg" loading="lazy" width="18" height="18" alt="">`
+  }
+
+  function deadlines(rows: typeof all) {
+    return `<div class="solves-view" hidden>
+      <div class="solve-head">
+        <span>Solved within</span>
+        <div role="group" aria-label="Time limit">${limits.map(limit =>
+          `<button type="button" aria-pressed="${limit === defaultLimit}">${limit === Infinity ? 'All' : limit + 's'}</button>`
+        ).join("")}</div>
+      </div>
+      <div class="solve-list" aria-live="polite" aria-atomic="true">${rows.map(a => {
+        const count = a.counts[limits.indexOf(defaultLimit)]
+        return `<div class="solve-row" data-counts="${a.counts.join(',')}" data-total="${a.total}">
+          <span class="bs-lbl">${icon(a.id)}${a.label}</span>
+          <span aria-hidden="true" class="solve-cells" style="--columns:${a.total / 3};--solves:${a.solves};--count:${count}"></span>
+          <span class="solve-count">${count}/${a.total}</span><strong>${(count * 100 / a.total).toFixed(1)}%</strong>
+        </div>`
+      }).join("")}</div>
+      <div class="solve-key"><span>in time</span><span>solved later</span><span>failed</span></div>
+    </div>`
   }
 
   function plot(rows: typeof all, complete: boolean) {
@@ -39,28 +69,34 @@ export function taskCharts(name: string, csv: string) {
     const points = rows.map(a => {
       const stats = `${a.score} solved, ${a.time.toFixed(2)} s median, $${a.cost.toFixed(6)} per solve`
       return `<button type="button" class="task-point ${a.id}" style="left:${x(a.time)}%;top:${y(a.cost)}%" aria-label="${a.label}, ${stats}" aria-pressed="${a.id === 'self'}"
-            data-time="${a.time.toFixed(2)} s" data-cost="$${a.cost.toFixed(6)}" data-score="${a.score}"><span>${a.label}</span></button>`
+            data-time="${a.time.toFixed(2)} s" data-cost="$${a.cost.toFixed(6)}" data-rate="${a.rate}" data-score="${a.score}">${icon(a.id)}<span>${a.label}</span></button>`
     }).join("")
     const first = rows[0]
     return `<div class="task-sample" ${complete ? "hidden" : ""}>
-      <div class="task-stats" aria-live="polite">
-        <b class="bs-stamp">${first.label}</b>
-        <span>solved<strong>${first.score}</strong></span>
-        <span>median<strong>${first.time.toFixed(2)} s</strong></span>
-        <span>per solve<strong>$${first.cost.toFixed(6)}</strong></span>
+      <div class="pareto-view">
+        <div class="task-stats" aria-live="polite" aria-atomic="true">
+          <div class="task-agent"><label class="bs-stamp"><b>${first.label}</b><select aria-label="Select agent">
+            ${rows.map(a => `<option>${a.label}</option>`).join("")}
+          </select></label><span><em>${first.score}</em> solved</span></div>
+          <div><span>success rate</span><strong>${first.rate}</strong></div>
+          <div><span>median time</span><strong>${first.time.toFixed(2)} s</strong></div>
+          <div><span>cost / solve</span><strong>$${first.cost.toFixed(6)}</strong></div>
+        </div>
+        <div class="task-axis"><span>USD per solve</span><span>Pareto frontier</span></div>
+        <div class="task-plot" role="group" aria-label="Median time and cost per solve. Select an agent for exact results.">
+          ${[16,18,20,22,24,26,28].map(t => `<i class="time-grid" style="left:${x(t)}%"><span>${t}s</span></i>`).join("")}
+          ${[.002,.003,.004,.005,.006].map(p => `<i class="cost-grid" style="top:${y(p)}%"><span>$${p.toFixed(3)}</span></i>`).join("")}
+          <svg class="task-ink" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
+            <path d="${path}V0Z" fill="currentColor"/>
+          </svg>
+          <svg class="frontier" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
+            <path d="${path}" stroke="currentColor" stroke-width="1.5" vector-effect="non-scaling-stroke" fill="none"/>
+          </svg>${points}
+        </div>
+        <div class="task-caption"><span>↙ lower is better</span><span>median time →</span></div>
+        <details class="bench-results"><summary>all measurements</summary>${table(rows)}</details>
       </div>
-      <div class="task-axis"><span>cost per solve (USD)</span><span>Pareto frontier</span></div>
-      <div class="task-plot" role="group" aria-label="Median time and cost per solve. Select an agent for exact results.">
-        ${[16,18,20,22,24,26,28].map(t => `<i class="time-grid" style="left:${x(t)}%"><span>${t}s</span></i>`).join("")}
-        ${[.002,.003,.004,.005,.006].map(p => `<i class="cost-grid" style="top:${y(p)}%"><span>$${p.toFixed(3)}</span></i>`).join("")}
-        <svg viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
-          <path d="${path}V0Z" fill="url(#zone${+complete})"/>
-          <defs><pattern id="zone${+complete}" width="1.2" height="3" patternUnits="userSpaceOnUse"><path d="M0 3L1.2 0" stroke="currentColor" stroke-opacity=".17" vector-effect="non-scaling-stroke"/></pattern></defs>
-          <path d="${path}" stroke="currentColor" stroke-dasharray="5 4" stroke-width="1.5" vector-effect="non-scaling-stroke" fill="none"/>
-        </svg>${points}
-      </div>
-      <div class="task-caption"><span>↙ lower is better</span><span>median time</span></div>
-      <details class="bench-results"><summary>all measurements</summary>${table(rows)}</details>
+      ${deadlines(rows)}
     </div>`
   }
 

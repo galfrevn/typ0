@@ -118,7 +118,9 @@ With DeepSeek V4.1 Flash 1214, **typ0 tied Pikachu for the most solves (95.5%) a
 
 Time and cost include failed attempts. Eleven runs hit the request limit on a spectrum-fitting task that no agent solved. We count them as failures and use a lower bound for their duration. Exclude that task in the chart and **Pi is cheapest** ($0.001743 per solve, versus $0.001818 for typ0). typ0 keeps the fastest median and ties Pikachu at 149/150.
 
-[Interactive chart](https://typ0.sh/#bench) · [Method and versions](site/README.md#coding-tasks) · [All 780 attempts](site/bench/tasks.csv)
+In **Solves**, choose a time limit to compare how many attempts passed by then. At 30 seconds, typ0 had 123 solves, Pikachu had 121 and Pi had 117 out of 156 each.
+
+[Interactive charts](https://typ0.sh/#bench) · [Method and versions](site/README.md#coding-tasks) · [All 780 attempts](site/bench/tasks.csv)
 
 ### Native startup
 
