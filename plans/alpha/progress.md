@@ -232,3 +232,5 @@ I14 verified the terminal route with a real Vim 9.1 PTY on macOS arm64, launched
 G01 six development checks passed on Python 3.9 and 3.15 with a real Blood recipe invocation compared to F0. Covered ambiguity, changed schema, authorization withdrawal and rollback in a private copy. Model identities were simulated and this does not establish transfer to a live second model.
 
 I01 eight checks per interpreter with signed synthetic issues, a real local TeamAPI backend and an injected REST transport. Lost PR response, changed delivery ID, mismatched head and trusted squash and revert observations verified locally. No live issues, branches or PRs changed. Independent certification remains open.
+
+I02 and I03 passed five checks each on both interpreters. Verified Linear update withdrawal, scope and independent local delivery with fake provider callbacks. Board produced an authenticated pending answer without an active worker, isolated two tenants, rejected stale or edited replies and required an exact job, revision, question and choice. No live provider credentials, deliveries or external certification.

@@ -28,6 +28,12 @@ Unsupported are prompts, resources, sampling, roots, logging, progress, batching
 
 No identity or authority comes from ACP input. Unsupported are server-initiated requests, MCP servers, batching, and transport beyond local stdio. No network or shell is provided. Integration is local stdio only. No live editor and no certified ACP clients are claimed.
 
+## Local issue and board adapters
+
+The issue adapter in `linear.py` uses injected transports and no network, credential storage, clock, or automatic calls. Webhook verification requires raw body bytes, `Linear-Signature` hex HMAC-SHA256, nonempty secret bytes, and `now_ms`. It validates the signed `webhookTimestamp` within 60000 ms and accepts `Issue` `create`, `update`, or `remove`. Trusted callbacks are `refetch(issue_id)`, `mapping(issue_id, issue)`, `job_revision(job_id, expected, issue_id, version, cause)`, `approve_status(scope)`, and `graphql(query, variables)`. Use `bind`, `handle_webhook`, `record_decision`, `send_status`, `create_job`, and `cancel_job` explicitly. SQLite stores bindings and dedupe state only.
+
+The board poller in `board.py` uses injected `fetch(board_url, path, query)`, `verify(board_url, root, reply)`, `clock()`, and `TeamAPI.request`. `board_url` must be pinned HTTPS without userinfo, query, or fragment. `thread` is the pinned root ID. `principals` maps board principal to TeamAPI actor. Exact accepted reply syntax is ASCII `answer JOB REVISION QUESTION CHOICE`, from a mapped principal on a live reply. Use `BoardPoller` and explicit `poll(job, credential)`. `close()` releases the database. Store its database in a private durable directory with mode 0600. No background work, retries, or authority from input are provided.
+
 ## Local Evidence
 
 Executed with Python 3.9 and 3.15, plus Node 24.14.1 with `--experimental-transform-types`. Cases covered local `TeamAPI` invocation, create, cancel, receipt deduplication, malformed replies, authorization denial, and journal cursor follow, using a disposable authenticated project backend and test coordinator producing `job.accepted` and `job.closed`. Rejected cases covered invalid IDs, invalid version, tiny buffer, revision overflow, and non-ASCII input. A real three frame stream covered create, replay, and cancel through Python 3.9 and 3.15 `TeamAPI`, checked journal, and distinct final receipt. No results beyond these local cases are asserted.
@@ -35,6 +41,9 @@ Executed with Python 3.9 and 3.15, plus Node 24.14.1 with `--experimental-transf
 The disposable `mcpcheck.py` executed two checks on Python 3.9 and 3.15. Both succeeded with temporary `TeamBackend`, a test coordinator, and synthetic identities. Cases included MCP initialization gating, `ping`, `tools/list`, parse errors, duplicate JSON keys, invalid tool arguments, delegate, follow, cancel, receipt deduplication, `get` pagination, cancelled slow `get`, worker completion, and clean exit. No live editor or certified clients were used.
 
 The disposable `acpcheck.py` executed one lifecycle test on Python 3.9 and 3.15. Both passed with temporary `TeamBackend`, a test coordinator, and synthetic identities. Cases included initialization, unauthorized cwd, session creation, queue pagination, delegate, follow, cancel, empty queue, cancelled slow queue, invalid session, and clean exit. No live editor or certified external clients were used.
+
+Five local tests per interpreter passed for each adapter on Python 3.9 and 3.15 with injected transports. I02 covered signed synthetic changes, authorization, duplicate event, edit, consumed status decision, independent workspace, and local `TeamAPI` jobs. I03 covered two boards and tenants, pending response, expiration, rejection of bare choices, conflict, and restart. No external certification is claimed.
+
 The disposable `github-test.py` executed eight local checks under Python 3.9 and 3.15 with a real temporary `TeamAPI` backed by `TeamBackend`, a fake GitHub REST transport, and signed synthetic webhooks. Entry points exercised were `GitHubConnector.handle_issue`, `deliver_pull_request`, `reconcile_delivery`, and `handle_pull_request`. Cases covered issue queuing and deduplication, signature and scope denial, TeamAPI authorization denial, PR approval denial, lost POST response reconciliation across restart with no repost, mismatched head uncertainty, stale branch failure, and merge/revert callback recording.
 
 ### Terminal Vim integration
@@ -52,8 +61,8 @@ Use the conformance registry. Each exact platform version requires independently
 | Adapter | Status |
 |---|---|
 | I01 | Local interoperability verified with synthetic identities, external certification pending. No live GitHub REST calls or actual GitHub changes. |
-| I02 | Pending |
-| I03 | Pending |
+| I02 | Local interoperability verified with synthetic identities, external certification pending. No live provider execution. |
+| I03 | Local interoperability verified with synthetic identities, external certification pending. No live board transport. |
 | I05 | Pending |
 | I06 | Pending |
 | I07 | Pending |
