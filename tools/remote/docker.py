@@ -77,9 +77,14 @@ def _ok(args, deadline, *, data=None, cap=None):
     return proc
 
 
-def _not_found(stderr):
-    text = stderr.decode("utf-8", "replace").lower()
-    return "no such container" in text or "no such object" in text
+def _not_found(ref, stderr, returncode):
+    if returncode != 1:
+        return False
+    try:
+        text = stderr.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    return text == "Error response from daemon: No such container: " + ref + "\n"
 
 
 def _inspect(ref, deadline, retries=4):
@@ -98,7 +103,7 @@ def _inspect(ref, deadline, retries=4):
                     return json.loads(proc.stdout.decode("utf-8"))
                 except Exception as exc:
                     raise _Fail("inspect parse") from exc
-            if _not_found(proc.stderr):
+            if _not_found(ref, proc.stderr, proc.returncode):
                 return None
         if _now() >= deadline:
             break
@@ -138,6 +143,21 @@ def _verify_created(obj, cid, name, owner, image_id):
         raise _Fail("mounts")
     if host.get("CapDrop") != ["ALL"]:
         raise _Fail("capdrop")
+    if host.get("CapAdd") not in (None, []):
+        raise _Fail("capadd")
+    if host.get("PidsLimit") != 64:
+        raise _Fail("pids")
+    if host.get("Memory") != 64 * 1024 * 1024:
+        raise _Fail("memory")
+    if host.get("MemorySwap") != 64 * 1024 * 1024:
+        raise _Fail("memory swap")
+    if host.get("NanoCpus") != 500_000_000:
+        raise _Fail("cpu")
+    if host.get("SecurityOpt") not in (["no-new-privileges:true"], ["no-new-privileges"]):
+        raise _Fail("security")
+    log = host.get("LogConfig") or {}
+    if not isinstance(log, dict) or log.get("Type") != "none" or log.get("Config") not in (None, {}):
+        raise _Fail("logs")
 
 
 def _by_name(name, owner, deadline):
