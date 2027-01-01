@@ -1,4 +1,88 @@
-# Optional interop adapters
+# v1 Development Interoperability
+
+Scope local evidence only. No external account, provider execution, published package, or end to end work execution claim.
+
+## Roles
+
+Existing native wrappers only launch one CLI ask request. TeamAPI provides role checks and a real local backend. The host handles authentication. TeamAPI methods `request`, `pending`, `acknowledge`, `admin_revoke`, `admin_purge`, and `admin_delete` are documented in `team.md`.
+
+Additional control clients are transport adapters. The Python client is stateless. The TypeScript Node client is stateful per job cursor. The C control SDK in `tools/sdk/agent.h` is strict C99 POSIX and compiled with `-Wall -Wextra -Werror`. The C client delegates reply validation to the host transport callback. Callers supply transport through injection. Clients do not authenticate or retry. Clients do not execute work.
+
+Python API import `tools.sdk.control.ControlClient` requires checkout. `control.py` imports `json` and `protocol` from `..factory`. `ControlClient` exposes `create`, `cancel`, `pause`, `resume`, `retry`, `answer`, `approve_publication`, `revoke`, `get`, and `follow`. `FollowPage` is immutable. Follow page limit is 512 events.
+
+TypeScript API import `./control.ts`. `events.ts` requires Node 24 with `--experimental-transform-types`. `control.ts` imports `Cursor` and `ProtocolError`, plus type `FactoryEvent`, from `events.ts`. `ControlClient` exposes async `create`, `cancel`, and `follow`. Limits are 65536 byte control line, 128 event page, and 8192 character text. IDs, allowlists, and actions are validated locally.
+
+## Local MCP stdio subset
+
+`tools.sdk.mcp` provides an optional reduced MCP v2025-06-18 stdio server for a trusted local `Monitor`. Entrypoints are limited to `serve(monitor)` and `serve_async(monitor)` with a callable `monitor`. Transport is LF-delimited JSON-RPC 2.0 on stdio. Supported requests are `initialize`, `ping`, `tools/list`, and `tools/call`. Supported notifications are `notifications/initialized` and `notifications/cancelled`. Advertising is limited to `{"tools": {}}` and fixed tools `get`, `follow`, `delegate`, `cancel`, and `answer`.
+
+Limits are 32 KiB lines, 1024 command bytes, 4 in-flight requests, one session, one serialized monitor worker, and 3500 text characters. `get` reads one project-scoped authorized queue page snapshot. No identity or authority comes from MCP input. `initialize` is not cancellable. `notifications/cancelled` stops only the wait for an in-flight stdio response. It does not cancel durable job work. Use the `cancel` tool for durable job cancellation. A synchronous `monitor` call is not interrupted by request cancellation and keeps the single worker occupied until done.
+
+Unsupported are prompts, resources, sampling, roots, logging, progress, batching, server-initiated requests, and capabilities beyond tools. No network or shell is provided. Integration is local stdio only. No live editor and no certified MCP clients are claimed.
+
+## Local ACP v1 stdio subset
+
+`tools.sdk.acp` provides a reduced ACP v1 local process server for a trusted local `Monitor`. Entrypoints are `run_stdio(resolver, monitor_for)` and `serve_stdio(resolver, monitor_for)`. Both require a callable `resolver(cwd)` returning a project scope string and a callable `monitor_for(project)` returning a monitor with matching `project`, or a fixed monitor object with `project`. Transport is LF-delimited JSON-RPC 2.0 on stdio. Supported requests are `initialize`, `session/new`, and `session/prompt`. Supported notification is `session/cancel`. Supported agent updates are `session/update` with `agent_message_chunk`. Supported prompt commands are `queue`, `follow`, `delegate`, `answer`, and `cancel`.
+
+`initialize` accepts only `protocolVersion: 1`. `session/new` requires `cwd` and empty `mcpServers`. `session/prompt` requires one text block with a supported command. Limits are 16 KiB lines, 1024 prompt characters, 4096 cwd bytes, 64 sessions by default with a maximum of 1024, 4 concurrent monitor calls across all sessions, 4096 agent text characters, and 128 session ID characters. Request IDs must be unique while pending. `session/cancel` replies cancelled promptly and suppresses `session/update`, but the session stays busy until the monitor call finishes. Running mutations may complete and need explicit job cancellation.
+
+No identity or authority comes from ACP input. Unsupported are server-initiated requests, MCP servers, batching, and transport beyond local stdio. No network or shell is provided. Integration is local stdio only. No live editor and no certified ACP clients are claimed.
+
+## Local issue and board adapters
+
+The issue adapter in `linear.py` uses injected transports and no network, credential storage, clock, or automatic calls. Webhook verification requires raw body bytes, `Linear-Signature` hex HMAC-SHA256, nonempty secret bytes, and `now_ms`. It validates the signed `webhookTimestamp` within 60000 ms and accepts `Issue` `create`, `update`, or `remove`. Trusted callbacks are `refetch(issue_id)`, `mapping(issue_id, issue)`, `job_revision(job_id, expected, issue_id, version, cause)`, `approve_status(scope)`, and `graphql(query, variables)`. Use `bind`, `handle_webhook`, `record_decision`, `send_status`, `create_job`, and `cancel_job` explicitly. SQLite stores bindings and dedupe state only.
+
+The board poller in `board.py` uses injected `fetch(board_url, path, query)`, `verify(board_url, root, reply)`, `clock()`, and `TeamAPI.request`. `board_url` must be pinned HTTPS without userinfo, query, or fragment. `thread` is the pinned root ID. `principals` maps board principal to TeamAPI actor. Exact accepted reply syntax is ASCII `answer JOB REVISION QUESTION CHOICE`, from a mapped principal on a live reply. Use `BoardPoller` and explicit `poll(job, credential)`. `close()` releases the database. Store its database in a private durable directory with mode 0600. No background work, retries, or authority from input are provided.
+
+## Local Evidence
+
+Executed with Python 3.9 and 3.15, plus Node 24.14.1 with `--experimental-transform-types`. Cases covered local `TeamAPI` invocation, create, cancel, receipt deduplication, malformed replies, authorization denial, and journal cursor follow, using a disposable authenticated project backend and test coordinator producing `job.accepted` and `job.closed`. Rejected cases covered invalid IDs, invalid version, tiny buffer, revision overflow, and non-ASCII input. A real three frame stream covered create, replay, and cancel through Python 3.9 and 3.15 `TeamAPI`, checked journal, and distinct final receipt. No results beyond these local cases are asserted.
+
+The disposable `mcpcheck.py` executed two checks on Python 3.9 and 3.15. Both succeeded with temporary `TeamBackend`, a test coordinator, and synthetic identities. Cases included MCP initialization gating, `ping`, `tools/list`, parse errors, duplicate JSON keys, invalid tool arguments, delegate, follow, cancel, receipt deduplication, `get` pagination, cancelled slow `get`, worker completion, and clean exit. No live editor or certified clients were used.
+
+The disposable `acpcheck.py` executed one lifecycle test on Python 3.9 and 3.15. Both passed with temporary `TeamBackend`, a test coordinator, and synthetic identities. Cases included initialization, unauthorized cwd, session creation, queue pagination, delegate, follow, cancel, empty queue, cancelled slow queue, invalid session, and clean exit. No live editor or certified external clients were used.
+
+Five local tests per interpreter passed for each adapter on Python 3.9 and 3.15 with injected transports. I02 covered signed synthetic changes, authorization, duplicate event, edit, consumed status decision, independent workspace, and local `TeamAPI` jobs. I03 covered two boards and tenants, pending response, expiration, rejection of bare choices, conflict, and restart. No external certification is claimed.
+
+The disposable `github-test.py` executed eight local checks under Python 3.9 and 3.15 with a real temporary `TeamAPI` backed by `TeamBackend`, a fake GitHub REST transport, and signed synthetic webhooks. Entry points exercised were `GitHubConnector.handle_issue`, `deliver_pull_request`, `reconcile_delivery`, and `handle_pull_request`. Cases covered issue queuing and deduplication, signature and scope denial, TeamAPI authorization denial, PR approval denial, lost POST response reconciliation across restart with no repost, mismatched head uncertainty, stale branch failure, and merge/revert callback recording.
+
+### Terminal Vim integration
+
+The terminal integration is manual and source-only. Source `tools/sdk/terminal.vim`, set `g:agent_terminal_path` to an absolute canonical executable outside the current working directory, then run `:AgentTerminal`. It requires Vim 9.1 with `+terminal`, `+job`, and `+channel`. This is terminal only. Other editors remain pending. No external certification is claimed.
+
+One private PTY run on macOS ARM64 with Vim 9.1 patches 1-1752, `+terminal`, `+channel`, `+job`, empty `HOME`, and the base binary passed. The run included relative path refusal and unchanged prior buffer.
+
+## Certification
+
+Use the conformance registry. Each exact platform version requires independently certified live evidence before advertising support. Registry review and replay do not replace platform evidence. MCP stdio support remains pending external certification and certified client evidence.
+
+## Matrix
+
+| Adapter | Status |
+|---|---|
+| I01 | Local interoperability verified with synthetic identities, external certification pending. No live GitHub REST calls or actual GitHub changes. |
+| I02 | Local interoperability verified with synthetic identities, external certification pending. No live provider execution. |
+| I03 | Local interoperability verified with synthetic identities, external certification pending. No live board transport. |
+| I05 | Pending |
+| I06 | Pending |
+| I07 | Pending |
+| I08 | Pending |
+| I09 | Local interoperability verified, independent certification pending |
+| I10 | Local interoperability verified, independent certification pending |
+| I11 | Local interoperability verified, independent certification pending |
+| I12 MCP v2025-06-18 stdio subset | Local interoperability verified with synthetic identities, external certification pending. No live editor or certified clients. |
+| I13 ACP v1 stdio subset | Local interoperability verified with synthetic identities, external certification pending. No live editor or certified external clients. |
+| I14 | Local interoperability verified for Vim terminal integration only, external certification pending. Other editors pending. |
+| R03 | Pending |
+| R04 | Pending |
+| R07 | Pending |
+| R08 | Pending |
+| R09 | Pending |
+| R10 | Pending |
+
+Pending entries have no live evidence. Remote identifier mapping is not assumed without supplied data.
+
+## Optional interop adapters
 
 `harness.ts` exports `createControlHarness` for opt-in host control. Hosts must supply live authorization, dispatch, validation, and process wiring. It accepts one bounded printable ASCII prompt command and refuses multiple pending prompts. Admission outcome is unknown when uncertain and is never automatically replayed. Typechecked with TS5.9.3 `--strict --skipLibCheck` against npm `@ai-sdk/harness` 2.0.17 declarations. Eleven local Node24 checks with injected context passed. External validation and live host validation remain missing. See [migration guidance for the harness declaration](https://ai-sdk.dev/docs/ai-sdk-harnesses/migrating-from-v1-to-v2).
 
