@@ -6,7 +6,34 @@ import { clicks, playSfx } from "./blood/bloodSfx"
 const element = (selector: string) => document.querySelector<HTMLElement>(selector)!
 const still = matchMedia("(prefers-reduced-motion: reduce)")
 
+function taskChart() {
+  const chart = element(".task-metrics")
+  const samples = chart.querySelectorAll<HTMLElement>(".task-sample")
+  const filter = chart.querySelector<HTMLInputElement>("input")!
+  const update = () => {
+    samples[0].hidden = filter.checked
+    samples[1].hidden = !filter.checked
+    element("#bench").toggleAttribute("data-complete", filter.checked)
+  }
+  filter.onchange = update
+  update()
+  const views = Array.from(samples, sample => ({
+    stats: sample.querySelectorAll<HTMLElement>(".task-stats :is(b,strong)"),
+    points: sample.querySelectorAll<HTMLButtonElement>(".task-point"),
+  }))
+  function select(index: number) {
+    for (const { points, stats } of views) {
+      const point = points[index]
+      points.forEach((p, i) => p.setAttribute("aria-pressed", String(i === index)))
+      const values = [point.textContent!, point.dataset.score!, point.dataset.time!, point.dataset.cost!]
+      stats.forEach((el, i) => el.textContent = values[i])
+    }
+  }
+  for (const { points } of views) points.forEach((p, i) => p.onclick = () => select(i))
+}
+
 function tabs() {
+  taskChart()
   const zoom = scale(document.querySelector<HTMLCanvasElement>(".scale-field")!)
   const values = Array.from(document.querySelectorAll<HTMLElement>("#bench [data-values], #bench [data-widths]"), el => {
     const bar = el.dataset.widths
@@ -41,7 +68,11 @@ function tabs() {
       controls[index].ariaSelected = "false"
       button.tabIndex = 0
       button.ariaSelected = "true"
-      if (section.id === "bench") values.forEach(set => set(next))
+      if (section.id === "bench") {
+        section.querySelectorAll<HTMLElement>(".native-copy,.native-metrics").forEach(el => el.hidden = next === 0)
+        section.querySelectorAll<HTMLElement>(".task-copy,.task-metrics").forEach(el => el.hidden = next !== 0)
+        if (next) values.forEach(set => set(next - 1))
+      }
       if (section.id === "scale") zoom(button)
       if (pages.length) {
         pages[index].inert = true
@@ -55,7 +86,7 @@ function tabs() {
     }
     controls.forEach((button, i) => button.onclick = () => choose(i))
     if (section.id === "bench") document.querySelectorAll<HTMLElement>(".bs-hero .wave a").forEach((link, i) => {
-      link.onclick = () => choose(i)
+      link.onclick = () => choose(i + 1)
     })
   }
   window.addEventListener("blood-section", e => { active = (e as CustomEvent<HTMLElement>).detail })

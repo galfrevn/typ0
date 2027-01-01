@@ -88,25 +88,31 @@ priv fn benchmarks(agents: Vec<Agent>, table: str) -> str {
     }
     let rows = ""
     for i in 0..agents.len() { rows.push(chart_row(agents[i], agents[0], largest, i == 0)) }
-    let tabs = ""
-    for label in ["on disk", "first screen", "memory"] { tabs.push(tab(label, tabs.is_empty(), "")) }
+    let tabs = tab("tasks", true, "")
+    for label in ["on disk", "first screen", "memory"] { tabs.push(tab(label, false, "")) }
     """
         <section id="bench" class="bs-band" aria-label="Coding agent benchmarks">
           <div class="bs-rail">
             <h2>benchmarks</h2>
-            <p aria-live="polite"><span class="bs-stamp bench-stamp" data-values="${measure(agents[0], 1)}|${measure(agents[0], 2)}">${measure(agents[0], 0)}</span>
+            <p class="task-copy">We ran five agents on the same 26 tasks with <strong>DeepSeek V4.1 Flash 1214</strong>. Six passes, 780 attempts.</p>
+            <p class="task-copy all-tasks"><strong>${agents[0].name}</strong> had the fastest median and lowest cost per solve. It tied Pikachu for the most solves.</p>
+            <p class="task-copy complete-tasks">On the 25 tasks with full results, <strong>${agents[0].name}</strong> still had the fastest median. Pi cost least per solve.</p>
+            <p class="native-copy" hidden aria-live="polite"><span class="bs-stamp bench-stamp" data-values="${measure(agents[0], 1)}|${measure(agents[0], 2)}">${measure(agents[0], 0)}</span>
               <span data-values="to the first screen, including setup or sign-in.|of resident memory two seconds after the first screen. Child processes are excluded.">on disk. We count the native executable alone.</span></p>
             <a class="bs-rail-link" href="./benchmarks/">how we measured ${arrow()}</a>
           </div>
           <div class="bs-body agent-charts">
             <div class="bs-charts">
               <div class="bs-charts-head"><div class="bs-chart-tabs" role="tablist" aria-label="Benchmark metric">$tabs</div></div>
-              <div class="bs-col-head"><span>agent</span><span></span><span class="bs-ch-right">vs ${agents[0].name}</span>
-                <span class="bs-ch-right" data-values="startup|memory">on disk</span><span class="bs-ch-right">version</span></div>
-              <div class="bs-rows-layer">$rows</div>
-              <div class="bs-foot"><span class="bs-foot-left">lower is better</span><a class="bs-foot-detail" href="./compare.json">raw data ${arrow()}</a></div>
+              <!-- task chart -->
+              <div class="native-metrics" hidden>
+                <div class="bs-col-head"><span>agent</span><span></span><span class="bs-ch-right">vs ${agents[0].name}</span>
+                  <span class="bs-ch-right" data-values="startup|memory">on disk</span><span class="bs-ch-right">version</span></div>
+                <div class="bs-rows-layer">$rows</div>
+                <div class="bs-foot"><span class="bs-foot-left">lower is better</span><a class="bs-foot-detail" href="./compare.json">raw data ${arrow()}</a></div>
+                <details class="bench-results"><summary>all measurements</summary>$table</details>
+              </div>
             </div>
-            <details class="bench-results"><summary>all measurements</summary>$table</details>
           </div>
         </section>
         """
@@ -154,16 +160,21 @@ priv fn report(agents: Vec<Agent>, cpu: str, runs: u64, repo: str, table: str) -
         if i > 1 { title.push(", ") }
         title.push(agents[i].name)
     }
-    let summary = "Compare executable size, time to first screen and resident memory for ${agents.len()} terminal coding agents on $cpu. Includes raw samples and a reproducible test."
+    let summary = "Compare coding task success, time and cost for five agents on DeepSeek. See a separate startup and memory test on $cpu."
     let body = """
+          <h2>How much does a solved task cost?</h2>
+          <p>We ran five agents six times on each of 26 tasks with DeepSeek V4.1 Flash 1214 through OpenRouter. We used 21 local coding exercises and five Terminal-Bench 2.1 environments. This is a local comparison. The $name binary came from <a href="$repo/commit/bfb6daa534b2dd88b8367db5b3311a541aa86d83">bfb6daa</a>, before the v0.2.10 version bump.</p>
+          <!-- task table -->
+          <p>Each attempt had to exit successfully and pass its tests. Median time includes failures and excludes setup and grading. We divided all API charges, including failed attempts, by the number of solves. The red Pareto frontier marks the agents for which no other agent was faster or cheaper without losing on the other metric.</p>
+          <p>Eleven attempts hit the request limit before grading, all on the Raman spectrum task. We count them as failures and use the sum of request times as a lower bound. No agent solved that task. Without it, $name still has the fastest median and ties Pikachu at 149/150, but Pi costs least per solve. <a href="../tasks.csv">Download the 780 attempts</a> · <a href="$repo/blob/main/site/README.md#coding-tasks">Read the method ↗</a></p>
+          <h2>Native startup and memory</h2>
           <p>On $cpu, $name ${agents[0].version} took ${measure(agents[0], 0)} on disk, showed its first screen in ${measure(agents[0], 1)} and used ${measure(agents[0], 2)} of resident memory two seconds later.</p>
           <div class="bench-results">$table</div>
           <h2>What does startup measure?</h2>
           <p>We timed each CLI from process launch to its first recognizable screen. Setup and sign-in screens count. We sent no prompts. Model speed and coding quality were outside the scope of this test.</p>
           <h2>How were the results collected?</h2>
-          <p>Each executable ran once to warm the cache, then $runs times in shuffled order on macOS while Docker workloads ran in the background. Each launch used an empty home and working directory. The table shows median startup time and median main-process RSS. Disk size counts only the native executable. Helpers, child processes and additional assets are excluded.</p>
-          <p>With no Docker containers running, a <a href="$repo/blob/main/tools/terminal-bench/results/nightly.md#native-macos-startup">later build of $name (2ab1065)</a> measured 335,080 bytes, 6.571 ms to first screen and 2.20 MB of idle memory.</p>
-          <h2>How did the agents perform on coding tasks?</h2>
+          <p>Each executable ran once to warm the cache, then $runs times in shuffled order on macOS with no Docker containers running. Each launch used an empty home and working directory. The table shows median startup time and median main-process RSS. Disk size counts only the native executable. Helpers, child processes and additional assets are excluded.</p>
+          <h2>Earlier Terminal-Bench comparison</h2>
           <p>We recorded 630 attempts on 21 Terminal-Bench 2.1 tasks with five agents and three passes per model. Each comparison uses the same tasks and passes for all five. A missing verdict counts as a failure.</p>
           <p>Across both models, $name passed 103 of 126 attempts (81.7%). OpenCode and Pikachu each passed 102. On the 118 attempts with <a href="$repo/blob/main/tools/terminal-bench/results/nightly.md#verification">test reports for all five agents</a>, $name and Pikachu tied at 101/118.</p>
           <p>On DeepSeek V4.1 Flash 1214, $name (dab5ae3) passed 54/63 attempts, the highest score among the five agents. The median time for $name was 54.2 s, compared with 53.8 s for Pi, the fastest.</p>

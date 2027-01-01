@@ -10,7 +10,7 @@ Recorded on an Apple M3 Pro running macOS 26.3.1. Updated 2026-12-30T22:04-03:00
 
 ## Native macOS startup
 
-Each executable started once to warm the cache, then 11 times in shuffled order, with an empty profile each time. Docker workloads ran concurrently. First screen includes login or setup. Memory is median main-process RSS after two seconds. No prompts were sent. [Raw samples and binary digests](../../../site/bench/compare.json).
+Each executable started once to warm the cache, then 11 times in shuffled order, with an empty profile each time. Docker workloads ran concurrently. First screen includes login or setup. Memory is median main-process RSS after two seconds. No prompts were sent. [Raw samples and binary digests](https://github.com/galfrevn/typ0/blob/bfb6daa534b2dd88b8367db5b3311a541aa86d83/site/bench/compare.json).
 
 | Agent | Version | Bytes | First screen | RSS |
 | --- | --- | ---: | ---: | ---: |

@@ -26,6 +26,8 @@
 
 ## Install
 
+[Latest release · v0.2.10](https://github.com/galfrevn/typ0/releases/tag/v0.2.10) · [Changelog](CHANGELOG.md)
+
 ```sh
 curl -fsSL https://typ0.sh/install.sh | sh
 ```
@@ -41,7 +43,7 @@ cd your-project
 typ0
 ```
 
-Choose a model provider on first launch. Try asking **“How do I run the tests for this project?”**
+If prompted on first launch, choose a model provider. Try asking **“How do I run the tests for this project?”**
 
 Use `@` to add a file, `!` to run a command and `/help` to explore. Press `Ctrl+D` to exit and run `typ0 -c` to pick up where you left off.
 
@@ -100,27 +102,48 @@ Use `typ0 commit` to generate a commit message and commit staged changes. Run `t
 
 ## Benchmarks
 
-![First screen in 6.5 ms on macOS.](.github/assets/benchmarks.webp)
+### Coding tasks
 
-We measured six terminal coding agents on macOS. Our v0.2.9 release was the smallest, reached the first screen fastest and used the least resident memory after two seconds.
+With DeepSeek V4.1 Flash 1214, **typ0 tied Pikachu for the most solves (95.5%) and had the fastest median time and lowest cost per solve**. We ran each agent six times on 21 local coding exercises and five Terminal-Bench 2.1 environments. This local comparison covers 780 attempts and uses [bfb6daa](https://github.com/galfrevn/typ0/commit/bfb6daa534b2dd88b8367db5b3311a541aa86d83), the agent code immediately before the v0.2.10 version bump.
+
+[![Pareto chart of median task time and API cost per solve for five coding agents](.github/assets/benchmarks.webp)](https://typ0.sh/#bench)
+
+| Agent | Solved | Median time | USD per solve |
+| --- | ---: | ---: | ---: |
+| **typ0** | **149/156** | **16.80 s** | **$0.002519** |
+| Pikachu | **149/156** | 17.58 s | $0.002648 |
+| Pi | 148/156 | 19.92 s | $0.002767 |
+| OpenCode | 147/156 | 26.49 s | $0.003343 |
+| fx | 144/156 | 25.12 s | $0.005255 |
+
+Time and cost include failed attempts. Eleven runs hit the request limit on a spectrum-fitting task that no agent solved. We count them as failures and use a lower bound for their duration. Exclude that task in the chart and **Pi is cheapest** ($0.001743 per solve, versus $0.001818 for typ0). typ0 keeps the fastest median and ties Pikachu at 149/150.
+
+[Interactive chart](https://typ0.sh/#bench) · [Method and versions](site/README.md#coding-tasks) · [All 780 attempts](site/bench/tasks.csv)
+
+### Native startup
+
+We measured six terminal coding agents on macOS. The v0.2.10 build was the smallest, reached the first screen fastest and used the least resident memory after two seconds.
 
 <details>
 <summary>Compare size, startup time and memory use</summary>
 
 | Agent | Version | Executable | First screen | RSS after 2 s |
 | --- | --- | ---: | ---: | ---: |
-| **typ0** | **0.2.9** | **336.3 KB** | **6.52 ms** | **2.21 MB** |
-| fx | 0.0.21 | 7.91 MB | 14.16 ms | 26.4 MB |
-| Pi | 1.12.0 | 103.9 MB | 282.14 ms | 117.8 MB |
-| OpenCode | 2.4.5 | 235.8 MB | 1720.43 ms | 237.6 MB |
-| Codex | 0.174.0 | 279.1 MB | 182.07 ms | 80.0 MB |
-| Claude Code | 2.1.358 | 339.7 MB | 96.70 ms | 114.0 MB |
+| **typ0** | **0.2.10** | **338.2 KB** | **6.03 ms** | **2.47 MB** |
+| fx | 0.0.21 | 7.91 MB | 12.12 ms | 26.4 MB |
+| Pi | 1.12.0 | 103.9 MB | 229.19 ms | 117.4 MB |
+| OpenCode | 2.4.5 | 235.8 MB | 1375.75 ms | 243.4 MB |
+| Codex | 0.174.0 | 279.1 MB | 83.79 ms | 79.8 MB |
+| Claude Code | 2.1.358 | 339.7 MB | 85.45 ms | 114.0 MB |
 
-Time and memory are medians of 11 shuffled launches per agent on an Apple M3 Pro with fresh profiles and warm executable caches. Docker workloads were running during the test. Setup screens count. Memory covers the main process only. This test sent no prompts.
+Time and memory are medians of 11 shuffled launches per agent on an Apple M3 Pro with fresh profiles, warm executable caches and no Docker containers running. Setup screens count. Memory covers the main process only. This test sent no prompts.
+
+[Reproduce the comparison](site/README.md#benchmarks) · [Raw data](site/bench/compare.json)
 
 </details>
 
-[Explore the charts](https://typ0.sh/#bench) · [Reproduce the comparison](site/README.md#benchmarks) · [Raw data](site/bench/compare.json) · [Later build without Docker workloads](tools/terminal-bench/results/nightly.md#native-macos-startup)
+<details>
+<summary>Earlier Terminal-Bench comparison with DeepSeek and Muse</summary>
 
 We recorded 630 attempts by five agents on [21 Terminal-Bench 2.1 tasks](tools/terminal-bench/results/nightly.md), with three passes per model. Build `dab5ae3` ran against Pi 1.12.0, OpenCode 2.7.0, fx 0.0.21 and Pikachu 1.1.2. The same task and pass had to be recorded for all five agents to count in the table.
 
@@ -132,6 +155,8 @@ Across both models, typ0 passed 103 of 126 attempts (81.7%). OpenCode and Pikach
 | Muse Glimmer 1.5 | 49/63 | Pikachu (51/63) | 79.2 s | OpenCode (76.4 s) | $0.06123 | fx ($0.05770) |
 
 OpenRouter routed requests automatically. Medians use pairs timed for all five, including failures. Setup and verification are excluded. Estimated cost per success includes failed attempts on the 61 DeepSeek and 61 Muse pairs with usage recorded for all five agents. Missing verdicts count as failures. [Verifier and web tool sensitivity checks](tools/terminal-bench/results/nightly.md) · [Earlier three-task pilot](tools/terminal-bench/results/models.md) · [Earlier results](tools/terminal-bench/results/)
+
+</details>
 
 ## Build from source
 

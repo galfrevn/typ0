@@ -1,4 +1,5 @@
 import { cp, mkdir, rm } from "node:fs/promises"
+import { taskCharts } from "./render/tasks"
 import { search } from "./render/search"
 import { render } from "./render"
 import { commands, crest } from "./src/Wave"
@@ -14,6 +15,10 @@ const name = main.match(/NAME: str = "([^"]+)"/)![1]
 const version = main.match(/VERSION: str = "([^"]+)"/)![1]
 const stars = process.env.VERCEL ? await fetchStars(name).catch(() => undefined) : undefined
 const pages = await render(name, version, stars ?? 72)
+const tasks = taskCharts(name, await Bun.file("bench/tasks.csv").text())
+pages.home = pages.home.replace("<!-- task chart -->", () => tasks.chart)
+pages.report.body = pages.report.body.replace("<!-- task table -->", () => tasks.table)
+await cp("bench/tasks.csv", out + "/tasks.csv")
 const agent = await Bun.file(`public/${name}.wasm`).bytes()
 check(agent)
 await cp("public", out, { recursive: true })
