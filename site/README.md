@@ -48,24 +48,27 @@ The [native preview benchmark](../tools/benchmark.py) runs separately on Windows
 
 ## Coding tasks
 
-The Tasks tab compares five Linux x86-64 agents on [780 attempts](bench/tasks.csv) with `deepseek/deepseek-v4.1-flash-1214` via OpenRouter. Two batches contributed three passes each. Each task and pass has one row per agent. We kept the five binaries common to both batches and excluded experimental variants.
+The Tasks and Solves tabs compare seven Linux x86-64 agents on [1,092 attempts](bench/tasks.csv) with `deepseek/deepseek-v4.1-flash-1214` via OpenRouter. Every agent ran the same 26 tasks six times in two batches of three passes. We used the published v0.2.10 executable for this project. The [previous five-agent sample](https://github.com/galfrevn/typ0/blob/v0.2.10/site/bench/tasks.csv) is separate.
 
-| Agent | Revision | SHA-256 |
+| Agent | Version | SHA-256 |
 | --- | --- | --- |
-| typ0 (`self`) | [bfb6daa](https://github.com/galfrevn/typ0/commit/bfb6daa534b2dd88b8367db5b3311a541aa86d83) | `e645dc77795c42df6344bd4abc52da4617720f5f922933014a2721db132f1551` |
+| typ0 (`self`) | 0.2.10 | `162fc67d12decbe81056aaade66c3a45e4055243f68da6955927cd24dee5bb94` |
 | Pikachu | 1.1.2 | `53879bd03ca52fee130778855c884b51241346e85d6506c5a9f2404076991ae3` |
 | Pi | 1.12.0 | `2d007aff676b071f630ec3e4f9aa8a2cff265a284cc83eac3a421e041bac6dbe` |
 | OpenCode | 2.7.0 | `bf3ddd8cf109662af4653847461b6e557dc3cf5b1595af72bfea8dbc837f9f6a` |
 | fx | 0.0.21 | `eb30e1246d8dd1b3a14441ae27c9c5584b9ff33d54a5ecfea904532090c35e9f` |
+| Codex | 0.174.0 | `3ad531ae35b6619a9a6545d8d337aefb6efe9a63c7595da813a2c1e837944c1f` |
+| Claude Code | 2.1.358 | `b4867406bbf4053e627d466a46dde08b509962e4f0cd240deefc08ed440617d5` |
 
 We used 21 local coding exercises and five Terminal-Bench 2.1 environments (`constraints-scheduling`, `fix-git`, `multi-source-data-merger`, `prove-plus-comm` and `raman-fitting`). The local exercises make up most of this sample. These numbers do not represent a full Terminal-Bench run or an official leaderboard score.
 
-- **Execution.** We shuffled runs and ran up to nine at once. Each container had one CPU, 2 GB of memory and no direct network access. A host proxy relayed completed model responses. We requested high reasoning effort on primary calls and used automatic provider routing. Limits were 32 requests per attempt, 12,288 output tokens per request and a 305-second watchdog. Agent limits could end an attempt sooner.
+- **Execution.** We shuffled runs and ran up to nine at once. Each container had one CPU, 2 GB of memory and no direct network access. A host proxy relayed completed model responses. We used automatic routing and requested high reasoning effort where supported. Codex used Responses, Claude Code used Messages with an 8,192-token thinking budget for tool requests, and the others used Chat Completions. Their prompts and tool schemas differ. Codex and Claude Code used DeepSeek here, so these results do not measure their usual OpenAI and Anthropic models. Limits were 32 requests per attempt, 12,288 output tokens per request and a 305-second watchdog. Agent limits could end an attempt sooner.
 - **Solved.** A solve required a successful exit and passing task checks. Missing verdicts count as failures.
 - **Median time.** Sort elapsed seconds for all attempts per agent, including failures, then average the middle two values. Timing includes process startup and model calls. It excludes environment setup and grading. Provider load, routing and caching can affect time and cost.
 - **Cost per solve.** Divide total reported USD charges, including auxiliary requests and failed attempts, by the number of solves. This excludes local compute.
-- **Incomplete durations.** Eleven attempts on `raman-fitting` hit the request cap before grading. Their duration is a lower bound from summed request times. No agent solved this task. The checkbox removes all six passes of that task for every agent. On the remaining 150 attempts per agent, Pi costs least per solve ($0.001743).
+- **Incomplete durations.** 20 attempts reached the request cap before grading. Their recorded times are lower bounds from the summed request durations. The checkbox removes all six passes of `raman-fitting` for every agent, leaving 150 attempts each.
+- **Reruns.** A library mismatch prevented the first `raman-fitting` run from reaching the model for one agent. We fixed the Debian library set, reran that group for all seven agents and discarded the original seven results. Setup probes and pilots are excluded.
 
-The red line marks the Pareto frontier for time and cost. An agent is on it if no other agent improves one measure while matching or improving the other. Select a point or choose an agent from the red menu to see its solve count and success rate.
+The time axis is logarithmic. The red line marks the Pareto frontier for time and cost. An agent is on it if no other agent improves one measure while matching or improving the other. Select a point or choose an agent from the red menu to see its solve count and success rate.
 
 The Solves tab applies a time cutoff to the same attempts. A square is red when the agent passed within the selected time, light gray for a later solve and dark gray for a failure. Percentages use all attempts for that agent in the selected sample. Select All to remove the cutoff. Run `bun run build` in this directory to recompute both charts and the table from the CSV.

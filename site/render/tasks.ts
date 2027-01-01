@@ -1,6 +1,6 @@
-// The two batches used the same five binaries. Keep every attempt, including failures.
+// Keep every attempt, including failures. Each task and pass must have all seven agents.
 export function taskCharts(name: string, csv: string) {
-  const agents = new Map(Object.entries({ self: Bun.escapeHTML(name), pikachu: "Pikachu", pi: "Pi", opencode: "OpenCode", fx: "fx" }))
+  const agents = new Map(Object.entries({ self: Bun.escapeHTML(name), pikachu: "Pikachu", pi: "Pi", opencode: "OpenCode", fx: "fx", codex: "Codex", claude: "Claude Code" }))
   const attempts = csv.trim().split("\n").slice(1).map(line => {
     const [pass, task, id, solved, seconds, usd, duration] = line.split(",")
     if (!agents.has(id) || !/^[1-6]$/.test(pass) || !/^[01]$/.test(solved) || !(+seconds > 0 && +usd > 0)
@@ -8,16 +8,17 @@ export function taskCharts(name: string, csv: string) {
     return { group: pass + "/" + task, id, solved: +solved, time: +seconds, cost: +usd, measured: duration === "measured" }
   })
   const groups = new Set(attempts.map(a => a.group))
-  const limited = new Set(attempts.filter(a => !a.measured).map(a => a.group))
-  if (groups.size !== 156 || limited.size !== 6 || attempts.length !== 780 ||
-      Array.from(limited).some(group => !group.endsWith("/raman-fitting")) ||
-      new Set(attempts.map(a => a.group + "/" + a.id)).size !== attempts.length) throw Error("Unpaired coding task results")
+  const cases = new Set(attempts.map(a => a.group.split("/")[1]))
+  const pairs = new Set(attempts.map(a => a.group + "/" + a.id))
+  if (cases.size !== 26 || !cases.has("raman-fitting") || groups.size !== 156 ||
+      attempts.length !== groups.size * agents.size || pairs.size !== attempts.length ||
+      attempts.some(a => !a.measured && (a.solved || !a.group.endsWith("/raman-fitting")))) throw Error("Unpaired coding task results")
 
   const defaultLimit = 30
   const limits = [15, 30, 60, 120, Infinity]
   function summarize(complete: boolean) {
     return Array.from(agents, ([id, label]) => {
-      const rows = attempts.filter(a => a.id === id && !(complete && limited.has(a.group))).sort((a, b) => a.time - b.time)
+      const rows = attempts.filter(a => a.id === id && !(complete && a.group.endsWith("/raman-fitting"))).sort((a, b) => a.time - b.time)
       const counts = limits.map(limit => rows.filter(a => a.solved && a.time <= limit).length)
       const solves = counts.at(-1)!
       const cost = rows.reduce((sum, a) => sum + a.cost, 0) / solves
@@ -37,7 +38,7 @@ export function taskCharts(name: string, csv: string) {
   function icon(id: string) {
     if (id === "self") return '<svg viewBox="-341 -1776 1792 1792" fill="currentColor" aria-hidden="true"><use href="#zero"/></svg>'
     if (id === "pikachu") return '<svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 0h6L9 6h5L4 16l2-7H2z"/></svg>'
-    return `<img src="./agents/${id}.svg" loading="lazy" width="18" height="18" alt="">`
+    return `<img src="./agents/${id === "claude" ? "claudecode" : id}.svg" loading="lazy" width="18" height="18" alt="">`
   }
 
   function deadlines(rows: typeof all) {
@@ -61,15 +62,15 @@ export function taskCharts(name: string, csv: string) {
   }
 
   function plot(rows: typeof all, complete: boolean) {
-    const x = (seconds: number) => ((seconds - 15) / 13 * 100).toFixed(3)
-    const y = (usd: number) => ((.006 - usd) / .005 * 100).toFixed(3)
+    const x = (seconds: number) => (Math.log(seconds / 10) / Math.log(6) * 100).toFixed(3)
+    const y = (usd: number) => ((.007 - usd) / .007 * 100).toFixed(3)
     const frontier = rows.filter(a => !rows.some(b => b.time <= a.time && b.cost <= a.cost && (b.time < a.time || b.cost < a.cost)))
       .sort((a, b) => a.time - b.time)
     const path = frontier.map((a, i) => (i ? "H" + x(a.time) : "M" + x(a.time) + " 0") + "V" + y(a.cost)).join("") + "H100"
     const points = rows.map(a => {
       const stats = `${a.score} solved, ${a.time.toFixed(2)} s median, $${a.cost.toFixed(6)} per solve`
       return `<button type="button" class="task-point ${a.id}" style="left:${x(a.time)}%;top:${y(a.cost)}%" aria-label="${a.label}, ${stats}" aria-pressed="${a.id === 'self'}"
-            data-time="${a.time.toFixed(2)} s" data-cost="$${a.cost.toFixed(6)}" data-rate="${a.rate}" data-score="${a.score}">${icon(a.id)}<span>${a.label}</span></button>`
+            data-time="${a.time.toFixed(2)} s" data-cost="$${a.cost.toFixed(6)}" data-rate="${a.rate}" data-score="${a.score}"><span>${icon(a.id)}${a.label}</span></button>`
     }).join("")
     const first = rows[0]
     return `<div class="task-sample" ${complete ? "hidden" : ""}>
@@ -84,8 +85,8 @@ export function taskCharts(name: string, csv: string) {
         </div>
         <div class="task-axis"><span>USD per solve</span><span>Pareto frontier</span></div>
         <div class="task-plot" role="group" aria-label="Median time and cost per solve. Select an agent for exact results.">
-          ${[16,18,20,22,24,26,28].map(t => `<i class="time-grid" style="left:${x(t)}%"><span>${t}s</span></i>`).join("")}
-          ${[.002,.003,.004,.005,.006].map(p => `<i class="cost-grid" style="top:${y(p)}%"><span>$${p.toFixed(3)}</span></i>`).join("")}
+          ${[10,12,15,20,25,30,40,50,60].map(t => `<i class="time-grid" style="left:${x(t)}%"><span>${t}s</span></i>`).join("")}
+          ${[.001,.002,.003,.004,.005,.006,.007].map(p => `<i class="cost-grid" style="top:${y(p)}%"><span>$${p.toFixed(3)}</span></i>`).join("")}
           <svg class="task-ink" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
             <path d="${path}V0Z" fill="currentColor"/>
           </svg>
@@ -98,7 +99,7 @@ export function taskCharts(name: string, csv: string) {
             <path fill="#ff897e" d="M86 13h1v1h-1zM18 8h1v1h-1zM170 11h1v1h-1z"/>
           </svg>${points}
         </div>
-        <div class="task-caption"><span>↙ lower is better</span><span>median time →</span></div>
+        <div class="task-caption"><span>↙ lower is better</span><span>median time (log) →</span></div>
         <details class="bench-results"><summary>all measurements</summary>${table(rows)}</details>
       </div>
       ${deadlines(rows)}

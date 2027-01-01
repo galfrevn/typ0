@@ -102,7 +102,7 @@ Use `typ0 commit` to generate a commit message and commit staged changes. Run `t
 
 ## Benchmarks
 
-On 26 coding tasks with DeepSeek Flash, **typ0 had the fastest median time and tied for the most solves**. It also cost the least per solve across the full set. When we excluded the spectrum-fitting task, Pi cost less.
+Across seven agents on 26 coding tasks with DeepSeek Flash, **typ0 had the fastest median time**. Pi had the most solves and the lowest cost per solve.
 
 [![Compare time, cost and success rate across coding agents](.github/assets/benchmarks.webp)](https://typ0.sh/#bench)
 
