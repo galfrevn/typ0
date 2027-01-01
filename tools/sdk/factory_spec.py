@@ -1,10 +1,14 @@
 """Bounded host mapping handoff for factory spec 0.2.0.
 
-This library does not parse YAML, read files, or verify signatures. A trusted
-external validator must validate raw factory.yaml (version 0.2.0 and its entire
-tree), reject duplicates, symlinks and bad paths, and return an Attestation
-with the exact immutable tree digest, version and stable worker identity.
-The host must verify host_authorization signature and expiry before use.
+This library does not parse general YAML, read files, or verify signatures.
+validate_local_tree validates the constrained two-file snapshot supplied as an
+exact dict[str, bytes] without disk reads. It accepts only restricted single
+line JSON flow syntax with no escapes or duplicate keys and does not claim full
+YAML or filesystem validation. A trusted external validator may validate raw
+factory.yaml (version 0.2.0 and its entire tree), reject duplicates, symlinks
+and bad paths, and return an Attestation with the exact immutable tree digest,
+version and stable worker identity. The host must verify host_authorization
+signature and expiry before use.
 
 It builds one approved protocol create per handoff. Cancellation and follow use
 the same actor. Every command revalidates the attestation against the
@@ -18,13 +22,26 @@ import hashlib
 import json
 import re
 
-__all__ = ["FactorySpecError", "Attestation", "HostSelection", "HostHandoff"]
+__all__ = ["FactorySpecError", "Attestation", "HostSelection", "HostHandoff",
+           "validate_local_tree"]
 
 _VERSION = "0.2.0"
 _MAX_INT = 2**53 - 1
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\Z")
 _DIGEST = re.compile(r"[0-9a-f]{64}\Z")
 _AUTH = re.compile(r"[A-Za-z0-9._~+/=:-]{1,4096}\Z")
+_SLUG = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,62}\Z")
+_WORKER_PATH = re.compile(
+    r"workers/([A-Za-z0-9][A-Za-z0-9_-]{0,62})/worker\.md\Z")
+_ROOT_MAX = 4096
+_WORKER_MAX = 65536
+_FACTORY_KEYS = frozenset(("schemaVersion", "name", "repositories",
+                           "workerDefaults"))
+_REPO_KEYS = frozenset(("owner", "name"))
+_DEFAULT_KEYS = frozenset(("model",))
+_WORKER_PREFIX = b"---\n{\"workerRole\":\"foreman\"}\n---\n"
+_WORKER_BODY = re.compile(rb"[\n ]*[\x21-\x7e][\n\x20-\x7e]*\Z")
+_DOMAIN = b"factory-spec/0.2.0/local-tree\0"
 
 
 class FactorySpecError(ValueError):
@@ -57,6 +74,98 @@ def _is_auth(value):
 
 def _require_id(value, code="invalid"):
     _require(_is_id(value), code)
+
+
+def _is_slug(value):
+    return type(value) is str and _SLUG.fullmatch(value) is not None
+
+
+def _parse_root(data):
+    body = data[:-1] if data.endswith(b"\n") else data
+    _require(bool(body), "syntax")
+    _require(b"\n" not in body, "syntax")
+    _require(all(0x20 <= byte <= 0x7E for byte in body), "syntax")
+    _require(b"\\" not in body, "escape")
+
+    def pairs(items):
+        result = {}
+        for key, value in items:
+            _require(key not in result, "duplicate")
+            result[key] = value
+        return result
+
+    def constant(value):
+        raise FactorySpecError("constant")
+
+    try:
+        return json.loads(body.decode("ascii"), object_pairs_hook=pairs,
+                          parse_constant=constant)
+    except FactorySpecError:
+        raise
+    except (ValueError, TypeError, RecursionError, OverflowError):
+        raise FactorySpecError("syntax") from None
+
+
+def _validate_factory(value):
+    _require(type(value) is dict and set(value) == _FACTORY_KEYS, "shape")
+    _require(value["schemaVersion"] == _VERSION, "version")
+    _require(_is_slug(value["name"]), "name")
+    repositories = value["repositories"]
+    _require(type(repositories) is list and len(repositories) == 1,
+             "repository")
+    repository = repositories[0]
+    _require(type(repository) is dict and set(repository) == _REPO_KEYS,
+             "repository")
+    _require(_is_slug(repository["owner"]), "owner")
+    _require(_is_slug(repository["name"]), "repository")
+    defaults = value["workerDefaults"]
+    _require(type(defaults) is dict and set(defaults) == _DEFAULT_KEYS,
+             "defaults")
+    _require(_is_slug(defaults["model"]), "model")
+
+
+def _validate_worker(data):
+    _require(data.startswith(_WORKER_PREFIX), "worker")
+    _require(_WORKER_BODY.match(data, len(_WORKER_PREFIX)) is not None, "body")
+
+
+def _length_field(data):
+    return len(data).to_bytes(8, "big")
+
+
+def _tree_digest(root_path, root, worker_path, worker):
+    digest = hashlib.sha256()
+    digest.update(_length_field(_DOMAIN))
+    digest.update(_DOMAIN)
+    for path, data in ((root_path, root), (worker_path, worker)):
+        encoded = path.encode("ascii")
+        digest.update(_length_field(encoded))
+        digest.update(encoded)
+        digest.update(_length_field(data))
+        digest.update(data)
+    return digest.hexdigest()
+
+
+def validate_local_tree(files):
+    """Validate the constrained two-file snapshot without disk reads."""
+    _require(type(files) is dict, "files")
+    _require(len(files) == 2, "files")
+    _require(all(type(key) is str for key in files), "files")
+    _require("factory.yaml" in files, "files")
+    worker_path = next(key for key in files if key != "factory.yaml")
+    match = _WORKER_PATH.fullmatch(worker_path)
+    _require(match is not None, "path")
+    worker = match.group(1)
+    root = files["factory.yaml"]
+    worker_data = files[worker_path]
+    _require(type(root) is bytes, "files")
+    _require(type(worker_data) is bytes, "files")
+    _require(len(root) <= _ROOT_MAX, "size")
+    _require(len(worker_data) <= _WORKER_MAX, "size")
+    _validate_factory(_parse_root(root))
+    _validate_worker(worker_data)
+    digest = _tree_digest("factory.yaml", root, worker_path, worker_data)
+    return Attestation(_VERSION, digest, worker)
 
 
 def _selection_id(schema_version, tree_digest, worker, queue_owner, project,
