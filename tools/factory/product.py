@@ -92,7 +92,7 @@ class Product:
         stream_id = (logical, event["event_id"])
         if origin in self._events:
             _check(self._events[origin] == (event, change))
-            return Effect("duplicate", fact)
+            return Effect("duplicate", self._facts[fact][0]["payload_ref"])
         _check(len(self._events) < 4096, "limit")
         _check(stream_id not in self._stream_ids)
         seq, last_revision = self._heads.get(logical, (0, 0))
@@ -110,11 +110,12 @@ class Product:
         _check(key not in self._retired, "stale")
         if kind == "accepted" and key in self._current:
             existing = self._current[key]
-            old_event, old_change = self._facts[existing]
+            existing_pair = self._facts[existing]
+            old_event, old_change = existing_pair
             if old_event["state"] == "accepted":
                 _check(old_change == change and (fact == existing or fact not in self._facts))
-                pair = self._record(event, change)
-                self._facts.setdefault(fact, pair)
+                self._record(event, change)
+                self._facts.setdefault(fact, existing_pair)
                 return Effect("duplicate", existing)
         _check(fact not in self._facts)
 
