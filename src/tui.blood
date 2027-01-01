@@ -56,7 +56,126 @@ priv struct Mention {
 /// What esc esc took: messages, and whether their file changes went too.
 priv struct Taken { msgs: Vec<app.types.Msg>, files: bool }
 
+priv const COMPONENTS: [str; 3] = ["alerts", "memory", "factory"]
+priv const CONTROL_MAX: u64 = 4096
+
+priv fn app_component(word: view str) -> bool {
+    for name in COMPONENTS { if name == word { return true } }
+    false
+}
+
+priv fn app_control_line(line: str) -> bool needs { std.sys.Env } {
+    if !line.starts_with("/") || std.sys.Env.var_non_empty("AGENT_CONTROL") is .None { return false }
+    if line.starts_with("/control:") { return true }
+    let end: u64 = 1
+    while end < line.len() && !app_is_space(line.byte(end)) { end += 1 }
+    app_component(line[1..end])
+}
+
+priv fn app_take_line(mut ui: App) -> str needs { std.sys.Env } {
+    if !app_control_line(ui.comp.text) { return ui.comp.take() }
+    let line = ui.comp.full()
+    ui.comp.set("")
+    line
+}
+
+priv struct Control {
+    handle: i32 = -1
+    deadline: u64 = 0
+    hello: str = ""
+    request: str = ""
+    input: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+priv fn Control.close(mut c: Control) needs { app.sys.C } {
+    if c.handle < 0 { return }
+    app.sys.C.mcp_close(c.handle)
+    app.sys.C.mcp_watch(-1)
+    c = Control {}
+}
+
+@inline(never)
+priv fn app_control(mut ui: App, path: str, name: view str, args: str, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    if ui.control.handle >= 0 {
+        app_notice_block(mut ui, "A component is busy. Esc stops waiting.", true)
+        return
+    }
+    let home = std.sys.Env.var("HOME") ?? ""
+    let file = if path.starts_with("/") { std.sys.Fs.resolve(path) ?? "" } else { "" }
+    let cwd = std.sys.Fs.resolve(ui.cwd) ?? ""
+    let root: u64 = if cwd.len() >= 2 { app.clone.project_end(cwd) } else { 0 }
+    let inside = if root > 0 && root <= cwd.len() {
+        file == cwd[..root] || file.starts_with("${cwd[..root]}/")
+    } else { false }
+    if file.is_empty() || !home.starts_with("/") || cwd.len() < 2 || inside {
+        app_notice_block(mut ui, "Set AGENT_CONTROL to a trusted absolute path outside this project.", true)
+        return
+    }
+    let request = if args.len() > CONTROL_MAX || cwd.len() > CONTROL_MAX { "" }
+        else { "{\"v\":1,\"cwd\":${app.json.quoted(cwd)},\"args\":${app.json.quoted(args)}}\n" }
+    if request.is_empty() || request.len() > CONTROL_MAX {
+        app_notice_block(mut ui, "Component request exceeds 4096 bytes.", true)
+        return
+    }
+    let argv = "/usr/bin/env\0-i\0PATH=/usr/bin:/bin\0HOME=$home\0$file\0terminal-v1\0$name\0"
+    let handle = app.sys.C.mcp_spawn(argv, "", "/")
+    if handle < 0 {
+        app_notice_block(mut ui, "Could not start the component.", true)
+        return
+    }
+    app.sys.C.mcp_watch(1)
+    ui.control = Control { handle, deadline: now.saturating_add(5000), hello: "{\"v\":1,\"component\":\"$name\"}\n", request }
+}
+
+@inline(never)
+priv fn app_control_text(raw: [u8]) -> Option<str> {
+    let head = "{\"v\":1,\"text\":"
+    if !std.bytes.starts_with(raw, head) || !std.bytes.ends_with(raw, b"}\n") { return .None }
+    let end = app.json.skip_string(raw, head.len()) ?? return .None
+    if end + 2 != raw.len() { return .None }
+    let text = app.json.string_span(raw, head.len(), end) ?? return .None
+    if text.trim().is_empty() { return .None }
+    for ch in text.chars() {
+        if (ch < 32 && ch != '\n') || (ch >= 127 && ch <= 159) ||
+            ch == 0x061c || (ch >= 0x200e && ch <= 0x200f) ||
+            (ch >= 0x202a && ch <= 0x202e) || (ch >= 0x2066 && ch <= 0x2069) { return .None }
+    }
+    .Some(text)
+}
+
+@inline(never)
+priv fn Control.poll(mut c: Control, now: u64) -> Option<(str, bool)> needs { app.sys.C } {
+    if now >= c.deadline {
+        c.close()
+        return .Some(("Component timed out.", true))
+    }
+    let buf: [u8; 4096] = [0; 4096]
+    let n = app.sys.C.mcp_read(c.handle, mut buf)
+    if n == 0 { return .None }
+    if n > 0 {
+        if c.input.len() + n.to_u64() <= CONTROL_MAX {
+            c.input.push_bytes(buf[..n.to_u64()])
+            if c.hello.is_empty() || c.input.len() < c.hello.len() { return .None }
+            if c.input.len() == c.hello.len() && std.bytes.eq(c.input, c.hello) &&
+                app.sys.C.mcp_write(c.handle, c.request) == c.request.len().to_i64() {
+                c.hello = ""
+                c.request = ""
+                c.input.clear()
+                return .None
+            }
+        }
+    } else if c.hello.is_empty() {
+        if app_control_text(c.input) is .Some(text) {
+            c.close()
+            return .Some((text, false))
+        }
+    }
+    c.close()
+    .Some(("Component unavailable or incompatible.", true))
+}
+
 priv struct App {
+    control: Control = Control {}
     a: app.agent.Agent,
     cwd: str,
     scr: app.screen.Screen,
@@ -722,6 +841,7 @@ priv fn app_timeout(a: App, now: u64) -> i32 needs { app.sys.C } {
         let ms = a.local.timeout_ms()
         if best < 0 || ms < best { best = ms }
     }
+    if a.control.handle >= 0 { best = app_min_due(best, a.control.deadline, now) }
     if a.note_until > 0 { best = app_min_due(best, a.note_until, now) }
     if a.draft_due > 0 { best = app_min_due(best, a.draft_due, now) }
     if a.armed_until > 0 { best = app_min_due(best, a.armed_until, now) }
@@ -777,8 +897,16 @@ priv fn app_show_menu(mut ui: App, title: str, move items: Vec<app.menu.Item>, h
 
 priv fn app_open_slash(mut ui: App) needs { std.sys.Fs, std.sys.Env } {
     let items = app.commands.items()
+    let enabled = std.sys.Env.var_non_empty("AGENT_CONTROL") is .Some(_)
+    if enabled {
+        for name in COMPONENTS {
+            let item = "/$name"
+            items.push(app.menu.Item { name: item.clone(), about: "Installed component", tail: "Component", value: item })
+        }
+    }
     for s in app.skills.items(ui.cwd) {
-        let name = "/${s.value}"
+        let reserved = enabled && (app_component(s.value) || s.value.starts_with("control:") || s.value.starts_with("skill:"))
+        let name = if reserved { "/skill:${s.value}" } else { "/${s.value}" }
         items.push(app.menu.Item { name: name.clone(), about: s.about.clone(), tail: SKILL, value: name })
     }
     app_show_menu(mut ui, "commands", move items, "", 5, MENU_SLASH)
@@ -1404,7 +1532,7 @@ priv fn app_accept_slash(mut ui: App, now: u64) needs { app.sys.C, std.sys.Fs, s
         app_open_slash_command(mut ui, name, now)
         return
     }
-    let line = ui.comp.take()
+    let line = app_take_line(mut ui)
     app_close_menu(mut ui)
     if !line.trim().is_empty() {
         app_run_line(mut ui, line, now)
@@ -1427,6 +1555,7 @@ priv fn app_own(mut a: app.agent.Agent) {
 
 @inline(never)
 priv fn app_replace_agent(mut ui: App, sid: str, move msgs: Vec<app.types.Msg>) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    ui.control.close()
     if ui.a.phase != .Idle || ui.cancel_requested { ui.a.cancel() }
     let old = ui.a.cfg
     let next = app.agent.Agent.new(old.clone(), ui.cwd, sid)
@@ -1972,12 +2101,23 @@ priv fn app_cmd_type(mut ui: App) {
 
 @inline(never)
 priv fn app_cmd_unknown(mut ui: App, word: str, rest: str, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    let path = std.sys.Env.var_non_empty("AGENT_CONTROL")
+    let skill: view str = if path.is_some() && word.starts_with("skill:") { word[6..] } else { word }
     let known = false
     for s in app.skills.items(ui.cwd) {
-        if s.value == word { known = true }
+        if s.value == skill { known = true }
+    }
+    if path is .Some(file) {
+        let name: view str = if word.starts_with("control:") { word[8..] } else { word }
+        if app_component(name) {
+            if known && name == word {
+                app_notice_block(mut ui, "/$name also names a skill. Use /control:$name or /skill:$name.", true)
+            } else { app_control(mut ui, file, name, rest, now) }
+            return
+        }
     }
     if known {
-        app_send_prompt(mut ui, "Use the skill `$word`. $rest", now)
+        app_send_prompt(mut ui, "Use the skill `$skill`. $rest", now)
         return
     }
     let text = "Unknown command: /$word"
@@ -2183,6 +2323,11 @@ priv fn app_run_line(mut ui: App, line: str, now: u64) needs { app.sys.C, std.sy
 }
 
 priv fn app_cancel_turn(mut ui: App) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
+    if ui.control.handle >= 0 {
+        ui.control.close()
+        app_notice_block(mut ui, "Stopped waiting. Check the component before retrying.", false)
+        return
+    }
     if ui.diff_h >= 0 {
         app.sys.C.proc_kill(ui.diff_h)
         return
@@ -2584,7 +2729,7 @@ priv fn app_handle_composer_key(mut ui: App, k: app.keys.Key, now: u64) needs { 
     }
     match k {
         .Esc => {
-            if app_busy(ui) || ui.diff_h >= 0 {
+            if app_busy(ui) || ui.diff_h >= 0 || ui.control.handle >= 0 {
                 app_cancel_turn(mut ui)
             } else if ui.review is .Some(_) {
                 app_step_review(mut ui, now, true)
@@ -2604,7 +2749,7 @@ priv fn app_handle_composer_key(mut ui: App, k: app.keys.Key, now: u64) needs { 
     }
     if ui.comp.key(k) == .Submit {
         if std.text.trim_view(ui.comp.text).is_empty() { return }
-        let taken = ui.comp.take()
+        let taken = app_take_line(mut ui)
         ui.mention = Mention {}
         app_close_menu(mut ui)
         app_run_line(mut ui, taken, now)
@@ -2622,7 +2767,9 @@ priv fn app_handle_key(mut ui: App, k: app.keys.Key, now: u64) needs { app.sys.C
         _ => {}
     }
     ui.help_hint = false
-    if !ui.warmed && !(k is .Ctrl(_)) {
+    if !ui.warmed && !(k is .Ctrl(_)) &&
+        !(std.sys.Env.var_non_empty("AGENT_CONTROL") is .Some(_) &&
+          (ui.comp.text.starts_with("/") || ((k is .Text(t) | .Paste(t)) && t.starts_with("/")))) {
         // Connect while the user types, not at start.
         ui.warmed = true
         let base = app.providers.route(ui.a.cfg, ui.a.cfg.model).base
@@ -2666,7 +2813,7 @@ priv fn app_handle_key(mut ui: App, k: app.keys.Key, now: u64) needs { app.sys.C
                 return
             }
             if c == 'c' {
-                if app_busy(ui) || ui.diff_h >= 0 {
+                if app_busy(ui) || ui.diff_h >= 0 || ui.control.handle >= 0 {
                     app_cancel_turn(mut ui)
                 } else if !ui.comp.text.is_empty() {
                     ui.comp.set("")
@@ -2774,7 +2921,7 @@ priv fn app_load_history(mut ui: App) needs { std.sys.Fs, std.sys.Env } {
 priv fn app_save_draft(mut ui: App) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     ui.draft_due = 0
     let text = ui.comp.full()
-    if app.login.is_line(text) { text = "" }
+    if app.login.is_line(text) || app_control_line(text) { text = "" }
     if !ui.back.is_empty() { text = "${ui.back}\n$text" }
     for i in 0..ui.queued.len() { text = "${ui.queued[ui.queued.len() - 1 - i]}\n$text" }
     text = app.images.unlabel(text.trim_end(), ui.a.pics)
@@ -3450,6 +3597,9 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
         if ui.check.busy() { app_poll_key(mut ui, now2) }
         if ui.quit { break }
         if ui.catalog.busy() { app_poll_catalog(mut ui) }
+        if ui.control.handle >= 0 && ui.control.poll(now2) is .Some((message, bad)) {
+            app_notice_block(mut ui, message, bad)
+        }
         if ui.diff_h >= 0 { app_poll_diff(mut ui) }
         if ui.clip_h >= 0 { app_poll_clip(mut ui, now2) }
         if ui.a.jobs_count() > 0 {
@@ -3475,6 +3625,7 @@ needs { app.sys.C, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
         }
     }
     app_save_draft(mut ui)
+    ui.control.close()
     if ui.diff_h >= 0 {
         app.sys.C.proc_kill(ui.diff_h)
         app.sys.C.proc_close(ui.diff_h)

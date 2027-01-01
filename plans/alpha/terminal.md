@@ -1,0 +1,41 @@
+# U01 Optional terminal components
+
+The terminal recognizes `/alerts`, `/memory` and `/factory` only when `AGENT_CONTROL` names a non-empty absolute path to a trusted local executable outside the current project. `/control:alerts`, `/control:memory` and `/control:factory` are equivalent component forms. Leave `AGENT_CONTROL` unset or empty to disable the bridge. Never load it from project configuration. The executable must resolve outside the project root, `HOME` must be absolute and the resolved working directory must be valid. Existing commands and skills keep their meanings.
+
+These names are entry points only. The installed helper must provide the requested component. The bridge does not deliver alerts, store memory or perform factory work. When a component name is also a skill name, a bare `/alerts` refuses to choose. Use `/control:alerts` for the component or `/skill:alerts` for the skill. The skill path uses ordinary model and permission handling. The same rule applies to `/memory` and `/factory`. Skills whose names start with `control:` or `skill:` also appear with the `/skill:` prefix while the bridge is enabled.
+
+No component process or probe starts at terminal startup, and no additional storage is added. Typing a slash command while `AGENT_CONTROL` is set does not start the usual provider connection. Headless behavior and public parser signatures are unchanged. A composer text that begins with a component command or `/control:` line while the bridge is enabled is omitted from saved drafts, and component commands bypass composer history.
+
+## Trust boundary
+
+The helper is a trusted local client running as the user. Install the executable, its interpreter and imported modules outside the working tree. The bridge is not a sandbox. Clearing the helper environment does not protect against a compromised installation. The system launcher inherits the parent environment before `/usr/bin/env -i` clears it. The helper cannot rely on ambient provider credentials.
+
+## Local display protocol
+
+One invocation starts one child process with arguments `terminal-v1` and the component name without its slash. The bridge starts `/usr/bin/env -i` with a fixed `PATH` of `/usr/bin:/bin`, `HOME` and the resolved executable as separate arguments. The child starts in `/`. No shell receives command text. The bridge sends no transcript.
+
+All three records are compact UTF-8 JSON with keys in the order shown, one final LF, and at most 4,096 bytes per record including LF.
+
+1. A compatible helper first writes and flushes a capability record on stdout. It must decline unsupported components before requesting project data.
+
+   ```json
+   {"v":1,"component":"alerts"}
+   ```
+
+2. Only after an exact match does the terminal write a request on stdin. Read one line. Do not wait for EOF. The working directory is resolved and the arguments contain only the trimmed remainder of the slash command.
+
+   ```json
+   {"v":1,"cwd":"/work/example","args":"list"}
+   ```
+
+3. The helper writes one display response, flushes and closes stdout. The text must be non-empty after trimming. A newline in the text must be escaped. Other C0 and C1 controls, DEL and bidirectional overrides are rejected.
+
+   ```json
+   {"v":1,"text":"No active alerts."}
+   ```
+
+The display exchange carries no authority. Resolve the trusted project, actor, current policy and version in the helper. Validate every operation under the [component protocol](protocol.md). A line displayed in the terminal cannot establish approval, verified delivery or cancellation. Use reviewed references for sensitive material. Output can remain in terminal scrollback.
+
+One request can be outstanding. If another component command is accepted, the terminal reports that a component is busy. The keyboard remains active. Escape or Ctrl+C at the prompt stops waiting. A session switch or exit closes the transport. The five-second deadline covers the entire exchange. Reject short request writes, malformed, duplicated, truncated or oversized responses. No automatic retry occurs. After interruption, check durable component state before repeating a mutation. The helper must use idempotent control records and commit all effects before it closes stdout.
+
+Child process memory is counted on use. Integration validation is pending.
