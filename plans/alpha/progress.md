@@ -212,3 +212,5 @@ L14 accepted as a development report only. Reviewer found duplicate source revis
 Opened development comparisons and frozen version competition after L14. Local MCP and ACP transports, web control and self-hosted authority are in progress. U02 real terminal status, remember and forget passed across sessions with a private SQLite store. Measured 0.235 seconds aggregate helper wall time and 29360128 bytes peak helper RSS in that run.
 
 E02 accepted for comparison design. Eleven checks on each Python 3.9 and 3.15 covered 90 integration episodes, withheld inputs, tampering, manifest and script hashes, control selection, fixation and external classification. No credentials used. No external comparisons executed.
+
+I12 passed two stdio exercises per interpreter with Monitor, TeamAPI, a temporary journal and a test coordinator after correcting a malformed create fixture. Checked response cancellation separately from job cancellation. Local reduced profile only. No external client certification.
