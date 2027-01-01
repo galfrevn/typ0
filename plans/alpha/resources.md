@@ -15,6 +15,7 @@ Use globally unique installation IDs for organization, project, actor, provider,
 2. Use `outstanding(after)` to reconcile unfinished requests in pages of 256 IDs. Restart from the beginning under an admission barrier. A committed reservation can outlive an unstarted worker. Never assume a crash, cancellation, missing price or timeout means free work.
 3. With confirmed teardown and complete metering call `settle(request, receipt, actual, retired=True)`. An identical replay returns false. Receipts are globally unique. Excess usage latches a durable suspension of new reservations. Leave all unresolved usage held and require operator review.
 4. `balances(account)` reports available capacity by scope. A snapshot cannot authorize another request.
+5. `Budget.settled(request)` returns true only when a durable hold has a matching globally unique receipt and no corresponding breach. The host is responsible for an authentic durable ledger. No scan occurs. A trusted budget alternative must explicitly provide the `settled` method. A missing method fails closed on resume, restore and expiry.
 
 This layer enforces aggregate admission. It requires the runner to police actual CPU, elapsed time, process, memory and disk bounds throughout execution. Reject any unsupported execution profile. The inference mediator must enforce a verified provider limit before transmission. For a queued call F15 must allocate within the existing hold. Do not debit the same work twice.
 

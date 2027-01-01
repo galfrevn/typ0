@@ -180,6 +180,18 @@ class Budget:
             self._adjust(db, Account(*row[1:7]), refund + bound[3:])
             return True
 
+    def settled(self, request):
+        if not _identifier(request):
+            return False
+        with self._write() as db:
+            return db.execute(
+                "SELECT 1 FROM holds "
+                "JOIN receipts ON receipts.id=holds.id "
+                "LEFT JOIN breaches ON breaches.id=holds.id "
+                "WHERE holds.id=? AND breaches.id IS NULL",
+                (request,),
+            ).fetchone() is not None
+
     def outstanding(self, after=""):
         if after != "" and not _identifier(after):
             raise ValueError("invalid_cursor")

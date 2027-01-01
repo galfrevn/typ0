@@ -134,18 +134,11 @@ class Runner:
         return self._budget.settle(rid, receipt_id, actual, retired=True)
 
     def _reservation_outstanding(self, rid):
-        outstanding = getattr(self._budget, "outstanding", None)
-        if not callable(outstanding):
+        settled = getattr(self._budget, "settled", None)
+        if not callable(settled):
             return True
         try:
-            after = ""
-            while True:
-                batch = outstanding(after)
-                if rid in batch:
-                    return True
-                if len(batch) < 256:
-                    return False
-                after = batch[-1]
+            return settled(rid) is not True
         except Exception:
             return True
 
