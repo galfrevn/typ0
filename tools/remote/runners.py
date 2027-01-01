@@ -533,6 +533,35 @@ class RunnerRegistry:
             raise Stale("lease state")
         lease.status = "active"
 
+    def verify_dedicated_claim(self, grant):
+        if type(grant) is not LeaseGrant:
+            raise Rejected("grant")
+        lease, runner = self._context(
+            grant.principal, grant.project, grant.runner_id, grant.epoch,
+            grant.lease_id, grant.generation, grant.deadline_ns
+        )
+        if lease.grant != grant:
+            raise Stale("lease identity")
+        if lease.status != "issued":
+            raise Stale("lease status")
+        if runner.status != "active":
+            raise Rejected("runner not active")
+        if (runner.limits.max_leases != 1 or
+                lease.grant.limits.max_leases != 1):
+            raise Rejected("dedicated lease limit")
+        now = self._now()
+        if now >= lease.grant.deadline_ns:
+            self._expire_lease(lease)
+            raise Expired("lease deadline")
+        key = lease.runner_key
+        if self._live_by_runner.get(key) != {lease.grant.lease_id}:
+            raise Conflict("dedicated runner live work")
+        if self._pending_by_runner.get(key):
+            raise Conflict("dedicated runner pending work")
+        if self._active_work.get(lease.work_key) != lease.grant.lease_id:
+            raise Conflict("dedicated work")
+        return True
+
     def finalize(self, principal, project, runner_id, epoch, lease_id,
                  generation, deadline_ns, result_digest):
         result_digest = _hex64(result_digest, "result_digest")
@@ -557,6 +586,64 @@ class RunnerRegistry:
             del self._active_work[work_key]
         self._drop_live(lease)
         self._record_completed(lease_id)
+
+    def finalize_dedicated(self, principal, project, runner_id, epoch,
+                           lease_id, generation, deadline_ns, result_digest,
+                           proof):
+        result_digest = _hex64(result_digest, "result_digest")
+        if type(proof) is not bytes or not 1 <= len(proof) <= 4096:
+            raise Rejected("proof")
+        now = self._now()
+        lease, runner = self._context(
+            principal, project, runner_id, epoch, lease_id, generation,
+            deadline_ns
+        )
+        if lease.status == "finalized":
+            raise Conflict("duplicate finalization")
+        if lease.status != "active":
+            raise Stale("lease status")
+        if runner.status != "active":
+            raise Rejected("runner not active")
+        if (runner.limits.max_leases != 1 or
+                lease.grant.limits.max_leases != 1):
+            raise Rejected("dedicated lease limit")
+        if now >= lease.grant.deadline_ns:
+            self._expire_lease(lease)
+            raise Expired("lease deadline")
+        key = lease.runner_key
+        if self._live_by_runner.get(key) != {lease_id}:
+            raise Conflict("dedicated runner live work")
+        if self._pending_by_runner.get(key):
+            raise Conflict("dedicated runner pending work")
+        if self._active_work.get(lease.work_key) != lease_id:
+            raise Conflict("dedicated work")
+
+        self._trusted(
+            self._verify_teardown, project, runner_id, epoch, None, proof
+        )
+        now = self._now()
+        if now >= lease.grant.deadline_ns:
+            self._expire_lease(lease)
+            raise Expired("lease deadline")
+        current = self._runners.get(key)
+        if (lease.status != "active" or current is not runner or
+                runner.epoch != epoch or runner.status != "active"):
+            raise Stale("lease state")
+        if self._live_by_runner.get(key) != {lease_id}:
+            raise Conflict("dedicated runner live work")
+        if self._pending_by_runner.get(key):
+            raise Conflict("dedicated runner pending work")
+        if self._active_work.get(lease.work_key) != lease_id:
+            raise Conflict("dedicated work")
+
+        lease.result_digest = result_digest
+        lease.status = "finalized"
+        if self._active_work.get(lease.work_key) == lease_id:
+            del self._active_work[lease.work_key]
+        self._drop_live(lease)
+        self._record_completed(lease_id)
+        runner.status = "retired"
+        return True
 
     def revoke(self, lease_id):
         lease_id = _hex64(lease_id, "lease_id")

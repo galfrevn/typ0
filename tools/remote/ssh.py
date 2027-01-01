@@ -458,18 +458,22 @@ def _reap(child):
 
 
 def verify_snapshot(
-    endpoint, registry, grant, snapshot, host_authorize, *, cost=None
+    endpoint, registry, grant, snapshot, host_authorize, *, cost=None,
+    defer_finalize=False,
 ):
     started = _now()
     if not callable(host_authorize):
         raise _Fail("authorize")
     if cost is not None and not isinstance(cost, dict) and not callable(cost):
         raise _Fail("cost")
+    if type(defer_finalize) is not bool:
+        raise _Fail("finalize mode")
     usage_before = resource.getrusage(resource.RUSAGE_CHILDREN)
     process_costs = None
     child = None
     engaged = False
     finalized = False
+    deferred_ok = False
     try:
         if type(snapshot) is not bytes:
             raise _Fail("snapshot")
@@ -553,6 +557,15 @@ def verify_snapshot(
         if out != (expected + "\n").encode("ascii"):
             raise _Fail("digest")
 
+        if defer_finalize:
+            process_costs = _costs(usage_before)
+            deferred_ok = True
+            return {
+                "digest": expected,
+                "wall_ns": _now() - started,
+                "process_costs": process_costs,
+            }
+
         try:
             registry.finalize(
                 grant.principal, grant.project, grant.runner_id, grant.epoch,
@@ -571,7 +584,7 @@ def verify_snapshot(
     finally:
         if child is not None:
             _reap(child)
-        if engaged and not finalized:
+        if engaged and not finalized and not deferred_ok:
             try:
                 registry.revoke(grant.lease_id)
             except Exception:

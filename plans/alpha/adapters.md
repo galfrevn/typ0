@@ -63,22 +63,22 @@ Use the conformance registry. Each exact platform version requires independently
 | I01 | Local interoperability verified with synthetic identities, external certification pending. No live GitHub REST calls or actual GitHub changes. |
 | I02 | Local interoperability verified with synthetic identities, external certification pending. No live provider execution. |
 | I03 | Local interoperability verified with synthetic identities, external certification pending. No live board transport. |
-| I05 | Pending |
-| I06 | Pending |
-| I07 | Pending |
-| I08 | Pending |
+| I05 | TS harness 11 Node injected checks. External certification pending. |
+| I06 | reduced factory spec mapping 7 local checks. External certification pending. |
+| I07 | generic Python process fallback 9 local checks, no confirmed native Agent Factory protocol. External certification pending. |
+| I08 | SQLite mirror of two synthetic issue identities 8 local checks, no hosted write. External certification pending. |
 | I09 | Local interoperability verified, independent certification pending |
 | I10 | Local interoperability verified, independent certification pending |
 | I11 | Local interoperability verified, independent certification pending |
 | I12 MCP v2025-06-18 stdio subset | Local interoperability verified with synthetic identities, external certification pending. No live editor or certified clients. |
 | I13 ACP v1 stdio subset | Local interoperability verified with synthetic identities, external certification pending. No live editor or certified external clients. |
 | I14 | Local interoperability verified for Vim terminal integration only, external certification pending. Other editors pending. |
-| R03 | Pending |
+| R03 | Docker 28.3.3 Alpine 3.22 digest and cancellation locally, daemon costs unknown. External certification pending. |
 | R04 | Pending |
-| R07 | Pending |
-| R08 | Pending |
-| R09 | Pending |
-| R10 | Pending |
+| R07 | local OpenSSH 10.2p1 config and process pipes. External certification pending. |
+| R08 | VM simulated only. External certification pending. |
+| R09 | injected Kubernetes with local kubectl 1.32.2. External certification pending. |
+| R10 | 12 injected Worker MCP checks. External certification pending. |
 
 Pending entries have no live evidence. Remote identifier mapping is not assumed without supplied data.
 
