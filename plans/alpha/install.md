@@ -186,3 +186,18 @@ Unsigned Darwin arm64 temporary install, label 451292b, both Python 3.9 and 3.15
 | PT0 | 29 | 749240 | 4035 |
 | PW0 | 29 | 820389 | 4029 |
 | PS0 | 31 | 846217 | 4304 |
+
+## Offline profiles with explicit control dispatch
+
+The measured unsigned temporary Darwin arm64 packages used the 339864 byte core at 12aaa0c plus the updated command registry. Python 3.9 and 3.15 produced identical byte counts. Fixture label 451292b is unchanged for comparison to the previous table. Payload sums exclude manifests, filesystem overhead, interpreter, dependencies and runtime data. PA0 and PA1 save 664 bytes, while the remaining profiles save 966 bytes, including 302 from the parser. No distribution or activation.
+
+| Profile | Files | Payload bytes | Manifest bytes |
+|---|---:|---:|---:|
+| PA0 | 1 | 339864 | 204 |
+| PA1 | 11 | 455713 | 1569 |
+| PA2 | 13 | 503161 | 1848 |
+| PF0 | 25 | 680620 | 3486 |
+| PF1 | 30 | 739385 | 4177 |
+| PT0 | 29 | 748274 | 4035 |
+| PW0 | 29 | 819423 | 4029 |
+| PS0 | 31 | 845251 | 4304 |
