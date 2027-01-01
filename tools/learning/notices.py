@@ -11,9 +11,9 @@ import os
 import sqlite3
 import stat
 import time
-from pathlib import Path
 
 from tools.factory.protocol import _id
+from tools.learning._store import _path, _uri
 from tools.learning.warnings import Rule, build
 
 MAX_DISPLAY = 1800
@@ -47,28 +47,24 @@ def _id_ok(value) -> bool:
         return False
 
 
-def _ensure_private_dir(path: Path, create: bool) -> None:
+def _ensure_private_dir(path: str, create: bool) -> None:
     try:
-        if not path.is_absolute():
+        if not os.path.isabs(path):
             raise PermissionError("denied")
-        if os.path.lexists(str(path)):
-            st = os.lstat(str(path))
-            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
-                raise PermissionError("denied")
-            if st.st_uid != os.geteuid() or (st.st_mode & 0o077):
-                raise PermissionError("denied")
-        else:
+        try:
+            st = os.lstat(path)
+        except FileNotFoundError:
             if not create:
                 raise PermissionError("denied")
-            os.mkdir(str(path), 0o700)
-            st = os.lstat(str(path))
-            if (
-                stat.S_ISLNK(st.st_mode)
-                or not stat.S_ISDIR(st.st_mode)
-                or st.st_uid != os.geteuid()
-                or (st.st_mode & 0o077)
-            ):
-                raise PermissionError("denied")
+            os.mkdir(path, 0o700)
+            st = os.lstat(path)
+        if (
+            stat.S_ISLNK(st.st_mode)
+            or not stat.S_ISDIR(st.st_mode)
+            or st.st_uid != os.geteuid()
+            or (st.st_mode & 0o077)
+        ):
+            raise PermissionError("denied")
     except PermissionError:
         raise
     except OSError:
@@ -78,7 +74,7 @@ def _ensure_private_dir(path: Path, create: bool) -> None:
 class Notices:
     def __init__(self, root, capture, actor, authorize, resolve):
         try:
-            root_path = Path(root)
+            root_path = _path(root)
         except Exception:
             raise PermissionError("denied")
 
@@ -90,33 +86,56 @@ class Notices:
         if not hasattr(capture, "withdraw") or not callable(capture.withdraw):
             raise PermissionError("denied")
 
-        self.root = root_path
+        self._root = root_path
         self.capture = capture
         self.actor = actor
         self.authorize = authorize
         self.resolve = resolve
         self._init_storage()
 
+    @property
+    def root(self):
+        from pathlib import Path
+        return Path(self._root)
+
+    @property
+    def db_path(self):
+        from pathlib import Path
+        return Path(self._db_path)
+
+    def _ensure_root(self, create: bool) -> None:
+        if not os.path.isabs(self._root):
+            raise PermissionError("denied")
+        try:
+            parent_mode = os.lstat(os.path.dirname(self._root)).st_mode
+        except OSError as exc:
+            raise PermissionError("denied") from exc
+        if not stat.S_ISDIR(parent_mode):
+            raise PermissionError("denied")
+        _ensure_private_dir(self._root, create)
+
     def _init_storage(self) -> None:
-        _ensure_private_dir(self.root, True)
+        self._ensure_root(True)
         project_name = hashlib.sha256(
             ("project:" + self.project).encode("ascii")
         ).hexdigest()
         actor_name = hashlib.sha256(
             ("actor:" + self.actor).encode("ascii")
         ).hexdigest()
-        project_dir = self.root / project_name
-        actor_dir = project_dir / actor_name
+        project_dir = os.path.join(self._root, project_name)
+        actor_dir = os.path.join(project_dir, actor_name)
         _ensure_private_dir(project_dir, True)
         _ensure_private_dir(actor_dir, True)
-        self.db_path = actor_dir / "notices.sqlite3"
+        self._project_dir = project_dir
+        self._actor_dir = actor_dir
+        self._db_path = os.path.join(actor_dir, "notices.sqlite3")
 
-        if os.path.lexists(str(self.db_path)):
+        if os.path.lexists(self._db_path):
             self._validate_db_file()
         else:
             try:
                 fd = os.open(
-                    str(self.db_path),
+                    self._db_path,
                     os.O_CREAT | os.O_EXCL | os.O_RDWR,
                     0o600,
                 )
@@ -125,9 +144,7 @@ class Notices:
             os.close(fd)
             self._validate_db_file()
 
-        con = sqlite3.connect(
-            self.db_path.as_uri() + "?mode=rw", uri=True
-        )
+        con = sqlite3.connect(_uri(self._db_path), uri=True)
         con.execute("PRAGMA secure_delete=ON")
         con.execute("PRAGMA temp_store=MEMORY")
         con.isolation_level = None
@@ -171,7 +188,7 @@ class Notices:
 
     def _validate_db_file(self) -> None:
         try:
-            st = os.lstat(str(self.db_path))
+            st = os.lstat(self._db_path)
             if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
                 raise PermissionError("denied")
             if (
@@ -187,10 +204,11 @@ class Notices:
 
     @contextlib.contextmanager
     def _tx(self, write: bool):
+        self._ensure_root(False)
+        _ensure_private_dir(self._project_dir, False)
+        _ensure_private_dir(self._actor_dir, False)
         self._validate_db_file()
-        con = sqlite3.connect(
-            self.db_path.as_uri() + "?mode=rw", uri=True
-        )
+        con = sqlite3.connect(_uri(self._db_path), uri=True)
         con.execute("PRAGMA secure_delete=ON")
         con.execute("PRAGMA temp_store=MEMORY")
         con.isolation_level = None

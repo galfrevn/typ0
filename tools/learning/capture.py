@@ -1,63 +1,17 @@
 import contextlib
 import os
-import sqlite3
-import stat
 import time
-from pathlib import Path
 
 from tools.factory.protocol import _id
+from tools.learning._store import _PrivateStore
 
 
-class Capture:
-    def __init__(self, path, project_id, authorize):
-        self.path = Path(path)
-        self.project_id = project_id
-        self.authorize = authorize
+class Capture(_PrivateStore):
+    _valid_project = staticmethod(_id)
 
     def _need(self, ok):
         if not ok:
             raise PermissionError("denied")
-
-    def _validate(self, require_file=True):
-        self._need(
-            _id(self.project_id)
-            and callable(self.authorize)
-            and self.path.is_absolute()
-        )
-        p = self.path
-        try:
-            st = os.lstat(str(p.parent))
-            self._need(
-                not stat.S_ISLNK(st.st_mode) and stat.S_ISDIR(st.st_mode)
-            )
-            self._need(
-                st.st_uid == os.geteuid() and not (st.st_mode & 0o077)
-            )
-            if os.path.lexists(str(p)):
-                fst = os.lstat(str(p))
-                self._need(
-                    not stat.S_ISLNK(fst.st_mode)
-                    and stat.S_ISREG(fst.st_mode)
-                )
-                self._need(
-                    fst.st_uid == os.geteuid()
-                    and not (fst.st_mode & 0o077)
-                    and fst.st_nlink == 1
-                )
-            else:
-                self._need(not require_file)
-        except PermissionError:
-            raise
-        except OSError:
-            raise PermissionError("denied")
-
-    def _connect(self):
-        self._validate(True)
-        con = sqlite3.connect(self.path.as_uri() + "?mode=rw", uri=True)
-        con.execute("PRAGMA secure_delete=ON")
-        con.execute("PRAGMA temp_store=MEMORY")
-        con.isolation_level = None
-        return con
 
     @contextlib.contextmanager
     def _tx(self, write=True):
@@ -151,7 +105,7 @@ class Capture:
     def initialize(self):
         self._validate(False)
         fd = os.open(
-            str(self.path), os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600
+            self._path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600
         )
         os.close(fd)
         con = self._connect()

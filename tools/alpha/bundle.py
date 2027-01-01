@@ -60,6 +60,7 @@ ALLOWLISTS = {
     "PA1": frozenset({
         "tools/alpha/local.py",
         "tools/alpha/terminal.py",
+        "tools/learning/_store.py",
         "tools/learning/capture.py",
         "tools/learning/notices.py",
         "tools/learning/warnings.py",
@@ -73,6 +74,7 @@ ALLOWLISTS = {
         "tools/alpha/terminal.py",
         "tools/learning/recipe.blood",
         "tools/learning/selection.py",
+        "tools/learning/_store.py",
         "tools/learning/capture.py",
         "tools/learning/memory.py",
         "tools/learning/versions.py",

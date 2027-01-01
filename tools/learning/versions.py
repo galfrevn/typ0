@@ -4,10 +4,8 @@ import hashlib
 import json
 import os
 import re
-import sqlite3
-import stat
 import time
-from pathlib import Path
+from tools.learning._store import _PrivateStore
 
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
 _HEX = re.compile(r"[0-9a-f]{64}")
@@ -33,57 +31,15 @@ def _digest(value):
     return hashlib.sha256(raw).hexdigest()
 
 
-class Versions:
+class Versions(_PrivateStore):
     """Private project store for freeze, shadow evidence, decision and activation."""
 
-    def __init__(self, path, project_id, authorize):
-        self.path = Path(path)
-        self.project_id = project_id
-        self.authorize = authorize
+    _valid_project = staticmethod(_id)
 
     @staticmethod
     def _need(ok):
         if not ok:
             raise PermissionError("denied")
-
-    def _validate(self, require_file=True):
-        self._need(
-            _id(self.project_id)
-            and callable(self.authorize)
-            and self.path.is_absolute()
-        )
-        p = self.path
-        try:
-            st = os.lstat(str(p.parent))
-            self._need(
-                not stat.S_ISLNK(st.st_mode)
-                and stat.S_ISDIR(st.st_mode)
-                and st.st_uid == os.geteuid()
-                and not (st.st_mode & 0o077)
-            )
-            if os.path.lexists(str(p)):
-                fst = os.lstat(str(p))
-                self._need(
-                    not stat.S_ISLNK(fst.st_mode)
-                    and stat.S_ISREG(fst.st_mode)
-                    and fst.st_uid == os.geteuid()
-                    and not (fst.st_mode & 0o077)
-                    and fst.st_nlink == 1
-                )
-            else:
-                self._need(not require_file)
-        except PermissionError:
-            raise
-        except OSError:
-            raise PermissionError("denied")
-
-    def _connect(self):
-        self._validate(True)
-        con = sqlite3.connect(self.path.as_uri() + "?mode=rw", uri=True)
-        con.execute("PRAGMA secure_delete=ON")
-        con.execute("PRAGMA temp_store=MEMORY")
-        con.isolation_level = None
-        return con
 
     @contextlib.contextmanager
     def _tx(self):
@@ -124,7 +80,7 @@ class Versions:
         self._need(_id(actor))
         self._auth("administer", self.project_id, actor, exp)
         fd = os.open(
-            str(self.path), os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600
+            self._path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600
         )
         os.close(fd)
         con = self._connect()
