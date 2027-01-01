@@ -457,6 +457,24 @@ class Notices:
             return "No matching alert for " + diff + ". No execution."
         if not isinstance(result, str) or not result:
             return "Unavailable."
+        try:
+            got = self.capture.get(fact, self.actor)
+        except Exception:
+            return "Review required."
+        if (
+            not isinstance(got, dict)
+            or got.get("id") != fact
+            or got.get("actor") != self.actor
+            or got.get("kind") != "corrected"
+        ):
+            return "Review required."
+        with self._tx(False) as con:
+            row = con.execute(
+                "SELECT status, digest FROM notices WHERE fact_id=?",
+                (fact,),
+            ).fetchone()
+        if row != ("enabled", expected_digest):
+            return "No enabled alert."
         return (
             "Notice: "
             + fact
