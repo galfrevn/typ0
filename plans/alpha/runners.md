@@ -31,3 +31,17 @@ If the issuer stops between creation and recording the container ID, call only `
 ## Reduced local digest limits
 
 Local digest uses a 1 task cgroup PID ceiling vs 64 and 8 MiB combined memory/swap vs 64. No added operations. Fixed pinned local engine 28.3.3 with cached Alpine 3.22. Offline v3.15 synthetic sizes 0, 6, 1 MiB, 4 MiB, 8 MiB, 64 MiB passed teardown and digest under old and new profiles. One maximum sample measured 908.849 to 919.722 ms and child CPU 340.549 to 337.651 ms with no speedup. Costs exclude daemon and VM. The cap is not actual usage or RSS. Cancellation and exit after create passed with the new cap. Exact cleanup remains by ID, name and owner. Created and exited historical profiles are accepted only for retirement. No inference or general remote certification.
+
+## Local Docker measurement
+
+The measurement used runtime version 3.15.2 on arm64 Darwin with pinned 28.3.3, a cached image, and three local 64 MiB digest trials. Verification confirmed the host SHA and the recorded absence of a container ID and name. Wall time is host wall time. The CPU column reports the largest observed active container total_usage counter in ms. Max memory is sampled container usage in bytes.
+
+| Trial | Wall ms | Python ms | CLI ms | Max CPU total_usage ms | Max memory bytes | Samples |
+|---|---|---|---|---|---|---|
+| 1 | 957.924 | 388.951 | 341.782 | 294.791 | 1437696 | 17 |
+| 2 | 995.804 | 382.725 | 341.108 | 301.542 | 1368064 | 18 |
+| 3 | 984.010 | 397.352 | 340.711 | 303.109 | 1200128 | 18 |
+
+Trial 1 had one failed sample. Sampling made 18 attempts and produced 17 samples. Process sampling grouped processes by executable basename. PID sets were stable before and after each sample at 10 ms resolution. See the [measurements](docker-cost.json).
+
+For the digest job, process CPU ranges are backend 0.78-1.20 s, virtualization 20-30 ms, and VM 1.75-1.91 s. For the 1 s idle control, process CPU ranges are backend 10-20 ms, virtualization 0 ms, and VM 0-10 ms. Process RSS ranges are backend 939776-939952 KiB, virtualization 75696 KiB, and VM 1686352-1701680 KiB. The shared VM, backend, and virtualization wrapper process figures overlap. Summing them would double-count work.

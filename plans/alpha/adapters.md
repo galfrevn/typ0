@@ -92,7 +92,7 @@ Use the conformance registry. Each exact platform version requires independently
 | I12 MCP v2025-06-18 stdio subset | Local development conformance approved at revision 25e2079 with Node 24.14.1 official MCP SDK 1.32.3. Hosted and editor releases pending. See [evidence](rpc-evidence.json) and [review](rpc-review.json). |
 | I13 ACP v1 stdio subset | Local development conformance approved at revision 25e2079 with Node 24.14.1 ACP SDK 2.16.1 stable v1. Hosted and editor releases pending. See [evidence](rpc-evidence.json) and [review](rpc-review.json). |
 | I14 | Local development conformance approved for Vim terminal integration only. Eight-hour evidence window. See [evidence](vim-evidence.json) and [review](vim-review.json). Other editors pending. External certification pending. |
-| R03 | Docker 28.3.3 Alpine 3.22 digest and cancellation locally, daemon costs unknown. External certification pending. |
+| R03 | Local standalone technical conformance only for single-process SHA-256 at revision `8c98809` with Docker 28.3.3 on Darwin arm64 and pinned cached Alpine 3.22 only. No release, installed profile, generic descendants, or external target. External certification pending. See [evidence](docker-evidence.json) and [review](docker-review.json). |
 | R04 | Pending |
 | R07 | local OpenSSH 10.2p1 config and process pipes. External certification pending. |
 | R08 | VM simulated only. External certification pending. |
