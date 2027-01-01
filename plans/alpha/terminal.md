@@ -6,6 +6,8 @@ These names are entry points only. The installed helper must provide the request
 
 No component process or probe starts at terminal startup, and no additional storage is added. Typing a slash command while `AGENT_CONTROL` is set does not start the usual provider connection. Headless behavior and public parser signatures are unchanged. A composer text that begins with a component command or `/control:` line while the bridge is enabled is omitted from saved drafts, and component commands bypass composer history.
 
+The composer now applies its history guard after expanding pastes, so `Composer.full` output is checked for last repeat, login lines, and control lines before storage. Unknown `/control:` prefixes are reserved and no longer fall back to skill prompts, while `/skill:control:typo` remains the explicit skill form. Collapsed non-command pastes, recognized by the pasted text label, now skip provider preconnect, trading earlier warming for avoiding preconnect on non-command paste content.
+
 ## Trust boundary
 
 An approved absolute helper must resolve to a trusted regular executable with exactly one hard link, and its directory at project depth is compared by identity. Legitimate hardlinked installs are refused, so install the helper standalone outside the project. An external symlink to a trusted file that resolves outside the project is acceptable. The trusted executable and parent directories must be immutable. Concurrent replacement and mount aliases cannot be defended against.

@@ -76,9 +76,12 @@ priv fn app_control_line(line: str) -> bool needs { std.sys.Env } {
 }
 
 priv fn app_take_line(mut ui: App) -> str needs { std.sys.Env } {
-    if !app_control_line(ui.comp.text) { return ui.comp.take() }
     let line = ui.comp.full()
     ui.comp.set("")
+    let last_repeat = ui.comp.history.len() > 0 && ui.comp.history[ui.comp.history.len() - 1] == line
+    if line.len() > 0 && !last_repeat && !app.login.is_line(line) && !app_control_line(line) {
+        ui.comp.history.push(line.clone())
+    }
     line
 }
 
@@ -1270,7 +1273,7 @@ priv fn app_sessions_key(mut ui: App, k: app.keys.Key) -> bool needs { app.sys.C
         app_close_menu(mut ui)
         // An unsent text stays in the history.
         app_load_history(mut ui)
-        let _ = ui.comp.take()
+        let _ = app_take_line(mut ui)
         ui.comp.set("/rename $id $title")
         return true
     } else { known = false }
@@ -2137,7 +2140,7 @@ priv fn app_cmd_unknown(mut ui: App, word: str, rest: str, now: u64) needs { app
             return
         }
     }
-    if known {
+    if known && !(path.is_some() && word.starts_with("control:")) {
         app_send_prompt(mut ui, "Use the skill `$skill`. $rest", now)
         return
     }
@@ -2789,7 +2792,8 @@ priv fn app_handle_key(mut ui: App, k: app.keys.Key, now: u64) needs { app.sys.C
     }
     ui.help_hint = false
     if !ui.warmed && !(k is .Ctrl(_)) &&
-        !((ui.comp.text.starts_with("/") || ((k is .Text(t) | .Paste(t)) && t.starts_with("/"))) &&
+        !((ui.comp.text.starts_with("/") || ui.comp.text.starts_with("[Pasted text #") ||
+           ((k is .Text(t) | .Paste(t)) && t.starts_with("/"))) &&
           std.sys.Env.var_non_empty("AGENT_CONTROL") is .Some(_)) {
         // Connect while the user types, not at start.
         ui.warmed = true
