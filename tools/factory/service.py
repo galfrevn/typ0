@@ -26,7 +26,7 @@ from .team import Denied, TeamAPI, TeamBackend
 
 __all__ = ["Denied", "ReferenceVerifier", "Service"]
 
-_AUTH_VERSION = 2
+_AUTH_VERSION = 3
 _QUEUE_VERSION = 1
 _MAX_TOKEN_BYTES = 4096
 _MAX_REJECT_REASON = 1024
@@ -45,6 +45,7 @@ _HEX = frozenset("0123456789abcdefABCDEF")
 _AUTH_SCHEMA = (
     "CREATE TABLE projects ("
     "tenant TEXT NOT NULL, project TEXT NOT NULL, quota_microusd INTEGER NOT NULL, "
+    "spent_microusd INTEGER NOT NULL CHECK (spent_microusd >= 0), "
     "PRIMARY KEY (tenant, project))",
     "CREATE TABLE roles ("
     "digest TEXT PRIMARY KEY, tenant TEXT NOT NULL, actor TEXT NOT NULL, "
@@ -66,6 +67,9 @@ _QUEUE_SCHEMA = (
     "cost_microusd INTEGER NOT NULL CHECK (cost_microusd >= 0), "
     "cursor INTEGER NOT NULL UNIQUE)",
     "CREATE INDEX jobs_cursor ON jobs (cursor)",
+    "CREATE TABLE cost_mirror ("
+    "id INTEGER PRIMARY KEY CHECK (id = 1), "
+    "total_microusd INTEGER NOT NULL CHECK (total_microusd >= 0))",
 )
 
 
@@ -265,6 +269,11 @@ class Service:
                     raise
             else:
                 version = db.execute("PRAGMA user_version").fetchone()[0]
+                if version == 2:
+                    raise ValueError(
+                        "authority schema v2 requires explicit external "
+                        "reconciliation of project spending"
+                    )
                 if version != _AUTH_VERSION:
                     raise ValueError("unsupported authority schema")
         finally:
@@ -315,6 +324,31 @@ class Service:
             raise Denied("denied")
         return row[0]
 
+    def _project_spent(self, tenant, project):
+        if not (type(tenant) is str and protocol._id(tenant)
+                and type(project) is str and protocol._id(project)):
+            raise Denied("denied")
+        with self._auth_tx(False) as db:
+            row = db.execute(
+                "SELECT spent_microusd FROM projects "
+                "WHERE tenant=? AND project=?",
+                (tenant, project),
+            ).fetchone()
+        if row is None:
+            raise Denied("denied")
+        return row[0]
+
+    def _authority_state(self, tenant, project):
+        with self._auth_tx(False) as db:
+            row = db.execute(
+                "SELECT quota_microusd, spent_microusd FROM projects "
+                "WHERE tenant=? AND project=?",
+                (tenant, project),
+            ).fetchone()
+        if row is None:
+            raise Denied("denied")
+        return row
+
     def add_project(self, tenant, project, quota_microusd=0):
         if not (type(tenant) is str and protocol._id(tenant)
                 and type(project) is str and protocol._id(project)):
@@ -341,8 +375,9 @@ class Service:
         try:
             with self._auth_tx(True) as db:
                 db.execute(
-                    "INSERT INTO projects (tenant, project, quota_microusd) "
-                    "VALUES (?,?,?)",
+                    "INSERT INTO projects "
+                    "(tenant, project, quota_microusd, spent_microusd) "
+                    "VALUES (?,?,?,0)",
                     (tenant, project, quota_microusd),
                 )
         except sqlite3.IntegrityError:
@@ -532,6 +567,10 @@ class Service:
                         "VALUES (?,?,?,0)",
                         (tenant, project, quota_microusd),
                     )
+                    db.execute(
+                        "INSERT INTO cost_mirror (id, total_microusd) "
+                        "VALUES (1, 0)"
+                    )
                     db.execute("PRAGMA user_version=%d" % _QUEUE_VERSION)
                     db.execute("COMMIT")
                 except BaseException:
@@ -577,6 +616,34 @@ class Service:
             else:
                 db.execute("COMMIT")
 
+    def _check_queue_sync(self, tenant, project, db, authority_state):
+        quota, spent = authority_state
+        meta = db.execute(
+            "SELECT tenant, project, quota_microusd FROM meta"
+        ).fetchone()
+        if (meta is None or meta[0] != tenant or meta[1] != project
+                or meta[2] != quota):
+            raise protocol.ProtocolError("conflict")
+        if type(spent) is not int or spent < 0 or spent > quota:
+            raise protocol.ProtocolError("stale")
+        has_mirror = db.execute(
+            "SELECT 1 FROM sqlite_master "
+            "WHERE type='table' AND name='cost_mirror'"
+        ).fetchone()
+        if has_mirror is None:
+            total = db.execute(
+                "SELECT COALESCE(SUM(cost_microusd), 0) FROM jobs"
+            ).fetchone()[0]
+        else:
+            row = db.execute(
+                "SELECT total_microusd FROM cost_mirror WHERE id=1"
+            ).fetchone()
+            if row is None:
+                raise protocol.ProtocolError("conflict")
+            total = row[0]
+        if (type(total) is not int or total < 0 or total != spent):
+            raise protocol.ProtocolError("stale")
+
     def _queue_upsert(self, tenant, project, job_id, job_revision, state,
                       cost_microusd=None):
         if not (type(job_id) is str and protocol._id(job_id)
@@ -585,7 +652,9 @@ class Service:
             raise protocol.ProtocolError("invalid")
         if cost_microusd is not None and not protocol._uint(cost_microusd):
             raise protocol.ProtocolError("invalid")
+        authority_state = self._authority_state(tenant, project)
         with self._queue_tx(tenant, project) as db:
+            self._check_queue_sync(tenant, project, db, authority_state)
             row = db.execute(
                 "SELECT job_revision, state, cost_microusd, cursor "
                 "FROM jobs WHERE job_id=?",
@@ -594,6 +663,8 @@ class Service:
             if row is None:
                 if cost_microusd is None:
                     raise protocol.ProtocolError("conflict")
+                if cost_microusd != 0:
+                    raise protocol.ProtocolError("invalid")
                 cursor = db.execute(
                     "SELECT next_cursor FROM meta"
                 ).fetchone()[0] + 1
@@ -625,42 +696,147 @@ class Service:
             return cursor
 
     def _queue_add_cost(self, tenant, project, job_id, cost_microusd):
-        if not (type(job_id) is str and protocol._id(job_id)
+        if not (type(tenant) is str and protocol._id(tenant)
+                and type(project) is str and protocol._id(project)
+                and type(job_id) is str and protocol._id(job_id)
                 and protocol._uint(cost_microusd)):
             raise protocol.ProtocolError("invalid")
-        with self._queue_tx(tenant, project) as db:
-            row = db.execute(
-                "SELECT cost_microusd FROM jobs WHERE job_id=?",
-                (job_id,),
-            ).fetchone()
-            if row is None:
-                raise protocol.ProtocolError("invalid")
-            old_cost = row[0]
-            new_cost = old_cost + cost_microusd
-            if new_cost > protocol._MAX_INT:
-                raise protocol.ProtocolError("invalid")
-            quota = db.execute(
-                "SELECT quota_microusd FROM meta"
-            ).fetchone()[0]
-            spent = db.execute(
-                "SELECT COALESCE(SUM(cost_microusd), 0) FROM jobs"
-            ).fetchone()[0]
-            if spent - old_cost + new_cost > quota:
-                raise protocol.ProtocolError("limit")
-            if cost_microusd == 0:
+        queue_path = self._project_dir(tenant, project) / "queue.sqlite"
+        auth_path = self._authority_path()
+        team._require_private_file(auth_path)
+        team._require_private_file(queue_path)
+        auth_uri = auth_path.as_uri() + "?mode=rw"
+        queue_uri = queue_path.as_uri() + "?mode=rw"
+        db = sqlite3.connect(auth_uri, uri=True, isolation_level=None)
+        with contextlib.closing(db):
+            mode = db.execute("PRAGMA journal_mode=DELETE").fetchone()[0]
+            if str(mode).lower() != "delete":
+                raise ValueError("unsupported authority journal mode")
+            db.execute("PRAGMA synchronous=FULL")
+            version = db.execute("PRAGMA user_version").fetchone()[0]
+            if version != _AUTH_VERSION:
+                raise ValueError("unsupported authority schema")
+            db.execute("ATTACH DATABASE ? AS queue", (queue_uri,))
+            mode = db.execute("PRAGMA queue.journal_mode=DELETE").fetchone()[0]
+            if str(mode).lower() != "delete":
+                raise ValueError("unsupported queue journal mode")
+            db.execute("PRAGMA synchronous=FULL")
+            qversion = db.execute("PRAGMA queue.user_version").fetchone()[0]
+            if qversion != _QUEUE_VERSION:
+                raise ValueError("unsupported queue schema")
+            db.execute("PRAGMA queue.synchronous=FULL")
+            qsync = db.execute("PRAGMA queue.synchronous").fetchone()[0]
+            if qsync != 2:
+                raise ValueError("unsupported queue synchronous")
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                project_row = db.execute(
+                    "SELECT quota_microusd, spent_microusd FROM projects "
+                    "WHERE tenant=? AND project=?",
+                    (tenant, project),
+                ).fetchone()
+                if project_row is None:
+                    raise Denied("denied")
+                quota, spent = project_row
+                if (type(quota) is not int or type(spent) is not int
+                        or quota < 0 or spent < 0 or spent > quota):
+                    raise protocol.ProtocolError("conflict")
+                meta = db.execute(
+                    "SELECT tenant, project, quota_microusd, "
+                    "(SELECT COALESCE(SUM(cost_microusd), 0) FROM queue.jobs) "
+                    "FROM queue.meta"
+                ).fetchone()
+                if (meta is None or meta[0] != tenant or meta[1] != project
+                        or meta[2] != quota):
+                    raise protocol.ProtocolError("conflict")
+                if meta[3] != spent:
+                    raise protocol.ProtocolError("stale")
+                job = db.execute(
+                    "SELECT cost_microusd FROM queue.jobs WHERE job_id=?",
+                    (job_id,),
+                ).fetchone()
+                if job is None:
+                    raise protocol.ProtocolError("invalid")
+                old_cost = job[0]
+                if type(old_cost) is not int or old_cost < 0:
+                    raise protocol.ProtocolError("invalid")
+                new_cost = old_cost + cost_microusd
+                if new_cost > protocol._MAX_INT:
+                    raise protocol.ProtocolError("invalid")
+                new_spent = spent + cost_microusd
+                if new_spent > protocol._MAX_INT:
+                    raise protocol.ProtocolError("invalid")
+                if new_spent > quota:
+                    raise protocol.ProtocolError("limit")
+                if cost_microusd == 0:
+                    db.execute("COMMIT")
+                    return new_cost
+                mirror = db.execute(
+                    "SELECT 1 FROM queue.sqlite_master "
+                    "WHERE type='table' AND name='cost_mirror'"
+                ).fetchone()
+                if mirror is not None:
+                    row = db.execute(
+                        "SELECT total_microusd FROM queue.cost_mirror "
+                        "WHERE id=1"
+                    ).fetchone()
+                    if row is None:
+                        raise protocol.ProtocolError("conflict")
+                    mirror_total = row[0]
+                    if (type(mirror_total) is not int or mirror_total < 0
+                            or mirror_total != spent):
+                        raise protocol.ProtocolError("stale")
+                next_cursor = db.execute(
+                    "SELECT next_cursor FROM queue.meta"
+                ).fetchone()[0]
+                cursor = next_cursor + 1
+                db.execute(
+                    "UPDATE queue.meta SET next_cursor=?", (cursor,)
+                )
+                updated = db.execute(
+                    "UPDATE queue.jobs SET cost_microusd=?, cursor=? "
+                    "WHERE job_id=?",
+                    (new_cost, cursor, job_id),
+                ).rowcount
+                if updated != 1:
+                    raise protocol.ProtocolError("conflict")
+                updated = db.execute(
+                    "UPDATE projects SET spent_microusd=? "
+                    "WHERE tenant=? AND project=? AND spent_microusd=?",
+                    (new_spent, tenant, project, spent),
+                ).rowcount
+                if updated != 1:
+                    raise protocol.ProtocolError("conflict")
+                if mirror is not None:
+                    updated = db.execute(
+                        "UPDATE queue.cost_mirror SET total_microusd=? "
+                        "WHERE id=1",
+                        (new_spent,),
+                    ).rowcount
+                    if updated != 1:
+                        raise protocol.ProtocolError("conflict")
+                else:
+                    db.execute(
+                        "CREATE TABLE queue.cost_mirror ("
+                        "id INTEGER PRIMARY KEY CHECK (id = 1), "
+                        "total_microusd INTEGER NOT NULL "
+                        "CHECK (total_microusd >= 0))"
+                    )
+                    db.execute(
+                        "INSERT INTO queue.cost_mirror (id, total_microusd) "
+                        "VALUES (1, ?)",
+                        (new_spent,),
+                    )
+                db.execute("COMMIT")
                 return new_cost
-            cursor = db.execute(
-                "SELECT next_cursor FROM meta"
-            ).fetchone()[0] + 1
-            db.execute("UPDATE meta SET next_cursor=?", (cursor,))
-            db.execute(
-                "UPDATE jobs SET cost_microusd=?, cursor=? WHERE job_id=?",
-                (new_cost, cursor, job_id),
-            )
-            return new_cost
+            except BaseException:
+                with contextlib.suppress(sqlite3.Error):
+                    db.execute("ROLLBACK")
+                raise
 
-    def _queue_list(self, tenant, project, cursor, limit):
+    def _queue_list(self, tenant, project, cursor, limit, authority_state):
         with self._queue_tx(tenant, project) as db:
+            self._check_queue_sync(tenant, project, db, authority_state)
             next_cursor = db.execute(
                 "SELECT next_cursor FROM meta"
             ).fetchone()[0]
@@ -686,7 +862,12 @@ class Service:
         }
 
     def _resolve(self, tenant, project):
-        quota = self._project_quota(tenant, project)
+        backend, _ = self._resolved_state(tenant, project)
+        return backend
+
+    def _resolved_state(self, tenant, project):
+        authority_state = self._authority_state(tenant, project)
+        quota = authority_state[0]
         key = (tenant, project)
         backend = self._backends.get(key)
         if backend is None:
@@ -700,7 +881,7 @@ class Service:
                 or backend.tenant != tenant or backend.project != project):
             raise Denied("denied")
         self._ensure_queue_file(tenant, project, quota)
-        return backend
+        return backend, authority_state
 
     @contextlib.contextmanager
     def _coordinator_lock(self, tenant, project):
@@ -940,9 +1121,11 @@ class Service:
         if (type(limit) is not int or limit < 1
                 or limit > _MAX_QUEUE_LIMIT):
             raise protocol.ProtocolError("limit")
-        backend = self._resolve(tenant, project)
+        backend, authority_state = self._resolved_state(tenant, project)
         with backend._tx((0,)):
-            return self._queue_list(tenant, project, cursor, limit)
+            return self._queue_list(
+                tenant, project, cursor, limit, authority_state
+            )
 
     def record_cost(self, credential, tenant, project, job_id,
                     cost_microusd):
