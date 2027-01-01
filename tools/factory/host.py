@@ -80,10 +80,10 @@ class ExecutionService(Service):
             raise protocol.ProtocolError("limit")
         self._coordinator(credential, tenant, project)
         self._resolve(tenant, project)
-        runner, resolve_job, resolve_answer, sched = self._binding(
-            tenant, project
-        )
         with self._coordinator_lock(tenant, project):
+            runner, resolve_job, resolve_answer, sched = self._binding(
+                tenant, project
+            )
             processed = []
             for _ in range(limit):
                 batch = self._api.pending(credential, tenant, project, 1)
@@ -127,11 +127,22 @@ class ExecutionService(Service):
                         sched, resolve_job
                     )
                 elif action in ("pause", "cancel", "resume"):
-                    self._require_no_lease(sched, record["object_id"], action)
+                    waiting = self._require_no_lease(
+                        sched, runner, record["object_id"], action, receipt
+                    )
                     self._apply_command(tenant, project, record, receipt)
+                    evicted = False
+                    if waiting is not None:
+                        evicted = self._evict_waiting_binding(
+                            tenant, project, record["object_id"],
+                            waiting[0], waiting[1],
+                        )
                     self._api.acknowledge(
                         credential, tenant, project, receipt
                     )
+                    if evicted:
+                        processed.append(receipt)
+                        break
                 else:
                     raise protocol.ProtocolError("unsupported")
                 processed.append(receipt)
@@ -179,7 +190,7 @@ class ExecutionService(Service):
         }
         return protocol.validate(event)
 
-    def _require_no_lease(self, sched, job_id, action=None):
+    def _require_no_lease(self, sched, runner, job_id, action=None, receipt=None):
         latest = sched._latest(job_id)
         if not isinstance(latest, dict):
             return
@@ -197,6 +208,28 @@ class ExecutionService(Service):
         attempt, job, event, event_id = self._recovery_scope(
             attempt, job, event, project, job_id
         )
+        if action == "cancel":
+            ref = attempt.get("reservation_ref")
+            if ((event.get("type"), event.get("state")) in (
+                    ("decision.required", "waiting_input"),
+                    ("decision.recorded", "queued"))
+                    and event.get("attempt_id") == attempt["attempt_id"]
+                    and event.get("job_revision") == attempt.get("job_revision")
+                    and attempt.get("phase") == "preflight"
+                    and attempt.get("owner") == sched.owner
+                    and attempt.get("epoch") == sched.epoch
+                    and not sched._has_pending_permit(attempt)
+                    and protocol._id(ref)
+                    and runner._reservation_outstanding(ref) is False):
+                return (attempt["attempt_id"], event["job_revision"])
+            if (type(receipt) is str and protocol._id(receipt)
+                    and event.get("type") == "job.closed"
+                    and event.get("state") == "cancelled"
+                    and "attempt_id" not in event
+                    and event.get("payload_ref") == receipt
+                    and event.get("job_revision") == attempt.get("job_revision")
+                    and event.get("job_revision") == job.get("job_revision")):
+                return (attempt["attempt_id"], event["job_revision"])
         latest_seq = event["seq"]
         try:
             projection = sched._event_projection(job_id, event_id)
@@ -218,6 +251,37 @@ class ExecutionService(Service):
             and "attempt_id" not in event and event["job_revision"] == attempt["job_revision"]
             and stored["seq"] < latest_seq, "conflict",
         )
+
+    def _evict_waiting_binding(self, tenant, project, job_id,
+                               attempt_id, revision):
+        key = (tenant, project)
+        bound = self._bound.get(key)
+        if not (isinstance(bound, tuple) and len(bound) == 4):
+            return False
+        runner = bound[0]
+        pre = getattr(runner, "_pre", None)
+        scope = getattr(pre, "_scope", None)
+        pending = getattr(pre, "_pending", None)
+        answered = getattr(pre, "_answered", None)
+        if (
+            pre is not None
+            and type(scope) is tuple
+            and len(scope) == 7
+            and scope[0] == project
+            and scope[1] == job_id
+            and scope[2] == revision
+            and getattr(pre, "_active_attempt", None) is None
+            and (
+                (pending is not None
+                 and getattr(pending, "id", None) == attempt_id)
+                or (pending is None
+                    and isinstance(answered, dict)
+                    and attempt_id in answered)
+            )
+        ):
+            self._bound.pop(key, None)
+            return True
+        return False
 
     def _process_create(self, credential, tenant, project, record, receipt,
                         sched, resolve_job):
@@ -285,8 +349,8 @@ class ExecutionService(Service):
         protocol._require(protocol._id(job_id) and protocol._id(attempt_id) and protocol._positive(generation), "invalid")
         self._coordinator(credential, tenant, project)
         self._resolve(tenant, project)
-        runner, _, _, sched = self._binding(tenant, project)
         with self._coordinator_lock(tenant, project):
+            runner, _, _, sched = self._binding(tenant, project)
             actor = self._coordinator(credential, tenant, project)
             latest = sched._latest(job_id)
             protocol._require(isinstance(latest, dict), "conflict")
@@ -342,10 +406,10 @@ class ExecutionService(Service):
             raise protocol.ProtocolError("invalid")
         self._coordinator(credential, tenant, project)
         self._resolve(tenant, project)
-        runner, _resolve_job, _resolve_answer, sched = self._binding(
-            tenant, project
-        )
         with self._coordinator_lock(tenant, project):
+            runner, _resolve_job, _resolve_answer, sched = self._binding(
+                tenant, project
+            )
             if self._api.pending(credential, tenant, project, 1):
                 raise protocol.ProtocolError("conflict")
             latest = sched._latest(job_id)

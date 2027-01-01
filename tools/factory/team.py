@@ -267,7 +267,7 @@ class TeamBackend:
     def _journal(self):
         return Journal(self._journal_path, self.project)
 
-    def _current_job_revision(self, job_id):
+    def _current_job_event(self, job_id):
         snap = self._journal().snapshot("job", job_id)
         if snap is None:
             return None
@@ -277,7 +277,7 @@ class TeamBackend:
         rev = ev.get("job_revision")
         if type(rev) is not int or rev <= 0:
             raise protocol.ProtocolError("invalid")
-        return rev
+        return ev
 
     def submit(self, actor, record, *, check_answer=False):
         if not (type(actor) is str and protocol._id(actor)):
@@ -308,12 +308,11 @@ class TeamBackend:
                 raise protocol.ProtocolError("conflict")
             object_id = rec["object_id"]
             expected = rec["expected_revision"]
+            event = self._current_job_event(object_id)
             if action == "create":
-                if self._current_job_revision(object_id) is not None:
+                if event is not None:
                     raise protocol.ProtocolError("conflict")
             elif check_answer and action == "answer":
-                snap = self._journal().snapshot("job", object_id)
-                event = snap.get("event") if type(snap) is dict else None
                 if type(event) is not dict:
                     raise protocol.ProtocolError("stale")
                 if (event.get("type") != "decision.required"
@@ -324,26 +323,42 @@ class TeamBackend:
                     raise protocol.ProtocolError("stale")
                 if event.get("actor") != actor:
                     raise Denied("denied")
-                for (stored,) in db.execute(
-                        "SELECT record FROM commands "
+            else:
+                current = event.get("job_revision") if type(event) is dict else None
+                if current is None or current != expected:
+                    raise protocol.ProtocolError("stale")
+                if action in ("pause", "resume", "cancel"):
+                    state = event.get("state")
+                    kind = event.get("type")
+                    if state in ("cancelled", "delivered", "failed",
+                                 "superseded"):
+                        raise protocol.ProtocolError("conflict")
+                    if action == "pause":
+                        if (kind in ("decision.required", "decision.recorded")
+                                or state == "paused"):
+                            raise protocol.ProtocolError("conflict")
+                    elif action == "resume":
+                        if (kind in ("decision.required", "decision.recorded")
+                                or state != "paused"):
+                            raise protocol.ProtocolError("conflict")
+            checked_answer = check_answer and action == "answer"
+            if checked_answer or action in ("pause", "resume", "cancel"):
+                for stored_action, stored in db.execute(
+                        "SELECT action, record FROM commands "
                         "WHERE project=? AND acked_at IS NULL "
-                        "AND action='answer'",
+                        "AND action IN ('answer','cancel','pause','resume')",
                         (self.project,)):
                     try:
                         other = json.loads(stored)
                     except (TypeError, ValueError):
                         raise protocol.ProtocolError("invalid")
                     if (type(other) is not dict
-                            or other.get("action") != "answer"):
+                            or other.get("action") != stored_action
+                            or stored_action not in ("answer", "cancel",
+                                                     "pause", "resume")):
                         raise protocol.ProtocolError("invalid")
-                    if (other.get("object_id") == object_id
-                            and other.get("expected_revision") == expected
-                            and other.get("question_id") == rec["question_id"]):
+                    if other.get("object_id") == object_id:
                         raise protocol.ProtocolError("conflict")
-            else:
-                current = self._current_job_revision(object_id)
-                if current is None or current != expected:
-                    raise protocol.ProtocolError("stale")
             try:
                 db.execute(
                     "INSERT INTO commands "

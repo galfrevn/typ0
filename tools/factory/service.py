@@ -1004,6 +1004,22 @@ class Service:
                 revision = event.get("job_revision")
                 if type(state) is not str or not protocol._positive(revision):
                     raise protocol.ProtocolError("invalid")
+                expected_event = {
+                    "create": ("job.accepted", "queued", 1),
+                    "pause": ("job.paused", "paused", expected),
+                    "resume": ("job.resumed", "queued", expected),
+                    "cancel": ("job.closed", "cancelled", expected),
+                }.get(action)
+                if (expected_event
+                        != (event.get("type"), state, revision)
+                        or event.get("project_id") != project
+                        or event.get("stream_kind") != "job"
+                        or event.get("stream_id") != job_id
+                        or event.get("job_id") != job_id
+                        or event.get("actor") != actor
+                        or event.get("payload_ref") != receipt
+                        or "attempt_id" in event):
+                    raise protocol.ProtocolError("conflict")
                 cost = 0 if action == "create" else None
                 self._queue_upsert(
                     tenant, project, job_id, revision, state, cost

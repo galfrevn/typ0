@@ -59,3 +59,11 @@ Acknowledgement is idempotent. An answer requires the current question, same act
 `ExecutionService.recover_attempt` requires coordinator authentication and role. It validates tenant, project, job, attempt, generation, current event and attempt, revision, and preflight or running state. The clock must show expiry. The trusted host supplies `confirm_retired(tenant, project, attempt)` as an idempotent, read-only callback returning true only for an immutable retired process. Recovery commits `runner.expire` and repairs the queue from the journal. It neither settles budget nor terminates a live worker.
 
 The recovery event is idempotent and returns false when already recorded. Recovery does not authorize dispatch. Next dispatch reauthorizes the creator and requires no pending actions before starting. Retry separately complies with the original attempt cap. Host binding must enforce ongoing authorization, exact journal scope, project locking, and trusted coordinator identity.
+
+## Cancellation after a decision request
+
+Cancel succeeds while input is waiting or after an answer is recorded but not during active processing or with an unsettled reservation. Keep one outstanding checked control per job. Pause, resume and cancel are rejected with another unacknowledged control for that job. Waiting cancellation requires the exact receipt and no outstanding reservation.
+
+A cached binding may exist on arrival. Eviction occurs only on an exact match after closing. A fresh rebind is required after eviction. Restart also requires a fresh binding. Do not reuse stale bindings.
+
+Host validation rejects mismatched event type, state, revision, actor, `payload_ref` or `attempt_id`.
