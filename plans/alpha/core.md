@@ -80,3 +80,12 @@ Final encoder timings after guard and redundant lookup removal versus the origin
 Row-minimum caching avoids rescanning unchanged pairs with triangular storage. Prior fixture byte equivalence remains true.
 
 Parameter selection retained 96, best of 9 whole-opcode counts from 32 to 160 step 16, max 800 seeds. Parameter trials were separate from the final timing sample. Reducing to 400 seeds gave one 6.837 s trial but added 170 bytes. Model charge 3.2 to 3.6 saved 68 bytes in one case with no cross-platform evidence. Keep parameters. No startup or runtime claim is made.
+
+## Explicit control startup measurements
+
+On 2027-01-01 an M3 Pro Darwin arm64 shared development host ran Blood 0.0.26. Baseline bfb6daa had 337,960 packed bytes and SHA-256 17166045e57a43131c803d59874ade26f194df031baef9e4e0b8a9f59fdea82d. The candidate had 339,864 packed bytes, 1,009,352 raw bytes and packed SHA-256 03ac5065bc63b7148823a2bb692e5a284664622aef81b022bb6d4cd8a4e9fbd5. Prior packed size was 340,528. Independent packed and raw rebuilds matched. Eight batches used 31 alternating paired warmed PTY launches to synchronized first frame, giving 248 pairs. Each arm had one warmup per batch. Idle was measured after two seconds. Statistics use exact nearest rank p50, p95, p99 and max. Frame units are ms. Idle RSS and tree units are bytes. Tree equals RSS and idle children are zero. No speedup claim. [Aggregates](startup-direct.json).
+
+| Metric | Baseline p50/p95/p99/max | Candidate p50/p95/p99/max | Paired median delta | Order effects baseline first / candidate first |
+|---|---|---|---|---|
+| Frame ms | 3.733/3.969/4.29/4.756 | 3.736/4.000/4.178/4.571 | -0.0095 | -0.022 / +0.0055 |
+| Idle RSS bytes | 2,457,600/2,473,984/2,473,984/2,473,984 | 2,179,072/2,195,456/2,195,456/2,195,456 | -262,144 | -278,528 / -262,144 |

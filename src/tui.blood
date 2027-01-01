@@ -2123,24 +2123,26 @@ priv fn app_cmd_type(mut ui: App) {
     ui.paint_dirty = true
 }
 
-@inline(never)
 priv fn app_cmd_unknown(mut ui: App, word: str, rest: str, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     let path = std.sys.Env.var_non_empty("AGENT_CONTROL")
+    let forced = path.is_some() && word.starts_with("control:")
     let skill: view str = if path.is_some() && word.starts_with("skill:") { word[6..] } else { word }
     let known = false
-    for s in app.skills.items(ui.cwd) {
-        if s.value == skill { known = true }
+    if !forced {
+        for s in app.skills.items(ui.cwd) {
+            if s.value == skill { known = true }
+        }
     }
     if path is .Some(file) {
-        let name: view str = if word.starts_with("control:") { word[8..] } else { word }
+        let name: view str = if forced { word[8..] } else { word }
         if app_component(name) {
-            if known && name == word {
+            if known {
                 app_notice_block(mut ui, "/$name also names a skill. Use /control:$name or /skill:$name.", true)
             } else { app_control(mut ui, file, name, rest, now) }
             return
         }
     }
-    if known && !(path.is_some() && word.starts_with("control:")) {
+    if known {
         app_send_prompt(mut ui, "Use the skill `$skill`. $rest", now)
         return
     }

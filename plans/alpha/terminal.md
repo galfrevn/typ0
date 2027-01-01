@@ -49,3 +49,18 @@ Child process memory is counted on use. Integration validation is pending.
 List up to six jobs with `/control:factory queue 0`. Resume with the returned cursor separately for each feed. Costs are recorded to date in millionths USD. The historical event `decision.required waiting_input question a1 r7` is not a live prompt. Send a synthetic yes only if the current trusted coordinator confirms that choice.
 
 For an answer, private config must include `"execution": true`. Use `/control:factory answer job1 7 a1 yes k1` only when confirmed. A pending receipt alone cannot prove execution, so use `/control:factory follow job1 0` to check.
+
+## Measured explicit control dispatch
+
+With the bridge enabled, explicit `/control:` commands skip project and home skill scanning on submission. Opening the slash menu can still scan. Explicit `/skill:` commands are unchanged. Bare skill collisions still require a choice.
+
+Measured on Darwin arm64 M3 Pro with Blood compiler 0.0.26, packed development variant, 340528 to 339864 bytes. A synthetic interactive PTY test checked the request with 15 alternating pairs in two running processes per case. The first use of a new disposable shell helper took 285 to 311 ms and was excluded. Repeated commands are the timed cases below.
+
+| Case | Metric | Old ms | New ms |
+|---|---|---|---|
+| 384 synthetic project skills | p50 | 11.693 | 4.730 |
+| 384 synthetic project skills | p90 | 14.983 | 6.008 |
+| No skills | p50 | 5.622 | 5.240 |
+| No skills | p90 | 6.621 | 6.669 |
+
+This does not establish effects on first frame or actual learning latency.
