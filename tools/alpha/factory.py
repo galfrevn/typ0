@@ -9,7 +9,8 @@ Policy:
   writable. Parent must be current-user owned mode 0700. Config file must be
   current-user owned regular mode 0600 single-link and opened no-follow.
 - Required exact keys: v, cwd, dev, ino, tenant, project, actor, token,
-  service_root, delegates.
+  service_root, delegates. Optional exact key execution may appear only with
+  literal true.
 - cwd must be canonical and match its live dev and ino. The request cwd must
   match exactly. service_root must already exist as a canonical current-user
   directory with no group or world mode bits, disjoint from the project tree.
@@ -29,11 +30,15 @@ Policy:
   Role must be operator or reader. Project must be in projects.
 - Service.request is the admission endpoint. Service.queue is called only
   through a closure that verifies tenant, project and actor scope.
+- Absent execution uses plain Service. With execution literal true, lazily
+  import tools.factory.host.ExecutionService for answer admission, with a
+  local bind callback that always raises Denied. No coordinator credential or
+  attempt runs in this process.
 - Delegate resolution exposes only preapproved create records from delegates
   whose selection equals the reference and whose idempotency key differs.
 - Supported Monitor commands are delegate REF, queue CURSOR, follow ID CURSOR,
   answer ID REV QUESTION CHOICE KEY and cancel ID REV KEY. answer is passed to
-  the service boundary and fails as unsupported.
+  the service boundary and fails as unsupported unless execution is enabled.
 
 CLI contract:
 - Invocation: factory.py terminal-v1 factory
@@ -232,8 +237,13 @@ def _parse_config(raw):
     if len(raw) > _MAX_CONFIG:
         raise ValueError("size")
     cfg = _decode_json(raw)
-    if type(cfg) is not dict or frozenset(cfg.keys()) != _CONFIG_KEYS:
+    if type(cfg) is not dict:
         raise ValueError("keys")
+    keys = frozenset(cfg.keys())
+    if keys != _CONFIG_KEYS and keys != _CONFIG_KEYS | {"execution"}:
+        raise ValueError("keys")
+    if "execution" in cfg and cfg["execution"] is not True:
+        raise ValueError("execution")
     if type(cfg["v"]) is not int or cfg["v"] != 1:
         raise ValueError("version")
     for name in ("dev", "ino"):
@@ -393,7 +403,15 @@ class _Host:
             self._config["tenant"],
             self._config["project"],
         )
-        self._service = Service(self._config["service_root"])
+        if self._config.get("execution") is True:
+            from tools.factory.host import ExecutionService
+            def _bind(_tenant, _project, _journal_path):
+                raise Denied("denied")
+            self._service = ExecutionService(
+                self._config["service_root"], bind=_bind
+            )
+        else:
+            self._service = Service(self._config["service_root"])
         admission = _Admission(self)
         self.monitor = Monitor(
             admission,

@@ -25,3 +25,15 @@ backend = TeamBackend(
 )
 
 The host alone authenticates and attests retirement. `submit` rechecks `expected_revision`. Purge rechecks state and pending intents. The callback must return `True`.
+
+## Optional Python execution host guide
+
+`tools/alpha/factory.py` runs a plain foreground `Service` by default. `Service.request` is admission. No worker starts automatically in the CLI. `ExecutionService` is a separate embedded class for projects using it. It requires `bind(tenant, project, journal_path)` returning runner, `resolve_job` and `resolve_answer`. `runner._sched` must be a `Scheduler` over that exact journal path and project.
+
+Authenticate operators with private external config outside the project tree. Config must pass ownership, mode, canonical path, live cwd dev and ino, service root, delegated record and SQLite checks. Add literal JSON `"execution": true` in the private config used by `tools/alpha/factory.py` to enable answer submission only for projects using `ExecutionService`. The token is never displayed. No coordinator credential or attempt runs in this process.
+
+Host obligations. Bind callbacks and ongoing authorization must enforce tenant, project, actor, role, exact job and trusted coordinator. Serialize with the project lock. Validate privileges and private directories and files. Preserve immutable facts. For durable restart pass `original_facts` and support restore methods so retry reconstructs exact answer state. Post-ack host recovery must confirm durable decision evidence and idempotent acknowledgement.
+
+Known limits. Execution enablement is project-specific and requires host code and private config. Failures after acknowledgement may need host recovery.
+
+A real terminal delegated, entered waiting, accepted an answer, closed the terminal, then produced the exact new generation candidate on macOS Python 3.9 and 3.15. Scenarios used synthetic local roles. This is not live publication or production testing.

@@ -44,6 +44,17 @@ class Runner:
                 return True
         return False
 
+    def _decision_payload_ref(self, job_id, question_id, job_revision):
+        ref = None
+        for proj in self._sched._stream(job_id):
+            ev = proj.get("event") or {}
+            if (ev.get("type") == "decision.recorded"
+                    and ev.get("attempt_id") == question_id
+                    and ev.get("job_id") == job_id
+                    and ev.get("job_revision") == job_revision):
+                ref = ev.get("payload_ref")
+        return ref
+
     def _live(self, permit, scope):
         if self._revoked():
             return False
@@ -396,9 +407,12 @@ class Runner:
 
         return finish("ready", {"build": build})
 
-    def answer(self, *, job_id, scope, actor, purpose, question_id, value):
+    def answer(self, *, job_id, scope, actor, purpose, question_id, value,
+               receipt_id=None):
         if not protocol._id(job_id) or not protocol._id(question_id):
             raise ValueError("ids")
+        if receipt_id is not None and not protocol._id(receipt_id):
+            raise ValueError("receipt")
         if not isinstance(scope, tuple) or len(scope) != 7:
             raise ValueError("scope")
         if scope[1] != job_id:
@@ -411,6 +425,17 @@ class Runner:
                         or lease.get("actor") != actor
                         or lease.get("job_revision") != scope[2]):
                     raise ValueError("lease actor")
+                payload_ref = self._decision_payload_ref(
+                    job_id, question_id, scope[2])
+                if (isinstance(payload_ref, str)
+                        and payload_ref.startswith("rcpt_")):
+                    if receipt_id != payload_ref:
+                        raise ValueError("receipt mismatch")
+                    return False
+                if receipt_id is not None:
+                    if receipt_id != payload_ref:
+                        raise ValueError("receipt mismatch")
+                    return False
                 event = self._event(
                     "decision.recorded", "queued", question_id,
                     job_id=job_id,
@@ -465,7 +490,17 @@ class Runner:
 
             self._pre.answer(scope, actor, purpose, question_id, value)
             expected = self._sched._current_seq(job_id)
-            self._journal.append(event, expected=expected)
+            try:
+                if receipt_id is not None:
+                    event["payload_ref"] = receipt_id
+                    protocol.validate(event)
+                self._journal.append(event, expected=expected)
+            except Exception:
+                try:
+                    self._pre.cancel()
+                except Exception:
+                    pass
+                raise
         return True
 
     def pause(self, job_id, attempt_id):
@@ -576,16 +611,7 @@ class Runner:
             raise ValueError("reservation not settled")
         return self._sched.expire(event, retired=True)
 
-    def restore_question(self, *, job_id, scope, actor, question_id, facts):
-        """Recover a pending preflight question without changing the journal.
-
-        Host obligations: supply a fresh Preflight configured with the original
-        scope, actor, catalog, authorize, and drop callbacks; supply the exact
-        trusted immutable facts from the original attempt; run under the current
-        scheduler owner and epoch against the reopened journal; do not reuse this
-        Preflight for another attempt. The host must not synthesize answers or
-        expect this call to record a decision.
-        """
+    def _restore_target(self, job_id, scope, actor, question_id, facts):
         if not (protocol._id(job_id)
                 and protocol._id(question_id)
                 and protocol._id(actor)):
@@ -596,56 +622,69 @@ class Runner:
             raise ValueError("scope")
         if scope[1] != job_id:
             raise ValueError("scope")
-        if (type(scope[2]) is not int or scope[2] <= 0):
+        if type(scope[2]) is not int or scope[2] <= 0:
             raise ValueError("scope")
         if not isinstance(facts, dict):
             raise ValueError("facts")
 
+        latest = self._sched._latest(job_id)
+        if latest is None:
+            raise ValueError("unknown job")
+        previous = latest.get("event") or {}
+        if (previous.get("job_id") != job_id
+                or previous.get("job_revision") != scope[2]
+                or previous.get("attempt_id") != question_id
+                or previous.get("actor") != actor):
+            raise ValueError("event mismatch")
+
+        attempt = self._latest_attempt(job_id, latest)
+        if attempt is None or attempt.get("attempt_id") != question_id:
+            raise ValueError("attempt mismatch")
+        if (attempt.get("job_id") != job_id
+                or attempt.get("job_revision") != scope[2]):
+            raise ValueError("revision mismatch")
+        if (attempt.get("owner") != self._sched.owner
+                or attempt.get("epoch") != self._sched.epoch):
+            raise ValueError("owner or epoch mismatch")
+        expires_at = attempt.get("expires_at")
+        if type(expires_at) is not int or expires_at <= 0:
+            raise ValueError("expiry")
+        if time.time() >= expires_at:
+            raise ValueError("expired")
+
+        lease = self._lease_for(job_id, question_id)
+        if (lease is None
+                or lease.get("actor") != actor
+                or lease.get("job_revision") != scope[2]):
+            raise ValueError("lease mismatch")
+        if self._sched._has_pending_permit(attempt):
+            raise ValueError("pending hold")
+        ref = attempt.get("reservation_ref")
+        if not protocol._id(ref):
+            raise ValueError("reservation mismatch")
+        if self._reservation_outstanding(ref):
+            raise ValueError("pending hold")
+        return previous, attempt, expires_at
+
+    def restore_question(self, *, job_id, scope, actor, question_id, facts):
+        """Recover a pending preflight question without changing the journal.
+
+        Host obligations: supply a fresh Preflight configured with the original
+        scope, actor, catalog, authorize, and drop callbacks; supply the exact
+        trusted immutable facts from the original attempt; run under the current
+        scheduler owner and epoch against the reopened journal; do not reuse this
+        Preflight for another attempt. The host must not synthesize answers or
+        expect this call to record a decision.
+        """
         with self._sched.guard(self._sched.owner, self._sched.epoch):
             if self._revoked():
                 raise PermissionError("revoked")
 
-            latest = self._sched._latest(job_id)
-            if latest is None:
-                raise ValueError("unknown job")
-            previous = latest.get("event") or {}
+            previous, attempt, expires_at = self._restore_target(
+                job_id, scope, actor, question_id, facts)
             if (previous.get("type") != "decision.required"
-                    or previous.get("state") != "waiting_input"
-                    or previous.get("attempt_id") != question_id
-                    or previous.get("job_id") != job_id
-                    or previous.get("job_revision") != scope[2]
-                    or previous.get("actor") != actor):
+                    or previous.get("state") != "waiting_input"):
                 raise ValueError("not waiting")
-
-            attempt = self._latest_attempt(job_id, latest)
-            if attempt is None or attempt.get("attempt_id") != question_id:
-                raise ValueError("attempt mismatch")
-            if (attempt.get("job_id") != job_id
-                    or attempt.get("job_revision") != scope[2]):
-                raise ValueError("revision mismatch")
-            if (attempt.get("owner") != self._sched.owner
-                    or attempt.get("epoch") != self._sched.epoch):
-                raise ValueError("owner or epoch mismatch")
-            expires_at = attempt.get("expires_at")
-            if type(expires_at) is not int or expires_at <= 0:
-                raise ValueError("expiry")
-            if time.time() >= expires_at:
-                raise ValueError("expired")
-
-            lease = self._lease_for(job_id, question_id)
-            if (lease is None
-                    or lease.get("actor") != actor
-                    or lease.get("job_revision") != scope[2]):
-                raise ValueError("lease mismatch")
-
-            if self._sched._has_pending_permit(attempt):
-                raise ValueError("pending hold")
-
-            ref = attempt.get("reservation_ref")
-            if not protocol._id(ref):
-                raise ValueError("reservation mismatch")
-            if self._reservation_outstanding(ref):
-                raise ValueError("pending hold")
 
             try:
                 restored = self._pre.start(
@@ -676,4 +715,61 @@ class Runner:
                     pass
                 raise PermissionError("revoked")
 
+            return restored
+
+    def restore_answer(self, *, job_id, scope, actor, question_id, facts,
+                       receipt_id, value):
+        """Recover a recorded decision without appending to the journal.
+
+        Host obligations mirror restore_question. The receipt_id must match the
+        recorded decision payload_ref exactly, and value must come from a
+        trusted resolver reading durable pending or acked TeamAPI storage. Do
+        not reuse the Preflight for another attempt.
+        """
+        if not protocol._id(receipt_id):
+            raise ValueError("receipt")
+        with self._sched.guard(self._sched.owner, self._sched.epoch):
+            if self._revoked():
+                raise PermissionError("revoked")
+            previous, attempt, expires_at = self._restore_target(
+                job_id, scope, actor, question_id, facts)
+            if (previous.get("type") != "decision.recorded"
+                    or previous.get("state") != "queued"):
+                raise ValueError("not recorded")
+            if previous.get("payload_ref") != receipt_id:
+                raise ValueError("receipt mismatch")
+            try:
+                restored = self._pre.start(
+                    scope, question_id, facts, expires_at
+                )
+            except Exception:
+                try:
+                    self._pre.cancel()
+                except Exception:
+                    pass
+                raise
+            if (not isinstance(restored, Question)
+                    or restored.id != question_id
+                    or restored.scope != scope
+                    or restored.actor != actor
+                    or restored.expires != expires_at):
+                try:
+                    self._pre.cancel()
+                except Exception:
+                    pass
+                raise ValueError("question mismatch")
+            accepted = self._pre.answer(
+                scope, actor, restored.purpose, question_id, value)
+            if accepted is not True:
+                try:
+                    self._pre.cancel()
+                except Exception:
+                    pass
+                raise ValueError("answer mismatch")
+            if self._revoked():
+                try:
+                    self._pre.cancel()
+                except Exception:
+                    pass
+                raise PermissionError("revoked")
             return restored

@@ -137,12 +137,15 @@ def dispatch_pending(api, credential, tenant, project, runner,
     lease_fn = getattr(runner, "_lease_for", None)
     if not (callable(answer) and callable(recorded_fn) and callable(lease_fn)):
         raise UnsupportedCommand("Runner decision evidence unsupported")
+    payload_ref_fn = getattr(runner, "_decision_payload_ref", None)
+    restore_answer = getattr(runner, "restore_answer", None)
+    restore_question = getattr(runner, "restore_question", None)
 
     coordinator = _coordinator_checker(
         validate_coordinator, credential, tenant, project
     )
 
-    def confirmed(job_id, question_id, actor, revision, value):
+    def confirmed(job_id, question_id, actor, revision, value, receipt_id):
         if not recorded_fn(job_id, question_id, revision):
             return False
         lease = lease_fn(job_id, question_id)
@@ -152,15 +155,28 @@ def dispatch_pending(api, credential, tenant, project, runner,
                 and lease.get("actor") == actor
                 and lease.get("job_revision") == revision):
             return False
+        durable_ref = None
+        if callable(payload_ref_fn):
+            durable_ref = payload_ref_fn(job_id, question_id, revision)
+        if receipt_id is not None and durable_ref == receipt_id:
+            return True
+        if (durable_ref is not None
+                and ((receipt_id is not None
+                      and receipt_id.startswith("rcpt_"))
+                     or (isinstance(durable_ref, str)
+                         and durable_ref.startswith("rcpt_")))):
+            return False
         pre = getattr(runner, "_pre", None)
         if pre is None:
+            return False
+        if getattr(pre, "_terminal", False) is True:
             return False
         answered = getattr(pre, "_answered", None)
         if not isinstance(answered, dict):
             return False
         return answered.get(question_id) == value
 
-    def call_answer(job_id, scope, actor, purpose, question_id, value):
+    def call_answer(job_id, scope, actor, purpose, question_id, value, receipt_id):
         return answer(
             job_id=job_id,
             scope=scope,
@@ -168,7 +184,19 @@ def dispatch_pending(api, credential, tenant, project, runner,
             purpose=purpose,
             question_id=question_id,
             value=value,
+            receipt_id=receipt_id,
         )
+
+    def needs_restore(question_id):
+        pre = getattr(runner, "_pre", None)
+        if pre is None:
+            return False
+        if getattr(pre, "_terminal", False) is True:
+            return True
+        used = getattr(pre, "_used", None)
+        if not isinstance(used, set):
+            return False
+        return question_id not in used
 
     batch = pending(credential, tenant, project, limit)
     if not isinstance(batch, list):
@@ -191,32 +219,72 @@ def dispatch_pending(api, credential, tenant, project, runner,
         plan = _answer_plan(resolve_answer, record, receipt_id, coordinator)
         (job_id, scope, actor, purpose, question_id,
          value, revision) = _validate_plan(record, project, plan)
+        original_facts = plan.get("original_facts")
+        if original_facts is not None and not isinstance(original_facts, dict):
+            raise DispatchError("invalid original facts")
 
-        before = confirmed(job_id, question_id, actor, revision, value)
+        recorded_before = recorded_fn(job_id, question_id, revision)
+        if (not recorded_before
+                and needs_restore(question_id)
+                and original_facts is not None
+                and callable(restore_question)):
+            restore_question(
+                job_id=job_id,
+                scope=scope,
+                actor=actor,
+                question_id=question_id,
+                facts=original_facts,
+            )
+
+        before = confirmed(
+            job_id, question_id, actor, revision, value, receipt_id)
         try:
             result = call_answer(
-                job_id, scope, actor, purpose, question_id, value
+                job_id, scope, actor, purpose, question_id, value, receipt_id
             )
         except Exception:
-            if not confirmed(job_id, question_id, actor, revision, value):
+            if not confirmed(
+                    job_id, question_id, actor, revision, value, receipt_id):
                 raise
             replay = call_answer(
-                job_id, scope, actor, purpose, question_id, value
+                job_id, scope, actor, purpose, question_id, value, receipt_id
             )
             if replay is not False:
                 raise DispatchError("answer replay mismatch")
-            if not confirmed(job_id, question_id, actor, revision, value):
+            if not confirmed(
+                    job_id, question_id, actor, revision, value, receipt_id):
                 raise DispatchError("decision evidence mismatch")
         else:
             if result is not True and result is not False:
                 raise DispatchError("invalid answer result")
-            if not confirmed(job_id, question_id, actor, revision, value):
+            if not confirmed(
+                    job_id, question_id, actor, revision, value, receipt_id):
                 raise DispatchError("decision not durable")
             if before and result is not False:
                 raise DispatchError("answer replay mismatch")
 
-        if not confirmed(job_id, question_id, actor, revision, value):
+        if not confirmed(
+                job_id, question_id, actor, revision, value, receipt_id):
             raise DispatchError("decision evidence mismatch")
+
+        if needs_restore(question_id):
+            if original_facts is None:
+                raise DispatchError("original facts required")
+            if not callable(restore_answer):
+                raise DispatchError("restore_answer unsupported")
+            if not callable(payload_ref_fn):
+                raise DispatchError("decision receipt unsupported")
+            if payload_ref_fn(job_id, question_id, revision) != receipt_id:
+                raise DispatchError("decision receipt mismatch")
+            restore_answer(
+                job_id=job_id,
+                scope=scope,
+                actor=actor,
+                question_id=question_id,
+                facts=original_facts,
+                receipt_id=receipt_id,
+                value=value,
+            )
 
         coordinator_now = _coordinator_checker(
             validate_coordinator, credential, tenant, project
