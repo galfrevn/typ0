@@ -8,7 +8,7 @@ import secrets
 import subprocess
 import time
 
-__all__ = ("verify_snapshot", "retire_snapshot")
+__all__ = ("verify_snapshot", "confirm_snapshot", "retire_snapshot")
 
 _DOCKER = "/usr/local/bin/docker"
 _HOST = "unix:///var/run/docker.sock"
@@ -462,8 +462,7 @@ def verify_snapshot(image_id, registry, grant, snapshot, *, cost=None, journal=N
         _record_cost(cost, process_costs)
 
 
-def retire_snapshot(image_id, name, owner, cid):
-    """Retire one trusted created verifier container by exact id, proving absence."""
+def _snapshot_target(image_id, name, owner, cid):
     if not _pinned(image_id):
         raise _Fail("image")
     if type(owner) is not str or len(owner) != 32 or any(c not in _HEX for c in owner):
@@ -472,21 +471,52 @@ def retire_snapshot(image_id, name, owner, cid):
         raise _Fail("name")
     if type(cid) is not str or len(cid) != 64 or any(c not in _HEX for c in cid):
         raise _Fail("container id")
-    deadline = _now() + _CLEANUP_NS
+
+
+def _require_server(deadline):
     proc = _ok(["version", "--format", "{{.Server.Version}}"], deadline, cap=2)
     if proc.stdout.decode("utf-8", "replace").strip() != _SERVER:
         raise _Fail("server version")
+
+
+def _inactive_snapshot(image_id, name, owner, cid, deadline):
     obj = _inspect(cid, deadline)
-    if obj is not None:
-        _verify_created(obj, cid, name, owner, image_id, retiring=True)
-        config = obj.get("Config") or {}
-        if config.get("Image") != image_id:
-            raise _Fail("image")
-        if config.get("OpenStdin") is not True:
-            raise _Fail("interactive")
-        state = obj.get("State") or {}
-        if state.get("Status") not in ("created", "exited") or state.get("Running") is not False:
-            raise _Fail("state")
+    if obj is None:
+        return None
+    _verify_created(obj, cid, name, owner, image_id, retiring=True)
+    config = obj.get("Config") or {}
+    if config.get("Image") != image_id:
+        raise _Fail("image")
+    if config.get("OpenStdin") is not True:
+        raise _Fail("interactive")
+    state = obj.get("State") or {}
+    if (
+        state.get("Status") not in ("created", "exited")
+        or state.get("Running") is not False
+    ):
+        raise _Fail("state")
+    return obj
+
+
+def confirm_snapshot(image_id, name, owner, cid):
+    """Confirm one exact created verifier container without mutation."""
+    _snapshot_target(image_id, name, owner, cid)
+    deadline = _now() + _CLEANUP_NS
+    _require_server(deadline)
+    obj = _inactive_snapshot(image_id, name, owner, cid, deadline)
+    if obj is None:
+        raise _Fail("absent")
+    if (obj.get("State") or {}).get("Status") != "created":
+        raise _Fail("state")
+    return True
+
+
+def retire_snapshot(image_id, name, owner, cid):
+    """Retire one trusted inactive verifier container by exact id, proving absence."""
+    _snapshot_target(image_id, name, owner, cid)
+    deadline = _now() + _CLEANUP_NS
+    _require_server(deadline)
+    if _inactive_snapshot(image_id, name, owner, cid, deadline) is not None:
         _cleanup(cid, name, owner)
     deadline = _now() + _CLEANUP_NS
     if _by_name(name, owner, deadline) is not None:

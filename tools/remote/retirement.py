@@ -12,6 +12,7 @@ from contextlib import contextmanager
 
 from . import docker
 from .authority import _root
+from .authority import _reconcile
 from .runners import LeaseGrant
 from .runners import Rejected
 
@@ -307,6 +308,74 @@ class Retirement:
                     )
                     if cur.rowcount != 1:
                         raise Rejected("state")
+        return True
+
+    def reconcile_created(self, epoch, cid, authorize, verify_quiescent):
+        """Confirm one pending intent as created using trusted evidence."""
+        epoch = _epoch(epoch)
+        cid = _cid(cid)
+        if not callable(authorize) or not callable(verify_quiescent):
+            raise Rejected("callback")
+
+        def callback(current):
+            if type(current) is not int or current != epoch:
+                raise Rejected("epoch")
+            pid = os.getpid()
+            with _transaction(self._root) as db:
+                _schema(db)
+                state = _state(db)
+                if state is None:
+                    raise Rejected("record")
+                (
+                    s_epoch,
+                    s_stage,
+                    s_lease,
+                    s_image,
+                    s_name,
+                    s_owner,
+                    _s_cid,
+                    _s_retired,
+                ) = state
+                if s_epoch != current or s_stage != "intent":
+                    raise Rejected("intent")
+                if s_image != self._image:
+                    raise Rejected("image")
+                if verify_quiescent(current) is not True:
+                    raise Rejected("quiescent")
+                if os.getpid() != pid:
+                    raise Rejected("fork")
+                if authorize(
+                    current,
+                    s_lease,
+                    s_image,
+                    s_name,
+                    s_owner,
+                    cid,
+                ) is not True:
+                    raise Rejected("authorize")
+                if os.getpid() != pid:
+                    raise Rejected("fork")
+                if docker.confirm_snapshot(
+                    s_image,
+                    s_name,
+                    s_owner,
+                    cid,
+                ) is not True:
+                    raise Rejected("confirm")
+                if os.getpid() != pid:
+                    raise Rejected("fork")
+                cur = db.execute(
+                    "UPDATE retirement SET stage='created',cid=? "
+                    "WHERE singleton=1 AND epoch=? AND stage='intent' "
+                    "AND cid IS NULL AND retired=0",
+                    (cid, current),
+                )
+                if cur.rowcount != 1:
+                    raise Rejected("state")
+            return True
+
+        if _reconcile(self._root, callback) is not True:
+            raise Rejected("reconcile")
         return True
 
     def retire(self, epoch, verify_quiescent):

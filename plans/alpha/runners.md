@@ -25,6 +25,9 @@ Recover with `authority.recover(root, lambda epoch: store.retire(epoch, verify_q
 Distinguish ordinary cancellation cleanup, which may remove a known active job, from post-crash recovery. Do not use cancellation cleanup as crash recovery. Recovery must not act without the verifier proof and antirollback approval.
 
 No automatic credential access. The Docker path uses the fixed environment and host socket only.
+
+If the issuer stops between creation and recording the container ID, call only `store.reconcile_created(epoch, cid, authorize, verify_quiescent)`. Require an independent trusted inventory matching `authorize(epoch, lease_id, image_id, name, owner, cid)` and `verify_quiescent(epoch)` each literal `True`, plus actor, project and antirollback approval. A missing container remains blocked. This step saves identity only and leaves the term pending until separate recovery.
+
 ## Reduced local digest limits
 
 Local digest uses a 1 task cgroup PID ceiling vs 64 and 8 MiB combined memory/swap vs 64. No added operations. Fixed pinned local engine 28.3.3 with cached Alpine 3.22. Offline v3.15 synthetic sizes 0, 6, 1 MiB, 4 MiB, 8 MiB, 64 MiB passed teardown and digest under old and new profiles. One maximum sample measured 908.849 to 919.722 ms and child CPU 340.549 to 337.651 ms with no speedup. Costs exclude daemon and VM. The cap is not actual usage or RSS. Cancellation and exit after create passed with the new cap. Exact cleanup remains by ID, name and owner. Created and exited historical profiles are accepted only for retirement. No inference or general remote certification.

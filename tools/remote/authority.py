@@ -126,7 +126,7 @@ def _state(db):
 
 
 def _run(root, op, verify=None):
-    if op not in ("init", "enter", "recover"):
+    if op not in ("init", "enter", "reconcile", "recover"):
         raise Rejected("op")
     if op == "init":
         path = os.path.join(root, "authority.db")
@@ -187,28 +187,35 @@ def _run(root, op, verify=None):
                 if cur.rowcount != 1:
                     raise Rejected("state")
                 result = new_epoch
-            else:
+            elif op in ("recover", "reconcile"):
                 if not callable(verify):
                     raise Rejected("callback")
                 _schema(db)
                 epoch, pending = _state(db)
                 if pending != 1:
-                    raise Rejected("clean")
+                    raise Rejected(
+                        "clean" if op == "recover" else "pending"
+                    )
                 if epoch <= 0:
                     raise Rejected("term")
                 pid = os.getpid()
                 if verify(epoch) is not True:
-                    raise Rejected("retired")
+                    raise Rejected(
+                        "retired" if op == "recover" else "reconcile"
+                    )
                 if os.getpid() != pid:
                     raise Rejected("fork")
-                cur = db.execute(
-                    "UPDATE authority SET pending=0 "
-                    "WHERE singleton=1 AND epoch=? AND pending=1",
-                    (epoch,),
-                )
-                if cur.rowcount != 1:
-                    raise Rejected("state")
-                result = epoch
+                if op == "recover":
+                    cur = db.execute(
+                        "UPDATE authority SET pending=0 "
+                        "WHERE singleton=1 AND epoch=? AND pending=1",
+                        (epoch,),
+                    )
+                    if cur.rowcount != 1:
+                        raise Rejected("state")
+                    result = epoch
+                else:
+                    result = True
             db.commit()
         except sqlite3.Error as e:
             try:
@@ -247,6 +254,15 @@ def recover(root, verify_retired):
         raise Rejected("callback")
     with _locked(root):
         return _run(root, "recover", verify_retired)
+
+
+def _reconcile(root, callback):
+    """Run callback at the current pending term without clearing it."""
+    root = _root(root)
+    if not callable(callback):
+        raise Rejected("callback")
+    with _locked(root):
+        return _run(root, "reconcile", callback)
 
 
 class Authority:
