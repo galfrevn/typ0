@@ -43,3 +43,9 @@ The display exchange carries no authority. Resolve the trusted project, actor, c
 One request can be outstanding. If another component command is accepted, the terminal reports that a component is busy. The keyboard remains active. Escape or Ctrl+C at the prompt stops waiting. A session switch or exit closes the transport. The five-second deadline covers the entire exchange. Reject short request writes, malformed, duplicated, truncated or oversized responses. No automatic retry occurs. After interruption, check durable component state before repeating a mutation. The helper must use idempotent control records and commit all effects before it closes stdout.
 
 Child process memory is counted on use. Integration validation is pending.
+
+## Factory decisions
+
+List up to six jobs with `/control:factory queue 0`. Resume with the returned cursor separately for each feed. Costs are recorded to date in millionths USD. The historical event `decision.required waiting_input question a1 r7` is not a live prompt. Send a synthetic yes only if the current trusted coordinator confirms that choice.
+
+For an answer, private config must include `"execution": true`. Use `/control:factory answer job1 7 a1 yes k1` only when confirmed. A pending receipt alone cannot prove execution, so use `/control:factory follow job1 0` to check.

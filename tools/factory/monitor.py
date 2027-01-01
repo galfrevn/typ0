@@ -13,10 +13,13 @@ Host contract:
   and idempotency_key != ref. The returned mapping is not mutated. The record's
   own idempotency_key is sent on the wire.
 - queue(project, actor, cursor, limit) returns {"jobs": [...], "cursor": int}.
-  limit is 6. The returned cursor is a protocol uint, at least the requested
-  cursor, and strictly greater for a full page. Each job mapping has job_id
-  (protocol ID), job_revision (positive int), and optional state (safe job
-  state). Other keys are ignored. This is the authorized queue snapshot.
+  limit is 6. The returned cursor is a protocol uint and at least the
+  requested cursor. It advances at least one per displayed distinct job, gaps
+  allowed, and does not advance on an empty page. Each job mapping has job_id
+  (protocol ID), job_revision (positive int), optional state (safe job state),
+  and optional cost_microusd (protocol uint). Other keys are ignored. Recorded
+  cost is informational and never a final bill. This is the authorized queue
+  snapshot.
 - __call__(args: str) -> str accepts only:
   delegate REF
   queue CURSOR
@@ -24,8 +27,10 @@ Host contract:
   answer ID REV QUESTION CHOICE KEY
   cancel ID REV KEY
 - Returned text is bounded ASCII display text. Mutations return only a pending
-  receipt. follow returns the API cursor when all returned events fit; on
-  overflow it returns the last displayed seq so no undisplayed event is skipped.
+  receipt. follow returns the API cursor when all returned events fit. On
+  overflow it returns the last displayed seq so no undisplayed event is
+  skipped. A decision.required event may show a historical attempt_id and
+  revision for answer. Answer validation still needs live authority.
 - No network, shell, database, or credential output is used.
 """
 
@@ -184,9 +189,13 @@ class Monitor:
             _invalid()
         if not protocol._uint(next_cursor) or next_cursor < cursor:
             _invalid()
-        if len(jobs) == _PAGE_LIMIT and next_cursor <= cursor:
+        if not jobs:
+            if next_cursor != cursor:
+                _invalid()
+        elif next_cursor < cursor + len(jobs):
             _invalid()
         entries = []
+        seen = set()
         for job in jobs:
             if type(job) is not dict:
                 _invalid()
@@ -194,12 +203,20 @@ class Monitor:
             revision = job.get("job_revision")
             if not protocol._id(job_id) or not protocol._positive(revision):
                 _invalid()
+            if job_id in seen:
+                _invalid()
+            seen.add(job_id)
             entry = job_id + " r" + str(revision)
             state = job.get("state")
             if state is not None:
                 if type(state) is not str or state not in _JOB_STATES:
                     _invalid()
                 entry += " " + state
+            if "cost_microusd" in job:
+                cost = job["cost_microusd"]
+                if not protocol._uint(cost):
+                    _invalid()
+                entry += " recorded cost " + str(cost) + " microusd"
             entries.append(entry)
         if entries:
             return ("Queue " + "; ".join(entries)
@@ -248,6 +265,8 @@ class Monitor:
         if validated and next_cursor != validated[-1]["seq"]:
             _invalid()
         if not validated:
+            if next_cursor != cursor:
+                _invalid()
             return "No new events; cursor " + str(next_cursor) + "."
         entries = []
         used = 0
@@ -255,6 +274,8 @@ class Monitor:
         overflow = False
         for ev in validated:
             entry = "#" + str(ev["seq"]) + " " + ev["type"] + " " + ev["state"]
+            if ev["type"] == "decision.required" and "attempt_id" in ev:
+                entry += " question " + ev["attempt_id"] + " r" + str(ev["job_revision"])
             extra = len(entry) + (2 if entries else 0)
             if used + extra > _FOLLOW_BUDGET:
                 overflow = True
