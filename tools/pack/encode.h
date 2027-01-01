@@ -128,10 +128,15 @@ static double cost_of(const double *counts, int n) {
     return b + total * lg(total);
 }
 
+static size_t pair_index(int a, int b, int seeds) {
+    return (size_t)a * (size_t)(2 * seeds - a - 1) / 2 + (size_t)(b - a - 1);
+}
+
 /* Shares few tables between the contexts: joins the most common contexts pairwise while that helps, then gives every context the table that
    suits it, and repeats that with the new counts. */
 static void share_tables(tables *t) {
     int n = t->symbols, contexts = t->contexts, active = 0, live, *order = need(sizeof(int) * (size_t)contexts);
+    if (contexts <= 0) die("no contexts for tables");
     double *total = doubles((size_t)contexts), *counts = t->counts;
     for (int c = 0; c < contexts; c++) {
         for (int s = 0; s < n; s++) total[c] += counts[(size_t)c * n + s];
@@ -142,28 +147,50 @@ static void share_tables(tables *t) {
     }
     int seeds = active < SEEDS ? active : SEEDS;
     if (!seeds) order[0] = 0, seeds = 1;
-    double *sums = doubles((size_t)seeds * n), *own = doubles((size_t)seeds), *both = doubles((size_t)n), *gain = doubles((size_t)seeds * seeds);
+    double *sums = doubles((size_t)seeds * n), *own = doubles((size_t)seeds), *both = doubles((size_t)n),
+           *gain = doubles((size_t)seeds * (size_t)(seeds - 1) / 2);
     char *gone = need((size_t)seeds);
+    int *best = need(sizeof(int) * (size_t)seeds);
     for (int k = 0; k < seeds; k++) {
         memcpy(sums + (size_t)k * n, counts + (size_t)order[k] * n, sizeof(double) * (size_t)n);
         own[k] = cost_of(sums + (size_t)k * n, n);
+        best[k] = -1;
     }
     live = seeds;
-    for (int joined = -1;;) {
+    for (int joined = -1, removed = -1;;) {
         int x = -1, y = -1;
-        for (int a = 0; a < seeds; a++) for (int b = a + 1; b < seeds && !gone[a]; b++) {
-            if (gone[b]) continue;
-            if (joined < 0 || a == joined || b == joined) {
-                for (int s = 0; s < n; s++) both[s] = sums[(size_t)a * n + s] + sums[(size_t)b * n + s];
-                gain[a * seeds + b] = cost_of(both, n) - own[a] - own[b];
+        double best_gain = 0;
+        for (int a = 0; a < seeds; a++) {
+            if (gone[a]) continue;
+            int rescan = joined < 0 || a == joined || best[a] == joined || best[a] == removed || best[a] < 0;
+            int incumbent = rescan ? -1 : best[a];
+            int first = seeds, end = seeds;
+            if (rescan) first = a + 1;
+            else if (a < joined) first = joined, end = joined + 1;
+            double least = incumbent < 0 ? 0 : gain[pair_index(a, incumbent, seeds)];
+            /* only gains touching the merged row or column go stale */
+            for (int b = first; b < end; b++) {
+                if (gone[b]) continue;
+                size_t index = pair_index(a, b, seeds);
+                double g;
+                if (joined < 0 || a == joined || b == joined) {
+                    for (int s = 0; s < n; s++) both[s] = sums[(size_t)a * n + s] + sums[(size_t)b * n + s];
+                    g = cost_of(both, n) - own[a] - own[b];
+                    gain[index] = g;
+                } else {
+                    g = gain[index];
+                }
+                if (incumbent < 0 || g < least || (g == least && b < incumbent)) least = g, incumbent = b;
             }
-            if (x < 0 || gain[a * seeds + b] < gain[x * seeds + y]) x = a, y = b;
+            best[a] = incumbent;
+            if (incumbent >= 0 && (x < 0 || least < best_gain)) x = a, y = incumbent, best_gain = least;
         }
-        if (x < 0 || (live <= t->most && gain[x * seeds + y] >= 0)) break;
+        if (x < 0 || (live <= t->most && best_gain >= 0)) break;
         for (int s = 0; s < n; s++) sums[(size_t)x * n + s] += sums[(size_t)y * n + s];
         own[x] = cost_of(sums + (size_t)x * n, n);
         gone[y] = 1;
         joined = x;
+        removed = y;
         live--;
     }
     live = 0;
@@ -213,7 +240,7 @@ static void share_tables(tables *t) {
         set_sizes(sums + (size_t)k * n, n, t->precision, size);
         for (int s = 0; s < n; s++) t->prices[(size_t)k * n + s] = size[s] ? t->precision - log2(size[s]) : t->precision + SYMBOL_BITS;
     }
-    free(order); free(total); free(sums); free(own); free(both); free(gain); free(gone); free(bitsof); free(cost); free(from);
+    free(order); free(total); free(sums); free(own); free(both); free(gain); free(gone); free(best); free(bitsof); free(cost); free(from);
 }
 
 /* A symbol, some bits, or a refill. rANS writes backwards, so everything is listed first. */

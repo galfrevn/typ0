@@ -65,3 +65,18 @@ The selected design uses an auxiliary trusted single-link file. It passed all 15
 | selected | deep32 | 24.030 | 28.211 | 21 |
 
 Two-path full synthetic timings were taken after warmup, with 21 visits each. No speed claim. Samples start just before PTY send and stop at the unique displayed reply. They include helper launch and Python startup and exclude initial session startup.
+
+## Packing verification
+
+Raw executable 1,009,352 bytes. Compressed payload excluding launcher 330,454 bytes. Complete packed executable 340,528 bytes. Final candidate matches the original complete packed executable and raw file byte for byte via cmp. Complete executable SHA-256 is `919b782ed6811aa7719b8dacda72a015d7ca6075bc6a41b45245a55fe437b18c`.
+
+Final encoder timings after guard and redundant lookup removal versus the original encoder. Measured 2027-01-01 on development macOS arm64 M3 Pro using four alternating pairs and unchanged d6bae72 raw file. n=4 per variant. Medians below.
+
+| Variant | Wall s | CPU s | Peak RSS bytes |
+|---|---|---|---|
+| Original | 13.807 | 13.782 | 146,776,064 |
+| Final encoder | 7.975 | 7.973 | 144,031,744 |
+
+Row-minimum caching avoids rescanning unchanged pairs with triangular storage. Prior fixture byte equivalence remains true.
+
+Parameter selection retained 96, best of 9 whole-opcode counts from 32 to 160 step 16, max 800 seeds. Parameter trials were separate from the final timing sample. Reducing to 400 seeds gave one 6.837 s trial but added 170 bytes. Model charge 3.2 to 3.6 saved 68 bytes in one case with no cross-platform evidence. Keep parameters. No startup or runtime claim is made.
