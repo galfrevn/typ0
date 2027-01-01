@@ -129,3 +129,7 @@ const result = await agent.generate({ session, prompt, abortSignal: signal })
 ```
 
 Caller supplies prompt, requestSignal, sandboxId, owner, project and an authorized dispatcher bound to that owner and project. Dispatcher must handle commands after admission and treat an uncertain response as possibly applied, without automatic retry.
+
+### Current merge state
+
+The host must provide an authentic immutable ledger and a trusted independent read-only verifier that checks lineage and freshness. `reconcile_merge(key, verify)` reads only. `verify` receives `iid`, `{"id": rid, "owner": owner, "name": name}`, `dict(result)`. It must return exactly `project_id`, `job_id`, `pr_number`, `merge_commit_sha`, `head_sha`, `reverted`. Identity must match. Reverted with `head_sha == merge_sha` is rejected. Success returns `key`, `state` as `verified`, and those fields. The verdict is ephemeral and never persisted. Missing rows, invalid or mismatched evidence, and verifier errors return `state` as `indeterminate`. Actual synthetic Git covers local squash, revert, and revert of revert at tip by tree equality. Later commits are not handled. No hosted calls occur.

@@ -6,6 +6,7 @@ Public API:
   handle_issue(headers, raw_body)
   deliver_pull_request(request)
   reconcile_delivery(key)
+  reconcile_merge(key, verify)
   handle_pull_request(headers, raw_body)
 
 transport(method, path, query, body) returns (status, headers, body).
@@ -21,6 +22,8 @@ approve_delivery receives a request copy and returns bool at the live boundary.
 map_merge receives (installation_id, repo, pull_request, merge_commit_sha).
 It returns {project_id, job_id, reverted} or None. reverted is trusted only
 from this host attestation, never from PR text or commit messages.
+reconcile_merge verifies a recorded merge from trusted current state.
+Immutable identity is project, job, PR number and merge SHA. The reverted flag may change.
 
 Limits: webhook bodies up to 1 MiB; list uses one page of 100. Ambiguous or
 truncated list results remain uncertain and never trigger a PR POST retry.
@@ -41,6 +44,7 @@ MAX_BODY = 1 << 20
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
 _NAME = re.compile(r"[A-Za-z0-9_.-]{1,128}")
 _SHA = re.compile(r"[0-9a-f]{40}")
+_MERGE_KEY = re.compile(r"mg:[0-9a-f]{64}")
 _SIG = re.compile(r"sha256=[0-9a-f]{64}")
 
 
@@ -621,3 +625,58 @@ class GitHubConnector:
         out = {"key": key, "state": "recorded"}
         out.update(result)
         return out
+
+    def reconcile_merge(self, key, verify):
+        _require(type(key) is str and _MERGE_KEY.fullmatch(key) is not None
+                 and callable(verify), "invalid")
+        row = self.ledger.get("merge", key)
+        result = row.get("result") if row else None
+        if (row is None or row["state"] != "recorded"
+                or type(result) is not dict):
+            return {"key": key, "state": "indeterminate"}
+        iid, rid = row["installation_id"], row["repo_id"]
+        project_id, job_id, pr_number, merge_sha, recorded_reverted = [
+            result.get(name) for name in
+            ("project_id", "job_id", "pr_number",
+             "merge_commit_sha", "reverted")]
+        if not (_pos(iid) and _pos(rid) and _sid(project_id)
+                and _sid(job_id) and _pos(pr_number)
+                and type(merge_sha) is str and _SHA.fullmatch(merge_sha)
+                and type(recorded_reverted) is bool
+                and _key("mg", iid, rid, pr_number, merge_sha) == key):
+            return {"key": key, "state": "indeterminate"}
+        identity = (project_id, job_id, pr_number, merge_sha)
+        try:
+            owner, name = self._pin(iid, rid)
+            verified = verify(
+                iid, {"id": rid, "owner": owner, "name": name},
+                dict(result))
+        except Exception:
+            return {"key": key, "state": "indeterminate"}
+        if type(verified) is not dict:
+            return {"key": key, "state": "indeterminate"}
+        snapshot = dict(verified)
+        fields = ("project_id", "job_id", "pr_number",
+                  "merge_commit_sha", "head_sha", "reverted")
+        if not (set(snapshot) == set(fields)
+                and _sid(snapshot["project_id"])
+                and _sid(snapshot["job_id"])
+                and _pos(snapshot["pr_number"])
+                and type(snapshot["merge_commit_sha"]) is str
+                and _SHA.fullmatch(snapshot["merge_commit_sha"])
+                and type(snapshot["head_sha"]) is str
+                and _SHA.fullmatch(snapshot["head_sha"])
+                and type(snapshot["reverted"]) is bool
+                and (snapshot["project_id"], snapshot["job_id"],
+                     snapshot["pr_number"], snapshot["merge_commit_sha"])
+                == identity
+                and not (snapshot["reverted"]
+                         and snapshot["head_sha"] == merge_sha)):
+            return {"key": key, "state": "indeterminate"}
+        return {"key": key, "state": "verified",
+                "project_id": snapshot["project_id"],
+                "job_id": snapshot["job_id"],
+                "pr_number": snapshot["pr_number"],
+                "merge_commit_sha": snapshot["merge_commit_sha"],
+                "head_sha": snapshot["head_sha"],
+                "reverted": snapshot["reverted"]}
