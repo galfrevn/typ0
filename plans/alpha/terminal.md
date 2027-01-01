@@ -8,6 +8,8 @@ No component process or probe starts at terminal startup, and no additional stor
 
 ## Trust boundary
 
+An approved absolute helper must resolve to a trusted regular executable with exactly one hard link, and its directory at project depth is compared by identity. Legitimate hardlinked installs are refused, so install the helper standalone outside the project. An external symlink to a trusted file that resolves outside the project is acceptable. The trusted executable and parent directories must be immutable. Concurrent replacement and mount aliases cannot be defended against.
+
 The helper is a trusted local client running as the user. Install the executable, its interpreter and imported modules outside the working tree. The bridge is not a sandbox. Clearing the helper environment does not protect against a compromised installation. The system launcher inherits the parent environment before `/usr/bin/env -i` clears it. The helper cannot rely on ambient provider credentials.
 
 ## Local display protocol

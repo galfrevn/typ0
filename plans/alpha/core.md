@@ -40,3 +40,28 @@ Eight predefined batches of 31 warm pairs each. One warm-up per batch excluded. 
 | Candidate | 3.689 | 4.931 | 5.537 | 5.883 | 2195456 |
 
 Median paired delta -0.064 ms. Earlier 31-pair p95 regression did not repeat in pooled results. Two batches showed higher candidate p95. No speedup claim or controlled attribution.
+
+## Directory identity at the control boundary
+
+Measured on Darwin arm64 at SHA `726061f666e97ac57c039d97ecd8af27727da40f8cff98cf2c5aa12215b39c56`.
+
+Before selection, 3 of 15 PTY tests failed for mixed case project alias, Unicode normalization alias, and hardlink from outside into project. After selection, 15 of 15 passed. All four candidates passed all 15.
+
+The selected design uses an auxiliary trusted single-link file. It passed all 15 PTY tests and had the smallest packed size. Identity uses root plus helper plus at most one ancestor status lookup, only when invoking a component. There is no lifetime guarantee and no protection against concurrent substitutions. Hardlinked installs are refused.
+
+| Candidate | Packed bytes | Raw bytes |
+|---|---:|---:|
+| previous | 339392 | 1009352 |
+| ancestry all parents | 340144 | 1009352 |
+| two scans | 340608 | 1009352 |
+| count then scan | 340376 | 1009352 |
+| selected matching-depth helper | 340064 | 1009352 |
+
+| State | Case | Median ms | p95 ms | n |
+|---|---|---:|---:|---:|
+| previous | regular | 23.047 | 27.298 | 21 |
+| previous | deep32 | 23.408 | 27.201 | 21 |
+| selected | regular | 23.922 | 29.643 | 21 |
+| selected | deep32 | 24.030 | 28.211 | 21 |
+
+Two-path full synthetic timings were taken after warmup, with 21 visits each. No speed claim. Samples start just before PTY send and stop at the unique displayed reply. They include helper launch and Python startup and exclude initial session startup.

@@ -97,6 +97,27 @@ priv fn Control.close(mut c: Control) needs { app.sys.C } {
     c = Control {}
 }
 
+// Different spellings may change byte lengths, so compare directory identity at project depth.
+priv fn app_control_outside(file: str, cwd: str, root: u64) -> bool needs { std.sys.Fs } {
+    if root == 0 || root > cwd.len() { return false }
+    let st = std.sys.Fs.lstat(file) ?? return false
+    if !(st.kind is .File) || st.nlink != 1 { return false }
+    let from: u64 = 1
+    let i: u64 = 0
+    while i < root {
+        if cwd.byte(i) == '/' {
+            from = std.text.find_byte_in(file, from, file.len(), '/')
+            if from == file.len() { return true }
+            from += 1
+        }
+        i += 1
+    }
+    let pst = std.sys.Fs.lstat(file[..from - 1].clone()) ?? return false
+    let rst = std.sys.Fs.lstat(cwd[..root].clone()) ?? return false
+    if !(pst.kind is .Dir) || !(rst.kind is .Dir) || pst.inode == 0 || rst.inode == 0 { return false }
+    pst.dev != rst.dev || pst.inode != rst.inode
+}
+
 @inline(never)
 priv fn app_control(mut ui: App, path: str, name: view str, args: str, now: u64) needs { app.sys.C, std.sys.Fs, std.sys.Env } {
     if ui.control.handle >= 0 {
@@ -107,10 +128,8 @@ priv fn app_control(mut ui: App, path: str, name: view str, args: str, now: u64)
     let file = if path.starts_with("/") { std.sys.Fs.resolve(path) ?? "" } else { "" }
     let cwd = std.sys.Fs.resolve(ui.cwd) ?? ""
     let root: u64 = if cwd.len() >= 2 { app.clone.project_end(cwd) } else { 0 }
-    let inside = if root > 0 && root <= cwd.len() {
-        file == cwd[..root] || file.starts_with("${cwd[..root]}/")
-    } else { false }
-    if file.is_empty() || !home.starts_with("/") || cwd.len() < 2 || inside {
+    let outside = app_control_outside(file, cwd, root)
+    if file.is_empty() || !home.starts_with("/") || cwd.len() < 2 || !outside {
         app_notice_block(mut ui, "Set AGENT_CONTROL to a trusted absolute path outside this project.", true)
         return
     }
