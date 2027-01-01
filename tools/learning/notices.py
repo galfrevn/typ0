@@ -330,24 +330,32 @@ class Notices:
         if ev is None:
             return "Invalid fact."
         digest = self._digest(fact, ev)
-        rule = self._build_rule(fact, ev)
-        with self._tx(True) as con:
-            row = con.execute(
-                "SELECT status, digest FROM notices WHERE fact_id=?",
+        with self._tx(False) as con:
+            prev = con.execute(
+                "SELECT status, digest, updated_at FROM notices WHERE fact_id=?",
                 (fact,),
             ).fetchone()
-            if row is not None and row[0] == "enabled":
-                if not self._auth("review", fact, digest):
-                    return "Denied."
-                if row[1] == digest:
+        if not self._auth("review", fact, digest):
+            return "Denied."
+        ev2 = self._resolve_evidence(fact)
+        if ev2 is None or ev2 != ev:
+            return "Denied."
+        rule = self._build_rule(fact, ev)
+        with self._tx(True) as con:
+            cur = con.execute(
+                "SELECT status, digest, updated_at FROM notices WHERE fact_id=?",
+                (fact,),
+            ).fetchone()
+            if cur != prev:
+                return "Denied."
+            if prev is not None and prev[0] == "enabled":
+                if prev[1] == digest:
+                    if rule is None:
+                        return "Review required."
                     return "Already enabled " + fact + "."
                 return "Revoke before review " + fact + "."
             if rule is None:
-                if not self._auth("review", fact, digest):
-                    return "Denied."
                 return "No alert candidate for " + fact + "."
-            if not self._auth("review", fact, digest):
-                return "Denied."
             con.execute(
                 "INSERT OR REPLACE INTO notices("
                 "fact_id, status, digest, updated_at"
@@ -367,37 +375,39 @@ class Notices:
         if not _id_ok(fact):
             return "Invalid fact."
         with self._tx(False) as con:
-            row = con.execute(
-                "SELECT status, digest FROM notices WHERE fact_id=?",
+            prev = con.execute(
+                "SELECT status, digest, updated_at FROM notices WHERE fact_id=?",
                 (fact,),
             ).fetchone()
-        if row is None or row[0] not in ("reviewed", "enabled"):
+        if prev is None or prev[0] not in ("reviewed", "enabled"):
             return "Review required."
-        status, old_digest = row
+        status, old_digest = prev[0], prev[1]
+        if not self._auth("enable", fact, old_digest):
+            return "Denied."
         ev = self._resolve_evidence(fact)
         if ev is None:
             return "Review required."
         digest = self._digest(fact, ev)
-        rule = self._build_rule(fact, ev)
-        if rule is None or digest != old_digest:
+        if digest != old_digest:
             return "Review required."
-        if not self._auth("enable", fact, digest):
-            return "Denied."
-        if status == "enabled":
-            return "Already enabled " + fact + "."
+        rule = self._build_rule(fact, ev)
+        if rule is None:
+            return "Review required."
         with self._tx(True) as con:
             cur = con.execute(
+                "SELECT status, digest, updated_at FROM notices WHERE fact_id=?",
+                (fact,),
+            ).fetchone()
+            if cur != prev:
+                return "Review required."
+            if status == "enabled":
+                return "Already enabled " + fact + "."
+            updated = con.execute(
                 "UPDATE notices SET status='enabled', updated_at=? "
                 "WHERE fact_id=? AND status='reviewed' AND digest=?",
                 (time.time(), fact, digest),
             )
-            if cur.rowcount != 1:
-                row2 = con.execute(
-                    "SELECT status, digest FROM notices WHERE fact_id=?",
-                    (fact,),
-                ).fetchone()
-                if row2 == ("enabled", digest):
-                    return "Already enabled " + fact + "."
+            if updated.rowcount != 1:
                 return "Review required."
         return (
             "Enabled "
@@ -465,6 +475,12 @@ class Notices:
             return "No matching alert for " + diff + ". No execution."
         if not isinstance(result, str) or not result:
             return "Unavailable."
+        if not self._auth("check", fact, diff_digest):
+            return "Denied."
+        if self._resolve_evidence(fact) != fact_ev:
+            return "Review required."
+        if self._resolve_evidence(diff) != diff_ev:
+            return "Invalid diff."
         try:
             got = self.capture.get(fact, self.actor)
         except Exception:
@@ -553,12 +569,12 @@ class Notices:
         with self._tx(False) as con:
             rows = con.execute(
                 "SELECT fact_id, status, digest FROM notices "
-                "ORDER BY fact_id LIMIT 129"
+                "ORDER BY fact_id LIMIT 128"
             ).fetchall()
         parts = []
         used = 0
-        truncated = len(rows) > 128
-        for fact, status, digest in rows[:128]:
+        truncated = False
+        for fact, status, digest in rows:
             if (
                 not _id_ok(fact)
                 or not isinstance(status, str)
@@ -570,6 +586,21 @@ class Notices:
             label = status.upper()
             if label not in ("REVIEWED", "ENABLED", "REVOKED"):
                 continue
+            if label != "REVOKED":
+                ev = self._resolve_evidence(fact)
+                if ev is None or self._digest(fact, ev) != digest:
+                    continue
+                try:
+                    got = self.capture.get(fact, self.actor)
+                except Exception:
+                    continue
+                if (
+                    not isinstance(got, dict)
+                    or got.get("id") != fact
+                    or got.get("actor") != self.actor
+                    or got.get("kind") != "corrected"
+                ):
+                    continue
             line = label + " " + fact
             if digest:
                 line += " " + digest[:12]
