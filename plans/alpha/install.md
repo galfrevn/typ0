@@ -56,3 +56,55 @@ Removal steps are to stop component use, reconcile effects, confirm explicit opt
 | All profiles | Validation | macOS arm64 unsigned disposable staging | Passed | result |
 | All profiles | Cleanup | Clean temporary PTYs, export canary and removal | Passed | result |
 | PA2 observation | Observe scope | Synthetic observe consent status, remember, forget and denial only | No recipe activation | scope |
+
+## Offline staged profile candidates addendum
+
+Scope. This addendum covers five new offline staged candidates PF0, PF1, PT0, PW0 and PS0. Staging and verification are POSIX only. Current stage tests only exercise imports, checksum and PF0 queue via a temporary PTY. This addendum makes no claim of production use, signatures, user OS wide testing or complete end to end results.
+
+### Common staging contract
+
+- Target root must be external to the repository, mode 0700 and owned by the current user.
+- Staged root and every directory use mode 0700.
+- Core file and factory host file use mode 0700. Other payload files use mode 0600.
+- Core size must be greater than 0 and strictly less than 358400 bytes.
+- Payload files must be regular single link files. Links, hard links, special files, stale entries, extra entries and mode drift fail verification.
+- Payload allowlists are explicit per profile. Stage only allowlisted files plus one core file.
+- Verification requires exact profile, version, platform, arch, core basename and a trusted external verifier callback. Checksum alone is not a signature.
+
+### Factory execution configuration and limits
+
+All five candidates include the factory host and use the same private config rules.
+
+- Config must be outside the project tree. Home directory must be canonical, current-user owned and not group or world writable. Parent control directory must be mode 0700. Config file must be regular, single link, current-user owned, mode 0600, opened no-follow and at most 65536 bytes.
+- Required keys are v, cwd, dev, ino, tenant, project, actor, token, service_root and delegates. Optional key execution is allowed only with literal boolean true.
+- Read only a bounded exact JSON file at HOME/.agent-control/factory.json.
+- Absent execution uses plain Service. With execution literal true, lazily
+  import tools.factory.host.ExecutionService for answer admission, with a
+  local bind callback that always raises Denied. No coordinator credential or
+  attempt runs in this process.
+- Delegate resolution exposes only preapproved create records from delegates
+  whose selection equals the reference and whose idempotency key differs.
+- Supported Monitor commands are delegate REF, queue CURSOR, follow ID CURSOR,
+  answer ID REV QUESTION CHOICE KEY and cancel ID REV KEY. answer is passed to
+  the service boundary and fails as unsupported unless execution is enabled.
+- Limits are at most 128 delegates, token size at most 4096 UTF-8 bytes and integer maximum 2^64 minus 1.
+- Project cwd must match live dev and ino. Service root must be current-user owned, have no group or world bits and be disjoint from the project tree. Backend authority and queue and inbox files must be current-user owned regular single link files with no group or world bits.
+- Every operation re-reads and compares immutable config and revalidates scope and backend files. Changed config, changed scope, missing files or failed checks deny.
+- Optional terminal bridge is disabled when its control environment variable is unset or empty. When enabled it must name a non-empty absolute trusted local executable outside the project root. No component process starts at terminal startup.
+
+### Restart and fail closed
+
+- Restart reopens the same private root and encoded tenant and project directories. Revocation state blocks normal transactions. Purge requires host attestation, journal purge callback and explicit opt-in.
+- Fail closed on missing or changed config, invalid manifest, verifier failure, profile or version mismatch, mode or ownership mismatch, links, hard links, special files, stale entries, extra entries and backend file drift.
+- Keep revocation and spend authority outside project restore scope. Do not use backups to restore revoked grants or deletions.
+- A changed policy or scope denies. Uncertainty is not success.
+
+### Profile candidates
+
+| Profile | Staged scope | Migration path | Support | Removal |
+|---|---|---|---|---|
+| PF0 | Factory baseline allowlist plus core | Stage fresh PF0 target, verify with trusted external verifier, reconcile effects, keep prior PF0 artifact and manifest for offline rollback, then switch. | Factory service, monitor, queue, journal, policy, runner, scheduler, scenarios and team. | Stop component use, reconcile effects, confirm explicit opt-in purge, remove staged payload and manifest, preserve exports and keep revocations revoked. |
+| PF1 | PF0 common allowlist plus composition, product, combined, memory and recipe files | Stage fresh PF1 target, verify, reconcile composition and memory effects, keep prior PF1 artifact and manifest, then switch. | PF0 support plus composition, product, combined and memory files. | Same removal steps. Preserve exports and keep revocations revoked. Use opt-in purge for profile state. |
+| PT0 | PF0 common allowlist plus remote runner | Stage fresh PT0 target, verify, reconcile remote runner effects, keep prior PT0 artifact and manifest, then switch. | PF0 support plus remote runner. | Same removal steps. |
+| PW0 | PF0 common allowlist plus web console, web service and remote runner | Stage fresh PW0 target, verify, reconcile web console and remote runner effects, keep prior PW0 artifact and manifest, then switch. | PF0 support plus web console and remote runner. | Same removal steps. |
+| PS0 | PF0 common allowlist plus web console, recovery, web service and remote runner | Stage fresh PS0 target, verify, reconcile recovery and web effects, keep prior PS0 artifact and manifest, then switch. | PF0 support plus web console, recovery and remote runner. | Same removal steps. Recovery host attestation obligations remain. |

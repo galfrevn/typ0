@@ -1,4 +1,4 @@
-"""Stage and verify PA0, PA1 and PA2 payloads offline on POSIX."""
+"""Stage and verify payloads offline on POSIX."""
 
 from __future__ import annotations
 
@@ -16,8 +16,10 @@ class BundleError(ValueError):
     """Payload staging or verification failure."""
 
 
-PROFILES = ("PA0", "PA1", "PA2")
+PROFILES = ("PA0", "PA1", "PA2", "PF0", "PF1", "PT0", "PW0", "PS0")
 _LOCAL_REL = "tools/alpha/local.py"
+_FACTORY_REL = "tools/alpha/factory.py"
+_EXEC_RELS = frozenset({_LOCAL_REL, _FACTORY_REL})
 _CORE_PREFIX = "bin/"
 _VERSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,127}$")
 _BASE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,127}$")
@@ -26,6 +28,32 @@ _CORE_MAX_BYTES = 358400
 
 # Explicit allowlists relative to the repository root. The core is added
 # separately as bin/<canonical basename> for every profile.
+_FACTORY_COMMON = frozenset({
+    "tools/alpha/factory.py",
+    "tools/alpha/terminal.py",
+    "tools/factory/delivery.py",
+    "tools/factory/dispatch.py",
+    "tools/factory/evaluator.py",
+    "tools/factory/host.py",
+    "tools/factory/isolation.py",
+    "tools/factory/journal.py",
+    "tools/factory/migrate.py",
+    "tools/factory/monitor.py",
+    "tools/factory/policy.py",
+    "tools/factory/preflight.py",
+    "tools/factory/protocol.py",
+    "tools/factory/resources.py",
+    "tools/factory/runner.py",
+    "tools/factory/scenarios.py",
+    "tools/factory/scheduler.py",
+    "tools/factory/service.py",
+    "tools/factory/snapshot.py",
+    "tools/factory/team.py",
+    "tools/factory/trees.py",
+    "tools/factory/verdict.py",
+    "tools/learning/commands.py",
+})
+
 ALLOWLISTS = {
     "PA0": frozenset(),
     "PA1": frozenset({
@@ -51,6 +79,30 @@ ALLOWLISTS = {
         "tools/factory/product.py",
         "tools/factory/protocol.py",
         "tools/factory/policy.py",
+    }),
+    "PF0": _FACTORY_COMMON,
+    "PF1": _FACTORY_COMMON | frozenset({
+        "tools/factory/composition.py",
+        "tools/factory/product.py",
+        "tools/learning/combined.py",
+        "tools/learning/memory.py",
+        "tools/learning/recipe.blood",
+    }),
+    "PT0": _FACTORY_COMMON | frozenset({
+        "tools/remote/runners.py",
+    }),
+    "PW0": _FACTORY_COMMON | frozenset({
+        "tools/factory/console.html",
+        "tools/factory/serve.py",
+        "tools/factory/web.py",
+        "tools/remote/runners.py",
+    }),
+    "PS0": _FACTORY_COMMON | frozenset({
+        "tools/factory/console.html",
+        "tools/factory/recovery.py",
+        "tools/factory/serve.py",
+        "tools/factory/web.py",
+        "tools/remote/runners.py",
     }),
 }
 
@@ -83,7 +135,7 @@ def stage(repo_root, core, target_root, profile, version, platform, arch):
     copy_map = {core_rel: (core_src, 0o700)}
     for rel in ALLOWLISTS[profile]:
         src = _repo_file(repo, rel)
-        mode = 0o700 if rel == _LOCAL_REL else 0o600
+        mode = 0o700 if rel in _EXEC_RELS else 0o600
         copy_map[rel] = (src, mode)
 
     staged = tempfile.mkdtemp(prefix="payload-", dir=target)
@@ -515,7 +567,7 @@ def _scan_tree(root, expected_paths, core_rel):
                 if item.st_nlink != 1:
                     raise BundleError("installed tree contains a hard link")
                 expected_mode = (
-                    0o700 if rel == core_rel or rel == _LOCAL_REL else 0o600
+                    0o700 if rel == core_rel or rel in _EXEC_RELS else 0o600
                 )
                 if stat.S_IMODE(item.st_mode) != expected_mode:
                     raise BundleError("installed file mode mismatch")
