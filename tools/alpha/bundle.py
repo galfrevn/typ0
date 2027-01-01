@@ -98,6 +98,7 @@ ALLOWLISTS = {
         "tools/remote/runners.py",
     }),
     "PS0": _FACTORY_COMMON | frozenset({
+        "tools/factory/offboard.py",
         "tools/factory/console.html",
         "tools/factory/recovery.py",
         "tools/factory/serve.py",
