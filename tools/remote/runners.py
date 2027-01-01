@@ -747,6 +747,33 @@ class RunnerRegistry:
                 self._drop_pending(lease)
                 self._record_completed(lid)
 
+    def _status_of(self, lease):
+        grant = lease.grant
+        return LeaseStatus(
+            lease_id=grant.lease_id,
+            principal=grant.principal,
+            project=grant.project,
+            work_id=grant.work_id,
+            runner_id=grant.runner_id,
+            epoch=grant.epoch,
+            generation=grant.generation,
+            deadline_ns=grant.deadline_ns,
+            status=lease.status,
+            result_digest=lease.result_digest,
+        )
+
+    def status_for(self, lease_id):
+        """Return an immutable status for one lease.
+
+        Validate lease_id and raise Rejected when the lease is unknown.
+        """
+        if type(lease_id) is not str or len(lease_id) != 64:
+            raise Rejected("lease_id")
+        lease = self._leases.get(lease_id)
+        if lease is None:
+            raise Rejected("lease_id")
+        return self._status_of(lease)
+
     def status(self):
         """Return an immutable snapshot of every tracked lease.
 
@@ -756,21 +783,7 @@ class RunnerRegistry:
         through this result. Callers must treat the returned tuple of frozen
         records as read-only and must not retain references into mutable state.
         """
-        return tuple(
-            LeaseStatus(
-                lease_id=lease.grant.lease_id,
-                principal=lease.grant.principal,
-                project=lease.grant.project,
-                work_id=lease.grant.work_id,
-                runner_id=lease.grant.runner_id,
-                epoch=lease.grant.epoch,
-                generation=lease.grant.generation,
-                deadline_ns=lease.grant.deadline_ns,
-                status=lease.status,
-                result_digest=lease.result_digest,
-            )
-            for lease in self._leases.values()
-        )
+        return tuple(self._status_of(lease) for lease in self._leases.values())
 
     def confirm_bytes(self, grant, files):
         """Trusted host serializes access. Authenticate grant, validate files, confirm recomputed manifest."""

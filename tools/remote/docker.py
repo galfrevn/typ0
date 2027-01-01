@@ -224,16 +224,25 @@ def _cleanup(cid, name, owner):
 
 
 def _lease_status(registry, grant):
-    try:
-        statuses = registry.status()
-    except Exception as exc:
-        raise _Fail("status") from exc
     lease_id = getattr(grant, "lease_id", None)
-    matches = [item for item in statuses if getattr(item, "lease_id", None) == lease_id]
-    if len(matches) != 1:
+    status_for = getattr(registry, "status_for", None)
+    if status_for is not None:
+        try:
+            status = status_for(lease_id)
+        except Exception as exc:
+            raise _Fail("status") from exc
+    else:
+        try:
+            statuses = registry.status()
+        except Exception as exc:
+            raise _Fail("status") from exc
+        matches = [item for item in statuses if getattr(item, "lease_id", None) == lease_id]
+        if len(matches) != 1:
+            raise _Fail("lease")
+        status = matches[0]
+    if getattr(status, "lease_id", None) != lease_id:
         raise _Fail("lease")
-    status = matches[0]
-    keys = ("principal", "project", "runner_id", "epoch", "generation", "deadline_ns")
+    keys = ("principal", "project", "runner_id", "epoch", "generation", "work_id", "deadline_ns")
     if any(getattr(status, key, None) != getattr(grant, key, None) for key in keys):
         raise _Fail("lease")
     return status
@@ -243,6 +252,8 @@ def _require(registry, grant, wanted, deadline):
     if _now() >= deadline:
         raise _Fail("deadline")
     status = _lease_status(registry, grant)
+    if _now() >= deadline:
+        raise _Fail("deadline")
     if status.status != wanted:
         raise _Fail("lease state")
     return status

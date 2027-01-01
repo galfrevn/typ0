@@ -182,18 +182,27 @@ def _authorize(host_authorize, grant, host, port, user, known_hosts, identity):
 
 
 def _lease_status(registry, grant):
-    try:
-        statuses = registry.status()
-    except Exception as exc:
-        raise _Fail("status") from exc
     lease_id = getattr(grant, "lease_id", None)
-    matches = [
-        item for item in statuses
-        if getattr(item, "lease_id", None) == lease_id
-    ]
-    if len(matches) != 1:
+    status_for = getattr(registry, "status_for", None)
+    if status_for is not None:
+        try:
+            status = status_for(lease_id)
+        except Exception as exc:
+            raise _Fail("status") from exc
+    else:
+        try:
+            statuses = registry.status()
+        except Exception as exc:
+            raise _Fail("status") from exc
+        matches = [
+            item for item in statuses
+            if getattr(item, "lease_id", None) == lease_id
+        ]
+        if len(matches) != 1:
+            raise _Fail("lease")
+        status = matches[0]
+    if getattr(status, "lease_id", None) != lease_id:
         raise _Fail("lease")
-    status = matches[0]
     keys = (
         "principal", "project", "work_id", "runner_id", "epoch",
         "generation", "deadline_ns",
@@ -219,6 +228,7 @@ def _check_deadline(deadline):
 def _require(registry, grant, wanted, deadline):
     _check_deadline(deadline)
     status = _lease_status(registry, grant)
+    _check_deadline(deadline)
     if status.status != wanted:
         raise _Fail("lease state")
     return status

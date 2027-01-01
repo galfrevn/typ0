@@ -34,6 +34,7 @@ _DELEGATED = frozenset((
     "disconnect",
     "prove_teardown",
     "status",
+    "status_for",
     "confirm_bytes",
 ))
 
