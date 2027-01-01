@@ -37,3 +37,16 @@ A and B received identical first ticket prompts in round 1. After all 8 trials i
 B note text was repeated uniformly within each later round under regular-file, owner-only 0600, <=256-byte, and exact-content constraints. The sample is tiny and correlated by ticket, replicate, and round. No general claim is made. Status was ok and errors were empty. See [trial results](adaptive.json) and [reconciliation](adaptive-cost.json).
 
 Charges and token counts are exact as recorded. No inference efficiency claim is made. No human cost was measured.
+
+## Mediated transfer replication
+
+This is public synthetic development G11 MT1 against commit `4593a5e` on 2027-01-01 UTC with a 339864-byte core. The prompt manifest SHA256 `770d943411ca9312a33b84e37a222e53ff163426c9bf252b89346e5c09ae7e41` was frozen after offline checks. All 3 teacher headers used `deepseek/deepseek-v4.1-flash-1017` via PrimaLabs at 0.05/0.30 USD per million prompt/output tokens. Training used local synthesis and was then frozen. All 8 headless replies used `deepseek/deepseek-v4.1-flash-1214` via Baidu at 0.03/0.12 and matched Blood and independent register. Four new synthetic cases each ran once with and once without local match confirmation in alternating order and without retries. Local matched 4. F0 had no synthesis confirmation. S used a fixed confirmation line and no teacher bytes. F10 authorized each call three times. The independent F05 host meter read 311 microUSD after per-call rounding. The central nanodollar ledger reconciled all 11 receipts with zero outstanding. Teacher cost was 140977 nanodollars.
+
+| Condition | Runs | Tokens | Cost in nanodollars |
+|---|---|---|---|
+| F0 | 4 | 1013 | 82836 |
+| S | 4 | 1021 | 80577 |
+
+Runs were 3 teacher and 8 student. Tokens totaled 2797, with 1224 prompt and 1573 completion. Total charged was 304390 nanodollars and total cost was 0.0003043854 USD. See the [aggregate](mediated.json).
+
+Aggregate prior 0 means standalone replication. Prior pilots and adaptive costs above were separate. There is no study-wide savings, teacher strength or certification claim.
