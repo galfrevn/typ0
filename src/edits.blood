@@ -200,7 +200,7 @@ priv fn alike(text: str, old: str, fresh: str) -> Vec<Rep> {
             let to = real_at(text, at, r.to - r.from)
             r.from = at
             r.to = to
-            r.text = rebuild(text[at..to].clone(), old, fresh, text)
+            r.text = rebuild(text, at, to, old, fresh)
         }
         return out
     }
@@ -228,7 +228,7 @@ priv fn alike(text: str, old: str, fresh: str) -> Vec<Rep> {
         let from = if i > 0 { ends[i - 1] + 1 } else if text.starts_with("\u{feff}") { 3 } else { 0 }
         i += n
         let to = ends[i - 1]
-        let next = if core.is_empty() { "" } else { rebuild(text[from..to].clone(), lines, core, text) }
+        let next = if core.is_empty() { "" } else { rebuild(text, from, to, lines, core) }
         // Lines that go take their line end along.
         if core.is_empty() && old.ends_with("\n") && to < text.len() { to += 1 }
         out.push(Rep { from: from, to: to, text: next })
@@ -236,15 +236,15 @@ priv fn alike(text: str, old: str, fresh: str) -> Vec<Rep> {
     out
 }
 
-/// `fresh` as it belongs in place of `file`, which is alike to `old` line by line. Lines that the model did not change stay as the file has
-/// them, and changed lines keep the file's way to indent and its typographic marks.
-priv fn rebuild(file: str, old: str, fresh: str, text: str) -> str {
+/// Keep unchanged lines from the matched range, and preserve indentation and typography on changed lines.
+priv fn rebuild(text: str, from: u64, to: u64, old: str, fresh: str) -> str {
+    let file = text[from..to].clone()
     let have = file.split("\n")
     let was = old.split("\n")
     let next = fresh.split("\n")
     let indents: Vec<Indent> = []
     for i in 0..std.num.min(have.len(), was.len()) {
-        if !was[i].trim().is_empty() { indents.push(Indent { old: indent(was[i]), file: indent(have[i]) }) }
+        if !was[i].trim_view().is_empty() { indents.push(Indent { old: indent(was[i]), file: indent(have[i]) }) }
     }
     let units = (unit("$old\n$fresh"), unit(text))
     let pairs = app.diff.same_lines(old, fresh)

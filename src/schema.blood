@@ -64,41 +64,43 @@ pub fn extract(answer: str) -> str {
 priv fn is_json(text: str) -> bool { app.json.validate(text) is .None }
 
 /// Why `value` does not fit, or "".
-pub fn check(schema: str, value: str) -> str { fit(schema, schema, value, "the answer", 0, "") }
+pub fn check(schema: str, value: str) -> str { fit(schema, schema, 0, value, "the answer", "") }
 
 /// `refs` are the references that led here from the same value. One that comes again would go round for ever.
-priv fn fit(root: str, schema: str, value: str, at: str, depth: u64, refs: str) -> str {
+priv fn fit(root: str, schema: str, depth: u64, value: str, at: str, refs: str) -> str {
     if depth > MAX_DEPTH { return "$at is nested too deeply" }
     if schema == "false" { return "$at is not allowed" }
     let rules = fields(schema)
     for f in rules {
-        let why = broken(root, rules, f.0, f.1, value, at, depth + 1, refs)
+        let why = broken(root, rules, f, depth + 1, value, at, refs)
         if !why.is_empty() { return why }
     }
     ""
 }
 
 /// Why `value` breaks one rule, or "".
-priv fn broken(root: str, rules: Vec<(str, str)>, key: str, rule: str, value: str, at: str, depth: u64, refs: str) -> str {
+priv fn broken(root: str, rules: Vec<(str, str)>, field: (str, str), depth: u64, value: str, at: str, refs: str) -> str {
+    let key: view str = field.0
+    let rule: view str = field.1
     let why = ""
     let object = value.starts_with("{")
     let list = value.starts_with("[")
     if key == "$$ref" {
         if refs.contains(rule) { return "the schema leads from $rule back to itself, so $at cannot be checked" }
-        why = if resolve(root, string(rule)) is .Some(target) { fit(root, target, value, at, depth, "$refs$rule") } else { "the schema has no $rule" }
+        why = if resolve(root, string(rule)) is .Some(target) { fit(root, target, depth, value, at, "$refs$rule") } else { "the schema has no $rule" }
     } else if key == "type" {
-        let types: Vec<str> = if rule.starts_with("[") { app.json.items(rule) } else { [rule.clone()] }
-        why = "$at must be of type ${rule.replace("\"", "")}"
+        let types: Vec<str> = if rule.starts_with("[") { app.json.items(rule) } else { [rule.to_owned()] }
+        why = "$at must be of type ${field.1.replace("\"", "")}"
         for t in types { if has_type(value, string(t)) { why = "" } }
     } else if key == "enum" || key == "const" {
-        let choices: Vec<str> = if key == "enum" { app.json.items(rule) } else { [rule.clone()] }
+        let choices: Vec<str> = if key == "enum" { app.json.items(rule) } else { [rule.to_owned()] }
         why = "$at must be one of $rule"
         for v in choices { if same(v, value) { why = "" } }
     } else if key.ends_with("Of") {
         let good: u64 = 0
         let all = app.json.items(rule)
         for s in all {
-            let one = fit(root, s, value, at, depth, refs)
+            let one = fit(root, s, depth, value, at, refs)
             if one.is_empty() { good += 1 } else { why = one }
         }
         if key == "anyOf" && good > 0 || key == "oneOf" && good == 1 { why = "" }
@@ -106,17 +108,17 @@ priv fn broken(root: str, rules: Vec<(str, str)>, key: str, rule: str, value: st
     } else if key == "properties" && object {
         let have = fields(value)
         for p in fields(rule) {
-            if get(have, p.0) is .Some(v) { if why.is_empty() { why = fit(root, p.1, v, "$at.${p.0}", depth, "") } }
+            if get(have, p.0) is .Some(v) { if why.is_empty() { why = fit(root, p.1, depth, v, "$at.${p.0}", "") } }
         }
     } else if key == "required" && object {
         let have = fields(value)
         for name in app.json.items(rule) { if get(have, string(name)) is .None { why = "$at needs the field $name" } }
     } else if key == "additionalProperties" && object {
         let known = fields(get(rules, "properties") ?? "{}")
-        for f in fields(value) { if get(known, f.0) is .None && why.is_empty() { why = fit(root, rule, f.1, "$at.${f.0}", depth, "") } }
+        for f in fields(value) { if get(known, f.0) is .None && why.is_empty() { why = fit(root, rule, depth, f.1, "$at.${f.0}", "") } }
     } else if key == "items" && list {
         let have = app.json.items(value)
-        for i in 0..have.len() { if why.is_empty() { why = fit(root, rule, have[i], "$at[$i]", depth, "") } }
+        for i in 0..have.len() { if why.is_empty() { why = fit(root, rule, depth, have[i], "$at[$i]", "") } }
     } else if is_limit(key) {
         let n: Option<i64> = .None
         if key.ends_with("Items") { if list { n = .Some(app.json.items(value).len().to_i64() * 1_000_000) } }

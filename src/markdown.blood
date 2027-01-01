@@ -65,7 +65,6 @@ priv fn line_at(md: view str, at: u64) -> view str {
 
 /// The byte at `at`, 0 outside the text.
 @inline(never)
-@overflow(wrap)
 priv fn byte_at(s: view str, at: u64) -> u8 { if at < s.len() { s.byte(at) } else { 0 } }
 
 @inline(never)
@@ -87,11 +86,9 @@ priv fn until(s: view str, from: u64, set: view str) -> u64 {
 }
 
 @inline(never)
-@overflow(wrap)
 priv fn is_ws(c: u8) -> bool { c == ' ' || c == '\t' }
 
 @inline(never)
-@overflow(wrap)
 priv fn is_alnum(c: u8) -> bool { ((c | 32) >= 'a' && (c | 32) <= 'z') || (c >= '0' && c <= '9') }
 
 /// How many bytes from `from` on are `c`.
@@ -123,7 +120,6 @@ priv fn is_blank(line: view str) -> bool {
 
 /// The start of the first line that is not blank, or of a last one that may still grow.
 @inline(never)
-@overflow(wrap)
 priv fn skip_blank(md: view str, from: u64) -> u64 {
     let at = from
     while line_end(md, at) < md.len() && is_blank(line_at(md, at)) { at = next_line(md, at) }
@@ -157,7 +153,6 @@ priv fn spaces(n: u64) -> str {
 
 /// How many marks open or close a fence, 0 when the line does neither.
 @inline(never)
-@overflow(wrap)
 priv fn fence_run(line: view str) -> u64 {
     let i = leading_spaces(line)
     let c = byte_at(line, i)
@@ -206,7 +201,6 @@ priv fn next_pipe(s: view str, from: u64, to: u64) -> u64 {
 }
 
 @inline(never)
-@overflow(wrap)
 priv fn has_pipe(line: view str) -> bool { next_pipe(line, 0, line.len()) < line.len() }
 
 /// The cells of a table row, in the given styles.
@@ -282,7 +276,6 @@ priv fn parse_item(line: view str) -> Item {
 }
 
 @inline(never)
-@overflow(wrap)
 priv fn block_kind(md: view str, at: u64) -> Kind {
     let line = line_at(md, at)
     if fence_run(line) > 0 { return .Fence }
@@ -295,19 +288,16 @@ priv fn block_kind(md: view str, at: u64) -> Kind {
 }
 
 /// Whether a line without a quote mark goes on with the quote above it.
-@overflow(wrap)
 priv fn is_prose(line: view str) -> bool {
     !is_blank(line) && heading_level(line) == 0 && parse_item(line).text == 0 && fence_run(line) == 0 && !is_rule(line) && !has_pipe(line)
 }
 
 /// The first line of a block, in a table the one below its head.
-@overflow(wrap)
 priv fn body_start(md: view str, kind: Kind, at: u64) -> u64 { if kind is .Table { next_line(md, next_line(md, at)) } else { at } }
 
 /// Where a block ends, and whether that is final. `from` is its body_start, in a table any line below. With `live` the text may go on:
 /// then it stops at the last line as long as that one is open.
 @inline(never)
-@overflow(wrap)
 priv fn block_end(md: view str, kind: Kind, from: u64, live: bool) -> (u64, bool) {
     let at = from
     let prose = false
@@ -592,14 +582,14 @@ priv fn longest_word(s: view str) -> u64 {
 
 @inline(never)
 @overflow(wrap)
-priv fn border(columns: Vec<Column>, g: str, left: view str, mid: view str, right: view str) -> str {
+priv fn border(columns: Vec<Column>, g: str, joints: [str; 3]) -> str {
     let s = g.clone()
-    s.push(left)
+    s.push(joints[0])
     for i in 0..columns.len() {
-        if i > 0 { s.push(mid) }
+        if i > 0 { s.push(joints[1]) }
         add(mut s, "─", columns[i].width + 2)
     }
-    s.push(right)
+    s.push(joints[2])
     s
 }
 
@@ -665,7 +655,7 @@ priv fn table_rows(md: view str, from: u64, end: u64, cols: u64, mut out: Vec<st
         col.width += more
         spare -= more
     }
-    out.push(border(columns, g, "┌", "┬", "┐"))
+    out.push(border(columns, g, ["┌", "┬", "┐"]))
     for r in 0..rows.len() {
         let cells: Vec<Vec<str>> = []
         let height: u64 = 0
@@ -689,9 +679,9 @@ priv fn table_rows(md: view str, from: u64, end: u64, cols: u64, mut out: Vec<st
             }
             out.push(row)
         }
-        if r == 0 || r + 1 < rows.len() { out.push(border(columns, g, "├", "┼", "┤")) }
+        if r == 0 || r + 1 < rows.len() { out.push(border(columns, g, ["├", "┼", "┤"])) }
     }
-    out.push(border(columns, g, "└", "┴", "┘"))
+    out.push(border(columns, g, ["└", "┴", "┘"]))
 }
 
 // ---- inside a line
@@ -971,7 +961,6 @@ pub struct Live {
 pub fn Live.new() -> Live { Live {} }
 
 /// Appends the rows of a block, with an empty one between it and what is above.
-@overflow(wrap)
 priv fn append_block(mut out: Vec<str>, mut have: bool, move rows: Vec<str>) {
     if rows.len() == 0 { return }
     if have { out.push("") }
