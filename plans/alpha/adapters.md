@@ -94,7 +94,7 @@ Use the conformance registry. Each exact platform version requires independently
 | I14 | Local development conformance approved for Vim terminal integration only. Eight-hour evidence window. See [evidence](vim-evidence.json) and [review](vim-review.json). Other editors pending. External certification pending. |
 | R03 | Local standalone technical conformance only for single-process SHA-256 at revision `8c98809` with Docker 28.3.3 on Darwin arm64 and pinned cached Alpine 3.22 only. No release, installed profile, generic descendants, or external target. External certification pending. See [evidence](docker-evidence.json) and [review](docker-review.json). |
 | R04 | Pending |
-| R07 | local OpenSSH 10.2p1 config and process pipes. External certification pending. |
+| R07 | ssh-digest manual-local-only synthetic-offline-v1 conformance, exact snapshot-digest-v1 command on synthetic bytes via one-use 127.0.0.1 relay to OpenSSH 10.0p2 endpoint for Python 3.9 and 3.15, no host remote login, no general remote support. [evidence](ssh-evidence.json) [review](ssh-review.json) |
 | R08 | VM simulated only. External certification pending. |
 | R09 | injected Kubernetes with local kubectl 1.32.2. External certification pending. |
 | R10 | 12 injected Worker MCP checks. External certification pending. |

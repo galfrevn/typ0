@@ -45,3 +45,11 @@ The measurement used runtime version 3.15.2 on arm64 Darwin with pinned 28.3.3, 
 Trial 1 had one failed sample. Sampling made 18 attempts and produced 17 samples. Process sampling grouped processes by executable basename. PID sets were stable before and after each sample at 10 ms resolution. See the [measurements](docker-cost.json).
 
 For the digest job, process CPU ranges are backend 0.78-1.20 s, virtualization 20-30 ms, and VM 1.75-1.91 s. For the 1 s idle control, process CPU ranges are backend 10-20 ms, virtualization 0 ms, and VM 0-10 ms. Process RSS ranges are backend 939776-939952 KiB, virtualization 75696 KiB, and VM 1686352-1701680 KiB. The shared VM, backend, and virtualization wrapper process figures overlap. Summing them would double-count work.
+
+## SSH SHA-256 digest subsystem
+
+Limit use to one controlled single-file SHA-256 subsystem in `tools/remote/ssh.py` for `snapshot-digest-v1`. Validate one manifest entry, send bytes over SSH, and accept only the matching SHA-256 digest.
+
+Offline synthetic tests use OpenSSH in a disposable local container. One sleep child still ran inside after local termination. Confirmed container absence took 262 ms and 285 ms from cancellation.
+
+Use `verify_snapshot(..., defer_finalize=True)` because default immediate finalization would be unsafe here. Call `registry.verify_dedicated_claim` first. Invoke `registry.finalize_dedicated` only after verifying digest, cost receipt, authorization, and teardown proof bound to the exact instance. On revocation withhold the result, terminate, and verify descendants. Quarantine unknown state.
