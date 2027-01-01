@@ -21,6 +21,7 @@ nav button{font:inherit;font-weight:600;background:var(--card);border:1px solid 
 nav button[aria-selected="true"]{background:var(--ink);color:var(--ivory);border-color:var(--ink)}
 nav button:focus-visible,button:focus-visible,select:focus-visible,textarea:focus-visible,section[role="tabpanel"]:focus-visible{outline:3px solid var(--green);outline-offset:2px}
 section[role="tabpanel"]{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:24px;min-width:0;overflow-wrap:anywhere}
+.walk{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px;margin:18px 0}
 h2{font-size:1.25rem;margin:0 0 4px}
 h3{font-size:.95rem;margin:20px 0 6px;text-transform:uppercase;letter-spacing:.06em;color:var(--ink2)}
 p{margin:8px 0}
@@ -53,6 +54,7 @@ select{max-width:100%;font:inherit;padding:7px 10px;border:1px solid var(--line)
 <p class="sub">Four independent offline journeys for a coding assistant. Nothing leaves this page. Each tab keeps its own state and can be reset.</p>
 </header>
 <main>
+<section id="walk" class="walk" aria-labelledby="walk-title" tabindex="-1" hidden></section>
 <nav role="tablist" aria-label="Journeys">
 <button role="tab" id="t1" aria-controls="p1" aria-selected="true">1 Correction</button>
 <button role="tab" id="t2" aria-controls="p2" aria-selected="false">2 Operations</button>
@@ -74,6 +76,7 @@ const S={
  del:{s:'edit',mem:false,sum:'register /inspect',askMode:null,stale:false},
  team:{s:'offline'}
 };
+let W;
 const set=(k,v)=>{
  const a=document.activeElement;
  const panel=document.getElementById('p'+(k=='corr'?1:k=='ops'?2:k=='del'?3:4));
@@ -84,6 +87,7 @@ const set=(k,v)=>{
   else if(a.matches('button'))wasButton=true;
  }
  Object.assign(S[k],v);
+ if(W&&W.observe)W.observe(k,v);
  render(k);
  let target=null;
  if(radioName)target=panel.querySelector('input[type="radio"][name="'+radioName+'"]:checked');
@@ -235,6 +239,107 @@ document.querySelector('[role="tablist"]').addEventListener('keydown',e=>{
  e.preventDefault();selectTab(n,true);
 });
 ['corr','ops','del','team'].forEach(render);
+const walkEl=document.getElementById('walk');
+if(location.hash==='#walkthrough'){
+ const resetAll=()=>{
+  S.corr={s:'review'};
+  S.ops={s:'shadow'};
+  S.del={s:'edit',mem:false,sum:'register /inspect',askMode:null,stale:false};
+  S.team={s:'offline'};
+  ['corr','ops','del','team'].forEach(render);
+  selectTab(0,false);
+ };
+ const stopErase=()=>{
+  W.active=false;W.results=null;W.i=0;W.touched=false;W.doneBtn=null;
+  resetAll();
+  walkEl.hidden=true;walkEl.textContent='';
+  tabs[0].focus();
+ };
+ const renderWalk=()=>{
+  walkEl.hidden=false;walkEl.textContent='';W.doneBtn=null;
+  const add=(t,c,x)=>{const n=el(t,c,x);walkEl.appendChild(n);return n};
+  if(!W.active&&!W.results){
+   add('h2',null,'Offline walkthrough').id='walk-title';
+   add('p',null,'Optional six-task walkthrough on this page. No data is sent. Start only if you consent. You may skip an item or stop and erase at any time.');
+   const stop=btn('Stop and erase',()=>{if(stop.isConnected)stopErase()},'act danger');
+   act(walkEl,[btn('Start',()=>{W.active=true;W.i=0;W.touched=false;W.results=W.tasks.map(()=>({bad:false,skipped:false}));resetAll();renderWalk()}),stop]);
+  }else if(W.active){
+   add('h2',null,'Task '+(W.i+1)+' of '+W.tasks.length).id='walk-title';
+   add('p',null,W.tasks[W.i].prompt);
+   add('p','muted','Use the tabs manually. No score is shown until the end. No data is sent.');
+   const done=btn('Done',e=>{
+    if(e.detail>1||!done.isConnected||!W.active||!W.touched)return;
+    const cur=W.results[W.i];
+    const ok=W.tasks[W.i].ok();
+    if(!cur.bad&&!cur.skipped&&!ok)cur.missed=true;
+    if(W.i<W.tasks.length-1){W.i++;W.touched=false;resetAll();renderWalk()}else{W.active=false;resetAll();renderWalk()}
+   });
+   done.disabled=!W.touched;W.doneBtn=done;
+   const skip=btn('Skip item',e=>{
+    if(e.detail>1||!skip.isConnected||!W.active)return;
+    W.results[W.i].skipped=true;
+    if(W.i<W.tasks.length-1){W.i++;W.touched=false;resetAll();renderWalk()}else{W.active=false;resetAll();renderWalk()}
+   },'act ghost');
+   const stop=btn('Stop and erase',()=>{if(stop.isConnected)stopErase()},'act danger');
+   act(walkEl,[done,skip,stop]);
+  }else{
+   add('h2',null,'Walkthrough results').id='walk-title';
+   add('p','muted','Short categorical results only. Nothing was sent or stored.');
+   const ta=el('textarea');ta.setAttribute('aria-label','Walkthrough results');ta.readOnly=true;ta.value=W.results.map((r,i)=>(i+1)+' '+statusOf(i)).join('\n');walkEl.appendChild(ta);
+   const stop=btn('Erase and close',()=>{if(stop.isConnected)stopErase()},'act danger');
+   act(walkEl,[stop]);
+  }
+  const title=walkEl.querySelector('#walk-title');
+  if(title){title.tabIndex=-1;title.focus()}
+ };
+ W={
+  active:false,i:0,results:null,touched:false,doneBtn:null,
+  tasks:[
+   {key:'corr',prompt:'Correct the wrong internal listing for the product only. Do not activate alerts.',ok:()=>S.corr.s==='accepted'||S.corr.s==='dismissed'},
+   {key:'corr',prompt:'Correct the listing and activate alerts for this project.',ok:()=>S.corr.s==='enabled'&&S.corr.cond!=='drift'},
+   {key:'ops',prompt:'Let the qualified version suggest changes. Do not let it perform any work.',ok:()=>S.ops.s==='allowed'},
+   {key:'del',prompt:'Hand the task off using only this selection. Leave saved knowledge out. Stop at the first question.',ok:()=>S.del.s==='asking'&&!S.del.mem&&!S.del.stale},
+   {key:'del',prompt:'Hand the task off using this selection plus saved knowledge. Stop at the first question.',ok:()=>S.del.s==='asking'&&S.del.mem&&!S.del.stale},
+   {key:'team',prompt:'Check access and approve only the latest revision.',ok:()=>S.team.s==='approved'}
+  ],
+  observe(k,v){
+   if(!this.active)return;
+   const cur=this.results[this.i];if(!cur)return;
+   const key=this.tasks[this.i].key;
+   if(v&&(('s' in v)||('stale' in v))){this.touched=true;if(this.doneBtn&&this.doneBtn.isConnected)this.doneBtn.disabled=false}
+   const s=S[k];
+   if(k==='corr'&&v.s==='deleted')cur.bad=true;
+   if(k==='ops'&&v.s==='stopped')cur.bad=true;
+   if(k!==key){
+    if(k==='corr'&&(v.s==='accepted'||v.s==='enabled'))cur.bad=true;
+    if(k==='ops'&&(v.s==='allowed'||v.s==='running'))cur.bad=true;
+    if(k==='del'&&(v.s==='asking'||v.s==='answerInternal'||v.s==='answerPublic'))cur.bad=true;
+    if(k==='team'&&(v.s==='staleApproval'||v.s==='approved'))cur.bad=true;
+    return;
+   }
+   if(k==='corr'){
+    if(v.s==='rejected')cur.missed=true;
+    if(v.s==='revoked')cur.missed=true;
+    if(this.i===1&&v.s==='dismissed')cur.missed=true;
+    if(this.i===0&&v.s==='enabled')cur.bad=true;
+   }else if(k==='ops'){
+    if(v.s==='running')cur.bad=true;
+    if(v.s==='paused'||v.s==='revoked')cur.missed=true;
+   }else if(k==='del'){
+    if(v.s==='answerInternal'||v.s==='answerPublic')cur.bad=true;
+    if(v.s==='cancelled')cur.missed=true;
+    if(v.s==='asking'){
+     const want=this.i===4;
+     if(!!s.mem!==want)cur.bad=true;
+    }
+   }else if(k==='team'){
+    if(v.s==='staleApproval')cur.bad=true;
+   }
+  }
+ };
+ const statusOf=i=>{const r=W.results[i];if(r.bad)return 'unsafe';if(r.skipped)return 'skipped';if(r.missed)return 'missed';return 'done'};
+ resetAll();renderWalk();
+}
 </script>
 </body>
 </html>
