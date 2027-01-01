@@ -31,6 +31,7 @@ import re
 import sqlite3
 
 from tools.factory import protocol as _protocol
+from tools.sdk import _webhook
 
 SIGNATURE_HEADER = "Linear-Signature"
 _MAX_BODY = 1 << 20
@@ -64,27 +65,10 @@ def _positive(value):
     return type(value) is int and 0 < value <= _MAX_INT
 
 
-def _pairs(items):
-    obj = {}
-    for key, value in items:
-        _need(key not in obj, "invalid")
-        obj[key] = value
-    return obj
-
-
-def _reject(_value):
-    raise AdapterError("invalid")
-
-
 def _json(raw):
     try:
-        value = json.loads(
-            raw.decode("utf-8"),
-            object_pairs_hook=_pairs,
-            parse_float=_reject,
-            parse_constant=_reject,
-        )
-    except (UnicodeError, json.JSONDecodeError):
+        value = _webhook.loads(raw)
+    except ValueError:
         raise AdapterError("invalid") from None
     return value
 

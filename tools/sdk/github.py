@@ -25,20 +25,20 @@ from this host attestation, never from PR text or commit messages.
 reconcile_merge verifies a recorded merge from trusted current state.
 Immutable identity is project, job, PR number and merge SHA. The reverted flag may change.
 
-Limits: webhook bodies up to 1 MiB; list uses one page of 100. Ambiguous or
+Limits: webhook bodies up to 1 MiB; list uses one page of 2. Ambiguous or
 truncated list results remain uncertain and never trigger a PR POST retry.
 The SQLite ledger must be on an absolute private path controlled by the host.
 """
 import hashlib
 import hmac
 import json
-import math
 import os
 import re
 import sqlite3
 import stat
 import time
 from urllib.parse import quote, urlsplit
+from tools.sdk import _webhook
 
 MAX_BODY = 1 << 20
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
@@ -57,38 +57,6 @@ class ConnectorError(Exception):
 def _require(ok, code="invalid"):
     if not ok:
         raise ConnectorError(code)
-
-
-def _strict_json(text):
-    def _no_constant(value):
-        raise ValueError("constant")
-
-    def _no_dupes(pairs):
-        seen = set()
-        out = {}
-        for key, value in pairs:
-            if key in seen:
-                raise ValueError("duplicate")
-            seen.add(key)
-            out[key] = value
-        return out
-
-    value = json.loads(text, parse_constant=_no_constant,
-                       object_pairs_hook=_no_dupes)
-    _check_finite(value)
-    return value
-
-
-def _check_finite(value):
-    if isinstance(value, float):
-        if math.isnan(value) or math.isinf(value):
-            raise ValueError("non-finite")
-    elif isinstance(value, dict):
-        for item in value.values():
-            _check_finite(item)
-    elif isinstance(value, list):
-        for item in value:
-            _check_finite(item)
 
 
 def _private_parent(path):
@@ -286,7 +254,7 @@ class GitHubConnector:
     def _json(self, data):
         _require(type(data) is bytes and data, "indeterminate")
         try:
-            return _strict_json(data.decode("utf-8"))
+            return _webhook.loads(data)
         except (UnicodeError, ValueError):
             raise ConnectorError("indeterminate") from None
 
@@ -311,7 +279,7 @@ class GitHubConnector:
         _require(self._one_header(headers, "x-github-event") == event,
                  "unsupported")
         try:
-            payload = _strict_json(raw.decode("utf-8"))
+            payload = _webhook.loads(raw)
         except (UnicodeError, ValueError):
             raise ConnectorError("invalid") from None
         _require(type(payload) is dict, "invalid")
@@ -351,7 +319,9 @@ class GitHubConnector:
         _require(status == 200, "indeterminate")
         latest = self._json(data)
         _require(type(latest) is dict, "indeterminate")
-        _require(latest.get("id") == issue_id and latest.get("number") == number
+        _require(type(latest.get("id")) is int
+                 and type(latest.get("number")) is int
+                 and latest.get("id") == issue_id and latest.get("number") == number
                  and latest.get("state") == "open", "stale")
         repo_url = latest.get("repository_url")
         _require(type(repo_url) is str, "scope")
@@ -424,17 +394,18 @@ class GitHubConnector:
     def _find_pull(self, iid, rid, branch, base, sha):
         owner, _ = self._pin(iid, rid)
         query = {"state": "all", "head": owner + ":" + branch,
-                 "base": base, "per_page": 100}
+                 "base": base, "per_page": 2}
         status, headers, data = self._call(
             "GET", self._path(iid, rid, "/pulls"), query, None)
         _require(status == 200, "indeterminate")
-        items = self._json(data)
-        _require(type(items) is list, "indeterminate")
         if headers:
             for k in headers:
                 if (type(k) is not str or not k or k.lower() == "link"
-                        or any(c.isspace() for c in k)):
+                        or not k.isascii() or not k.isprintable()
+                        or ' ' in k):
                     return "uncertain", None
+        items = self._json(data)
+        _require(type(items) is list, "indeterminate")
         if not items:
             return "none", None
         if len(items) == 1 and self._pr_matches(items[0], rid, branch, base, sha):
