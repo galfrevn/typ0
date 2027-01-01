@@ -1,0 +1,467 @@
+"""Loopback-only authenticated local web service.
+
+Optional stdlib Python 3.9 server. Not launched automatically.
+
+make_server(api, tenant, project, queue, html, *, port=0)
+    Returns a bound HTTPServer (not started). Call serve_forever() yourself.
+
+Queue contract:
+    queue(credential, tenant, project, cursor, limit) -> dict
+    Performs live role checks and returns
+    {"jobs": [...], "cursor": int}
+    where each job is exactly
+    {"job_id": str, "job_revision": int, "state": str, "cost_microusd": int}.
+
+HTTP:
+    GET / -> trusted HTML with CSP (inline script/style allowed, no
+        external resources, connect-src 'self'), no cache, no CORS.
+    POST /v1/control -> protocol v1 control bytes (LF appended if missing),
+        TeamAPI.request result or {"error": "<error>"}.
+    POST /v1/queue -> JSON {"cursor": int}; queue result or
+        {"error": "<error>"}.
+    Both POSTs require exact Host and Origin matching
+    http://127.0.0.1:<port>, Authorization: Bearer <opaque ASCII>,
+    Content-Type: application/json, Content-Length. No transfer encoding.
+
+JS contract for the trusted HTML page:
+    Page origin is http://127.0.0.1:<port>. At runtime obtain an opaque
+    ASCII bearer token from the user; never embed it in the HTML.
+
+    Control:
+        fetch('/v1/control', {
+            method: 'POST',
+            headers: {'Authorization': 'Bearer ' + token,
+                      'Content-Type': 'application/json'},
+            body: JSON.stringify(record)
+        })
+        record is a valid protocol v1 control object: v=1, action, actor,
+        object_id, project_id, plus action fields (idempotency_key,
+        expected_revision, cursor, etc.). Success returns TeamAPI result;
+        failure returns {"error": "<code>"}.
+
+    Queue:
+        fetch('/v1/queue', {
+            method: 'POST',
+            headers: {'Authorization': 'Bearer ' + token,
+                      'Content-Type': 'application/json'},
+            body: JSON.stringify({cursor: cursorValue})
+        })
+        cursorValue is an integer 0..2**53-1. Success returns
+        {"jobs": [...], "cursor": <int>}.
+
+    Browser sends Host and Origin automatically; both must match
+    http://127.0.0.1:<port>. No cookies or credentials mode are used.
+    CSP permits inline script/style for this trusted page only and
+    restricts connect-src to 'self'. Do not use eval or external loads.
+"""
+
+import json
+import pathlib
+import threading
+
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+from . import protocol
+from .team import Denied, TeamAPI
+
+__all__ = ["make_server"]
+
+_MAX_CURSOR = protocol._MAX_INT
+_QUEUE_LIMIT = 6
+_MAX_BODY_CONTROL = protocol.MAX_LINE
+_MAX_BODY_QUEUE = 4096
+_MAX_JOBS = 6
+_MAX_THREADS = 8
+_TIMEOUT = 10
+_MAX_HTML = 512 * 1024
+_JOB_STATES = frozenset(
+    state
+    for states in protocol._EVENTS["job"].values()
+    for state in states.split()
+)
+
+_STATUS = {
+    "invalid": 400,
+    "limit": 400,
+    "version": 400,
+    "scope": 400,
+    "unsupported": 400,
+    "gap": 409,
+    "conflict": 409,
+    "stale": 409,
+    "denied": 403,
+    "expired": 401,
+    "indeterminate": 500,
+}
+
+_ERROR_CODES = frozenset(_STATUS)
+
+
+def _status(code):
+    return _STATUS.get(code, 400)
+
+
+def _safe_code(code):
+    return code if type(code) is str and code in _ERROR_CODES else "invalid"
+
+
+def _strict_json(data):
+    def pairs(p):
+        out = {}
+        for k, v in p:
+            if k in out:
+                raise ValueError
+            out[k] = v
+        return out
+
+    def bad(_):
+        raise ValueError
+
+    try:
+        return json.loads(
+            data.decode("utf-8"),
+            object_pairs_hook=pairs,
+            parse_constant=bad,
+        )
+    except (UnicodeError, json.JSONDecodeError, ValueError, RecursionError):
+        return None
+
+
+class _Server(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self, addr, handler, *, api, tenant, project, queue,
+                 html_bytes, max_threads=_MAX_THREADS):
+        self.api = api
+        self.tenant = tenant
+        self.project = project
+        self.queue = queue
+        self.html_bytes = html_bytes
+        self._sem = threading.Semaphore(max_threads)
+        super().__init__(addr, handler)
+
+    def process_request(self, request, client_address):
+        if not self._sem.acquire(blocking=False):
+            try:
+                request.sendall(
+                    b"HTTP/1.0 503 Service Unavailable\r\n"
+                    b"Content-Length: 0\r\n"
+                    b"Connection: close\r\n\r\n"
+                )
+            except OSError:
+                pass
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._sem.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._sem.release()
+
+    def handle_error(self, request, client_address):
+        pass
+
+
+class _Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.0"
+    timeout = _TIMEOUT
+
+    def version_string(self):
+        return "local"
+
+    def log_message(self, *args):
+        pass
+
+    def handle(self):
+        self.close_connection = True
+        self.handle_one_request()
+
+    def _port(self):
+        return self.server.server_address[1]
+
+    def _host(self):
+        return "127.0.0.1:%d" % self._port()
+
+    def _origin(self):
+        return "http://127.0.0.1:%d" % self._port()
+
+    def _loopback(self):
+        return self.client_address[0] == "127.0.0.1"
+
+    def _has_duplicate_headers(self):
+        return any(
+            len(self.headers.get_all(name, ())) > 1
+            for name in ("Host", "Authorization", "Content-Length",
+                         "Content-Type", "Origin")
+        )
+
+    def _header(self, name):
+        values = self.headers.get_all(name, ())
+        return values[0] if len(values) == 1 else None
+
+    def _host_ok(self):
+        return self._header("Host") == self._host()
+
+    def _origin_ok(self):
+        return self._header("Origin") == self._origin()
+
+    def _credential(self):
+        auth = self._header("Authorization")
+        if auth is None or not auth.startswith("Bearer "):
+            return None
+        token = auth[7:]
+        if not (1 <= len(token) <= 4096):
+            return None
+        for ch in token:
+            o = ord(ch)
+            if o < 0x21 or o > 0x7E:
+                return None
+        return token
+
+    def _read_body(self, length):
+        if length == 0:
+            return b""
+        chunks = []
+        remaining = length
+        while remaining > 0:
+            chunk = self.rfile.read(remaining)
+            if not chunk:
+                return None
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        return b"".join(chunks)
+
+    def _send_json(self, obj, status=200):
+        try:
+            body = json.dumps(
+                obj, separators=(",", ":"), ensure_ascii=False
+            ).encode("utf-8")
+        except (TypeError, ValueError):
+            body = b'{"error":"indeterminate"}'
+            status = 500
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+        self.send_header("Pragma", "no-cache")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _error(self, code, status=None):
+        code = _safe_code(code)
+        if status is None:
+            status = _status(code)
+        self._send_json({"error": code}, status)
+
+    def _send_html(self):
+        body = self.server.html_bytes
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+        self.send_header("Pragma", "no-cache")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header(
+            "Content-Security-Policy",
+            "default-src 'none'; script-src 'unsafe-inline'; "
+            "style-src 'unsafe-inline'; connect-src 'self'; "
+            "img-src 'self' data:; base-uri 'none'; "
+            "form-action 'none'; frame-ancestors 'none'",
+        )
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        if not self._loopback():
+            self._error("denied", 403)
+            return
+        if self._has_duplicate_headers():
+            self._error("invalid", 400)
+            return
+        if not self._host_ok():
+            self._error("invalid", 400)
+            return
+        if self.path != "/":
+            self._error("invalid", 404)
+            return
+        self._send_html()
+
+    def do_POST(self):
+        if not self._loopback():
+            self._error("denied", 403)
+            return
+        if self._has_duplicate_headers():
+            self._error("invalid", 400)
+            return
+        if not self._host_ok() or not self._origin_ok():
+            self._error("invalid", 400)
+            return
+        path = self.path
+        if path not in ("/v1/control", "/v1/queue"):
+            self._error("invalid", 404)
+            return
+        if "Transfer-Encoding" in self.headers:
+            self._error("invalid", 400)
+            return
+        ctype = self._header("Content-Type")
+        if ctype is None:
+            self._error("invalid", 400)
+            return
+        if ctype.split(";", 1)[0].strip().lower() != "application/json":
+            self._error("invalid", 400)
+            return
+        clen = self._header("Content-Length")
+        if clen is None or not (1 <= len(clen) <= 16):
+            self._error("invalid", 400)
+            return
+        if any(ch < "0" or ch > "9" for ch in clen):
+            self._error("invalid", 400)
+            return
+        length = int(clen)
+        max_len = _MAX_BODY_CONTROL if path == "/v1/control" else _MAX_BODY_QUEUE
+        if length > max_len:
+            self._error("limit", 400)
+            return
+        body = self._read_body(length)
+        if body is None:
+            self._error("invalid", 400)
+            return
+        credential = self._credential()
+        if credential is None:
+            self._error("denied", 403)
+            return
+        if path == "/v1/control":
+            self._handle_control(credential, body)
+        else:
+            self._handle_queue(credential, body)
+
+    def _handle_control(self, credential, body):
+        line = body
+        if not line.endswith(b"\n"):
+            line += b"\n"
+        try:
+            result = self.server.api.request(
+                credential, self.server.tenant, self.server.project, line
+            )
+        except Denied:
+            self._error("denied", 403)
+            return
+        except protocol.ProtocolError as exc:
+            self._error(exc.code)
+            return
+        except Exception:
+            self._error("indeterminate", 500)
+            return
+        self._send_json(result, 200)
+
+    def _handle_queue(self, credential, body):
+        req = _strict_json(body)
+        if type(req) is not dict or set(req.keys()) != {"cursor"}:
+            self._error("invalid", 400)
+            return
+        cursor = req["cursor"]
+        if type(cursor) is not int or cursor < 0 or cursor > _MAX_CURSOR:
+            self._error("invalid", 400)
+            return
+        try:
+            result = self.server.queue(
+                credential, self.server.tenant, self.server.project,
+                cursor, _QUEUE_LIMIT,
+            )
+        except Denied:
+            self._error("denied", 403)
+            return
+        except protocol.ProtocolError as exc:
+            self._error(exc.code)
+            return
+        except Exception:
+            self._error("indeterminate", 500)
+            return
+        clean = self._clean_queue(result, cursor)
+        if clean is None:
+            self._error("indeterminate", 500)
+            return
+        self._send_json(clean, 200)
+
+    @staticmethod
+    def _clean_queue(result, request_cursor):
+        if type(result) is not dict:
+            return None
+        if set(result.keys()) != {"jobs", "cursor"}:
+            return None
+        cursor = result["cursor"]
+        if (type(cursor) is not int or cursor < request_cursor
+                or cursor > _MAX_CURSOR):
+            return None
+        jobs_in = result["jobs"]
+        if type(jobs_in) is not list or len(jobs_in) > _MAX_JOBS:
+            return None
+        if jobs_in and cursor <= request_cursor:
+            return None
+        jobs = []
+        for job in jobs_in:
+            if type(job) is not dict:
+                return None
+            if set(job.keys()) != {
+                "job_id", "job_revision", "state", "cost_microusd"
+            }:
+                return None
+            job_id = job["job_id"]
+            job_revision = job["job_revision"]
+            state = job["state"]
+            cost = job["cost_microusd"]
+            if not (type(job_id) is str and protocol._id(job_id)):
+                return None
+            if not (type(job_revision) is int and 0 < job_revision <= _MAX_CURSOR):
+                return None
+            if type(state) is not str or state not in _JOB_STATES:
+                return None
+            if not (type(cost) is int and 0 <= cost <= _MAX_CURSOR):
+                return None
+            jobs.append({
+                "job_id": job_id,
+                "job_revision": job_revision,
+                "state": state,
+                "cost_microusd": cost,
+            })
+        return {"jobs": jobs, "cursor": cursor}
+
+
+def make_server(api, tenant, project, queue, html, *, port=0):
+    """Create a bound loopback server. Not started automatically."""
+    if not isinstance(api, TeamAPI):
+        raise ValueError("api must be TeamAPI")
+    if not (type(tenant) is str and protocol._id(tenant)
+            and type(project) is str and protocol._id(project)):
+        raise ValueError("invalid tenant or project")
+    if not callable(queue):
+        raise ValueError("queue must be callable")
+    if type(port) is not int or port < 0 or port > 65535 or port == 80:
+        raise ValueError("invalid port")
+    if isinstance(html, (str, pathlib.Path)):
+        with pathlib.Path(html).open("rb") as handle:
+            html_bytes = handle.read(_MAX_HTML + 1)
+    elif type(html) is bytes:
+        html_bytes = html
+    else:
+        raise ValueError("invalid html")
+    if len(html_bytes) > _MAX_HTML:
+        raise ValueError("invalid html")
+    return _Server(
+        ("127.0.0.1", port),
+        _Handler,
+        api=api,
+        tenant=tenant,
+        project=project,
+        queue=queue,
+        html_bytes=html_bytes,
+    )
