@@ -16,10 +16,13 @@ Policy:
   directory with no group or world mode bits, disjoint from the project tree.
   Configuration must be outside the project tree.
 - Backend preprovision requires a private service root and private tenant and
-  project directories named by UTF-8 hex. authority.sqlite must be in service_root.
-  queue.sqlite and inbox.sqlite must be in the project directory. Each directory
-  must be current-user owned with no group or world bits. Each file must be
-  current-user owned regular single-link with no group or world bits.
+  project directories named by UTF-8 hex. authority.sqlite must be in
+  service_root. queue.sqlite, inbox.sqlite and journal.sqlite must be in the
+  project directory. Each directory must be current-user owned with no group
+  or world bits. Each file must be current-user owned regular single-link
+  with no group or world bits. Before returning read data, verify the same
+  role and pin current backend directories and files by dev and ino on top
+  of permission checks.
 - No project configuration, network, shell, server start, inference, or
   coordinator credential is used. Token is never displayed.
 - Every operation re-reads and compares the immutable configuration and
@@ -312,16 +315,18 @@ def _check_private_dir(path):
 
 
 def _check_backend_files(service_root, tenant, project):
-    _check_private_dir(service_root)
+    service_st = _check_private_dir(service_root)
     tenant_dir = os.path.join(service_root, tenant.encode("utf-8").hex())
-    _check_private_dir(tenant_dir)
+    tenant_st = _check_private_dir(tenant_dir)
     project_dir = os.path.join(tenant_dir, project.encode("utf-8").hex())
-    _check_private_dir(project_dir)
+    project_st = _check_private_dir(project_dir)
     paths = (
         os.path.join(service_root, "authority.sqlite"),
         os.path.join(project_dir, "queue.sqlite"),
         os.path.join(project_dir, "inbox.sqlite"),
+        os.path.join(project_dir, "journal.sqlite"),
     )
+    files = []
     for path in paths:
         try:
             st = os.lstat(path)
@@ -334,6 +339,13 @@ def _check_backend_files(service_root, tenant, project):
             or stat.S_IMODE(st.st_mode) & 0o077
         ):
             raise Denied("denied")
+        files.append((st.st_dev, st.st_ino))
+    return (
+        (service_st.st_dev, service_st.st_ino),
+        (tenant_st.st_dev, tenant_st.st_ino),
+        (project_st.st_dev, project_st.st_ino),
+        tuple(files),
+    )
 
 
 def _authenticate_request(service, token, tenant, actor, project):
@@ -373,11 +385,11 @@ class _Admission:
             or credential != cfg["token"]
         ):
             raise Denied("denied")
-        _authenticate_request(
-            host._service, credential, cfg["tenant"], cfg["actor"],
-            cfg["project"]
-        )
-        return host._service.request(credential, tenant, project, wire)
+        role = host._authorize()
+        result = host._service.request(credential, tenant, project, wire)
+        if type(result) is dict and host._authorize() != role:
+            raise Denied("denied")
+        return result
 
 
 class _Host:
@@ -395,7 +407,7 @@ class _Host:
             self._config, request_cwd, self._config_path
         )
         self._root_id = (root_st.st_dev, root_st.st_ino)
-        _check_backend_files(
+        self._backend = _check_backend_files(
             self._config["service_root"],
             self._config["tenant"],
             self._config["project"],
@@ -430,15 +442,26 @@ class _Host:
             )
             if (root_st.st_dev, root_st.st_ino) != self._root_id:
                 raise Denied("denied")
-            _check_backend_files(
+            backend = _check_backend_files(
                 self._config["service_root"],
                 self._config["tenant"],
                 self._config["project"],
             )
+            if backend != self._backend:
+                raise Denied("denied")
         except Denied:
             raise
         except Exception:
             raise Denied("denied") from None
+
+    def _authorize(self):
+        cfg = self._config
+        auth = _authenticate_request(
+            self._service, cfg["token"], cfg["tenant"], cfg["actor"],
+            cfg["project"]
+        )
+        self._guard()
+        return auth[2]
 
     def _resolve(self, ref):
         self._guard()
@@ -452,13 +475,13 @@ class _Host:
         cfg = self._config
         if project != cfg["project"] or actor != cfg["actor"]:
             raise Denied("denied")
-        _authenticate_request(
-            self._service, cfg["token"], cfg["tenant"], cfg["actor"],
-            cfg["project"]
-        )
-        return self._service.queue(
+        role = self._authorize()
+        result = self._service.queue(
             cfg["token"], cfg["tenant"], cfg["project"], cursor, limit
         )
+        if self._authorize() != role:
+            raise Denied("denied")
+        return result
 
 
 def _resolver(cwd):
