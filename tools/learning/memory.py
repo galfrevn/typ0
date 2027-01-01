@@ -51,8 +51,6 @@ import re
 import time
 from collections.abc import Mapping
 
-from tools.factory.product import Effect
-
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
 _HEX = re.compile(r"[0-9a-f]{64}")
 _GEN = re.compile(r"[1-9][0-9]*")
@@ -307,6 +305,7 @@ class Memory:
         return e
 
     def _ev_effect(self, reference):
+        from tools.factory.product import Effect
         effect = self._resolve("effect", reference)
         self._need(type(effect) is Effect)
         return effect, _effect_digest(effect)

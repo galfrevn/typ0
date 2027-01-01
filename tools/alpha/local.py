@@ -774,7 +774,7 @@ def _freeze(value):
     return value
 
 
-def _make_memory_resolve(route, digest, effect_type):
+def _make_memory_resolve(route, digest):
     def resolve(kind, reference):
         try:
             if kind not in (
@@ -792,6 +792,7 @@ def _make_memory_resolve(route, digest, effect_type):
             if not isinstance(item, dict):
                 return None
             if kind == "effect":
+                from tools.factory.product import Effect
                 if item["kind"] == "accepted":
                     sample = item["sample"]
                     sample_tuple = (
@@ -799,7 +800,7 @@ def _make_memory_resolve(route, digest, effect_type):
                     )
                 else:
                     sample_tuple = None
-                return effect_type(
+                return Effect(
                     kind=item["kind"],
                     fact_id=item["fact_id"],
                     sample=sample_tuple,
@@ -844,11 +845,10 @@ def _make_handler(route, digest, component):
         from tools.learning.capture import Capture
         from tools.learning.versions import Versions
         from tools.learning.memory import Memory
-        from tools.factory.product import Effect
 
         low = _make_low_auth(route, digest)
         high = _make_high_auth(route, digest)
-        resolve = _make_memory_resolve(route, digest, Effect)
+        resolve = _make_memory_resolve(route, digest)
         capture = Capture(route["capture"], route["project"], low)
         versions = Versions(route["versions"], route["project"], low)
         memory = Memory(
