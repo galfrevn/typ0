@@ -108,3 +108,17 @@ All five candidates include the factory host and use the same private config rul
 | PT0 | PF0 common allowlist plus remote runner | Stage fresh PT0 target, verify, reconcile remote runner effects, keep prior PT0 artifact and manifest, then switch. | PF0 support plus remote runner. | Same removal steps. |
 | PW0 | PF0 common allowlist plus web console, web service and remote runner | Stage fresh PW0 target, verify, reconcile web console and remote runner effects, keep prior PW0 artifact and manifest, then switch. | PF0 support plus web console and remote runner. | Same removal steps. |
 | PS0 | PF0 common allowlist plus web console, recovery, web service and remote runner | Stage fresh PS0 target, verify, reconcile recovery and web effects, keep prior PS0 artifact and manifest, then switch. | PF0 support plus web console, recovery and remote runner. | Same removal steps. Recovery host attestation obligations remain. |
+
+## Staging at 419d8ad
+
+Historical staging pass on worktree 419d8ad before the web hook. Outputs were identical under CPython 3.9.6 and 3.15.2 on Darwin arm64. Each interpreter ran 100 tests total. Tests are unittest counts by module.
+
+| Profile | Files | Payload bytes | Manifest bytes | Tests | Modules |
+|---|---:|---:|---:|---:|---|
+| PF0 | 24 | 639904 | 3348 | 23 | g05.py 9, servicetest.py 14 |
+| PF1 | 29 | 698587 | 4039 | 9 | g06.py 9 |
+| PT0 | 25 | 670283 | 3484 | 36 | g05.py 9, R05-final.py 5, R05-upgrade.py 8, servicetest.py 14 |
+| PW0 | 28 | 773267 | 3891 | 14 | servicetest.py 14 |
+| PS0 | 30 | 798165 | 4166 | 18 | R06-power.py 18 |
+
+Staging used isolated roots, minimal sys.path, a separate test temp for the PT0 v2 fixture and temporary installation. Corruption and wrong version were rejected. Pre and post verification passed. PF1 uses only the pre-existing local toolchain. This snapshot has no live HTTP tests, no signatures, no release and no clean machine certification. See [results](staging.json).
