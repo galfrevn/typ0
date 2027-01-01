@@ -1248,6 +1248,7 @@ class Service:
                 raise protocol.ProtocolError("conflict") from None
             if quiesced is not True:
                 raise protocol.ProtocolError("conflict")
+            self._api._require_admin(credential, tenant, project)
             try:
                 fd = os.open(
                     str(marker),
@@ -1308,7 +1309,12 @@ class Service:
                     raise protocol.ProtocolError("conflict") from None
                 if quiesced is not True:
                     raise protocol.ProtocolError("conflict")
-                return backend.purge()
+                self._api._require_admin(credential, tenant, project)
+                return backend.purge(
+                    lambda: self._api._require_admin(
+                        credential, tenant, project
+                    )
+                )
         self._resolve(tenant, project)
         with self._coordinator_lock(tenant, project):
             return self._api.admin_purge(credential, tenant, project)

@@ -8,6 +8,7 @@ and tombstones are enforced by the store. This module exports aggregate
 metadata only, never payloads or identifiers, and never restores or deletes.
 """
 
+import contextlib
 import hashlib
 import os
 import pathlib
@@ -313,6 +314,7 @@ class Recovery:
             raise RecoveryError("audit") from None
         _require(result is True, "audit")
 
+    @contextlib.contextmanager
     def _store_lock(self, scope):
         lock = getattr(self._store, "lock", None)
         _require(callable(lock), "lock")
@@ -322,7 +324,11 @@ class Recovery:
             raise RecoveryError("lock") from None
         _require(hasattr(manager, "__enter__")
                  and hasattr(manager, "__exit__"), "lock")
-        return manager
+        ok = False
+        with manager:
+            yield
+            ok = True
+        _require(ok, "lock suppressed")
 
     def _store_save(self, scope, record):
         save = getattr(self._store, "save", None)
@@ -381,10 +387,14 @@ class Recovery:
                     "inbox": metadata["inbox"],
                     "journal": metadata["journal"],
                 }
+                self._require_quiesced(tenant, project)
+                _require_admin(self._service, credential, tenant, project)
                 seq = self._store_save(scope, record)
                 self._audit({"action": "recovery.checkpoint.done",
                              "scope": scope, "seq": seq})
-                return seq
+        self._require_quiesced(tenant, project)
+        _require_admin(self._service, credential, tenant, project)
+        return seq
 
     def verify_restore(self, credential, tenant, project):
         _require(_valid_id(tenant) and _valid_id(project), "id")
@@ -431,4 +441,6 @@ class Recovery:
                 _require(retired is True, "retirement")
                 self._audit({"action": "recovery.verify.done",
                              "scope": scope, "seq": seq})
-                return True
+        self._require_quiesced(tenant, project)
+        _require_admin(self._service, credential, tenant, project)
+        return True

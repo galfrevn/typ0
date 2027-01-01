@@ -33,10 +33,17 @@ class Offboard:
         except RecoveryError:
             raise OffboardError("audit") from None
 
+    def _check_admin(self, credential, tenant, project):
+        try:
+            _r._require_admin(self._service, credential, tenant, project)
+        except RecoveryError:
+            raise OffboardError("check") from None
+
     def _check(self, credential, tenant, project):
         try:
             _r._require_admin(self._service, credential, tenant, project)
             self._rec._require_quiesced(tenant, project)
+            _r._require_admin(self._service, credential, tenant, project)
         except RecoveryError:
             raise OffboardError("check") from None
 
@@ -151,6 +158,7 @@ class Offboard:
                     tomb = {"v": _VERSION, "region": self._region, "scope": scope,
                             "tombstone": True, "state": "retired",
                             "checkpoint_seq": checkpoint_seq}
+                    self._check_admin(credential, tenant, project)
                     saved = self._rec._store_save(scope, tomb)
                     _require(saved > seq, "evidence")
                     sseq, srec = self._rec._store_latest(scope)
@@ -185,6 +193,7 @@ class Offboard:
                              "physical_files": "retained",
                              "external_backups": "not_erased",
                              "authority_accounting": "persists"})
+        self._check_admin(credential, tenant, project)
         return {"scope": scope, "checkpoint_seq": checkpoint_seq,
                 "tombstone_seq": tombstone_seq, "state": "retired",
                 "managed_service": "purged", "physical_files": "retained",

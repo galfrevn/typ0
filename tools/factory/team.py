@@ -427,7 +427,9 @@ class TeamBackend:
             )
             return True
 
-    def purge(self):
+    def purge(self, authorize=None):
+        if authorize is not None and not callable(authorize):
+            raise protocol.ProtocolError("unsupported")
         db, state = self._open()
         with contextlib.closing(db):
             pass
@@ -453,6 +455,13 @@ class TeamBackend:
             raise Denied("denied") from None
         if type(retired) is not bool or retired is not True:
             raise protocol.ProtocolError("conflict")
+        if authorize is not None:
+            try:
+                allowed = authorize()
+            except Exception:
+                raise Denied("denied") from None
+            if allowed is not True:
+                raise Denied("denied")
         with self._tx((1,)) as db:
             row = db.execute(
                 "SELECT state FROM meta WHERE tenant=? AND project=?",
@@ -525,6 +534,12 @@ class TeamAPI:
             raise Denied("denied")
         return actor, role
 
+    def _require_admin(self, credential, tenant, project):
+        _actor, role = self._authenticate_request(credential, tenant, project)
+        if role != "admin":
+            raise Denied("denied")
+        return True
+
     def _resolve_backend(self, tenant, project):
         try:
             backend = self._resolve(tenant, project)
@@ -582,11 +597,11 @@ class TeamAPI:
         return backend.revoke()
 
     def admin_purge(self, credential, tenant, project):
-        actor, role = self._authenticate_request(credential, tenant, project)
-        if role != "admin":
-            raise Denied("denied")
+        self._require_admin(credential, tenant, project)
         backend = self._resolve_backend(tenant, project)
-        return backend.purge()
+        return backend.purge(
+            lambda: self._require_admin(credential, tenant, project)
+        )
 
     def admin_delete(self, credential, tenant, project):
         return self.admin_purge(credential, tenant, project)
