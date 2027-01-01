@@ -121,7 +121,7 @@ def _verify_obj(obj, cid, name, owner):
         raise _Fail("ownership")
 
 
-def _verify_created(obj, cid, name, owner, image_id):
+def _verify_created(obj, cid, name, owner, image_id, *, retiring=False):
     _verify_obj(obj, cid, name, owner)
     if obj.get("Image") != image_id:
         raise _Fail("image")
@@ -145,11 +145,15 @@ def _verify_created(obj, cid, name, owner, image_id):
         raise _Fail("capdrop")
     if host.get("CapAdd") not in (None, []):
         raise _Fail("capadd")
-    if host.get("PidsLimit") != 64:
+    pids = host.get("PidsLimit")
+    if type(pids) is not int or (pids != 1 and not (retiring and pids == 64)):
         raise _Fail("pids")
-    if host.get("Memory") != 64 * 1024 * 1024:
+    memory = host.get("Memory")
+    memory_swap = host.get("MemorySwap")
+    expected = 8 * 1024 * 1024 if pids == 1 else 64 * 1024 * 1024
+    if type(memory) is not int or memory != expected:
         raise _Fail("memory")
-    if host.get("MemorySwap") != 64 * 1024 * 1024:
+    if type(memory_swap) is not int or memory_swap != expected:
         raise _Fail("memory swap")
     if host.get("NanoCpus") != 500_000_000:
         raise _Fail("cpu")
@@ -340,9 +344,9 @@ def verify_snapshot(image_id, registry, grant, snapshot, *, cost=None, journal=N
                 "--user", "65534:65534",
                 "--cap-drop", "ALL",
                 "--security-opt", "no-new-privileges",
-                "--pids-limit", "64",
-                "--memory", "64m",
-                "--memory-swap", "64m",
+                "--pids-limit", "1",
+                "--memory", "8m",
+                "--memory-swap", "8m",
                 "--cpus", "0.5",
                 "--pull", "never",
                 "--entrypoint", "/bin/busybox",
@@ -474,7 +478,7 @@ def retire_snapshot(image_id, name, owner, cid):
         raise _Fail("server version")
     obj = _inspect(cid, deadline)
     if obj is not None:
-        _verify_created(obj, cid, name, owner, image_id)
+        _verify_created(obj, cid, name, owner, image_id, retiring=True)
         config = obj.get("Config") or {}
         if config.get("Image") != image_id:
             raise _Fail("image")
