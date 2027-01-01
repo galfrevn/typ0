@@ -1,0 +1,31 @@
+# Alpha core
+
+Historical [internal preview](preview.html) is the previous snapshot only.
+
+Native control tuning on 2027-01-01 Darwin arm64 Blood 0.0.26. Each experiment used 31 warm alternating pairs after one warm-up per binary. Every sample recorded zero children. Results are raw observations only. No speed or percentile claim.
+
+| Item | Record |
+|---|---|
+| Baseline before Alpha | 337960 bytes |
+| Previous Alpha | 340328 bytes |
+| Rejected candidate | Withholding inlining grew to 340464 bytes |
+| Selected candidate | Reverse slash env check order to avoid unnecessary lookups, remove two forced non-inlining annotations, reuse length conversion, retain 4096 read to avoid extra reads |
+| Rebuild | 339392 bytes, identical rebuild, SHA256 86fb654e602a76e26f5294ca94186d3273163fa805cd4e5859e1554e07d4c017 |
+| Raw | 1009352 |
+| Checks | 484 smoke and 7 PTY checks passed |
+
+| Comparison | Condition | A vs B | p50 A vs B ms | p95 A vs B ms | Median paired ms | Notes |
+|---|---|---|---|---|---|---|
+| 1 | Concurrent with smoke | Original vs selected | 3.411 vs 3.294 | 4.805 vs 4.726 | -0.005 | |
+| 2 | No concurrent smoke | Original vs selected | 3.390 vs 3.379 | 4.856 vs 6.859 | +0.126 | Two selected outliers 6.859 and 8.216ms |
+| 3 | | Prior Alpha vs selected | 3.753 vs 4.310 | 5.273 vs 5.024 | -0.012 | Median idle RSS both 2195456 |
+
+Median RSS for comparisons 1 and 2, original vs selected, was 2473984 vs 2195456.
+
+Recorded regressions. Selected size was 339392 bytes against baseline 337960. Candidate withholding inlining grew to 340464 and was rejected. Comparison 2 recorded selected p95 6.859ms with selected outliers 6.859 and 8.216ms and median paired +0.126ms. Comparison 3 recorded selected p50 4.310ms against prior Alpha 3.753ms.
+
+| PA record | Value |
+|---|---|
+| PA0 PA1 PA2 payload staging bytes excluding dependencies and manifests | 339392, 442338, 498632 |
+| PA1 latest review | 141.410ms incl PTY |
+| PA2 active observation | 24084480 RSS |
