@@ -11,3 +11,17 @@ Recover requires host-supplied exact whole-term retirement evidence before pendi
 The host owns durable persistence, multi-process and authority serialization, callback implementations, result verification, network transport, byte content transfer, isolation, runner execution and durable inventory.
 
 Provisioning must be serialized offline. Do not use a root until initialization is acknowledged. If interrupted before any work is served, quarantine the partial root. Independently verify through host inventory that it was never activated. Provision a fresh root at a new absolute path only for a provably new authority. If activation or authority status is uncertain, block. Do not repair empty or corrupt state, resume an unknown root, or reset an epoch. Restore correct durable state under an external monotonic floor and reconcile before proceeding.
+
+## Local Docker digest recovery
+
+Optional dedicated local Docker digest lifecycle. Not in staged PT0.
+
+Use the same single root for both initialize calls. Call `authority.initialize(root)` first, then `retirement.initialize(root)`. Offline initialization is allowed only for a brand new authority. Do not use offline initialization for an existing authority or as a reset.
+
+Use the pinned installed image with local Docker 28.3.3 only. Use `Authority` as the registry with `store = retirement.Retirement(root, image_id)`. When calling `verify_snapshot`, pass `journal=store.record`. Permit one job per epoch. Keep the journal durable and satisfy the verifier checks before any recovery action.
+
+Recover with `authority.recover(root, lambda epoch: store.retire(epoch, verify_quiescent))`. This is valid only after the verifier has proved old processes stopped, identity, and no outstanding requests. Mandatory external antirollback must confirm the epoch decision. Refuse recovery of running containers. Block intent-only records and require manual reconciliation instead of automatic removal. Do not remove an intent-only record.
+
+Distinguish ordinary cancellation cleanup, which may remove a known active job, from post-crash recovery. Do not use cancellation cleanup as crash recovery. Recovery must not act without the verifier proof and antirollback approval.
+
+No automatic credential access. The Docker path uses the fixed environment and host socket only.

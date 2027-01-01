@@ -8,7 +8,7 @@ import secrets
 import subprocess
 import time
 
-__all__ = ("verify_snapshot",)
+__all__ = ("verify_snapshot", "retire_snapshot")
 
 _DOCKER = "/usr/local/bin/docker"
 _HOST = "unix:///var/run/docker.sock"
@@ -264,10 +264,16 @@ def _costs(before):
     }
 
 
-def verify_snapshot(image_id, registry, grant, snapshot, *, cost=None):
+def verify_snapshot(image_id, registry, grant, snapshot, *, cost=None, journal=None):
     started = _now()
     if cost is not None and not isinstance(cost, dict) and not callable(cost):
         raise _Fail("cost")
+    if journal is not None:
+        if not callable(journal):
+            raise _Fail("journal")
+        from .runners import LeaseGrant
+        if type(grant) is not LeaseGrant:
+            raise _Fail("grant")
     usage_before = resource.getrusage(resource.RUSAGE_CHILDREN)
     process_costs = None
     try:
@@ -319,6 +325,9 @@ def verify_snapshot(image_id, registry, grant, snapshot, *, cost=None):
         cid = None
         child = None
         try:
+            if journal is not None:
+                if journal("intent", grant, image_id, name, owner, None) is not True:
+                    raise _Fail("journal")
             _require(registry, grant, "active", deadline)
             create_args = [
                 "create",
@@ -363,11 +372,15 @@ def verify_snapshot(image_id, registry, grant, snapshot, *, cost=None):
             if obj is None:
                 raise _Fail("created absent")
             _verify_created(obj, cid, name, owner, image_id)
+            if journal is not None:
+                if journal("created", grant, image_id, name, owner, cid) is not True:
+                    raise _Fail("journal")
             _require(registry, grant, "active", deadline)
             obj = _inspect(cid, deadline)
             if obj is None:
                 raise _Fail("start inspect")
             _verify_created(obj, cid, name, owner, image_id)
+            _require(registry, grant, "active", deadline)
 
             child = subprocess.Popen(
                 [_DOCKER, "--host", _HOST, "start", "-ai", cid],
@@ -443,3 +456,43 @@ def verify_snapshot(image_id, registry, grant, snapshot, *, cost=None):
         if process_costs is None:
             process_costs = _costs(usage_before)
         _record_cost(cost, process_costs)
+
+
+def retire_snapshot(image_id, name, owner, cid):
+    """Retire one trusted created verifier container by exact id, proving absence."""
+    if not _pinned(image_id):
+        raise _Fail("image")
+    if type(owner) is not str or len(owner) != 32 or any(c not in _HEX for c in owner):
+        raise _Fail("owner")
+    if type(name) is not str or name != "verify-" + owner:
+        raise _Fail("name")
+    if type(cid) is not str or len(cid) != 64 or any(c not in _HEX for c in cid):
+        raise _Fail("container id")
+    deadline = _now() + _CLEANUP_NS
+    proc = _ok(["version", "--format", "{{.Server.Version}}"], deadline, cap=2)
+    if proc.stdout.decode("utf-8", "replace").strip() != _SERVER:
+        raise _Fail("server version")
+    obj = _inspect(cid, deadline)
+    if obj is not None:
+        _verify_created(obj, cid, name, owner, image_id)
+        config = obj.get("Config") or {}
+        if config.get("Image") != image_id:
+            raise _Fail("image")
+        if config.get("OpenStdin") is not True:
+            raise _Fail("interactive")
+        state = obj.get("State") or {}
+        if state.get("Status") not in ("created", "exited") or state.get("Running") is not False:
+            raise _Fail("state")
+        _cleanup(cid, name, owner)
+    deadline = _now() + _CLEANUP_NS
+    if _by_name(name, owner, deadline) is not None:
+        raise _Fail("cleanup unproven")
+    if _inspect(cid, deadline, retries=2) is not None:
+        raise _Fail("cleanup unproven")
+    return {
+        "container_id": cid,
+        "name": name,
+        "owner": owner,
+        "absent": True,
+        "verified": True,
+    }
