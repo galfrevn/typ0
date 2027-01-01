@@ -1,0 +1,700 @@
+"""Local terminal commands for supplied Versions and Capture.
+
+Host interface
+--------------
+Memory(versions, capture, actor, authorize, resolve)
+  versions: supplied Versions instance for the same project.
+  capture: supplied Capture instance for the same project.
+  actor: trusted allowed id string.
+  authorize(action, project, actor, reference, digest) -> True exactly.
+  resolve(kind, reference) -> trusted immutable evidence.
+
+authorize actions and bindings:
+  memory_status: reference "status", digest of ("status", active_id,
+    generation, state) or ("status", None).
+  memory_list: reference "list", digest of ("list", total, displayed
+    (version_id, state) pairs).
+  memory_remember: reference EFFECT, digest of effect kind, fact_id,
+    withdrawn and sample.
+  memory_forget: reference FACT, digest of ("forget", project, actor, FACT).
+  memory_shadow, memory_revoke, memory_pause: reference VERSION, digest of
+    the exact version mapping.
+  memory_promote: reference DECISION, digest of the exact proposal mapping.
+  memory_copy: reference DECISION, digest of the exact copy mapping.
+  memory_rollback: reference VERSION, digest of the exact generation mapping.
+Canonical digest is SHA-256 over sorted compact ASCII JSON.
+
+resolve kinds:
+  "effect": tools.factory.product.Effect, the consented capture effect.
+  "version": mapping with version_id, digest, schema_ref, author,
+    policy_ref, epoch, cutoff, expires.
+  "proposal": mapping with decision_id, version_id, version_digest,
+    decision_digest, reviewer, grantee, expires_at, control_ref,
+    predecessor_ref, candidate_cost, control_cost, predecessor_cost,
+    preserved (True). It is an independently attested propose proposal.
+  "copy": mapping with decision_id, version_id, version_digest,
+    decision_digest, reviewer, grantee, expires_at. It is a separate
+    execute_copy approval.
+  "generation": reference is the target version id. Mapping with version_id,
+    generation, version_digest, decision_digest. generation is the expected
+    current active generation for rollback. Digests bind the target version
+    and its stored propose decision.
+
+Commands: list, status, remember EFFECT, forget FACT, shadow VERSION,
+promote DECISION, copy DECISION, revoke VERSION, pause VERSION,
+rollback VERSION GENERATION. copy only authorizes a separate private copy.
+"""
+
+import hashlib
+import json
+import re
+import time
+from collections.abc import Mapping
+
+from tools.factory.product import Effect
+
+_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
+_HEX = re.compile(r"[0-9a-f]{64}")
+_GEN = re.compile(r"[1-9][0-9]*")
+_STATES = {
+    "shadow",
+    "eligible",
+    "active",
+    "inactive",
+    "suspended",
+    "paused",
+    "revoked",
+}
+_LIMIT = 8
+_TTL = 60
+_VCOLS = (
+    "version_id,project_id,digest,schema_ref,author,policy_ref,epoch,"
+    "cutoff,expires,created_at,state,state_epoch,decision_id"
+)
+_DCOLS = (
+    "decision_id,version_id,version_epoch,reviewer,grantee,purpose,"
+    "expires_at,evidence_digest,generation,control_ref,control_cost,"
+    "predecessor_ref,predecessor_cost,candidate_cost,preserved,digest"
+)
+
+
+def _id(value):
+    return type(value) is str and _ID.fullmatch(value) is not None
+
+
+def _hex(value):
+    return type(value) is str and _HEX.fullmatch(value) is not None
+
+
+def _uint(value):
+    return type(value) is int and 0 <= value < 2**53
+
+
+def _digest(value):
+    raw = json.dumps(
+        value, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+    ).encode("ascii")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _canon(value):
+    if value is None or type(value) in (str, int, bool, float):
+        return value
+    if type(value) in (list, tuple):
+        return [_canon(item) for item in value]
+    if type(value) in (set, frozenset):
+        return sorted(_canon(item) for item in value)
+    raise PermissionError("denied")
+
+
+def _effect_digest(effect):
+    return _digest({
+        "kind": _canon(effect.kind),
+        "fact_id": _canon(effect.fact_id),
+        "withdrawn": _canon(effect.withdrawn),
+        "sample": _canon(effect.sample),
+    })
+
+
+def _parse_generation(text):
+    if type(text) is not str or _GEN.fullmatch(text) is None:
+        raise PermissionError("denied")
+    value = int(text)
+    if not _uint(value) or value < 1:
+        raise PermissionError("denied")
+    return value
+
+
+class Memory:
+    def __init__(self, versions, capture, actor, authorize, resolve):
+        self.versions = versions
+        self.capture = capture
+        self.actor = actor
+        self.authorize = authorize
+        self.resolve = resolve
+
+    @staticmethod
+    def _need(ok):
+        if not ok:
+            raise PermissionError("denied")
+
+    def _base(self):
+        self._need(_id(self.actor))
+        self._need(callable(self.authorize) and callable(self.resolve))
+        self._need(self.versions is not None and self.capture is not None)
+        project = getattr(self.versions, "project_id", None)
+        self._need(_id(project))
+        self._need(getattr(self.capture, "project_id", None) == project)
+        for name in (
+            "_tx",
+            "freeze",
+            "decide",
+            "promote",
+            "execute_copy",
+            "rollback",
+            "pause",
+            "revoke",
+        ):
+            self._need(callable(getattr(self.versions, name, None)))
+        for name in ("remember", "withdraw"):
+            self._need(callable(getattr(self.capture, name, None)))
+
+    def _resolve(self, kind, reference):
+        try:
+            return self.resolve(kind, reference)
+        except Exception:
+            raise PermissionError("denied")
+
+    def _auth(self, action, reference, digest):
+        try:
+            ok = self.authorize(
+                action,
+                self.versions.project_id,
+                self.actor,
+                reference,
+                digest,
+            )
+        except Exception:
+            raise PermissionError("denied")
+        self._need(ok is True)
+
+    def _exp(self):
+        return int(time.time()) + _TTL
+
+    def _fields(self, kind, reference, keys):
+        value = self._resolve(kind, reference)
+        self._need(isinstance(value, Mapping))
+        out = {}
+        for key in keys:
+            try:
+                out[key] = value[key]
+            except Exception:
+                raise PermissionError("denied")
+        return out
+
+    def _ev_version(self, reference):
+        e = self._fields(
+            "version",
+            reference,
+            (
+                "version_id",
+                "digest",
+                "schema_ref",
+                "author",
+                "policy_ref",
+                "epoch",
+                "cutoff",
+                "expires",
+            ),
+        )
+        self._need(
+            e["version_id"] == reference
+            and _id(e["version_id"])
+            and _hex(e["digest"])
+            and _id(e["schema_ref"])
+            and _id(e["author"])
+            and _id(e["policy_ref"])
+            and _uint(e["epoch"])
+            and e["epoch"] >= 1
+            and _uint(e["cutoff"])
+            and _uint(e["expires"])
+        )
+        return e
+
+    def _ev_proposal(self, reference):
+        e = self._fields(
+            "proposal",
+            reference,
+            (
+                "decision_id",
+                "version_id",
+                "version_digest",
+                "decision_digest",
+                "reviewer",
+                "grantee",
+                "expires_at",
+                "control_ref",
+                "predecessor_ref",
+                "candidate_cost",
+                "control_cost",
+                "predecessor_cost",
+                "preserved",
+            ),
+        )
+        self._need(
+            e["decision_id"] == reference
+            and _id(e["decision_id"])
+            and _id(e["version_id"])
+            and _hex(e["version_digest"])
+            and _hex(e["decision_digest"])
+            and _id(e["reviewer"])
+            and _id(e["grantee"])
+            and _uint(e["expires_at"])
+            and _id(e["control_ref"])
+            and _id(e["predecessor_ref"])
+            and _uint(e["candidate_cost"])
+            and _uint(e["control_cost"])
+            and _uint(e["predecessor_cost"])
+            and e["preserved"] is True
+        )
+        return e
+
+    def _ev_copy(self, reference):
+        e = self._fields(
+            "copy",
+            reference,
+            (
+                "decision_id",
+                "version_id",
+                "version_digest",
+                "decision_digest",
+                "reviewer",
+                "grantee",
+                "expires_at",
+            ),
+        )
+        self._need(
+            e["decision_id"] == reference
+            and _id(e["decision_id"])
+            and _id(e["version_id"])
+            and _hex(e["version_digest"])
+            and _hex(e["decision_digest"])
+            and _id(e["reviewer"])
+            and _id(e["grantee"])
+            and _uint(e["expires_at"])
+        )
+        return e
+
+    def _ev_generation(self, reference):
+        e = self._fields(
+            "generation",
+            reference,
+            (
+                "version_id",
+                "generation",
+                "version_digest",
+                "decision_digest",
+            ),
+        )
+        self._need(
+            e["version_id"] == reference
+            and _id(e["version_id"])
+            and _uint(e["generation"])
+            and e["generation"] >= 1
+            and _hex(e["version_digest"])
+            and _hex(e["decision_digest"])
+        )
+        return e
+
+    def _ev_effect(self, reference):
+        effect = self._resolve("effect", reference)
+        self._need(type(effect) is Effect)
+        return effect, _effect_digest(effect)
+
+    def _find_version(self, version_id):
+        self._need(_id(version_id))
+        project = self.versions.project_id
+        try:
+            with self.versions._tx() as con:
+                return con.execute(
+                    "SELECT "
+                    + _VCOLS
+                    + " FROM versions WHERE version_id=? AND project_id=?",
+                    (version_id, project),
+                ).fetchone()
+        except PermissionError:
+            raise
+        except Exception:
+            raise PermissionError("denied")
+
+    def _read_version(self, version_id):
+        row = self._find_version(version_id)
+        self._need(row is not None)
+        return row
+
+    def _read_decision(self, decision_id):
+        self._need(_id(decision_id))
+        project = self.versions.project_id
+        try:
+            with self.versions._tx() as con:
+                row = con.execute(
+                    "SELECT "
+                    + _DCOLS
+                    + " FROM decisions WHERE decision_id=? AND version_id IN "
+                    "(SELECT version_id FROM versions WHERE project_id=?)",
+                    (decision_id, project),
+                ).fetchone()
+        except PermissionError:
+            raise
+        except Exception:
+            raise PermissionError("denied")
+        self._need(row is not None)
+        return row
+
+    @staticmethod
+    def _version_matches(row, evidence):
+        return (
+            row[0] == evidence["version_id"]
+            and row[2] == evidence["digest"]
+            and row[3] == evidence["schema_ref"]
+            and row[4] == evidence["author"]
+            and row[5] == evidence["policy_ref"]
+            and row[6] == evidence["epoch"]
+            and row[7] == evidence["cutoff"]
+            and row[8] == evidence["expires"]
+        )
+
+    def _cmd_remember(self, reference):
+        self._need(_id(reference))
+        effect, digest = self._ev_effect(reference)
+        self._auth("memory_remember", reference, digest)
+        result = self.capture.remember(effect, self.actor, self._exp())
+        self._need(type(result) is bool)
+        if result:
+            if effect.withdrawn:
+                return "Remembered and withdrawn."
+            return "Remembered."
+        if effect.withdrawn:
+            return "Withdrawn."
+        return "No memory change."
+
+    def _cmd_forget(self, reference):
+        self._need(_id(reference))
+        digest = _digest(
+            ("forget", self.versions.project_id, self.actor, reference)
+        )
+        self._auth("memory_forget", reference, digest)
+        self.capture.withdraw([reference])
+        return "Forgotten."
+
+    def _cmd_shadow(self, reference):
+        self._need(_id(reference))
+        evidence = self._ev_version(reference)
+        self._auth("memory_shadow", reference, _digest(evidence))
+        row = self._find_version(reference)
+        if row is not None:
+            self._need(self._version_matches(row, evidence))
+            state = row[10] if row[10] in _STATES else "unknown"
+            return "Version already recorded as %s." % state
+        result = self.versions.freeze(
+            reference,
+            evidence["digest"],
+            evidence["schema_ref"],
+            evidence["author"],
+            evidence["policy_ref"],
+            evidence["epoch"],
+            evidence["cutoff"],
+            evidence["expires"],
+            self.actor,
+            self._exp(),
+        )
+        self._need(result is True)
+        row = self._read_version(reference)
+        self._need(self._version_matches(row, evidence))
+        return "Shadowed."
+
+    def _cmd_promote(self, reference):
+        self._need(_id(reference))
+        evidence = self._ev_proposal(reference)
+        self._need(evidence["grantee"] == self.actor)
+        digest = _digest(evidence)
+        self._auth("memory_promote", reference, digest)
+        version = self._read_version(evidence["version_id"])
+        self._need(version[2] == evidence["version_digest"])
+        result = self.versions.decide(
+            reference,
+            evidence["version_id"],
+            evidence["reviewer"],
+            evidence["grantee"],
+            "propose",
+            evidence["expires_at"],
+            self.actor,
+            self._exp(),
+            control_ref=evidence["control_ref"],
+            predecessor_ref=evidence["predecessor_ref"],
+            candidate_cost=evidence["candidate_cost"],
+            control_cost=evidence["control_cost"],
+            predecessor_cost=evidence["predecessor_cost"],
+            preserved=evidence["preserved"],
+        )
+        self._need(result is True)
+        decision = self._read_decision(reference)
+        self._need(
+            decision[0] == reference
+            and decision[1] == evidence["version_id"]
+            and decision[2] == version[6]
+            and decision[3] == evidence["reviewer"]
+            and decision[4] == evidence["grantee"]
+            and decision[5] == "propose"
+            and decision[6] == evidence["expires_at"]
+            and decision[9] == evidence["control_ref"]
+            and decision[10] == evidence["control_cost"]
+            and decision[11] == evidence["predecessor_ref"]
+            and decision[12] == evidence["predecessor_cost"]
+            and decision[13] == evidence["candidate_cost"]
+            and decision[14] == 1
+            and decision[15] == evidence["decision_digest"]
+        )
+        self._auth("memory_promote", reference, digest)
+        generation = self.versions.promote(
+            evidence["version_id"], reference, self.actor, self._exp()
+        )
+        self._need(_uint(generation) and generation >= 1)
+        return "Promoted version %s, generation %d." % (
+            evidence["version_id"],
+            generation,
+        )
+
+    def _cmd_copy(self, reference):
+        self._need(_id(reference))
+        evidence = self._ev_copy(reference)
+        self._need(evidence["grantee"] == self.actor)
+        digest = _digest(evidence)
+        self._auth("memory_copy", reference, digest)
+        version = self._read_version(evidence["version_id"])
+        self._need(version[2] == evidence["version_digest"])
+        result = self.versions.decide(
+            reference,
+            evidence["version_id"],
+            evidence["reviewer"],
+            evidence["grantee"],
+            "execute_copy",
+            evidence["expires_at"],
+            self.actor,
+            self._exp(),
+        )
+        self._need(result is True)
+        decision = self._read_decision(reference)
+        self._need(
+            decision[0] == reference
+            and decision[1] == evidence["version_id"]
+            and decision[2] == version[6]
+            and decision[3] == evidence["reviewer"]
+            and decision[4] == evidence["grantee"]
+            and decision[5] == "execute_copy"
+            and decision[6] == evidence["expires_at"]
+            and decision[9] is None
+            and decision[10] is None
+            and decision[11] is None
+            and decision[12] is None
+            and decision[13] is None
+            and decision[14] == 0
+            and decision[15] == evidence["decision_digest"]
+        )
+        self._auth("memory_copy", reference, digest)
+        generation = self.versions.execute_copy(
+            evidence["version_id"], reference, self.actor, self._exp()
+        )
+        self._need(_uint(generation) and generation >= 1)
+        return "Copy authorized for version %s, generation %d." % (
+            evidence["version_id"],
+            generation,
+        )
+
+    def _cmd_rollback(self, reference, generation_text):
+        self._need(_id(reference))
+        generation = _parse_generation(generation_text)
+        evidence = self._ev_generation(reference)
+        self._need(evidence["generation"] == generation)
+        version = self._read_version(reference)
+        self._need(version[2] == evidence["version_digest"])
+        self._need(version[12] is not None)
+        decision = self._read_decision(version[12])
+        self._need(
+            decision[1] == reference
+            and decision[2] == version[6]
+            and decision[5] == "propose"
+            and decision[15] == evidence["decision_digest"]
+        )
+        self._auth("memory_rollback", reference, _digest(evidence))
+        new_generation = self.versions.rollback(
+            reference, generation, self.actor, self._exp()
+        )
+        self._need(_uint(new_generation) and new_generation >= 1)
+        return "Rolled back to version %s, generation %d." % (
+            reference,
+            new_generation,
+        )
+
+    def _cmd_revoke(self, reference):
+        self._need(_id(reference))
+        evidence = self._ev_version(reference)
+        row = self._read_version(reference)
+        self._need(self._version_matches(row, evidence))
+        self._auth("memory_revoke", reference, _digest(evidence))
+        if row[10] == "revoked":
+            return "Already revoked."
+        result = self.versions.revoke(reference, self.actor, self._exp())
+        self._need(result is True)
+        return "Revoked version %s." % reference
+
+    def _cmd_pause(self, reference):
+        self._need(_id(reference))
+        evidence = self._ev_version(reference)
+        row = self._read_version(reference)
+        self._need(self._version_matches(row, evidence))
+        self._auth("memory_pause", reference, _digest(evidence))
+        if row[10] == "paused":
+            return "Already paused."
+        result = self.versions.pause(reference, self.actor, self._exp())
+        self._need(result is True)
+        return "Paused version %s." % reference
+
+    def _cmd_status(self):
+        project = self.versions.project_id
+        try:
+            with self.versions._tx() as con:
+                active = con.execute(
+                    "SELECT version_id,generation FROM active "
+                    "WHERE project_id=?",
+                    (project,),
+                ).fetchone()
+                state = None
+                if active is not None:
+                    row = con.execute(
+                        "SELECT state FROM versions "
+                        "WHERE version_id=? AND project_id=?",
+                        (active[0], project),
+                    ).fetchone()
+                    self._need(row is not None)
+                    state = row[0]
+        except PermissionError:
+            raise
+        except Exception:
+            raise PermissionError("denied")
+        if active is None:
+            self._auth(
+                "memory_status",
+                "status",
+                _digest(("status", None)),
+            )
+            return "No active version."
+        version_id, generation = active
+        self._need(_id(version_id) and _uint(generation) and generation >= 1)
+        state = state if state in _STATES else "unknown"
+        self._auth(
+            "memory_status",
+            "status",
+            _digest(("status", version_id, generation, state)),
+        )
+        return "Active version %s, generation %d, state %s." % (
+            version_id,
+            generation,
+            state,
+        )
+
+    def _cmd_list(self):
+        project = self.versions.project_id
+        try:
+            with self.versions._tx() as con:
+                total = con.execute(
+                    "SELECT COUNT(*) FROM versions WHERE project_id=?",
+                    (project,),
+                ).fetchone()[0]
+                rows = con.execute(
+                    "SELECT version_id,state FROM versions "
+                    "WHERE project_id=? ORDER BY version_id LIMIT ?",
+                    (project, _LIMIT),
+                ).fetchall()
+        except PermissionError:
+            raise
+        except Exception:
+            raise PermissionError("denied")
+        self._need(_uint(total))
+        shown = []
+        for version_id, state in rows:
+            self._need(_id(version_id))
+            shown.append(
+                (version_id, state if state in _STATES else "unknown")
+            )
+        self._need(len(shown) <= total)
+        self._auth(
+            "memory_list",
+            "list",
+            _digest(("list", total, shown)),
+        )
+        if total == 0:
+            return "No versions."
+        parts = ["%s=%s" % (version_id, state) for version_id, state in shown]
+        more = total - len(shown)
+        if more > 0:
+            parts.append("more=%d" % more)
+        return "Versions %d: %s." % (total, ", ".join(parts))
+
+    @staticmethod
+    def _display(text):
+        if type(text) is not str or not text or len(text) > 2048:
+            return "Unavailable."
+        for char in text:
+            code = ord(char)
+            if (
+                code < 32
+                or code == 127
+                or 0x80 <= code <= 0x9F
+                or 0x202A <= code <= 0x202E
+                or 0x2066 <= code <= 0x2069
+            ):
+                return "Unavailable."
+        return text
+
+    def __call__(self, args):
+        try:
+            self._base()
+            if type(args) is not str or len(args) > 512:
+                return "Denied."
+            for char in args:
+                if ord(char) < 32 or ord(char) == 127:
+                    return "Denied."
+            text = args.strip()
+            if not text:
+                return "Unknown command."
+            parts = text.split()
+            command = parts[0]
+            if command in ("list", "status"):
+                self._need(len(parts) == 1)
+                if command == "list":
+                    result = self._cmd_list()
+                else:
+                    result = self._cmd_status()
+            elif command in (
+                "remember",
+                "forget",
+                "shadow",
+                "promote",
+                "copy",
+                "revoke",
+                "pause",
+            ):
+                self._need(len(parts) == 2)
+                method = getattr(self, "_cmd_" + command)
+                result = method(parts[1])
+            elif command == "rollback":
+                self._need(len(parts) == 3)
+                result = self._cmd_rollback(parts[1], parts[2])
+            else:
+                result = "Unknown command."
+        except PermissionError:
+            result = "Denied."
+        except Exception:
+            result = "Denied."
+        return self._display(result)
