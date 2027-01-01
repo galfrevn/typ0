@@ -45,3 +45,11 @@ A real terminal delegated, entered waiting, accepted an answer, closed the termi
 Restoring an older project queue with mismatched spend blocks reads and charges. It cannot automatically replace data or reset costs. Keep external authority and attested totals even after purge. v2 requires explicit offline reconciliation using trusted external evidence.
 
 R06 `recovery.py` API host obligations are per source, including quiesced host proof and retired backend attestation. Local trials cover five cases per interpreter with injected external store and retirement, isolated admin, pending work, restored old project while token stayed revoked, quota drift, and missing file restore. No cloud deployment.
+
+## Web execution host
+
+`tools.factory.serve.main(argv=None, *, bind_execution=None)` is opt-in embedding via `tools.factory.serve` with `-I -B` isolated flags. CLI is unchanged. Without a trusted Python `bind_execution` supplied by the host, no answer processing occurs. Do not activate via JSON or HTTP.
+
+Both coordinator and answering actor roles require host enforcement. `ExecutionService` requires `bind(tenant, project, journal_path)` returning runner, `resolve_job`, and `resolve_answer`, with ongoing authorization over tenant, project, actor, role, job, and trusted coordinator.
+
+Acknowledgement is idempotent. An answer requires the current question, same actor, and attempt revision. Pending or stale admission rejects without stopping. Ambiguous processing may stop for manual `admin_reject` and recovery. Default schedules no workers.

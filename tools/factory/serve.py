@@ -17,6 +17,12 @@ Setup:
   mutations and noncoordinator for reads. cwd is never accepted from HTTP.
   Otherwise the callback is disabled. No token belongs in arguments.
 
+  Trusted Python hosts may call main with the separate bind_execution
+  keyword. bind_execution is a trusted host callable supplied in Python,
+  never through CLI, config, JSON, or HTTP. With it, ExecutionService is
+  enabled for answer dispatch. Plain CLI has no answer capability.
+  Ambiguous decision errors stop processing for host resolution.
+
 Usage:
   python -I -B tools/factory/serve.py --config /absolute/private/config.json
 """
@@ -43,7 +49,7 @@ from tools.factory import protocol, web
 from tools.factory.service import Service
 from tools.factory.team import Denied
 
-class _SerializedService(Service):
+class _SerializedMixin:
     """Serialize process and request within this process."""
 
     def __init__(self, *args, **kwargs):
@@ -57,6 +63,21 @@ class _SerializedService(Service):
     def process(self, credential, tenant, project, limit=64):
         with self._local_lock:
             return super().process(credential, tenant, project, limit)
+
+
+class _SerializedService(_SerializedMixin, Service):
+    pass
+
+
+def _open_service(root, bind_execution=None):
+    if bind_execution is None:
+        return _SerializedService(root)
+    from tools.factory.host import ExecutionService
+
+    class _SerializedExecutionService(_SerializedMixin, ExecutionService):
+        pass
+
+    return _SerializedExecutionService(root, bind=bind_execution)
 
 _MAX_CONFIG = 16384
 _PROCESS_LIMIT = 64
@@ -452,7 +473,7 @@ def _run(server, service, token, tenant, project):
     return 0
 
 
-def main(argv=None):
+def main(argv=None, *, bind_execution=None):
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", required=True)
     args = parser.parse_args(argv)
@@ -468,7 +489,7 @@ def main(argv=None):
     console_path = _require_console()
 
     try:
-        service = _SerializedService(root)
+        service = _open_service(root, bind_execution=bind_execution)
     except Exception:
         _fail("invalid service state")
 

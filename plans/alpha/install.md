@@ -122,3 +122,17 @@ Historical staging pass on worktree 419d8ad before the web hook. Outputs were id
 | PS0 | 30 | 798165 | 4166 | 18 | R06-power.py 18 |
 
 Staging used isolated roots, minimal sys.path, a separate test temp for the PT0 v2 fixture and temporary installation. Corruption and wrong version were rejected. Pre and post verification passed. PF1 uses only the pre-existing local toolchain. This snapshot has no live HTTP tests, no signatures, no release and no clean machine certification. See [results](staging.json).
+
+## Staging the web execution host
+
+Historical staging pass for `60feef3-web` in isolated temporary roots. Matched 123 checks on CPython 3.9.6 and 3.15.2 Darwin arm64. First 3.9 attempt had 5 fork-based failures in running SQLite test processes. Cause unconfirmed. 3.15 was clean. New workers use fresh interpreters and hold reservations until termination confirmed. Both match. Server negative-role and localhost two-role staged decision delivery checks passed via trusted embedding. Staging uses synthetic data, preinstalled Python/SQLite, and Blood for PF1. CLI has no automatic runtime.
+
+| Profile | Files | Payload bytes | Manifest bytes | Checks |
+| --- | --- | --- | --- | --- |
+| PF0 | 24 | 641756 | 3352 | 23 |
+| PF1 | 29 | 700439 | 4043 | 9 |
+| PS0 | 30 | 800796 | 4170 | 27 |
+| PT0 | 25 | 672135 | 3488 | 36 |
+| PW0 | 28 | 775898 | 3895 | 28 |
+
+See [results](staging-web.json).
