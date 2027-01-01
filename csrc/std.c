@@ -38,9 +38,9 @@ typedef struct { u8 *at; u64 cap; } Block;
 #define STD(result, id, name, ...) result id(__VA_ARGS__) __asm__("blood$std." name); result id(__VA_ARGS__)
 // What the replaced functions looked like when this file was written; tools/shrink2.c stops the build when one of them has changed.
 #ifdef _WIN32
-const char digest[] __asm__("blood$digest") = "6323cb84987ba2dc";
+const char digest[] __asm__("blood$digest") = "3d725f84fb756321";
 #else
-const char digest[] __asm__("blood$digest") = "89caeea940383504";
+const char digest[] __asm__("blood$digest") = "1e67dd68a106536b";
 #endif
 
 #define LENT __attribute__((noescape))  // a pointer the function does not keep
@@ -390,15 +390,15 @@ STD(u8, str_order, "text.cmp", LENT const Buf *a, LENT const Buf *b) {
 
 // ---- building
 
-typedef struct { u8 *at; u64 len, cap, used; } Bytes;  // `len` is the room, `used` the filled part
+typedef struct { u8 *at; u64 used, cap; } Bytes;
 
 static u8 *grow(Bytes *b, u64 more) {
-    u64 want = b->used + more, room = b->len ? b->len : 32;
-    if (want > b->len) {
+    u64 want = b->used + more, room = b->cap ? b->cap : 32;
+    if (want > b->cap) {
         if (want < more || want >> 47) TRAP();
         while (room <= want) room *= 2;
         b->at = resize(b->at, b->cap, b->used, &room, 1);
-        b->len = b->cap = room;
+        b->cap = room;
     }
     u8 *end = b->at + b->used;
     b->used = want;
@@ -470,7 +470,7 @@ static void into_str(Buf *out, Bytes *b) {
 
 STD(void, str_list_join, "text.join", Buf *out, LENT const Buf *list, LENT const Buf *by) {
     Text sep = text_of(by);
-    Bytes b = {0, 0, 0, 0};
+    Bytes b = {0};
     for (u64 i = 0; i < list->len; i++) {
         Text t = text_of((const Buf *)list->at + i);
         if (i) add(&b, sep.at, sep.len);
@@ -481,7 +481,7 @@ STD(void, str_list_join, "text.join", Buf *out, LENT const Buf *list, LENT const
 
 STD(void, str_lower, "text.ascii_lower_str", Buf *out, LENT const Buf *s) {
     Text t = text_of(s);
-    Bytes b = {0, 0, 0, 0};
+    Bytes b = {0};
     add(&b, t.at, t.len);
     for (u64 i = 0; i < t.len; i++) b.at[i] = lower(b.at[i]);
     into_str(out, &b);
@@ -489,7 +489,7 @@ STD(void, str_lower, "text.ascii_lower_str", Buf *out, LENT const Buf *s) {
 
 STD(void, str_repeat, "text.repeat", Buf *out, LENT const Buf *s, u64 times) {
     Text t = text_of(s);
-    Bytes b = {0, 0, 0, 0};
+    Bytes b = {0};
     u64 len;
     if (__builtin_mul_overflow(t.len, times, &len)) TRAP();
     if (len) grow(&b, len), b.used = 0;
@@ -500,7 +500,7 @@ STD(void, str_repeat, "text.repeat", Buf *out, LENT const Buf *s, u64 times) {
 #ifndef _WIN32
 STD(void, str_replace, "text.replace", Buf *out, LENT const Buf *s, LENT const Buf *from, LENT const Buf *to) {
     Text t = text_of(s), old = text_of(from), new = text_of(to);
-    Bytes b = {0, 0, 0, 0};
+    Bytes b = {0};
     const u8 *hit;
     if (!old.len || !memmem(t.at, t.len, old.at, old.len)) {
         str_clone(out, s->at, s->len, s->cap);
@@ -643,18 +643,9 @@ STD(void, str_lossy, "text.from_utf8_lossy", Buf *out, LENT const u8 *at, u64 n)
         join(out, at, n, 0, 0);
         return;
     }
-    Bytes b = {0, 0, 0, 0};
+    Bytes b = {0};
     add_lossy(&b, at, n);
     into_str(out, &b);
-}
-
-STD(void, bytes_lossy, "bytes.Bytes.into_str_lossy", Buf *out, LENT Bytes *b) {
-    if (valid(b->at, b->used) == b->used) {
-        into_str(out, b);
-        return;
-    }
-    str_lossy(out, b->at, b->used);
-    if ((int64_t)b->cap > 0) give(b->at, b->cap);
 }
 
 static u64 encode(u8 *out, unsigned c) {
@@ -689,7 +680,7 @@ static Text part(Walk *w) {
 static bool is_up(Text t) { return t.len == 2 && t.at[0] == '.' && t.at[1] == '.'; }
 
 static Bytes clean(Text path) {
-    Bytes b = {0, 0, 0, 0};
+    Bytes b = {0};
     u64 fixed = path.len && *path.at == '/';  // what ".." cannot take away
     Walk w = {path.at, path.len};
     Text t;
@@ -718,7 +709,7 @@ STD(void, path_normalize, "path.normalize", Buf *out, LENT const Buf *path) {
 }
 
 STD(void, path_relative, "path.relative", Buf *out, LENT const Buf *base, LENT const Buf *path) {
-    Bytes from = clean(text_of(base)), to = clean(text_of(path)), b = {0, 0, 0, 0};
+    Bytes from = clean(text_of(base)), to = clean(text_of(path)), b = {0};
     if ((*from.at == '/') != (*to.at == '/')) {
         into_str(out, &to);
     } else {
@@ -897,7 +888,7 @@ STD(void, fs_lock, "sys.SystemFs_08e3bdb4", Result *out, LENT const int *fd, LEN
 static int read_some(int fd, int64_t at, u64 len, Bytes *into, u64 *total) {
     *total = 0;
     while (*total < len) {
-        u64 step = len - *total < READ_STEP ? len - *total : READ_STEP, room = into->len - into->used;
+        u64 step = len - *total < READ_STEP ? len - *total : READ_STEP, room = into->cap - into->used;
         if (room > step && len - *total > step) step = len - *total < room ? len - *total : room;
         u8 *to = grow(into, step);
         ssize_t n = at < 0 ? RETRY(read(fd, to, step)) : RETRY(pread(fd, to, step, at + *total));
@@ -930,13 +921,13 @@ static int read_file(const Buf *path, Bytes *into) {
 STD(void, fs_read_into, "sys.SystemFs_497b023f", Result *out, LENT const Buf *path, LENT Bytes *into) { fail(out, read_file(path, into), path); }
 
 STD(void, fs_read, "sys.SystemFs_5b332c31", Result *out, LENT const Buf *path) {
-    Bytes b = {0, 0, 0, 0};
+    Bytes b = {0};
     if (fail(out, read_file(path, &b), path)) give(b.at, b.cap);
     else out->text = (Buf){b.at, b.used, b.cap};
 }
 
 STD(void, fs_read_text, "sys.SystemFs_fc03f77e", Result *out, LENT const Buf *path) {
-    Bytes b = {0, 0, 0, 0};
+    Bytes b = {0};
     if (fail(out, read_file(path, &b), path)) {
         give(b.at, b.cap);
         return;
@@ -952,7 +943,7 @@ STD(void, fs_read_text, "sys.SystemFs_fc03f77e", Result *out, LENT const Buf *pa
 }
 
 STD(void, fs_read_exact, "sys.Fs.read_exact_at", Result *out, LENT const int *fd, u64 at, u64 len) {
-    Bytes b = {0, 0, 0, 0};
+    Bytes b = {0};
     u64 total = 0;
     int code = at > FILE_MAX || len > FILE_MAX - at ? EINVAL : read_some(*fd, at, len, &b, &total);
     if (fail(out, !code && total < len ? EIO : code, &no_text)) {
@@ -967,7 +958,7 @@ typedef struct { u8 failed; union { Bytes bytes; Failure why; }; } BytesResult;
 
 STD(void, fs_read_limited, "fs_read_regular_bounded", BytesResult *out, LENT const Buf *path, u64 most, u8 how) {
     struct stat st;
-    Bytes b = {0, 0, 0, 0};
+    Bytes b = {0};
     u64 total;
     int fd = open_at(text_of(path), open_flags[how], 0), code = fd < 0 ? errno : CODE(fstat(fd, &st));
     if (!code) code = S_ISREG(st.st_mode) ? (u64)st.st_size > most ? EINVAL : read_some(fd, 0, most + 1, &b, &total) : S_ISDIR(st.st_mode) ? EISDIR : EINVAL;
@@ -1076,7 +1067,7 @@ STD(void, fs_list, "sys.SystemFs_872edda0", Result *out, LENT const Buf *path) {
 STD(void, fs_resolve, "sys.SystemFs_31371216", Result *out, LENT const Buf *path) {
     char link[4096];
     Text t = text_of(path);
-    Bytes left = {0, 0, 0, 0}, real = {0, 0, 0, 0};  // still to walk, and walked
+    Bytes left = {0}, real = {0};  // still to walk, and walked
     struct stat st;
     int code = !t.len ? ENOENT : memchr(t.at, 0, t.len) ? EINVAL : 0;
     if (!code && *t.at != '/') {
@@ -1108,7 +1099,7 @@ STD(void, fs_resolve, "sys.SystemFs_31371216", Result *out, LENT const Buf *path
         } else if (++links > 40) {
             code = ELOOP;
         } else {
-            Bytes next = {0, 0, 0, 0};
+            Bytes next = {0};
             real.used = n && *link == '/' ? 0 : before;
             add(&next, link, n);
             add(&next, "/", 1);
@@ -1204,9 +1195,9 @@ STD(void, box_lend, "rt.hot_slot_lease_idle_scoped", Three *out, u64 box) {
     *out = (Three){box, box, 0};
 }
 
-STD(u64, box_claim, "rt.hot_slot_claim", u64 box, u64 state) {
+STD(void, box_claim, "rt.hot_slot_lease_status", Found *out, u64 box, u64 state) {
     if (((u64 *)box)[1] != state) TRAP();
-    return box;
+    *out = (Found){box, box};
 }
 STD(void, box_taken, "rt.hot_slot_mark_taken", u64 box) { ((u64 *)box)[1] = BOX_LENT; }
 STD(void, box_put, "rt.hot_slot_finish_put", u64 box) { ((u64 *)box)[1] = BOX_FREE; }
@@ -1247,7 +1238,7 @@ STD(void, print_err, "sys.SystemStdio_2e5f9b79", Result *out, LENT const u8 *at,
 
 STD(void, print_err_line, "sys.SystemStdio_1bd4c016", LENT const Buf *line) {
     Text t = text_of(line);
-    Bytes b = {0, 0, 0, 0};
+    Bytes b = {0};
     add(&b, t.at, t.len);
     add(&b, "\n", 1);
     write_out(2, -1, b.at, b.used);
@@ -1356,7 +1347,7 @@ static void disk(Result *out, const Buf *path, u64 limit, bool nofollow) {
     CloseHandle(h);
     if (!ok) { give(at, cap); error(out, path, 30); return; }
     out->failed = 0;
-    out->bytes = (Bytes){at, cap, cap, len};
+    out->bytes = (Bytes){at, len, cap};
 }
 
 STD(void, fs_read_limited, "fs_read_regular_bounded", Result *out, LENT const Buf *path, u64 most, u8 how) {

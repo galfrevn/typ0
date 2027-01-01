@@ -127,10 +127,6 @@ priv fn early(ir: str) -> str fails { Missing, Unknown } {
         }
         at = end
     }
-    push_shared_append(mut out, "push", runtime_name(ir, "str_push_slow_place")?)
-    push_shared_append(mut out, "add", runtime_name(ir, "str_push_bytes")?)
-    push_shared_slot(mut out, 0, runtime_name(ir, "buf_grow_val")?, "i64 %a0")
-    push_shared_slot(mut out, 1, runtime_name(ir, "buf_grow_val_aligned")?, "i64 %a0, i64 %a1")
     out
 }
 
@@ -140,6 +136,9 @@ const LONG: u64 = 500
 
 priv fn push_function(mut out: str, header: str, body: str, copy_text: str) fails { Unknown } {
     let start = header.replace(" align 64 {", " {")
+    if start.contains(" @__blood_str_push_") || start.contains(" @__blood_buf_push_slot") {
+        start = start.replace(" alwaysinline ", " noinline ")
+    }
     let attributes = std.text.rfind(start, " #") ?? start.len() - 3
     out.push(start[0..attributes])
     if std.text.count(body, "\n") > LONG && !start.contains(" noinline ") { out.push(" noinline") }
@@ -295,58 +294,13 @@ priv fn without_messages(body: str) -> str {
     out
 }
 
-/// Turns each push that the compiler expanded in place into a call of a shared body. The blocks of the expansion stay, unreachable, for the
-/// optimizer to remove.
+/// The stack variants differ only by the separate_storage hint removed above.
 priv fn share_pushes(body: str, mut out: str) fails { Unknown } {
+    let shared = body.replace("@__blood_str_push_lit_stack(", "@__blood_str_push_lit(")
+        .replace("@__blood_str_push_bytes_stack(", "@__blood_str_push_bytes(")
     let edits: Vec<Edit> = []
-    let at: u64 = 0
-    while move next_match(body, at, body.len(), "  br i1 %*, ") is .Some(branch) {
-        let condition = branch.parts[0]
-        let split = std.text.rfind(condition, "_") ?? 0
-        let n: view str = condition[split + 1..]
-        match condition[0..split] {
-            "sp_pos" => share_append(body, branch, n, "push", "str_push_slow_place", mut edits),
-            "sp_go" => share_append(body, branch, n, "add", "str_push_bytes", mut edits),
-            "bpfull" => share_slot(body, branch, n, mut edits),
-            _ => {},
-        }
-        at = branch.to + 1
-    }
-    own_in_place(body, mut edits)?
-    push_edited(mut out, body, mut edits)
-}
-
-/// str.push: the slow path names the target, the text and its length.
-priv fn share_append(body: str, branch: Match, n: str, shared: str, callee: str, mut edits: Vec<Edit>) {
-    let (from, to) = block(body, branch.to, "sp_slow_$n")
-    let slow = "  %sp_new_* = call fastcc { ptr, i64, i64 } @\"blood$$std.rt.$callee$$*\"(i64 *, i64 *, i64 *, i64 "
-    let .Some(call) = next_match(body, from, to, slow) else { return }
-    let .Some(text) = definition(body, call.parts[3], "ptrtoint ptr * to i64") else { return }
-    let .Some(target) = definition(body, "%sp_cur_$n", "load { ptr, i64, i64 }, ptr *, align 8") else { return }
-    let arguments = "ptr ${target.parts[0]}, ptr ${text.parts[0]}, i64 ${call.parts[4]}"
-    replace_line(mut edits, branch, "  call fastcc void @typ0_str_$shared($arguments)\n  br label %sp_done_$n\n")
-}
-
-/// Vec.push: the shared body makes room, adds one to the length and returns the address of the new element.
-priv fn share_slot(body: str, branch: Match, n: str, mut edits: Vec<Edit>) {
-    let (grow_from, grow_to) = block(body, branch.to, "bp_alloc_$n")
-    let (write_from, write_to) = block(body, branch.to, "bp_write_$n")
-    let grow_call = "  %bpv_$n = call fastcc { i64, i64 } @\"blood$$std.rt.*$$*\"(i64 %*, i64 %*, i64 %*, *, i64 %*)"
-    let new_element = "  %bpwep_$n = getelementptr inbounds *, ptr %bpwh_$n, i64 %bp${n}_l"
-    let .Some(grow) = next_match(body, grow_from, grow_to, grow_call) else { return }
-    let .Some(vec) = next_match(body, grow_from, grow_to, "  store ptr %bpgrh_$n, ptr *, align 8") else { return }
-    let .Some(leave) = next_match(body, grow_from, grow_to, "  br label %bp_write_$n") else { return }
-    let .Some(data) = next_match(body, write_from, write_to, "  %bpwh_$n = phi ptr ") else { return }
-    let .Some(length) = next_match(body, write_from, write_to, "  %bpwant_$n = add ") else { return }
-    let .Some(element) = next_match(body, write_from, write_to, new_element) else { return }
-    let .Some(store) = next_match(body, write_from, write_to, "  store i64 %bpwant_$n, ptr ") else { return }
-    let slot: u64 = if grow.parts[0] == "buf_grow_val" { 0 } else { 1 }
-    replace_line(mut edits, branch, "  br label %bp_write_$n\n")
-    replace_line(mut edits, leave, "  unreachable\n")
-    replace_line(mut edits, data, "")
-    replace_line(mut edits, length, "")
-    replace_line(mut edits, element, "  %bpwep_$n = call fastcc ptr @typ0_slot$slot(ptr ${vec.parts[0]}, ${grow.parts[5]})\n")
-    replace_line(mut edits, store, "")
+    own_in_place(shared, mut edits)?
+    push_edited(mut out, shared, mut edits)
 }
 
 /// Before a write to a Vec, Blood tests whether it borrows its items, and if so copies the header to a slot, calls the function that makes
@@ -433,79 +387,6 @@ priv fn runtime_name(ir: str, name: str) -> str fails { Missing } {
     let at = find(ir, start, 0)
     if at == ir.len() { fail Missing { name: name.clone() } }
     ir[at..find(ir, "\"", at)]
-}
-
-/// Appends to a str in its own heap buffer when the text fits, or lets the runtime do it. The text may be a part of the target, so memmove.
-priv fn push_shared_append(mut out: str, name: str, runtime: str) {
-    out.push("""
-
-    define internal fastcc void @typ0_str_$name(ptr nonnull %s, ptr %src, i64 %n) minsize optsize noinline nounwind {
-      %tmp = alloca { ptr, i64, i64 }, align 8
-      %lp = getelementptr inbounds { ptr, i64, i64 }, ptr %s, i64 0, i32 1
-      %cp = getelementptr inbounds { ptr, i64, i64 }, ptr %s, i64 0, i32 2
-      %l = load i64, ptr %lp, align 8
-      %c = load i64, ptr %cp, align 8
-      %heap = icmp sgt i64 %c, 0
-      %sum = add i64 %l, %n
-      %fits = icmp ule i64 %sum, %c
-      %ok = and i1 %heap, %fits
-      br i1 %ok, label %fast, label %slow
-    fast:
-      %d = load ptr, ptr %s, align 8
-      %e = getelementptr inbounds i8, ptr %d, i64 %l
-      call void @llvm.memmove.p0.p0.i64(ptr align 1 %e, ptr align 1 %src, i64 %n, i1 false)
-      store i64 %sum, ptr %lp, align 8
-      ret void
-    slow:
-      %cur = load { ptr, i64, i64 }, ptr %s, align 8
-      store { ptr, i64, i64 } %cur, ptr %tmp, align 8
-      %ti = ptrtoint ptr %tmp to i64
-      %si = ptrtoint ptr %src to i64
-      %new = call fastcc { ptr, i64, i64 } @"$runtime"(i64 %ti, i64 %si, i64 %n, i64 0)
-      store { ptr, i64, i64 } %new, ptr %s, align 8
-      ret void
-    }
-
-    """)
-}
-
-/// Makes room for one more element. The runtime takes the size of an element, and one of its two functions the alignment too.
-priv fn push_shared_slot(mut out: str, slot: u64, runtime: str, sizes: str) {
-    out.push("""
-
-    define internal fastcc ptr @typ0_slot$slot(ptr nonnull %s, $sizes) minsize optsize noinline nounwind {
-      %lp = getelementptr inbounds { ptr, i64, i64 }, ptr %s, i64 0, i32 1
-      %cp = getelementptr inbounds { ptr, i64, i64 }, ptr %s, i64 0, i32 2
-      %h = load ptr, ptr %s, align 8
-      %l = load i64, ptr %lp, align 8
-      %c = load i64, ptr %cp, align 8
-      %full = icmp uge i64 %l, %c
-      br i1 %full, label %grow, label %write
-    grow:
-      %bad = icmp eq i64 %l, -1
-      br i1 %bad, label %oom, label %alloc
-    oom:
-      call void @llvm.trap()
-      unreachable
-    alloc:
-      %hi = ptrtoint ptr %h to i64
-      %r = call fastcc { i64, i64 } @"$runtime"(i64 %hi, i64 %l, i64 %c, $sizes, i64 0)
-      %r0 = extractvalue { i64, i64 } %r, 0
-      %r1 = extractvalue { i64, i64 } %r, 1
-      %nh = inttoptr i64 %r0 to ptr
-      store ptr %nh, ptr %s, align 8
-      store i64 %r1, ptr %cp, align 8
-      br label %write
-    write:
-      %b = phi ptr [ %h, %0 ], [ %nh, %alloc ]
-      %l1 = add nuw i64 %l, 1
-      store i64 %l1, ptr %lp, align 8
-      %off = mul i64 %l, %a0
-      %e = getelementptr inbounds i8, ptr %b, i64 %off
-      ret ptr %e
-    }
-
-    """)
 }
 
 // ---- after the optimizer

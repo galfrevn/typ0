@@ -1294,10 +1294,10 @@ static Str global_in(Str part) { return next_name(&part, '@'); }
 static bool share_push(int i) {
     Call c;
     Str raw;
-    if (!has(lines[i], S("call ")) || !(has(lines[i], S(" @typ0_str_push(")) || has(lines[i], S("blood$std.Show_for_str_"))) || !call_of(lines[i], &c)) return false;
+    if (!has(lines[i], S("call ")) || !(has(lines[i], S(" @__blood_str_push_lit(")) || has(lines[i], S("blood$std.Show_for_str_"))) || !call_of(lines[i], &c)) return false;
     Str args = c.args, to = next_part(&args), from = next_part(&args), length = next_part(&args);
     if (length.len) { // the text to add to, the address and the length
-        if (!same(c.callee, S("@typ0_str_push")) || !starts(length, S("i64 ")) || !isdigit((unsigned char)length.at[4])) return false;
+        if (!same(c.callee, S("@__blood_str_push_lit")) || !starts(length, S("i64 ")) || !isdigit((unsigned char)length.at[4])) return false;
     } else {          // a header, and the text to add to
         if (!starts(c.callee, S("@\"blood$std.Show_for_str_"))) return false;
         Str swap = to;
@@ -1329,12 +1329,20 @@ static void make_headers(void) {
         if (starts(lines[i], S("@"))) *look(&raws, name_at(lines[i]), true) = i;
     }
     int pushes = 0;
-    Str push_kind = {"", 0};  // how typ0_str_push is called
+    Str push_kind = {0};
     for (int i = 0; i < line_count; i++) {
         Head h;
-        if (starts(lines[i], S("define ")) && head_of(lines[i], &h) && same(h.name, S("@typ0_str_push"))) push_kind = has(h.before, S(" fastcc ")) ? S("fastcc ") : push_kind;
+        if (starts(lines[i], S("define ")) && head_of(lines[i], &h) && same(h.name, S("@__blood_str_push_lit"))) {
+            // The optimizer must have dropped the unused source location.
+            Str args = h.params;
+            if (!same(result_of(h.before), S("void")) || !same(type_at(next_part(&args)), S("ptr")) ||
+                !same(type_at(next_part(&args)), S("ptr")) || !same(type_at(next_part(&args)), S("i64")) || args.len)
+                die("unexpected literal append signature", h.name);
+            push_kind = has(h.before, S(" fastcc ")) ? S("fastcc ") : S("");
+        }
         pushes += share_push(i);
     }
+    if (!push_kind.at) die("missing literal append function", S("@__blood_str_push_lit"));
     // Headers that only stood for such a text are gone.
     int *uses = room(line_count, sizeof(int));
     for (int i = 0; i < line_count; i++) {
@@ -1417,7 +1425,7 @@ static void make_headers(void) {
         "done:\n  ret void\n}\n"
         "define internal fastcc void @typ0_push_text(ptr nonnull %%to, ptr %%text) minsize optsize noinline nounwind {\n"
         "  %%size = call i64 @strlen(ptr %%text)\n"
-        "  call %.*svoid @typ0_str_push(ptr %%to, ptr %%text, i64 %%size)\n"
+        "  call %.*svoid @__blood_str_push_lit(ptr %%to, ptr %%text, i64 %%size)\n"
         "  ret void\n}\n", header_count * 24, (int)push_kind.len, push_kind.at);
     fprintf(stderr, "shrink2: %d headers and %d pushes of %d texts, %d bytes\n", header_count, pushes, text_count, words_size);
 }

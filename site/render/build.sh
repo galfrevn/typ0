@@ -14,7 +14,7 @@ cat > package.blood <<'MANIFEST'
 Package {
     name: "landing"
     src: "src"
-    toolchain: "0.0.26"
+    toolchain: "0.0.30"
     ffi: Ffi { symbols: ["render"] }
 }
 MANIFEST

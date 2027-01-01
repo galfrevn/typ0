@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Upgraded to Blood 0.0.30. The native build now reuses the compiler's string and vector helpers and uses smaller byte buffers. The browser terminal downloads about 20% less WebAssembly with gzip.
+
 ## v0.2.11
 
 ### Coding tasks

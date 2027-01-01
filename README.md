@@ -112,7 +112,7 @@ On macOS, typ0 measured **338 KB** on disk, reached its first screen in **5.3 ms
 
 ## Build from source
 
-You'll need [Blood](https://blood-lang.org) 0.0.26 and LLVM 23. See [the Linux setup script](tools/ci/setup.sh) for system dependencies.
+You'll need [Blood](https://blood-lang.org) 0.0.30 and LLVM 23. On Apple Silicon, use Apple Clang 17 or newer. See [the Linux setup script](tools/ci/setup.sh) for system dependencies.
 
 ```sh
 git clone https://github.com/galfrevn/typ0 && cd typ0

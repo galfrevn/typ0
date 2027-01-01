@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Usage: build.sh [output.wasm] [embed]. Needs Blood 0.0.26, bun and wasm-ld (rustup's works).
+# Usage: build.sh [output.wasm] [embed]. Needs Blood 0.0.30, bun and wasm-ld (rustup's works).
 # The sources are copied and adapted here, so src/ never knows about the browser.
 set -euo pipefail
 out=${1:-}
@@ -26,7 +26,7 @@ Package {
     version: "0.1.0"
     entry: "app.main"
     src: "src"
-    toolchain: "0.0.26"
+    toolchain: "0.0.30"
     ffi: Ffi { symbols: ["sys_*"], common: Link { ld_flags: ["--allow-undefined"] } }
 }
 P
