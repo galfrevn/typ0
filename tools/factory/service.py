@@ -1164,7 +1164,7 @@ class Service:
             return processed
 
     def queue(self, credential, tenant, project, cursor=0, limit=64):
-        _actor, role = self._api._authenticate_request(
+        actor, role = self._api._authenticate_request(
             credential, tenant, project
         )
         if role not in _WEB_ROLES:
@@ -1176,9 +1176,15 @@ class Service:
             raise protocol.ProtocolError("limit")
         backend, authority_state = self._resolved_state(tenant, project)
         with backend._tx((0,)):
-            return self._queue_list(
+            result = self._queue_list(
                 tenant, project, cursor, limit, authority_state
             )
+        rechecked_actor, rechecked_role = self._api._authenticate_request(
+            credential, tenant, project
+        )
+        if rechecked_actor != actor or rechecked_role != role:
+            raise Denied("denied")
+        return result
 
     def record_cost(self, credential, tenant, project, job_id,
                     cost_microusd):

@@ -542,6 +542,12 @@ class TeamAPI:
             raise Denied("denied")
         return True
 
+    def _check_actor_role(self, credential, tenant, project,
+                          expected_actor, expected_role):
+        actor, role = self._authenticate_request(credential, tenant, project)
+        if (actor, role) != (expected_actor, expected_role):
+            raise Denied("denied")
+
     def _resolve_backend(self, credential, tenant, project,
                          expected_actor, expected_role):
         try:
@@ -552,9 +558,8 @@ class TeamAPI:
                 or backend.tenant != tenant
                 or backend.project != project):
             raise Denied("denied")
-        actor, role = self._authenticate_request(credential, tenant, project)
-        if (actor, role) != (expected_actor, expected_role):
-            raise Denied("denied")
+        self._check_actor_role(credential, tenant, project,
+                               expected_actor, expected_role)
         return backend
 
     def request(self, credential, tenant, project, line, *,
@@ -570,9 +575,13 @@ class TeamAPI:
             credential, tenant, project, actor, role
         )
         if action == "get":
-            return backend.get_job(record["object_id"])
+            data = backend.get_job(record["object_id"])
+            self._check_actor_role(credential, tenant, project, actor, role)
+            return data
         if action == "follow":
-            return backend.follow_job(record["object_id"], record["cursor"])
+            data = backend.follow_job(record["object_id"], record["cursor"])
+            self._check_actor_role(credential, tenant, project, actor, role)
+            return data
         if action in _MUTATING_ACTIONS:
             return backend.submit(
                 actor, record, check_answer=check_answer
@@ -588,7 +597,9 @@ class TeamAPI:
         backend = self._resolve_backend(
             credential, tenant, project, actor, role
         )
-        return backend.pending(limit)
+        data = backend.pending(limit)
+        self._check_actor_role(credential, tenant, project, actor, role)
+        return data
 
     def acknowledge(self, credential, tenant, project, receipt_id):
         actor, role = self._authenticate_request(credential, tenant, project)

@@ -615,9 +615,14 @@ class _Handler(BaseHTTPRequestHandler):
         jobs_in = result["jobs"]
         if type(jobs_in) is not list or len(jobs_in) > _MAX_JOBS:
             return None
-        if jobs_in and cursor <= request_cursor:
+        advance = cursor - request_cursor
+        if not jobs_in:
+            if advance != 0:
+                return None
+        elif advance < len(jobs_in):
             return None
         jobs = []
+        seen = set()
         for job in jobs_in:
             if type(job) is not dict:
                 return None
@@ -631,6 +636,9 @@ class _Handler(BaseHTTPRequestHandler):
             cost = job["cost_microusd"]
             if not (type(job_id) is str and protocol._id(job_id)):
                 return None
+            if job_id in seen:
+                return None
+            seen.add(job_id)
             if not (type(job_revision) is int and 0 < job_revision <= _MAX_CURSOR):
                 return None
             if type(state) is not str or state not in _JOB_STATES:
