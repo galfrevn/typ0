@@ -534,13 +534,16 @@ class TeamAPI:
             raise Denied("denied")
         return actor, role
 
-    def _require_admin(self, credential, tenant, project):
-        _actor, role = self._authenticate_request(credential, tenant, project)
+    def _require_admin(self, credential, tenant, project, expected_actor=None):
+        actor, role = self._authenticate_request(credential, tenant, project)
         if role != "admin":
+            raise Denied("denied")
+        if expected_actor is not None and actor != expected_actor:
             raise Denied("denied")
         return True
 
-    def _resolve_backend(self, tenant, project):
+    def _resolve_backend(self, credential, tenant, project,
+                         expected_actor, expected_role):
         try:
             backend = self._resolve(tenant, project)
         except Exception:
@@ -548,6 +551,9 @@ class TeamAPI:
         if (type(backend) is not TeamBackend
                 or backend.tenant != tenant
                 or backend.project != project):
+            raise Denied("denied")
+        actor, role = self._authenticate_request(credential, tenant, project)
+        if (actor, role) != (expected_actor, expected_role):
             raise Denied("denied")
         return backend
 
@@ -560,7 +566,9 @@ class TeamAPI:
         action = record["action"]
         if action not in _ROLE_ACTIONS[role]:
             raise Denied("denied")
-        backend = self._resolve_backend(tenant, project)
+        backend = self._resolve_backend(
+            credential, tenant, project, actor, role
+        )
         if action == "get":
             return backend.get_job(record["object_id"])
         if action == "follow":
@@ -577,7 +585,9 @@ class TeamAPI:
             raise Denied("denied")
         if type(limit) is not int or limit < 1 or limit > _MAX_PENDING:
             raise protocol.ProtocolError("limit")
-        backend = self._resolve_backend(tenant, project)
+        backend = self._resolve_backend(
+            credential, tenant, project, actor, role
+        )
         return backend.pending(limit)
 
     def acknowledge(self, credential, tenant, project, receipt_id):
@@ -586,21 +596,29 @@ class TeamAPI:
             raise Denied("denied")
         if not (type(receipt_id) is str and protocol._id(receipt_id)):
             raise protocol.ProtocolError("invalid")
-        backend = self._resolve_backend(tenant, project)
+        backend = self._resolve_backend(
+            credential, tenant, project, actor, role
+        )
         return backend.acknowledge(receipt_id)
 
     def admin_revoke(self, credential, tenant, project):
         actor, role = self._authenticate_request(credential, tenant, project)
         if role != "admin":
             raise Denied("denied")
-        backend = self._resolve_backend(tenant, project)
+        backend = self._resolve_backend(
+            credential, tenant, project, actor, role
+        )
         return backend.revoke()
 
     def admin_purge(self, credential, tenant, project):
-        self._require_admin(credential, tenant, project)
-        backend = self._resolve_backend(tenant, project)
+        actor, role = self._authenticate_request(credential, tenant, project)
+        if role != "admin":
+            raise Denied("denied")
+        backend = self._resolve_backend(
+            credential, tenant, project, actor, role
+        )
         return backend.purge(
-            lambda: self._require_admin(credential, tenant, project)
+            lambda: self._require_admin(credential, tenant, project, actor)
         )
 
     def admin_delete(self, credential, tenant, project):
