@@ -279,7 +279,7 @@ class TeamBackend:
             raise protocol.ProtocolError("invalid")
         return rev
 
-    def submit(self, actor, record):
+    def submit(self, actor, record, *, check_answer=False):
         if not (type(actor) is str and protocol._id(actor)):
             raise protocol.ProtocolError("invalid")
         rec = protocol.validate(record, "control")
@@ -311,6 +311,35 @@ class TeamBackend:
             if action == "create":
                 if self._current_job_revision(object_id) is not None:
                     raise protocol.ProtocolError("conflict")
+            elif check_answer and action == "answer":
+                snap = self._journal().snapshot("job", object_id)
+                event = snap.get("event") if type(snap) is dict else None
+                if type(event) is not dict:
+                    raise protocol.ProtocolError("stale")
+                if (event.get("type") != "decision.required"
+                        or event.get("state") != "waiting_input"
+                        or event.get("attempt_id") != rec["question_id"]
+                        or type(event.get("job_revision")) is not int
+                        or event.get("job_revision") != expected):
+                    raise protocol.ProtocolError("stale")
+                if event.get("actor") != actor:
+                    raise Denied("denied")
+                for (stored,) in db.execute(
+                        "SELECT record FROM commands "
+                        "WHERE project=? AND acked_at IS NULL "
+                        "AND action='answer'",
+                        (self.project,)):
+                    try:
+                        other = json.loads(stored)
+                    except (TypeError, ValueError):
+                        raise protocol.ProtocolError("invalid")
+                    if (type(other) is not dict
+                            or other.get("action") != "answer"):
+                        raise protocol.ProtocolError("invalid")
+                    if (other.get("object_id") == object_id
+                            and other.get("expected_revision") == expected
+                            and other.get("question_id") == rec["question_id"]):
+                        raise protocol.ProtocolError("conflict")
             else:
                 current = self._current_job_revision(object_id)
                 if current is None or current != expected:
@@ -492,7 +521,8 @@ class TeamAPI:
             raise Denied("denied")
         return backend
 
-    def request(self, credential, tenant, project, line):
+    def request(self, credential, tenant, project, line, *,
+                check_answer=False):
         actor, role = self._authenticate_request(credential, tenant, project)
         record = protocol.decode(line, "control")
         if record["project_id"] != project or record["actor"] != actor:
@@ -506,7 +536,9 @@ class TeamAPI:
         if action == "follow":
             return backend.follow_job(record["object_id"], record["cursor"])
         if action in _MUTATING_ACTIONS:
-            return backend.submit(actor, record)
+            return backend.submit(
+                actor, record, check_answer=check_answer
+            )
         raise Denied("denied")
 
     def pending(self, credential, tenant, project, limit=64):

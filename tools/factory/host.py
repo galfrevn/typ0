@@ -65,7 +65,9 @@ class ExecutionService(Service):
             raise Denied("denied")
         self._resolve(tenant, project)
         with self._coordinator_lock(tenant, project):
-            return self._api.request(credential, tenant, project, line)
+            return self._api.request(
+                credential, tenant, project, line, check_answer=True
+            )
 
     def process(self, credential, tenant, project, limit=64):
         if (type(limit) is not int or limit < 1
