@@ -178,3 +178,5 @@ github cli/cli fea3a83c6647560cbab9245ac8c3056a7c78e646
 ```
 
 S02 remains off the product path. The experiment checks up to three local variants on one worker with exact independent identities and live authorization. Eight disposable checks passed under both interpreters including rejection of the fast wrong answer and cancellation of pending losers. In 101 pairs, p95 wall time was 222.916 vs 155.917 microseconds on Python 3.9 and 125.625 vs 85.958 on 3.15 against the single correct variant. The 3.15 run consumed 11.275 vs 7.678 ms total CPU, discarding 3.539 ms. No model calls, no measured advantage.
+
+L08 uses the permitted public development examples only. Two authored synthetic projects cover an INI command registry and a JSON adapter schema migration with separate manual comparators, project generators and explicit expected output. Four disposable check groups passed on Python 3.9 and 3.15, with 15 and 16 case exercises per family respectively, including four fresh seeded inputs per family. No external project efficacy, shared permission or activation is inferred.
