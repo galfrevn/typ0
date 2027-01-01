@@ -375,6 +375,7 @@ export async function machine(power: HTMLButtonElement) {
   orbit.onpointerleave = leave
   power.onpointerdown = e => {
     if (!e.isPrimary || e.button || active) return
+    if (e.pointerType === "touch") e.preventDefault()
     power.setPointerCapture(e.pointerId)
     push()
   }
@@ -387,6 +388,8 @@ export async function machine(power: HTMLButtonElement) {
   power.onkeyup = e => { if (e.key === " " || e.key === "Enter") release() }
   power.onblur = release
   power.oncontextmenu = e => e.preventDefault()
+  // iOS can start text selection even after pointer capture.
+  power.addEventListener("touchstart", e => e.preventDefault(), { passive:false })
   window.addEventListener("keydown", e => { if (e.key === "Escape") cancel() })
   for (const event of ["blur", "resize", "scroll", "pagehide"]) window.addEventListener(event, cancel)
   document.addEventListener("visibilitychange", cancel)

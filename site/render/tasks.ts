@@ -91,6 +91,11 @@ export function taskCharts(name: string, csv: string) {
           </svg>
           <svg class="frontier" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
             <path d="${path}" stroke="currentColor" stroke-width="1.5" vector-effect="non-scaling-stroke" fill="none"/>
+          </svg>
+          <svg class="ink-drops" style="top:${y(frontier.at(-1)!.cost)}%" viewBox="0 0 200 18" preserveAspectRatio="none" shape-rendering="crispEdges" aria-hidden="true">
+            <path fill="#921022" d="M2 0h30v1h-9v1h-3v4h-2V3h-2V2h-5v1H8V1H2zM69 0h45v1H98v1h-7v2h-2v6h-1v3h1v2h-3v-2h1V5h-1V3h-2V2h-4V1H69zM95 1h3v4h-2V3h-1zM155 0h33v1h-6v1h-8v1h-2v5h-2V2h-6V1h-9z"/>
+            <path fill="#dc1f3a" d="M13 0h8v1h-2v3h-1V1h-5zM81 0h12v1h-4v2h-1v6h-1V2h-2V1h-4zM86 13h2v2h-2zM169 0h5v1h-3v5h-1V1h-1zM18 8h2v2h-2zM170 11h2v2h-2z"/>
+            <path fill="#ff897e" d="M86 13h1v1h-1zM18 8h1v1h-1zM170 11h1v1h-1z"/>
           </svg>${points}
         </div>
         <div class="task-caption"><span>↙ lower is better</span><span>median time →</span></div>
