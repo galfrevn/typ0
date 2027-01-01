@@ -32,7 +32,8 @@ def _digest(domain, value):
                 data = item.to_bytes((item.bit_length() + 8) // 8, "big", signed=True)
                 h.update(b"I" + len(data).to_bytes(8, "big") + data)
             elif isinstance(item, bytes):
-                h.update(b"B" + len(item).to_bytes(8, "big") + item)
+                h.update(b"B" + len(item).to_bytes(8, "big"))
+                h.update(item)
             elif isinstance(item, tuple):
                 stack.append(("c", len(item)))
                 for x in reversed(item):
