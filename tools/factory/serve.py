@@ -302,6 +302,7 @@ def _make_learning(service, tenant, project, cwd):
                     raise Denied("denied")
                 if actor != bound_actor:
                     raise Denied("denied")
+                service.queue(credential, tenant, project, 0, 1)
                 auth_actor, role = service._api._authenticate_request(
                     credential, tenant, project
                 )
@@ -313,19 +314,33 @@ def _make_learning(service, tenant, project, cwd):
                         raise Denied("denied")
                 elif role != "admin":
                     raise Denied("denied")
-                service.queue(credential, tenant, project, 0, 1)
                 config, digest = _load_config()
                 route = _match_route(config, cwd, False)
                 if (route is None or route["actor"] != bound_actor or
                         route["project"] != project or
                         "memory" not in route["components"]):
                     raise Denied("denied")
+                def live():
+                    try:
+                        live_actor, live_role = (
+                            service._api._authenticate_request(
+                                credential, tenant, project
+                            )
+                        )
+                        return (live_actor == bound_actor and
+                                live_role == role)
+                    except Exception:
+                        return False
                 handler = _resolve_component(
-                    config, digest, "memory", cwd
+                    config, digest, "memory", cwd, live=live
                 )
                 text = handler(command)
                 if text == "Denied.":
                     raise Denied("denied")
+                if op in ("status", "list"):
+                    service.queue(credential, tenant, project, 0, 1)
+                    if not live():
+                        raise Denied("denied")
                 return text
         except Denied:
             raise

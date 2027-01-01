@@ -816,15 +816,17 @@ def _wrap_handler(inner, route, digest, alerts=False):
     def handler(args):
         _require_unchanged(route, digest)
         result = inner(args)
+        words = args.split(None, 1)
         if alerts:
-            words = args.split(None, 1)
             if not words or words[0] in ("available", "list", "check"):
                 _require_unchanged(route, digest)
+        elif words and words[0] in ("status", "list"):
+            _require_unchanged(route, digest)
         return result
     return handler
 
 
-def _make_handler(route, digest, component):
+def _make_handler(route, digest, component, *, live=None):
     if component == "alerts":
         _check_private_file(route["capture"], True)
         _check_optional_private_dir(route["alerts_root"])
@@ -853,6 +855,18 @@ def _make_handler(route, digest, component):
 
         low = _make_low_auth(route, digest)
         high = _make_high_auth(route, digest)
+        if live is not None:
+            def wrap(auth):
+                def authorize(*args):
+                    try:
+                        if live() is not True:
+                            return False
+                    except Exception:
+                        return False
+                    return auth(*args)
+                return authorize
+            low = wrap(low)
+            high = wrap(high)
         resolve = _make_memory_resolve(route, digest)
         capture = Capture(route["capture"], route["project"], low)
         versions = Versions(route["versions"], route["project"], low)
@@ -868,14 +882,14 @@ def _make_handler(route, digest, component):
     raise PermissionError("denied")
 
 
-def _resolve_component(config, digest, component, cwd):
+def _resolve_component(config, digest, component, cwd, *, live=None):
     if not _verify_digest(digest):
         raise PermissionError("denied")
     route = _match_route(config, cwd, False)
     if route is None or component not in route["components"]:
         raise PermissionError("denied")
     _ensure_trusted_outside(route["cwd"])
-    return _make_handler(route, digest, component)
+    return _make_handler(route, digest, component, live=live)
 
 
 def _build_routes():
