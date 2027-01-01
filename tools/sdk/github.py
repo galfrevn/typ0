@@ -190,7 +190,7 @@ class _Ledger:
 
     def update_if_not_final(self, kind, key, state, result=None,
                             pr_number=None):
-        self.db.execute(
+        cur = self.db.execute(
             "UPDATE ledger SET state=?,result=?,"
             "pr_number=COALESCE(?,pr_number),updated_at=? "
             "WHERE kind=? AND key=? "
@@ -198,6 +198,7 @@ class _Ledger:
             (state, json.dumps(result or {}, separators=(",", ":")),
              pr_number, int(self.now()), kind, key))
         self.db.commit()
+        return cur.rowcount == 1
 
 
 class GitHubConnector:
@@ -428,15 +429,30 @@ class GitHubConnector:
         out.update(row.get("result") or {})
         return out
 
-    def _record_found(self, key, iid, rid, branch, base, sha, pr):
-        result = self._pr_result(pr)
+    def _updated(self, key, state, result=None, pr_number=None):
+        if self.ledger.update_if_not_final("pr", key, state, result,
+                                           pr_number):
+            data = {"key": key, "state": state}
+            if result is not None and not (
+                    state == "uncertain" and "reason" in result):
+                data.update(result)
+            return data
+        return self._pr_conflict(key)
+
+    def _pr_conflict(self, key):
         row = self.ledger.get("pr", key)
-        if row is None:
-            self.ledger.insert("pr", key, "recorded", iid, rid, branch,
-                               base, sha, result)
-        else:
-            self.ledger.update("pr", key, "recorded", result, pr["number"])
-        return self._view(key, self.ledger.get("pr", key))
+        if row is not None and row["state"] in ("recorded", "failed"):
+            return self._view(key, row)
+        return {"key": key, "state": "uncertain"}
+
+    def _record_found(self, key, iid, rid, branch, base, sha, pr,
+                      insert=False):
+        result = self._pr_result(pr)
+        if insert and self.ledger.get("pr", key) is None:
+            if self.ledger.insert("pr", key, "recorded", iid, rid, branch,
+                                  base, sha, result):
+                return {"key": key, "state": "recorded", **result}
+        return self._updated(key, "recorded", result, pr["number"])
 
     def _reconcile_row(self, key, row):
         iid, rid = row["installation_id"], row["repo_id"]
@@ -444,12 +460,10 @@ class GitHubConnector:
         try:
             outcome, pr = self._find_pull(iid, rid, head, base, sha)
         except Exception:
-            self.ledger.update_if_not_final("pr", key, "uncertain")
-            return {"key": key, "state": "uncertain"}
+            return self._updated(key, "uncertain")
         if outcome == "match":
             return self._record_found(key, iid, rid, head, base, sha, pr)
-        self.ledger.update_if_not_final("pr", key, "uncertain")
-        return {"key": key, "state": "uncertain"}
+        return self._updated(key, "uncertain")
 
     def _approved(self, request):
         ok = self.approve_delivery(dict(request))
@@ -489,35 +503,30 @@ class GitHubConnector:
             return {"key": key, "state": "stale"}
         outcome, pr = self._find_pull(iid, rid, branch, base, sha)
         if outcome == "uncertain":
-            self.ledger.insert("pr", key, "uncertain", iid, rid, branch,
-                               base, sha, {"reason": "list_uncertain"})
-            return {"key": key, "state": "uncertain"}
+            if self.ledger.insert("pr", key, "uncertain", iid, rid, branch,
+                                  base, sha, {"reason": "list_uncertain"}):
+                return {"key": key, "state": "uncertain"}
+            return self._pr_conflict(key)
         if outcome == "match":
-            return self._record_found(key, iid, rid, branch, base, sha, pr)
+            return self._record_found(key, iid, rid, branch, base, sha, pr,
+                                      insert=True)
         if not self._approved(request):
             return {"key": key, "state": "denied"}
         if not self.ledger.insert("pr", key, "intent", iid, rid, branch,
                                   base, sha):
-            row = self.ledger.get("pr", key)
-            if row is not None and row["state"] in ("recorded", "failed"):
-                return self._view(key, row)
-            if row is not None and row["state"] == "uncertain":
-                return self._reconcile_row(key, row)
-            return {"key": key, "state": "uncertain"}
+            return self._pr_conflict(key)
         try:
             if self._branch_sha(iid, rid, branch) != sha:
-                self.ledger.update_if_not_final(
-                    "pr", key, "failed", {"reason": "stale"})
-                return {"key": key, "state": "failed", "reason": "stale"}
+                return self._updated(key, "failed", {"reason": "stale"})
         except Exception:
-            self.ledger.update_if_not_final(
-                "pr", key, "failed", {"reason": "branch_read_failed"})
-            return {"key": key, "state": "failed",
-                    "reason": "branch_read_failed"}
+            return self._updated(key, "failed", {"reason": "branch_read_failed"})
         if not self._approved(request):
-            self.ledger.update_if_not_final(
-                "pr", key, "failed", {"reason": "denied"})
-            return {"key": key, "state": "failed", "reason": "denied"}
+            return self._updated(key, "failed", {"reason": "denied"})
+        row = self.ledger.get("pr", key)
+        if row is None or row["state"] != "intent":
+            if row is not None and row["state"] in ("recorded", "failed"):
+                return self._view(key, row)
+            return {"key": key, "state": "uncertain"}
         posted = {"title": title, "body": body, "head": branch, "base": base}
         if request.get("draft") is True:
             posted["draft"] = True
@@ -526,29 +535,22 @@ class GitHubConnector:
                 "POST", self._path(iid, rid, "/pulls"), {},
                 json.dumps(posted, separators=(",", ":")).encode("utf-8"))
         except Exception:
-            self.ledger.update_if_not_final(
-                "pr", key, "uncertain", {"reason": "post_response_lost"})
-            return {"key": key, "state": "uncertain"}
+            return self._updated(
+                key, "uncertain", {"reason": "post_response_lost"})
         if status == 201:
             try:
                 pr = self._json(data)
             except Exception:
-                self.ledger.update_if_not_final(
-                    "pr", key, "uncertain",
+                return self._updated(
+                    key, "uncertain",
                     {"reason": "post_body_unreadable"})
-                return {"key": key, "state": "uncertain"}
             if not self._pr_matches(pr, rid, branch, base, sha):
-                self.ledger.update_if_not_final(
-                    "pr", key, "uncertain", {"reason": "post_mismatch"})
-                return {"key": key, "state": "uncertain"}
+                return self._updated(
+                    key, "uncertain", {"reason": "post_mismatch"})
             return self._record_found(key, iid, rid, branch, base, sha, pr)
         if status in (400, 401, 403, 404, 422):
-            self.ledger.update_if_not_final(
-                "pr", key, "failed", {"status": status})
-            return {"key": key, "state": "failed", "status": status}
-        self.ledger.update_if_not_final(
-            "pr", key, "uncertain", {"status": status})
-        return {"key": key, "state": "uncertain", "status": status}
+            return self._updated(key, "failed", {"status": status})
+        return self._updated(key, "uncertain", {"status": status})
 
     def reconcile_delivery(self, key):
         _require(type(key) is str, "invalid")
@@ -574,14 +576,13 @@ class GitHubConnector:
         key = _key("mg", iid, rid, number, sha)
         old = self.ledger.get("merge", key)
         if old:
-            out = {"key": key, "state": old["state"]}
-            out.update(old.get("result") or {})
-            return out
+            return self._view(key, old)
         mapping = self.map_merge(
             iid, {"id": rid, "owner": owner, "name": name}, pr, sha)
         if mapping is None:
-            self.ledger.insert("merge", key, "ignored", iid, rid)
-            return {"key": key, "state": "ignored"}
+            if self.ledger.insert("merge", key, "ignored", iid, rid):
+                return {"key": key, "state": "ignored"}
+            return self._view(key, self.ledger.get("merge", key))
         _require(type(mapping) is dict and _sid(mapping.get("project_id"))
                  and _sid(mapping.get("job_id")), "invalid")
         reverted = mapping.get("reverted", False)
@@ -593,11 +594,12 @@ class GitHubConnector:
             "merge_commit_sha": sha,
             "reverted": reverted,
         }
-        self.ledger.insert("merge", key, "recorded", iid, rid,
-                           result=result)
-        out = {"key": key, "state": "recorded"}
-        out.update(result)
-        return out
+        if self.ledger.insert("merge", key, "recorded", iid, rid,
+                              result=result):
+            out = {"key": key, "state": "recorded"}
+            out.update(result)
+            return out
+        return self._view(key, self.ledger.get("merge", key))
 
     def reconcile_merge(self, key, verify):
         _require(type(key) is str and _MERGE_KEY.fullmatch(key) is not None
