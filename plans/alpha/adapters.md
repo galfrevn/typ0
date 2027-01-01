@@ -10,7 +10,7 @@ Additional control clients are transport adapters. The Python client is stateles
 
 Python API import `tools.sdk.control.ControlClient` requires checkout. `control.py` imports `json` and `protocol` from `..factory`. `ControlClient` exposes `create`, `cancel`, `pause`, `resume`, `retry`, `answer`, `approve_publication`, `revoke`, `get`, and `follow`. `FollowPage` is immutable. Follow page limit is 512 events.
 
-TypeScript API import `./control.ts`. `events.ts` requires Node 24 with `--experimental-transform-types`. `control.ts` imports `Cursor` and `ProtocolError`, plus type `FactoryEvent`, from `events.ts`. `ControlClient` exposes async `create`, `cancel`, and `follow`. Limits are 65536 byte control line, 128 event page, and 8192 character text. IDs, allowlists, and actions are validated locally.
+TypeScript API import `./control.ts`. `events.ts` uses explicit property declarations compatible with default Node 24.14.1 without a transform flag. `control.ts` imports `Cursor` and `ProtocolError`, plus type `FactoryEvent`, from `events.ts`. `ControlClient` exposes async `create`, `cancel`, and `follow`. Limits are 65536 byte control line, 128 event page, and 8192 character text. IDs, allowlists, and actions are validated locally.
 
 ## Local MCP stdio subset
 

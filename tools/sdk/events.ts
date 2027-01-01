@@ -65,7 +65,8 @@ const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true })
 export const MAX_EVENT = 4096
 
 export class ProtocolError extends Error {
-  constructor(readonly code: string) { super(code) }
+  readonly code: string
+  constructor(code: string) { super(code); this.code = code }
 }
 
 function check(ok: unknown, code = "invalid"): asserts ok {
@@ -118,9 +119,14 @@ export function decode(line: Uint8Array): FactoryEvent {
 
 export class Cursor {
   private last?: FactoryEvent
+  private readonly projectId: string
+  private readonly streamKind: StreamKind
+  private readonly streamId: string
 
-  constructor(private readonly projectId: string, private readonly streamKind: StreamKind,
-              private readonly streamId: string, last?: FactoryEvent) {
+  constructor(projectId: string, streamKind: StreamKind, streamId: string, last?: FactoryEvent) {
+    this.projectId = projectId
+    this.streamKind = streamKind
+    this.streamId = streamId
     check(id(projectId) && id(streamId) && id(streamKind) && own(states, streamKind))
     if (last !== undefined) {
       this.last = validate({ ...last })
