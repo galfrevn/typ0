@@ -400,14 +400,17 @@ def _check_payload(norm):
 class Quarantined:
     """Inert quarantined record bound to a receiving project. Grants no execution permission."""
 
-    __slots__ = ("_payload_json", "_digest", "_project_id")
+    __slots__ = ("_payload_json", "_digest", "_project_id", "_tenant_id")
 
-    def __init__(self, payload, digest, project_id):
+    def __init__(self, payload, digest, project_id, tenant_id=None):
+        if tenant_id is not None and not _is_token(tenant_id, MAX_TOKEN):
+            raise ValueError("tenant id")
         self._payload_json = json.dumps(
             payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True
         )
         self._digest = digest
         self._project_id = project_id
+        self._tenant_id = tenant_id
 
     @property
     def digest(self):
@@ -416,6 +419,10 @@ class Quarantined:
     @property
     def project_id(self):
         return self._project_id
+
+    @property
+    def tenant_id(self):
+        return self._tenant_id
 
     @property
     def state(self):
@@ -529,7 +536,7 @@ def export_recipe(*, recipe_lines, examples, compatibility, source,
 
 
 def import_recipe(payload, *, project_id, validator, compatibility_local,
-                  receiving_review, host_confirm):
+                  receiving_review, host_confirm, tenant_id=None):
     """Revalidate and place a payload in project bound quarantine.
 
     Requires local compatibility, exact digest confirmation, separate receiving
@@ -539,6 +546,8 @@ def import_recipe(payload, *, project_id, validator, compatibility_local,
         raise TypeError("callbacks required")
     if not _is_token(project_id, MAX_TOKEN):
         raise ValueError("project id")
+    if tenant_id is not None and not _is_token(tenant_id, MAX_TOKEN):
+        raise ValueError("tenant id")
 
     norm = _normalize_payload(payload)
     _check_payload(norm)
@@ -562,10 +571,11 @@ def import_recipe(payload, *, project_id, validator, compatibility_local,
     _check_payload(norm)
     if _package_bytes(norm) > MAX_BYTES:
         raise ValueError("package too large")
-    return Quarantined(norm, stored, project_id)
+    return Quarantined(norm, stored, project_id, tenant_id=tenant_id)
 
 
-def read_quarantined(record, *, project_id, model_id, authorize, is_revoked):
+def read_quarantined(record, *, project_id, model_id, authorize, is_revoked,
+                     tenant_id=None):
     """Read quarantined data only after per read authorization and live revocation check."""
     if not isinstance(record, Quarantined):
         raise TypeError("record")
@@ -575,8 +585,12 @@ def read_quarantined(record, *, project_id, model_id, authorize, is_revoked):
         raise ValueError("project id")
     if not _is_token(model_id, MAX_TOKEN):
         raise ValueError("model id")
+    if tenant_id is not None and not _is_token(tenant_id, MAX_TOKEN):
+        raise ValueError("tenant id")
     if project_id != record._project_id:
         raise PermissionError("project mismatch")
+    if record._tenant_id != tenant_id:
+        raise PermissionError("tenant mismatch")
 
     d = record._digest
     if is_revoked(d, project_id, model_id) is not False:
@@ -590,4 +604,7 @@ def read_quarantined(record, *, project_id, model_id, authorize, is_revoked):
         raise ValueError("payload tampered")
     if _package_bytes(norm) > MAX_BYTES:
         raise ValueError("package too large")
-    return _copy_payload(norm)
+    result = _copy_payload(norm)
+    if is_revoked(d, project_id, model_id) is not False:
+        raise PermissionError("revocation check failed after authorization")
+    return result
