@@ -32,23 +32,26 @@ def _pairs(pairs):
     return seen
 
 
+def _fingerprint(st):
+    return (st.st_size, st.st_mode, st.st_nlink, st.st_uid,
+            st.st_mtime_ns, st.st_ctime_ns)
+
+
 def _load(path):
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     try:
         st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_uid != os.getuid() or (st.st_mode & 0o777) != 0o600:
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
             raise ValueError
-        chunks = []
-        total = 0
-        while True:
-            b = os.read(fd, 65536)
-            if not b:
-                break
-            total += len(b)
-            if total > _LIMIT:
-                raise ValueError
-            chunks.append(b)
-        raw = b"".join(chunks)
+        if st.st_uid != os.getuid() or stat.S_IMODE(st.st_mode) != 0o600:
+            raise ValueError
+        if st.st_size < 0 or st.st_size > _LIMIT:
+            raise ValueError
+        fp = _fingerprint(st)
+        with os.fdopen(fd, "rb", closefd=False) as f:
+            raw = f.read(st.st_size)
+        if len(raw) != st.st_size or _fingerprint(os.fstat(fd)) != fp:
+            raise ValueError
     finally:
         os.close(fd)
     try:
