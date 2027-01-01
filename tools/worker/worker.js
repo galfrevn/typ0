@@ -116,12 +116,43 @@ function summary(job) {
 }
 
 export class Runner extends DurableObject {
+  async #destroy(id) {
+    const box = this.ctx.container
+    if (!box.running) return true
+    try {
+      await box.destroy()
+      if (!box.running) return true
+    } catch {}
+    const { kv } = this.ctx.storage
+    const job = kv.get("job")
+    if (job?.id === id) {
+      const now = Date.now()
+      const retries = job.retries ?? 0, next = retries < 6 ? retries + 1 : 6
+      kv.put("job", job.status === "expired" || now >= job.expires
+        ? { id: job.id, status: "expired", expires: job.expires, retries: next }
+        : { ...job, finishing: true, retries: next })
+      if (retries < 6) {
+        const at = now < job.expires && now + 5000 >= job.expires ? job.expires : now + 5000
+        await this.ctx.storage.setAlarm(at)
+      } else if (now < job.expires) await this.ctx.storage.setAlarm(job.expires)
+    }
+    return false
+  }
+
   async runTool(name, args) {
     const { kv } = this.ctx.storage
+    const box = this.ctx.container
     let current = kv.get("job")
     if (current && Date.now() >= current.expires) {
-      kv.delete("job")
-      current = undefined
+      if (!box.running) { kv.delete("job"); current = undefined }
+      else {
+        const retries = current.retries ?? 0
+        if (current.status !== "expired") {
+          kv.put("job", { id: current.id, status: "expired", expires: current.expires, retries })
+          if (retries < 6) await this.ctx.storage.setAlarm(Date.now())
+        }
+        return { error: "Unknown or expired repair" }
+      }
     }
     if (name === "start") {
       const { ACCOUNT, MODEL, CHECK, AI_TOKEN } = this.env
@@ -133,6 +164,7 @@ export class Runner extends DurableObject {
           current.revision === args.revision && current.task === args.task &&
           current.model === MODEL && current.check === CHECK && current.image === image) return summary(current)
       if (current && ["queued", "running"].includes(current.status)) return { error: "Runner busy" }
+      if (box.running) return { error: "Runner busy" }
       const job = { id: crypto.randomUUID(), status: "queued", revision: args.revision, task: args.task,
         model: MODEL, check: CHECK, image, requests: 0, expires: Date.now() + 86400000 }
       kv.put("job", job)
@@ -143,7 +175,9 @@ export class Runner extends DurableObject {
     if (name === "cancel" && ["queued", "running"].includes(current.status)) {
       current.status = "cancelled"
       kv.put("job", current)
-      if (this.ctx.container.running) await this.ctx.container.destroy()
+      if (!current.finishing && !(await this.#destroy(current.id))) {
+        throw new Error("Cancel failed")
+      }
     }
     if (name === "result" && current.status === "done") return { ...summary(current), patch: current.patch }
     return summary(current)
@@ -152,7 +186,7 @@ export class Runner extends DurableObject {
   reserve(id) {
     const { kv } = this.ctx.storage
     const job = kv.get("job")
-    if (!job || job.id !== id || Date.now() >= job.expires || job.status !== "running" || job.requests >= 20) return false
+    if (!job || job.id !== id || Date.now() >= job.expires || job.status !== "running" || job.finishing || job.requests >= 20) return false
     job.requests++
     kv.put("job", job)
     return true
@@ -163,14 +197,24 @@ export class Runner extends DurableObject {
     const box = this.ctx.container
     const job = kv.get("job")
     if (!job) return
+    const now = Date.now()
+    if (job.status === "expired" || now >= job.expires) {
+      const retries = job.retries ?? 0
+      if (box.running) {
+        if (job.status !== "expired") kv.put("job", { id: job.id, status: "expired", expires: job.expires, retries })
+        if (retries >= 6 || !(await this.#destroy(job.id))) return
+      }
+      if (kv.get("job")?.id === job.id) kv.delete("job")
+      return
+    }
     // A retried alarm must never repeat an interrupted run.
-    if (job.status !== "queued" || Date.now() >= job.expires) {
-      if (box.running) await box.destroy()
+    if (job.status !== "queued") {
+      if (job.status === "running") kv.put("job", { ...job, finishing: true })
+      if (!(await this.#destroy(job.id))) return
       const current = kv.get("job")
       if (current?.id !== job.id) return
-      if (current.status === "running") kv.put("job", { ...current, status: "failed" })
-      if (Date.now() >= job.expires) kv.delete("job")
-      else await this.ctx.storage.setAlarm(job.expires)
+      if (current.status === "running") kv.put("job", { ...current, status: "failed", finishing: false })
+      await this.ctx.storage.setAlarm(job.expires)
       return
     }
     job.status = "running"
@@ -178,11 +222,11 @@ export class Runner extends DurableObject {
     await this.ctx.storage.setAlarm(Date.now() + 420000)
     const active = () => {
       const now = kv.get("job")
-      return now?.id === job.id && now.status === "running" && Date.now() < now.expires
+      return now?.id === job.id && now.status === "running" && !now.finishing && Date.now() < now.expires
     }
+    let result
+    if (active() && !(await this.#destroy(job.id))) return
     try {
-      if (!active()) return
-      if (box.running) await box.destroy()
       if (!active()) return
       if (job.image !== box.images.base || job.model !== this.env.MODEL || job.check !== this.env.CHECK) {
         throw new Error("Deployment changed")
@@ -200,13 +244,26 @@ export class Runner extends DurableObject {
       const proc = await box.exec(cmd, { cwd: "/project", env: { HOME: "/home/runner" }, stderr: "ignore" })
       const [patch, exitCode] = await Promise.all([bounded(proc.stdout, 65536), proc.exitCode])
       if (!active()) return
-      const done = exitCode === 0 && patch.startsWith("diff --git ")
-      kv.put("job", { ...kv.get("job"), exitCode, status: done ? "done" : "failed", patch: done ? patch : undefined })
+      result = exitCode === 0 && patch.startsWith("diff --git ")
+        ? { status: "done", patch, exitCode: 0 }
+        : { status: "failed", exitCode }
     } catch {
-      if (active()) kv.put("job", { ...kv.get("job"), status: "failed" })
+      result = { status: "failed" }
     } finally {
-      if (kv.get("job")?.id === job.id && box.running) await box.destroy()
-      if (kv.get("job")?.id === job.id) await this.ctx.storage.setAlarm(job.expires)
+      const before = kv.get("job")
+      if (before?.id !== job.id) return
+      if (before.finishing) return
+      if (before.status === "running") kv.put("job", { ...before, finishing: true })
+      if (!(await this.#destroy(job.id))) return
+      const current = kv.get("job")
+      if (current?.id !== job.id) return
+      const now = Date.now()
+      if (current.status === "running" && now < current.expires) {
+        kv.put("job", { ...current, ...(result ?? { status: "failed" }), finishing: false })
+      } else if (now >= current.expires) {
+        kv.delete("job")
+      }
+      if (now < current.expires) await this.ctx.storage.setAlarm(current.expires)
     }
   }
 }
