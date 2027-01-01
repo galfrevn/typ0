@@ -116,7 +116,18 @@ def validate_record(rec, valid, now):
 
     if rec["task"] not in valid:
         fail("unknown evidence task")
-    if rec["profile"] not in PROFILES:
+    if rec["profile"] == "development":
+        if rec["combination"] != "development":
+            fail("invalid development profile")
+        if rec["permissions"] != "none":
+            fail("invalid development profile")
+        if rec["technical_conformance"] not in ("pending", "blocked"):
+            fail("invalid development profile")
+        if "activation" in rec:
+            fail("invalid development profile")
+        if rec["experiment_result"].lower() in ("certification", "certified"):
+            fail("invalid development profile")
+    elif rec["profile"] not in PROFILES:
         fail("invalid evidence profile")
     if rec["technical_conformance"] not in CONFORMANCE:
         fail("invalid technical conformance")
