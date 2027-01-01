@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import json
+import math
 import re
 import subprocess
 from collections import defaultdict
@@ -160,7 +161,7 @@ def rank_explicit_updated(seed, candidates, present_set, diff_lines, coedit_upda
 def mean(values):
     if not values:
         return None
-    return sum(values) / len(values)
+    return math.fsum(values) / len(values)
 
 
 def ratio(a, b):
