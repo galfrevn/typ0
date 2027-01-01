@@ -54,7 +54,7 @@ The disposable `github-test.py` executed eight local checks under Python 3.9 and
 
 ### Terminal Vim integration
 
-The terminal integration is manual and source-only. Source `tools/sdk/terminal.vim`, set `g:agent_terminal_path` to an absolute canonical executable outside the current working directory, then run `:AgentTerminal`. It requires Vim 9.1 with `+terminal`, `+job`, and `+channel`. This is terminal only. Other editors remain pending. No external certification is claimed.
+The terminal integration is manual and source-only. Source `tools/sdk/terminal.vim`, set `g:agent_terminal_path` to an absolute canonical executable outside the current working directory, then run `:AgentTerminal`. It requires Vim 9.1 with `+terminal`, `+job`, and `+channel`. This is terminal only. Regular files are required, the configured executable must be trusted, and the path must be immutable. Case containment on macOS is deliberately conservative and may refuse paths differing only by case on case sensitive volumes. There is no security guarantee against aliases or concurrent substitution, and these checks do not promise safety for a hostile cwd. Other editors remain pending. No external certification is claimed.
 
 One private PTY run on macOS ARM64 with Vim 9.1 patches 1-1752, `+terminal`, `+channel`, `+job`, empty `HOME`, and the base binary passed. The run included relative path refusal and unchanged prior buffer.
 

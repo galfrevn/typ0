@@ -32,7 +32,10 @@ endfunction
 
 function! s:NormPath(path) abort
   let l:path = substitute(a:path, '\\', '/', 'g')
-  return has('win32') ? tolower(l:path) : l:path
+  if has('win32') || has('mac') || has('macunix') || (exists('+fileignorecase') && &fileignorecase)
+    return tolower(l:path)
+  endif
+  return l:path
 endfunction
 
 function! s:IsUnder(path, root) abort
@@ -70,8 +73,8 @@ function! s:Start() abort
     return
   endif
 
-  if !executable(l:exe) || isdirectory(l:exe)
-    call s:Fail('g:agent_terminal_path must name an executable file')
+  if !executable(l:exe) || getftype(l:exe) !=# 'file'
+    call s:Fail('g:agent_terminal_path must name an executable regular file')
     return
   endif
 
