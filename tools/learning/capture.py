@@ -260,6 +260,7 @@ class Capture:
             )
             self._auth("observe", effect.fact_id, actor, exp)
             self._auth("persist", effect.fact_id, actor, exp)
+            self._future(exp)
             row = con.execute(
                 "SELECT actor, expires_at, kind, change_id, revision, "
                 "fragment_id FROM facts WHERE id=?",
@@ -317,6 +318,7 @@ class Capture:
                     kinds.append(
                         self._check_anc(con, aid, actor, now, exp)
                     )
+            self._future(exp)
             if kind == "operation":
                 self._need("accepted" in kinds)
                 self._need("corrected" not in kinds)
@@ -340,13 +342,15 @@ class Capture:
         with self._tx() as con:
             now = time.time()
             seen = self._bfs(con, oid)
-            for aid in seen:
-                self._check_anc(con, aid, actor, now, None)
             row = con.execute(
                 "SELECT kind, actor, expires_at, change_id, revision, "
                 "fragment_id FROM facts WHERE id=?",
                 (oid,),
             ).fetchone()
+            self._need(row is not None)
+            for aid in seen:
+                self._check_anc(con, aid, actor, now, row[2])
+            self._need(row[2] > time.time())
             parents = [
                 r[0]
                 for r in con.execute(
