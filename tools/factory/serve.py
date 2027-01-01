@@ -175,7 +175,7 @@ def _read_config(path):
     if st.st_size > _MAX_CONFIG:
         _fail("config too large")
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError:
         _fail("invalid config file")
     try:

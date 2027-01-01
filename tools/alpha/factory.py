@@ -187,7 +187,7 @@ def _read_config(home):
     parent = os.path.join(home, _CONTROL_DIR)
     parent_st = _check_parent(parent)
     path = os.path.join(parent, _CONFIG_FILE)
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     try:
         st = os.fstat(fd)
         _check_config_stat(st)

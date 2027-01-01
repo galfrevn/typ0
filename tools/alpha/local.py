@@ -268,45 +268,36 @@ def _config_paths():
 
 
 def _read_config_raw():
-    base, config = _config_paths()
     try:
+        base, config = _config_paths()
         st = os.lstat(base)
-    except OSError:
-        raise PermissionError("denied")
-    if (stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode) or
-            st.st_uid != os.geteuid() or
-            (stat.S_IMODE(st.st_mode) & 0o077)):
-        raise PermissionError("denied")
-
-    flags = os.O_RDONLY
-    flags |= getattr(os, "O_NOFOLLOW", 0)
-    flags |= getattr(os, "O_CLOEXEC", 0)
-    try:
-        fd = os.open(config, flags)
-    except OSError:
-        raise PermissionError("denied")
-
-    try:
-        fst = os.fstat(fd)
-        if (not stat.S_ISREG(fst.st_mode) or
-                fst.st_uid != os.geteuid() or
-                stat.S_IMODE(fst.st_mode) != 0o600 or
-                fst.st_nlink != 1):
+        if (stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid() or
+                (stat.S_IMODE(st.st_mode) & 0o077)):
             raise PermissionError("denied")
-
-        data = bytearray()
-        while True:
-            chunk = os.read(fd, 65536)
-            if not chunk:
-                break
-            data.extend(chunk)
-            if len(data) > _CONFIG_MAX:
+        fd = os.open(config, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            f = os.fstat(fd)
+            if (not stat.S_ISREG(f.st_mode) or f.st_uid != os.geteuid() or
+                    stat.S_IMODE(f.st_mode) != 0o600 or f.st_nlink != 1 or
+                    f.st_size < 0 or f.st_size > _CONFIG_MAX):
                 raise PermissionError("denied")
-    finally:
-        os.close(fd)
-
-    raw = bytes(data)
-    return raw, hashlib.sha256(raw).hexdigest()
+            raw = os.read(fd, f.st_size + 1)
+            if len(raw) != f.st_size:
+                raise PermissionError("denied")
+            c = os.lstat(config)
+            if (c.st_dev, c.st_ino, c.st_mode, c.st_uid, c.st_nlink, c.st_size,
+                    c.st_mtime_ns, c.st_ctime_ns) != (f.st_dev, f.st_ino, f.st_mode,
+                    f.st_uid, f.st_nlink, f.st_size, f.st_mtime_ns, f.st_ctime_ns):
+                raise PermissionError("denied")
+            b = os.lstat(base)
+            if (b.st_dev, b.st_ino, b.st_mode, b.st_uid, b.st_gid) != (
+                    st.st_dev, st.st_ino, st.st_mode, st.st_uid, st.st_gid):
+                raise PermissionError("denied")
+        finally:
+            os.close(fd)
+        return raw, hashlib.sha256(raw).hexdigest()
+    except (OSError, AttributeError):
+        raise PermissionError("denied") from None
 
 
 def _load_config():

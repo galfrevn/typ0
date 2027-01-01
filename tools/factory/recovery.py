@@ -96,7 +96,7 @@ def _hash_file(path, remaining):
     digest = hashlib.sha256()
     total = 0
     try:
-        fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW)
+        fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError:
         raise RecoveryError("open") from None
     try:

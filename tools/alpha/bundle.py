@@ -485,7 +485,7 @@ def _write_all(fd, data):
 
 def _copy_regular(src, dst, mode):
     nofollow = getattr(os, "O_NOFOLLOW", 0)
-    in_fd = os.open(src, os.O_RDONLY | nofollow)
+    in_fd = os.open(src, os.O_RDONLY | nofollow | getattr(os, "O_NONBLOCK", 0))
     try:
         st = os.fstat(in_fd)
         if not stat.S_ISREG(st.st_mode):
@@ -510,7 +510,7 @@ def _copy_regular(src, dst, mode):
 
 def _hash_regular(path):
     nofollow = getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(path, os.O_RDONLY | nofollow)
+    fd = os.open(path, os.O_RDONLY | nofollow | getattr(os, "O_NONBLOCK", 0))
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
