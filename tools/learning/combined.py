@@ -6,6 +6,13 @@ from . import commands
 
 @dataclass(frozen=True)
 class Recipe:
+    """Recipe proposal.
+
+    expected_contract is a mandatory HOST monotonic immutable generation
+    token, for example binding revision and digest, and is never reused after
+    a content restore.
+    """
+
     target: str
     fields: tuple
     expected_contract: str
@@ -94,6 +101,11 @@ def combine(
     memory checks, is used across the verification callbacks and after the
     gate that guards the final acceptance. The memory approval is a pure
     repeatable live grant lookup, not a user or model interaction.
+
+    Contract reads are side effect free. Revocations are serialized until
+    actual delivery. All callbacks are pure repeatable reads. The contract,
+    base, and memory are rechecked after the final base read, with memory
+    checked last.
     """
     recipe_identity = None
     factory_identity = None
@@ -156,20 +168,20 @@ def combine(
     factory_identity = ident
 
     def live():
-        if not _contract_ok(contract, expected):
-            return False
         if not _same_base(base_reader, base_ref):
+            return False
+        if not _contract_ok(contract, expected):
             return False
         return _is_true(memory_approval, request)
 
     def gate():
         nonlocal contract_ok, base_ok
-        if not _contract_ok(contract, expected):
-            contract_ok = False
-            return fail("indeterminate", "contract")
         if not _same_base(base_reader, base_ref):
             base_ok = False
             return fail("indeterminate", "base")
+        if not _contract_ok(contract, expected):
+            contract_ok = False
+            return fail("indeterminate", "contract")
         return None
 
     def gate_base():
@@ -342,22 +354,22 @@ def combine(
     if factory_build.identity != factory_identity:
         return fail("refused", "identity")
     if not live():
-        if not _contract_ok(contract, expected):
-            contract_ok = False
-            return fail("indeterminate", "contract")
         if not _same_base(base_reader, base_ref):
             base_ok = False
             return fail("indeterminate", "base")
+        if not _contract_ok(contract, expected):
+            contract_ok = False
+            return fail("indeterminate", "contract")
         memory_ok = False
         return fail("refused", "memory")
     if not _is_true(delivery_approval, combined_identity):
         delivery_ok = False
         return fail("refused", "delivery")
+    if (e := gate()):
+        return e
     if not _is_true(memory_approval, request):
         memory_ok = False
         return fail("refused", "memory")
-    if (e := gate()):
-        return e
     memory_ok = True
     delivery_ok = True
     contract_ok = True
