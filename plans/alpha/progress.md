@@ -348,3 +348,5 @@ G04 has an offline development screen for independent aggregate results. Sixteen
 G02 [integration diagnostic](integration.md) used a separate worktree at 017aab8. The approved manifest froze six synthetic development checkpoints, 90 episodes, one exact byte oracle and the headless controller. One agent decision per paid slot, 2048 output tokens maximum, up to three concurrently, no retries. All 36 receipts matched, including three unfinished B decisions. Verified joint scores were 6/6 for A, E, F0 and F, 4/6 for B. Direct inference cost was USD 0.001551873. Full costs remain censored. F took longer than F0 with no extra successes. No reserved exam data or savings claim. Do not repeat paid acquisition. The [transfer trial](transfer.md) remains separate. Independent replication and adaptive transfer are outstanding.
 
 undefined
+
+undefined

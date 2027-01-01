@@ -29,3 +29,14 @@ Recorded regressions. Selected size was 339392 bytes against baseline 337960. Ca
 | PA0 PA1 PA2 payload staging bytes excluding dependencies and manifests | 339392, 442338, 498632 |
 | PA1 latest review | 141.410ms incl PTY |
 | PA2 active observation | 24084480 RSS |
+
+## Follow-up over 248 pairs
+
+Eight predefined batches of 31 warm pairs each. One warm-up per batch excluded. Order alternated. Same physical binaries, new temporary home, full synchronized PTY frame and RSS after 2s, zero child processes. Measured in normal development use including G02 and other tests.
+
+| Pooled timing (ms) | Median | p95 nearest rank | p99 | Max | RSS median B |
+|---|---|---|---|---|---|
+| Baseline | 3.873 | 5.155 | 6.464 | 11.379 | 2473984 |
+| Candidate | 3.689 | 4.931 | 5.537 | 5.883 | 2195456 |
+
+Median paired delta -0.064 ms. Earlier 31-pair p95 regression did not repeat in pooled results. Two batches showed higher candidate p95. No speedup claim or controlled attribution.
