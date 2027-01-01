@@ -890,11 +890,14 @@ pre {
       throw new ApiError("invalid", 200);
     }
     const jobs = [];
+    const seen = new Set();
     for (const job of data.jobs) {
       if (!isPlainObject(job) || !isId(job.job_id) || !isPos(job.job_revision) ||
           !isStateText(job.state) || !isUint(job.cost_microusd)) {
         throw new ApiError("invalid", 200);
       }
+      if (seen.has(job.job_id)) throw new ApiError("invalid", 200);
+      seen.add(job.job_id);
       jobs.push({
         job_id: job.job_id,
         job_revision: job.job_revision,
@@ -920,8 +923,27 @@ pre {
         return { stale: true };
       }
       const data = normalizeQueueResponse(raw);
-      if (data.jobs.length > 0 ? data.cursor <= cursor : data.cursor !== cursor) {
+      if (data.jobs.length > 0) {
+        if (data.cursor <= cursor || data.cursor - cursor < data.jobs.length) {
+          throw new ApiError("cursor", 200);
+        }
+      } else if (data.cursor !== cursor) {
         throw new ApiError("cursor", 200);
+      }
+      let appendIndex = null;
+      if (mode === "append") {
+        appendIndex = new Map();
+        state.queue.jobs.forEach(function (job, i) { appendIndex.set(job.job_id, i); });
+        data.jobs.forEach(function (job) {
+          const i = appendIndex.get(job.job_id);
+          if (i !== undefined) {
+            const old = state.queue.jobs[i];
+            if (job.job_revision < old.job_revision ||
+                job.cost_microusd < old.cost_microusd) {
+              throw new ApiError("stale", 200);
+            }
+          }
+        });
       }
       state.connected = true;
       state.connecting = false;
@@ -932,11 +954,13 @@ pre {
       if (mode === "replace") {
         state.queue.jobs = data.jobs.slice();
       } else {
-        const seen = new Set(state.queue.jobs.map(function (job) { return job.job_id; }));
         data.jobs.forEach(function (job) {
-          if (!seen.has(job.job_id)) {
+          const i = appendIndex.get(job.job_id);
+          if (i !== undefined) {
+            state.queue.jobs[i] = job;
+          } else {
+            appendIndex.set(job.job_id, state.queue.jobs.length);
             state.queue.jobs.push(job);
-            seen.add(job.job_id);
           }
         });
       }
