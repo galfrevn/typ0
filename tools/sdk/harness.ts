@@ -32,6 +32,8 @@ export type ControlHarnessOptions = {
   readonly queueOwner: string;
   readonly project: string;
   readonly dispatcher: TrustedDispatcher;
+  /** Pinned host lifetime signal. Use one harness per independently cancelled request. */
+  readonly signal?: AbortSignal;
 };
 
 const MAX_COMMAND = 256;
@@ -300,11 +302,15 @@ export function createControlHarness(options: ControlHarnessOptions): HarnessV2 
   ) {
     throw new Error('dispatcher binding mismatch');
   }
+  if (options.signal !== undefined && !(options.signal instanceof AbortSignal)) {
+    throw new Error('invalid signal');
+  }
 
   const pinnedOwner = options.queueOwner;
   const pinnedProject = options.project;
   const pinnedDispatcher = options.dispatcher;
   const pinnedDispatch = pinnedDispatcher.dispatch;
+  const pinnedSignal = options.signal;
 
   const dispatcher: TrustedDispatcher = {
     queueOwner: pinnedOwner,
@@ -316,15 +322,25 @@ export function createControlHarness(options: ControlHarnessOptions): HarnessV2 
         pinnedDispatcher.queueOwner !== pinnedOwner ||
         pinnedDispatcher.project !== pinnedProject ||
         pinnedDispatcher.dispatch !== pinnedDispatch ||
-        options.dispatcher !== pinnedDispatcher
+        options.dispatcher !== pinnedDispatcher ||
+        options.signal !== pinnedSignal
       ) {
         return { ok: false, rejection: 'binding changed' };
+      }
+      if (stopSignal.aborted || pinnedSignal?.aborted) {
+        return { ok: false, rejection: 'aborted' };
+      }
+      const dispatchSignal = pinnedSignal
+        ? AbortSignal.any([stopSignal, pinnedSignal])
+        : stopSignal;
+      if (dispatchSignal.aborted) {
+        return { ok: false, rejection: 'aborted' };
       }
       return await pinnedDispatch.call(
         pinnedDispatcher,
         commandText,
         invocationId,
-        stopSignal,
+        dispatchSignal,
       );
     },
   };

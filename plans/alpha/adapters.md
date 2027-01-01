@@ -109,3 +109,21 @@ Cases cover wrong tenant and project, reader denial, revoked token, and 50ms rea
 Local development only at revision `25e2079002fc8d6f385bd71e01e9e0cf5c9089af` and core `1df50d46636f4f0cc4113fadcf761c4cdcbb3940` on Darwin 25.3.0 arm64. Evidence issued 1798773708 and expires 1798802508. Timestamps are Unix seconds. Node 24.14.1 exercised the reduced local stdio servers with official `@modelcontextprotocol/sdk` 1.32.3 for I12 and `@agentclientprotocol/sdk` 2.16.1 stable v1 for I13 against a real Service coordinator with private synthetic jobs. Independent DeepSeek role reviews for I12 security and I13 custody used OpenRouter for local development only. See [evidence](rpc-evidence.json) and [review](rpc-review.json).
 
 Linked evidence and review bind revision and core, issuance, OS, and listed file digests. I12 covers invoke, denial, retry deduplication, job cancellation, revocation, host TTL expiry, recovery, and isolation. I13 covers invoke, restart receipt replay, follow, job cancellation, denial, revocation, expiry, and wrong-project isolation. Official client coverage does not exercise every I12 tool or notification cancellation. Local development only. Hosted and editor release validation remain pending. No network, shell, or production claim is made.
+
+### Local control bridge cancellation
+
+Local fixtures use `@ai-sdk/harness` 2.0.17. Create one fresh control adapter and HarnessAgent per independently cancelled request. No network or persistence. Use local fixtures only. Hosted support is not provided.
+
+```ts
+const signal = requestSignal
+const harness = createControlHarness({
+  queueOwner: owner, project, dispatcher, signal
+})
+const agent = new HarnessAgent({
+  harness, getSandboxSession: async () => { throw new Error("sandbox forbidden") }
+})
+const session = await agent.createSession({ sandboxId })
+const result = await agent.generate({ session, prompt, abortSignal: signal })
+```
+
+Caller supplies prompt, requestSignal, sandboxId, owner, project and an authorized dispatcher bound to that owner and project. Dispatcher must handle commands after admission and treat an uncertain response as possibly applied, without automatic retry.
