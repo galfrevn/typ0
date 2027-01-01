@@ -610,9 +610,6 @@ class Notices:
             return _out("Unavailable.")
 
     def local_handler(self, grants):
-        from tools.factory.product import Effect
-        from tools.learning.capture import Capture
-
         def handler(args):
             try:
                 parts = args.split() if isinstance(args, str) else []
@@ -673,6 +670,8 @@ class Notices:
                         except Exception:
                             return False
 
+                    from tools.factory.product import Effect
+                    from tools.learning.capture import Capture
                     scoped = Capture(self.capture.path, self.project, guard)
                     if (
                         scoped.remember(

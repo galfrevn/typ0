@@ -5,7 +5,6 @@ import stat
 import time
 from pathlib import Path
 
-from tools.factory.product import Effect
 from tools.factory.protocol import _id
 
 
@@ -228,6 +227,8 @@ class Capture:
         )
 
     def remember(self, effect, actor, exp):
+        from tools.factory.product import Effect
+
         self._need(type(effect) is Effect)
         if effect.withdrawn:
             self.withdraw(effect.withdrawn)
