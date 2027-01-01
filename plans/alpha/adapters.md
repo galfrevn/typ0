@@ -56,7 +56,18 @@ The disposable `github-test.py` executed eight local checks under Python 3.9 and
 
 ### Terminal Vim integration
 
-The terminal integration is manual and source-only. Source `tools/sdk/terminal.vim`, set `g:agent_terminal_path` to an absolute canonical executable outside the current working directory, then run `:AgentTerminal`. It requires Vim 9.1 with `+terminal`, `+job`, and `+channel`. This is terminal only. Regular files are required, the configured executable must be trusted, and the path must be immutable. Case containment on macOS is deliberately conservative and may refuse paths differing only by case on case sensitive volumes. There is no security guarantee against aliases or concurrent substitution, and these checks do not promise safety for a hostile cwd. Other editors remain pending. No external certification is claimed.
+The terminal integration is manual and source-only. From trusted Vim configuration and events, source `tools/sdk/terminal.vim`, set `g:agent_terminal_path` to an absolute canonical executable regular file outside the current working directory, then run `:AgentTerminal`. Use `:AgentTerminalStop` to request termination and `:AgentTerminalRevoke` to remove the path and request termination. Exit the program then use `:close` or `:bdelete!` to close the buffer. It requires Vim 9.1 with `+terminal`, `+job`, and `+channel`. This is terminal only. The configured executable must be trusted, immutable, single-link, and outside the project. Vim cannot check hardlinks and the path check covers cwd only. Prefer an absolute ASCII cwd. Case containment on macOS is deliberately conservative and may refuse paths differing only by case on case sensitive volumes. There is no security guarantee against aliases or concurrent substitution, and these checks do not promise safety for a hostile cwd. Stop is a request, not a guarantee. Grant expiry is checked at admission only with no background timer. Other editors remain pending. No external certification is claimed.
+
+Set the optional grant only from trusted Vim configuration and events. Without the grant the manual path applies. The grant must have exactly `version`, `expires_at`, `cwd`, and `executable`. `version` must be 1 and `expires_at` must be a future integer Unix time. The grant is checked at admission only and must match the configured executable and canonical cwd.
+
+```vim
+let g:agent_terminal_grant = {
+  \ 'version': 1,
+  \ 'expires_at': localtime() + 60,
+  \ 'cwd': resolve(simplify(fnamemodify(getcwd(), ':p'))),
+  \ 'executable': resolve(simplify(fnamemodify(g:agent_terminal_path, ':p')))
+  \ }
+```
 
 One private PTY run on macOS ARM64 with Vim 9.1 patches 1-1752, `+terminal`, `+channel`, `+job`, empty `HOME`, and the base binary passed. The run included relative path refusal and unchanged prior buffer.
 
@@ -80,7 +91,7 @@ Use the conformance registry. Each exact platform version requires independently
 | I11 | Apple clang 21.0.0 C11 POSIX callback mutations only against real Service verified. Host reads history. See local control evidence. External certification pending. |
 | I12 MCP v2025-06-18 stdio subset | Local development conformance approved at revision 25e2079 with Node 24.14.1 official MCP SDK 1.32.3. Hosted and editor releases pending. See [evidence](rpc-evidence.json) and [review](rpc-review.json). |
 | I13 ACP v1 stdio subset | Local development conformance approved at revision 25e2079 with Node 24.14.1 ACP SDK 2.16.1 stable v1. Hosted and editor releases pending. See [evidence](rpc-evidence.json) and [review](rpc-review.json). |
-| I14 | Local interoperability verified for Vim terminal integration only, external certification pending. Other editors pending. |
+| I14 | Local PTY evidence for Vim terminal integration only, external certification pending. Other editors pending. |
 | R03 | Docker 28.3.3 Alpine 3.22 digest and cancellation locally, daemon costs unknown. External certification pending. |
 | R04 | Pending |
 | R07 | local OpenSSH 10.2p1 config and process pipes. External certification pending. |
