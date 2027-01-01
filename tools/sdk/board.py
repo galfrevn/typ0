@@ -25,7 +25,10 @@ Contract:
   answer JOB REVISION QUESTION CHOICE is required; matching text alone grants
   no authorization.
 - SQLite stores only SHA-256 keys and digests. Raw text, choices, job fields,
-  and credentials are never stored. One decision is accepted per question
+  and credentials are never stored. Hashed intent is persisted before
+  TeamAPI.request. Matching pending intent retries are allowed only while
+  unexpired; changed intent or a completed mismatch conflicts. Malformed
+  TeamAPI receipts are rejected. One decision is accepted per question
   and per message. Exact replay is ignored; changed text, revision, job,
   choice, question, or a second message for the same question conflicts.
 - poll returns {pages, verified, submitted, duplicates}. It raises BoardError
@@ -36,7 +39,7 @@ Contract:
 Live certification limitations: this module does not certify transport TLS
 pinning, board authentication, envelope pagination or edit visibility,
 schedules, live principal mapping, pending-job authority, TeamAPI role or
-idempotency behavior, or crash recovery. Those require live integration
+idempotency behavior, or end-to-end crash recovery. Those require live integration
 tests against the deployed hosts and backends.
 """
 
@@ -48,6 +51,7 @@ import sqlite3
 import stat
 import threading
 import time
+from contextlib import contextmanager
 from urllib.parse import quote, urlsplit
 
 from tools.factory import protocol
@@ -87,6 +91,24 @@ def _digest(value):
     raw = json.dumps(value, sort_keys=True, separators=(",", ":"),
                      ensure_ascii=True).encode("ascii")
     return hashlib.sha256(raw).hexdigest()
+
+
+@contextmanager
+def _tx(db):
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        yield
+    except BaseException:
+        if db.in_transaction:
+            db.execute("ROLLBACK")
+        raise
+    else:
+        try:
+            db.execute("COMMIT")
+        except BaseException:
+            if db.in_transaction:
+                db.execute("ROLLBACK")
+            raise
 
 
 def _field(job, name, *aliases):
@@ -132,15 +154,23 @@ def _open_private(path):
         db.execute("PRAGMA busy_timeout=30000")
         db.execute("PRAGMA journal_mode=DELETE")
         db.execute("PRAGMA synchronous=FULL")
-        db.execute(
-            "CREATE TABLE IF NOT EXISTS decisions ("
-            "board_key TEXT NOT NULL,"
-            "question_key TEXT NOT NULL,"
-            "message_key TEXT NOT NULL,"
-            "digest TEXT NOT NULL,"
-            "PRIMARY KEY (board_key, question_key),"
-            "UNIQUE (board_key, message_key))")
-    except Exception:
+        with _tx(db):
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS decisions ("
+                "board_key TEXT NOT NULL,"
+                "question_key TEXT NOT NULL,"
+                "message_key TEXT NOT NULL,"
+                "digest TEXT NOT NULL,"
+                "state INTEGER NOT NULL DEFAULT 1,"
+                "PRIMARY KEY (board_key, question_key),"
+                "UNIQUE (board_key, message_key))")
+            columns = {row[1] for row in db.execute(
+                "PRAGMA table_info(decisions)")}
+            if "state" not in columns:
+                db.execute(
+                    "ALTER TABLE decisions "
+                    "ADD COLUMN state INTEGER NOT NULL DEFAULT 1")
+    except BaseException:
         db.close()
         raise
     return db
@@ -324,46 +354,58 @@ class BoardPoller:
         line = self._line(job_id, revision, question, choice, actor, idem)
         db = self._db
         try:
-            db.execute("BEGIN IMMEDIATE")
-            row = db.execute(
-                "SELECT message_key, digest FROM decisions "
-                "WHERE board_key=? AND question_key=?",
-                (self._board_key, question_key)).fetchone()
-            if row is not None:
-                if row == (message_key, decision_digest):
-                    db.execute("COMMIT")
+            with _tx(db):
+                row = db.execute(
+                    "SELECT message_key, digest, state FROM decisions "
+                    "WHERE board_key=? AND question_key=?",
+                    (self._board_key, question_key)).fetchone()
+                if row is not None:
+                    if row[0] != message_key or row[1] != decision_digest:
+                        raise BoardError("conflict")
+                    if row[2] == 1:
+                        return False
+                    _require(row[2] == 0, "db")
+                else:
+                    row = db.execute(
+                        "SELECT question_key FROM decisions "
+                        "WHERE board_key=? AND message_key=?",
+                        (self._board_key, message_key)).fetchone()
+                    if row is not None:
+                        raise BoardError("conflict")
+                    _require(self._now() < expires, "expired")
+                    db.execute(
+                        "INSERT INTO decisions "
+                        "(board_key, question_key, message_key, digest, "
+                        "state) VALUES (?, ?, ?, ?, 0)",
+                        (self._board_key, question_key, message_key,
+                         decision_digest))
+            with _tx(db):
+                row = db.execute(
+                    "SELECT message_key, digest, state FROM decisions "
+                    "WHERE board_key=? AND question_key=?",
+                    (self._board_key, question_key)).fetchone()
+                _require(row is not None, "db")
+                _require(row[0] == message_key and row[1] == decision_digest
+                         and row[2] in (0, 1), "db")
+                if row[2] == 1:
                     return False
-                raise BoardError("conflict")
-            row = db.execute(
-                "SELECT question_key, digest FROM decisions "
-                "WHERE board_key=? AND message_key=?",
-                (self._board_key, message_key)).fetchone()
-            if row is not None:
-                raise BoardError("conflict")
-            _require(projection["live"] is True, "scope")
-            _require(projection["root"] == self._thread
-                     and projection["team"] == self._team, "scope")
-            _require(self._principals.get(projection["principal"]) == actor,
-                     "scope")
-            _require(self._now() < expires, "expired")
-            self._team_api.request(credential, self._tenant, self._project,
-                                   line)
-            db.execute(
-                "INSERT INTO decisions "
-                "(board_key, question_key, message_key, digest) "
-                "VALUES (?, ?, ?, ?)",
-                (self._board_key, question_key, message_key,
-                 decision_digest))
-            db.execute("COMMIT")
-            return True
+                _require(projection["live"] is True, "scope")
+                _require(projection["root"] == self._thread
+                         and projection["team"] == self._team, "scope")
+                _require(self._principals.get(projection["principal"]) == actor,
+                         "scope")
+                _require(self._now() < expires, "expired")
+                receipt = self._team_api.request(
+                    credential, self._tenant, self._project, line)
+                _require(_is_id(receipt), "receipt")
+                cur = db.execute(
+                    "UPDATE decisions SET state=1 "
+                    "WHERE board_key=? AND question_key=? AND state=0",
+                    (self._board_key, question_key))
+                _require(cur.rowcount == 1, "conflict")
+                return True
         except sqlite3.IntegrityError:
-            if db.in_transaction:
-                db.execute("ROLLBACK")
             raise BoardError("conflict") from None
-        except Exception:
-            if db.in_transaction:
-                db.execute("ROLLBACK")
-            raise
 
     def poll(self, job, credential):
         with self._lock:
