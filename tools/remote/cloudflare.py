@@ -156,6 +156,7 @@ def _utf16_len(value):
 def _validate_task(value):
     if (
         type(value) is not str
+        or len(value) > _MAX_TASK_UTF16
         or not value.strip()
         or "\0" in value
         or _utf16_len(value) > _MAX_TASK_UTF16
@@ -164,7 +165,7 @@ def _validate_task(value):
 
 
 def _validate_job_id(value):
-    if type(value) is not str or not _UUID.match(value):
+    if type(value) is not str or not _UUID.fullmatch(value):
         raise ProtocolError("job id")
 
 
@@ -177,6 +178,15 @@ def _validate_deployment_text(value, name):
 
 def _reject_json_constant(value):
     raise ValueError("invalid json constant")
+
+
+def _json_object(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj or type(value) in (dict, list):
+            raise ValueError("json shape")
+        obj[key] = value
+    return obj
 
 
 class Adapter:
@@ -562,9 +572,12 @@ class Adapter:
             "method": "tools/call",
             "params": {"name": name, "arguments": arguments},
         }
-        encoded = json.dumps(
-            payload, ensure_ascii=False, separators=(",", ":")
-        ).encode("utf-8")
+        try:
+            encoded = json.dumps(
+                payload, ensure_ascii=False, separators=(",", ":")
+            ).encode("utf-8")
+        except UnicodeEncodeError:
+            return False
         return len(encoded) <= _MAX_REQUEST_BYTES
 
     def _call_tool(self, name, arguments, *, allow_near_deadline=False):
@@ -595,8 +608,8 @@ class Adapter:
                 timeout_ms = 1
         try:
             response = self._transport(payload, timeout_ms=timeout_ms)
-        except Exception as exc:
-            raise Uncertain("transport failure") from exc
+        except Exception:
+            raise Uncertain("transport failure") from None
         return self._validate_response(response, request_id)
 
     def _validate_response(self, response, request_id):
@@ -627,7 +640,9 @@ class Adapter:
                 or "\0" in message
             ):
                 raise ProtocolError("error message")
-            raise RemoteError(message)
+            if code == -32000 and message == "denied":
+                raise RemoteError("denied")
+            raise RemoteError("remote error")
 
         result = response["result"]
         if type(result) is not dict or set(result) != {"isError", "content"}:
@@ -652,9 +667,13 @@ class Adapter:
             raise ProtocolError("content text")
 
         try:
-            data = json.loads(text, parse_constant=_reject_json_constant)
-        except Exception as exc:
-            raise ProtocolError("tool json") from exc
+            data = json.loads(
+                text,
+                parse_constant=_reject_json_constant,
+                object_pairs_hook=_json_object,
+            )
+        except Exception:
+            raise ProtocolError("tool json") from None
         if type(data) is not dict:
             raise ProtocolError("tool data")
 
@@ -668,7 +687,7 @@ class Adapter:
                 or "\0" in message
             ):
                 raise ProtocolError("tool error")
-            raise RemoteError(message)
+            raise RemoteError("remote error")
         return data
 
     def _parse_summary(self, data, *, allow_patch):
@@ -710,13 +729,19 @@ class Adapter:
             if not allow_patch or status != "done":
                 raise ProtocolError("patch scope")
             patch = data["patch"]
+            if type(patch) is not str or len(patch) > _MAX_PATCH:
+                raise ProtocolError("patch")
             if (
-                type(patch) is not str
-                or not patch.startswith("diff --git ")
-                or not 1 <= _utf16_len(patch) <= _MAX_PATCH
+                not patch.startswith("diff --git ")
                 or "\0" in patch
             ):
                 raise ProtocolError("patch")
+            if not patch.isascii():
+                try:
+                    if len(patch.encode("utf-8")) > _MAX_PATCH:
+                        raise ProtocolError("patch")
+                except UnicodeEncodeError:
+                    raise ProtocolError("patch") from None
         if allow_patch and status == "done" and patch is None:
             raise ProtocolError("patch missing")
 
