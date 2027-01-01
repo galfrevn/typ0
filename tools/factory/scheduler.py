@@ -73,9 +73,9 @@ class Scheduler:
                 raise ValueError("event conflict")
         return None
 
-    def _attempt_scan(self, sid):
-        seen_ids = set()
+    def _attempt_scan(self, sid, attempt_id):
         max_generation = 0
+        lease_count = 0
         with self.journal._tx() as db:
             cursor = db.execute(
                 "SELECT sid, request FROM events "
@@ -91,14 +91,14 @@ class Scheduler:
                 attempt = records.get("attempt") if isinstance(records, dict) else None
                 if not isinstance(attempt, dict):
                     raise ValueError("attempt.leased event missing attempt record")
-                aid = attempt.get("attempt_id")
-                if aid is not None:
-                    seen_ids.add(aid)
+                if attempt.get("attempt_id") == attempt_id:
+                    raise ValueError("attempt id not fresh")
                 if row_sid == sid:
+                    lease_count += 1
                     generation = attempt.get("generation")
                     if isinstance(generation, int) and generation > max_generation:
                         max_generation = generation
-        return seen_ids, max_generation
+        return max_generation, lease_count
 
     def _job_record(self, sid, proj=None):
         if proj is not None:
@@ -297,9 +297,7 @@ class Scheduler:
                     return False
                 raise ValueError("attempt conflict")
 
-            seen_ids, max_generation = self._attempt_scan(sid)
-            if attempt["attempt_id"] in seen_ids:
-                raise ValueError("attempt id not fresh")
+            max_generation, lease_count = self._attempt_scan(sid, attempt["attempt_id"])
             if attempt["generation"] <= max_generation:
                 raise ValueError("generation not increasing")
             if time.time() >= attempt["expires_at"]:
@@ -318,6 +316,8 @@ class Scheduler:
             job_record = self._job_record(sid, latest)
             if job_record is None:
                 raise ValueError("missing job record")
+            if lease_count >= job_record["limits"]["attempts"]:
+                raise ValueError("attempt limit")
             for dep in job_record["depends_on"]:
                 dep_proj = latest_jobs.get(dep)
                 if dep_proj is None or dep_proj["event"]["state"] != "delivered":
