@@ -315,11 +315,12 @@ pre {
           </div>
           <section id="answerSection" class="subpanel" aria-labelledby="answerHeading" hidden>
             <h3 id="answerHeading">Answer question</h3>
-            <p class="small">Enter the question and choice explicitly. The expected revision is the observed job revision.</p>
+            <p class="small">Question ID is read-only and filled from the current decision. Enter a choice only when a current decision is available.</p>
+            <p id="answerActorNote" class="small" hidden></p>
             <form id="answerForm" novalidate>
               <div class="field">
                 <label for="answerQuestion">Question ID</label>
-                <input id="answerQuestion" type="text" autocomplete="off" autocapitalize="none" spellcheck="false" required>
+                <input id="answerQuestion" type="text" autocomplete="off" autocapitalize="none" spellcheck="false" readonly>
               </div>
               <div class="field">
                 <label for="answerChoice">Choice</label>
@@ -356,6 +357,7 @@ pre {
   const MAX_INT = 9007199254740991;
   const POLL_MS = 2500;
   const MAX_RECENT_REFS = 256;
+  const ANSWER_UNAVAILABLE = "There is no current question to answer.";
 
   function $(id) { return document.getElementById(id); }
   function el(tag, text, cls) {
@@ -1160,6 +1162,16 @@ pre {
     }
   }
 
+  function latestCurrentDecision(job) {
+    if (!job || job.events.length === 0) return null;
+    const ev = job.events[job.events.length - 1];
+    if (!ev || ev.type !== "decision.required" || ev.state !== "waiting_input") return null;
+    if (job.state !== "waiting_input") return null;
+    if (!isId(ev.attempt_id) || !isId(ev.actor)) return null;
+    if (ev.job_revision !== job.revision || ev.seq !== job.cursor) return null;
+    return ev;
+  }
+
   function appendEvent(ev) {
     const li = document.createElement("li");
     const head = el("div", null, "event-head");
@@ -1327,12 +1339,17 @@ pre {
   function updateAnswerControls() {
     const job = state.job;
     if (!job || !job.answer.active) return;
+    const decision = latestCurrentDecision(job);
+    const bound = decision !== null;
     const q = dom.answerQuestion.value.trim();
     const c = dom.answerChoice.value.trim();
     const valid = ID_RE.test(q) && ID_RE.test(c);
+    const actorOk = bound && state.actor === decision.actor;
+    const questionOk = bound && q === decision.attempt_id;
     const pending = job.pendingReceipt !== null;
-    const blocked = !state.connected || state.mutationBusy || state.unknown !== null ||
-      pending || !job.ready || job.refreshRequired || job.answer.stale || !valid;
+    const blocked = !bound || !state.connected || state.mutationBusy || state.unknown !== null ||
+      pending || !job.ready || job.refreshRequired || job.answer.stale || !valid ||
+      !actorOk || !questionOk;
     dom.answerSubmitBtn.disabled = blocked;
   }
 
@@ -1389,13 +1406,34 @@ pre {
     }
 
     const waiting = job.state === "waiting_input" && job.revision !== null;
+    const actorNote = document.getElementById("answerActorNote");
     if (waiting) {
+      const decision = latestCurrentDecision(job);
+      const bound = decision !== null;
+      const canAnswer = bound && state.actor === decision.actor;
       if (!job.answer.active) {
         job.answer.active = true;
         job.answer.baseRevision = job.revision;
         job.answer.baseSeq = job.cursor;
         job.answer.stale = false;
         job.answer.staleRefusal = false;
+        dom.answerQuestion.value = decision ? decision.attempt_id : "";
+        dom.answerChoice.value = "";
+      } else if (bound && dom.answerQuestion.value === "" && !job.answer.stale) {
+        dom.answerQuestion.value = decision.attempt_id;
+      }
+      dom.answerChoice.disabled = !canAnswer;
+      if (actorNote) {
+        if (!bound) {
+          actorNote.hidden = false;
+          actorNote.textContent = ANSWER_UNAVAILABLE;
+        } else if (!canAnswer) {
+          actorNote.hidden = false;
+          actorNote.textContent = "Only " + decision.actor + " can answer this question.";
+        } else {
+          actorNote.hidden = true;
+          actorNote.textContent = "";
+        }
       }
       dom.answerSection.hidden = false;
       dom.answerRevisionText.textContent = job.answer.baseRevision === null
@@ -1411,8 +1449,13 @@ pre {
         job.answer.active = false;
         job.answer.stale = false;
         job.answer.staleRefusal = false;
-        dom.answerQuestion.value = "";
-        dom.answerChoice.value = "";
+      }
+      dom.answerQuestion.value = "";
+      dom.answerChoice.value = "";
+      dom.answerChoice.disabled = false;
+      if (actorNote) {
+        actorNote.hidden = true;
+        actorNote.textContent = "";
       }
       dom.answerSection.hidden = true;
       dom.answerStaleBox.hidden = true;
@@ -1661,6 +1704,19 @@ pre {
       setMessage("Stale observation refused. Reset to the latest observation first.", "error");
       return;
     }
+    const decision = latestCurrentDecision(job);
+    if (decision === null) {
+      setMessage(ANSWER_UNAVAILABLE, "error");
+      return;
+    }
+    if (q !== decision.attempt_id) {
+      setMessage("Question ID does not match the current decision.", "error");
+      return;
+    }
+    if (state.actor !== decision.actor) {
+      setMessage("Only actor " + decision.actor + " can answer this question.", "error");
+      return;
+    }
     submitMutation(
       "answer",
       { question_id: q, choice: c, expected_revision: ans.baseRevision },
@@ -1678,6 +1734,9 @@ pre {
     job.answer.baseSeq = job.cursor;
     job.answer.stale = false;
     job.answer.staleRefusal = false;
+    dom.answerChoice.value = "";
+    const decision = latestCurrentDecision(job);
+    dom.answerQuestion.value = decision ? decision.attempt_id : "";
     renderJob();
   });
 
