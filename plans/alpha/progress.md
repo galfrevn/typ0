@@ -238,3 +238,5 @@ I02 and I03 passed five checks each on both interpreters. Verified Linear update
 U05 verified locally via authenticated loopback HTTP. Four service contract tests per Python version covered role changes, bad origins, duplicate headers, stale revisions and costs. Actual Chrome at 390 and 1280 px signed in, selected a job, read the cost and cursor, cancelled, observed a matching journal event, refreshed and signed out. Confirmed no pending command after both runs. The disposable coordinator called Service.process after admission. Repeated after enforcing follow catch-up and correlating receipts by actor and event reference. Answer processing still requires an authorized Runner host. No external web deployment.
 
 Opened optional learning controls and issue mirroring for local validation. Both require live host authorization. External certifications remain pending.
+
+I08 exercised two linked issue identities against one canonical job in eight checks on each Python version. Local SQLite and injected callbacks covered ordering, delivery drops, reconciliation, self-events and cancellation. No hosted writes or external certification.
