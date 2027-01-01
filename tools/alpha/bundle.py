@@ -89,6 +89,7 @@ ALLOWLISTS = {
         "tools/learning/recipe.blood",
     }),
     "PT0": _FACTORY_COMMON | frozenset({
+        "tools/remote/authority.py",
         "tools/remote/runners.py",
     }),
     "PW0": _FACTORY_COMMON | frozenset({
