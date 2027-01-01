@@ -100,6 +100,38 @@ class Scheduler:
                         max_generation = generation
         return max_generation, lease_count
 
+    def _exhausted(self, sid):
+        latest = self._latest(sid)
+        records = latest.get("records") if isinstance(latest, dict) else None
+        record = records.get("job") if isinstance(records, dict) else None
+        if not isinstance(record, dict):
+            raise ValueError("missing job record")
+        limits = record.get("limits")
+        attempts = limits.get("attempts") if isinstance(limits, dict) else None
+        if not protocol._positive(attempts):
+            raise ValueError("invalid attempt limit")
+        count = 0
+        with self.journal._tx() as db:
+            cursor = db.execute(
+                "SELECT request FROM events "
+                "WHERE kind='job' AND sid=? "
+                "AND instr(request, 'attempt.leased') > 0",
+                (sid,),
+            )
+            for (raw,) in cursor:
+                request = json.loads(raw)
+                event = request.get("event") if isinstance(request, dict) else None
+                if not isinstance(event, dict) or event.get("type") != "attempt.leased":
+                    continue
+                recs = request.get("records")
+                attempt = recs.get("attempt") if isinstance(recs, dict) else None
+                if not isinstance(attempt, dict):
+                    raise ValueError("attempt.leased missing attempt record")
+                count += 1
+                if count >= attempts:
+                    return True
+        return False
+
     def _job_record(self, sid, proj=None):
         if proj is not None:
             record = proj.get("records", {}).get("job")
@@ -339,6 +371,7 @@ class Scheduler:
             "operation.abstained",
             "candidate.ready",
             "decision.required",
+            "job.closed",
         )
         if event["type"] not in allowed:
             raise ValueError("invalid commit event")
@@ -374,6 +407,21 @@ class Scheduler:
             if previous["state"] not in ("preflight", "running"):
                 raise ValueError("attempt cannot progress")
 
+            exhausted = None
+            if event["type"] in ("decision.required", "job.closed"):
+                exhausted = self._exhausted(sid)
+            if event["type"] == "decision.required" and exhausted:
+                raise ValueError("attempts exhausted")
+            if event["type"] == "job.closed":
+                if event["state"] != "failed" or event.get("reason") != "attempt_limit":
+                    raise ValueError("invalid close event")
+                if previous["state"] != "preflight" or active.get("phase") != "preflight":
+                    raise ValueError("close requires preflight lease")
+                if self._has_pending_permit(active):
+                    raise ValueError("active permit")
+                if not exhausted:
+                    raise ValueError("attempts not exhausted")
+
             if event["type"] == "candidate.ready":
                 if previous["state"] != "running":
                     raise ValueError("candidate requires running")
@@ -383,7 +431,7 @@ class Scheduler:
                             and stored.get("attempt_id") == attempt_id):
                         raise ValueError("candidate already ready")
 
-            if not self._legal_transition(previous, event):
+            if event["type"] != "job.closed" and not self._legal_transition(previous, event):
                 raise ValueError("illegal transition")
 
             expected = self._current_seq(sid)
@@ -391,7 +439,15 @@ class Scheduler:
 
     def expire(self, event, *, retired=False):
         event = protocol.validate(event)
-        self._require_job_event(event, "job.retried", "queued")
+        self._require_job_event(event)
+        if event["type"] == "job.retried":
+            if event["state"] != "queued":
+                raise ValueError("event state mismatch")
+        elif event["type"] == "job.closed":
+            if event["state"] != "failed" or event.get("reason") != "attempt_limit":
+                raise ValueError("invalid close event")
+        else:
+            raise ValueError("event type mismatch")
         if retired is not True:
             raise ValueError("retirement confirmation required")
 
@@ -428,6 +484,15 @@ class Scheduler:
                 raise ValueError("job cannot be retried")
             if self._has_pending_permit(attempt):
                 raise ValueError("active permit")
+
+            exhausted = self._exhausted(sid)
+            if event["type"] == "job.closed":
+                if previous["state"] not in ("preflight", "running"):
+                    raise ValueError("close requires active attempt")
+                if not exhausted:
+                    raise ValueError("attempts not exhausted")
+            elif exhausted:
+                raise ValueError("attempts exhausted")
 
             expected = self._current_seq(sid)
             return self.journal.append(event, expected=expected)

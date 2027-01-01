@@ -67,3 +67,13 @@ Cancel succeeds while input is waiting or after an answer is recorded but not du
 A cached binding may exist on arrival. Eviction occurs only on an exact match after closing. A fresh rebind is required after eviction. Restart also requires a fresh binding. Do not reuse stale bindings.
 
 Host validation rejects mismatched event type, state, revision, actor, `payload_ref` or `attempt_id`.
+
+## Attempt limits
+
+Attempts are capped by the job's positive attempts limit, counted from committed `attempt.leased` events. The last leased attempt may complete successfully through `candidate.ready`. If it reaches preflight decision handling at the cap, it closes failed with reason `attempt_limit` only after cleanup succeeds. Otherwise it remains uncertain.
+
+Recovery of an expired worker attested as retired emits `job.retried` queued `lease_expired` below the cap. At the cap it emits `job.closed` failed `attempt_limit`. Recovery does not settle budget or stop a live worker.
+
+Exhausted jobs reject new `decision.required` commits and answer attempts. This change adds no automatic cancellation of previously queued waiting decisions. Normal exact receipt and reservation checks still govern cancellation.
+
+Uncertainty may follow successful settlement where closure could not be confirmed. Host must inspect receipts, latest job and retirement. Do not blindly replay.

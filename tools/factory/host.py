@@ -177,15 +177,19 @@ class ExecutionService(Service):
         ).hexdigest()[:40]
         return attempt, job, event, event_id
 
-    def _recovery_event(self, attempt, job, actor, seq, event_id):
+    def _recovery_event(self, attempt, job, actor, seq, event_id, exhausted):
         protocol._require(protocol._id(actor) and protocol._positive(seq), "invalid")
+        if exhausted:
+            event_type, state, reason = "job.closed", "failed", "attempt_limit"
+        else:
+            event_type, state, reason = "job.retried", "queued", "lease_expired"
         event = {
             "v": 1, "project_id": job["project_id"], "event_id": event_id,
             "stream_kind": "job", "stream_id": job["job_id"],
             "job_id": job["job_id"], "seq": seq,
             "job_revision": attempt["job_revision"], "attempt_id": attempt["attempt_id"],
-            "actor": actor, "type": "job.retried", "at": attempt["expires_at"],
-            "state": "queued", "reason": "lease_expired",
+            "actor": actor, "type": event_type, "at": attempt["expires_at"],
+            "state": state, "reason": reason,
             "payload_ref": attempt["attempt_id"],
         }
         return protocol.validate(event)
@@ -237,8 +241,10 @@ class ExecutionService(Service):
                 projection.get("event") if isinstance(projection, dict) else None
             )
             protocol._require(stored["seq"] <= latest_seq, "conflict")
+            # Keep legacy retry event for cancellation ack replay.
             expected = self._recovery_event(
-                attempt, job, stored.get("actor"), stored["seq"], event_id
+                attempt, job, stored.get("actor"), stored["seq"], event_id,
+                False,
             )
         except Exception:
             raise protocol.ProtocolError("conflict") from None
@@ -362,11 +368,15 @@ class ExecutionService(Service):
             attempt, job, event, event_id = self._recovery_scope(
                 attempt, job, event, project, job_id, attempt_id, generation
             )
-            seq = (event["seq"] if event["type"] == "job.retried"
+            exhausted = sched._exhausted(job_id)
+            seq = (event["seq"]
+                   if event["type"] in ("job.retried", "job.closed")
                    else sched._current_seq(job_id) + 1)
-            expected = self._recovery_event(attempt, job, actor, seq, event_id)
+            expected = self._recovery_event(
+                attempt, job, actor, seq, event_id, exhausted
+            )
             protocol._require(time.time() >= attempt["expires_at"], "conflict")
-            if event["type"] == "job.retried":
+            if event["type"] in ("job.retried", "job.closed"):
                 protocol._require(event == expected, "conflict")
                 self._sync_queue(tenant, project, runner, job_id)
                 return False
@@ -378,6 +388,9 @@ class ExecutionService(Service):
             except Exception:
                 raise Denied("denied") from None
             if confirmed is not True:
+                raise Denied("denied")
+            rechecked = self._coordinator(credential, tenant, project)
+            if rechecked != actor:
                 raise Denied("denied")
             try:
                 committed = runner.expire(event=expected, retired=True)

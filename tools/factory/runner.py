@@ -309,6 +309,38 @@ class Runner:
             return finish("failed", {"stage": "preflight"})
 
         if isinstance(started, Question):
+            try:
+                exhausted = self._sched._exhausted(job_id)
+                if exhausted:
+                    if not self._lease_current(
+                            job_id, attempt_id, generation, expires_at):
+                        return finish(
+                            "uncertain", {"stage": "attempt_limit"},
+                            settle=False)
+                    if self._sched._has_pending_permit(attempt_record):
+                        return finish(
+                            "uncertain", {"stage": "attempt_limit"},
+                            settle=False)
+            except Exception:
+                return finish(
+                    "uncertain", {"stage": "attempt_limit"}, settle=False)
+            if exhausted:
+                result = finish("failed", {"stage": "attempt_limit"})
+                if (result[0] != "failed"
+                        or self._reservation_outstanding(resource_request_id)):
+                    return ("uncertain", {"stage": "attempt_limit"})
+                try:
+                    event = self._event(
+                        "job.closed", "failed", attempt_id,
+                        job_id=job_id, job_revision=job_revision,
+                        actor=lease_event["actor"])
+                    event["reason"] = "attempt_limit"
+                    if self._revoked():
+                        return ("uncertain", {"stage": "attempt_limit"})
+                    self._sched.commit(event, attempt_id, generation)
+                except Exception:
+                    return ("uncertain", {"stage": "attempt_limit"})
+                return result
             if self._revoked():
                 return finish("aborted", {"stage": "revoked"})
             try:
@@ -485,6 +517,8 @@ class Runner:
                     return False
                 raise ValueError("answer state mismatch")
 
+            if self._sched._exhausted(job_id):
+                raise ValueError("attempt limit")
             self._pre.answer(scope, actor, purpose, question_id, value)
             expected = self._sched._current_seq(job_id)
             try:
