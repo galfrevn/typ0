@@ -176,3 +176,5 @@ ripgrep BurntSushi/ripgrep 496a9db8afade4e21334133af92fabff15f7cf4e
 jq jqlang/jq d5574cd7ce3ce9b0705c30246cdab317aa0b35e2
 github cli/cli fea3a83c6647560cbab9245ac8c3056a7c78e646
 ```
+
+S02 remains off the product path. The experiment checks up to three local variants on one worker with exact independent identities and live authorization. Eight disposable checks passed under both interpreters including rejection of the fast wrong answer and cancellation of pending losers. In 101 pairs, p95 wall time was 222.916 vs 155.917 microseconds on Python 3.9 and 125.625 vs 85.958 on 3.15 against the single correct variant. The 3.15 run consumed 11.275 vs 7.678 ms total CPU, discarding 3.539 ms. No model calls, no measured advantage.
