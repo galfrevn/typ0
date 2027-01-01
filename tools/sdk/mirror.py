@@ -99,7 +99,8 @@ class Mirror:
       bind to the existing link and record a matching mirror observation, but
       can never update the job or roll back canonical state.
     - reconcile(idempotency_key) is explicit reconciliation for an unknown
-      callback result.
+      callback result. A negative result is authoritative only after the
+      callback has quiesced.
 
     Limits:
     - Events must arrive after the immutable link exists.
@@ -152,6 +153,8 @@ class Mirror:
             "provider TEXT NOT NULL, delivery_id TEXT NOT NULL,"
             "link_id TEXT NOT NULL, idem_key TEXT,"
             "status TEXT NOT NULL, result TEXT NOT NULL,"
+            "version INTEGER NOT NULL DEFAULT 0,"
+            "state TEXT NOT NULL DEFAULT '',"
             "PRIMARY KEY (tenant, project, provider, delivery_id))"
         )
         db.execute(
@@ -163,6 +166,27 @@ class Mirror:
             "expected_revision INTEGER NOT NULL,"
             "new_revision INTEGER, status TEXT NOT NULL,"
             "result TEXT NOT NULL)"
+        )
+        cols = {row[1] for row in db.execute(
+            "PRAGMA table_info(mirror_deliveries)")}
+        if "version" not in cols:
+            db.execute(
+                "ALTER TABLE mirror_deliveries ADD COLUMN version "
+                "INTEGER NOT NULL DEFAULT 0"
+            )
+        if "state" not in cols:
+            db.execute(
+                "ALTER TABLE mirror_deliveries ADD COLUMN state "
+                "TEXT NOT NULL DEFAULT ''"
+            )
+        db.execute(
+            "CREATE INDEX IF NOT EXISTS mirror_deliveries_idem_key"
+            " ON mirror_deliveries(idem_key)"
+        )
+        db.execute(
+            "CREATE INDEX IF NOT EXISTS mirror_intents_pending_link"
+            " ON mirror_intents(link_id)"
+            " WHERE status IN ('intent','uncertain')"
         )
 
     def _link_by_ref(self, tenant, project, provider, ref):
@@ -181,18 +205,32 @@ class Mirror:
              ref["issue_id"]),
         ).fetchone())
 
-    def _delivery_seen(self, tenant, project, provider, delivery_id):
+    def _delivery_seen(self, link, provider, event):
         row = self.db.execute(
-            "SELECT status, result FROM mirror_deliveries "
+            "SELECT link_id, version, state, result FROM mirror_deliveries "
             "WHERE tenant=? AND project=? AND provider=? AND delivery_id=?",
-            (tenant, project, provider, delivery_id),
+            (link["tenant"], link["project"], provider,
+             event["delivery_id"]),
         ).fetchone()
         if row is None:
             return None
-        result = _loads(row[1])
-        if not result:
-            result = {"status": "uncertain"}
-        return result
+        if row[1] == 0 and row[2] == "":
+            return {"status": "uncertain"}
+        _need(row[0] == link["link_id"] and row[1] == event["version"]
+              and row[2] == event["state"], "conflict")
+        result = _loads(row[3])
+        return result or {"status": "uncertain"}
+
+    def _remember(self, link, provider, event, result, idem_key=None,
+                  status="complete"):
+        self.db.execute(
+            "INSERT INTO mirror_deliveries(tenant, project, provider,"
+            " delivery_id, link_id, idem_key, status, result, version,"
+            " state) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (link["tenant"], link["project"], provider,
+             event["delivery_id"], link["link_id"], idem_key, status,
+             _dumps(result), event["version"], event["state"]),
+        )
 
     def _authorize(self, proposal):
         try:
@@ -330,29 +368,35 @@ class Mirror:
         db = self.db
         db.execute("BEGIN IMMEDIATE")
         try:
-            row = db.execute(
-                "SELECT status, result FROM mirror_deliveries "
-                "WHERE tenant=? AND project=? AND provider=? "
-                "AND delivery_id=?",
-                (link["tenant"], link["project"], link["canonical"],
-                 event["delivery_id"]),
-            ).fetchone()
-            if row is not None:
+            seen = self._delivery_seen(link, link["canonical"], event)
+            if seen is not None:
                 db.execute("COMMIT")
-                result = _loads(row[1]) or {"status": "uncertain"}
-                return "seen", result
+                return "seen", seen
             existing = db.execute(
                 "SELECT status, result FROM mirror_intents WHERE idem_key=?",
                 (idem_key,),
             ).fetchone()
             if existing is not None:
-                db.execute("COMMIT")
                 result = _loads(existing[1])
                 if not result:
                     status = "uncertain" if existing[0] in (
                         "intent", "uncertain") else existing[0]
                     result = {"status": status, "idempotency_key": idem_key}
+                dstatus = ("complete" if existing[0] in ("applied", "failed")
+                           else "uncertain")
+                self._remember(link, link["canonical"], event, result,
+                               idem_key=idem_key, status=dstatus)
+                db.execute("COMMIT")
                 return "seen", result
+            cur = db.execute(
+                "SELECT canonical_version, canonical_state, job_revision "
+                "FROM mirror_links WHERE link_id=?",
+                (link["link_id"],),
+            ).fetchone()
+            _need(cur is not None, "unknown")
+            current_version, current_state, revision = cur
+            if event["version"] == current_version:
+                _need(event["state"] == current_state, "conflict")
             pending = db.execute(
                 "SELECT idem_key FROM mirror_intents "
                 "WHERE link_id=? AND status IN ('intent','uncertain') "
@@ -366,35 +410,15 @@ class Mirror:
                     "idempotency_key": pending[0],
                     "reason": "pending_intent",
                 }
-            cur = db.execute(
-                "SELECT canonical_version, canonical_state, job_revision "
-                "FROM mirror_links WHERE link_id=?",
-                (link["link_id"],),
-            ).fetchone()
-            _need(cur is not None, "unknown")
-            current_version, current_state, revision = cur
             if event["version"] < current_version:
                 result = {"status": "stale", "version": current_version}
-                db.execute(
-                    "INSERT INTO mirror_deliveries VALUES (?, ?, ?, ?, ?, ?,"
-                    " 'complete', ?)",
-                    (link["tenant"], link["project"], link["canonical"],
-                     event["delivery_id"], link["link_id"], None,
-                     _dumps(result)),
-                )
+                self._remember(link, link["canonical"], event, result)
                 db.execute("COMMIT")
                 return "seen", result
             if event["version"] == current_version:
-                _need(event["state"] == current_state, "conflict")
                 result = {"status": "duplicate", "version": current_version,
                           "state": current_state}
-                db.execute(
-                    "INSERT INTO mirror_deliveries VALUES (?, ?, ?, ?, ?, ?,"
-                    " 'complete', ?)",
-                    (link["tenant"], link["project"], link["canonical"],
-                     event["delivery_id"], link["link_id"], None,
-                     _dumps(result)),
-                )
+                self._remember(link, link["canonical"], event, result)
                 db.execute("COMMIT")
                 return "seen", result
             _need(event["version"] > current_version, "conflict")
@@ -407,13 +431,11 @@ class Mirror:
                  link["canonical"], event["version"], event["state"],
                  current_version, revision, "{}"),
             )
-            db.execute(
-                "INSERT INTO mirror_deliveries VALUES (?, ?, ?, ?, ?, ?,"
-                " 'processing', ?)",
-                (link["tenant"], link["project"], link["canonical"],
-                 event["delivery_id"], link["link_id"], idem_key,
-                 _dumps({"status": "uncertain", "idempotency_key": idem_key,
-                         "reason": "processing"})),
+            self._remember(
+                link, link["canonical"], event,
+                {"status": "uncertain", "idempotency_key": idem_key,
+                 "reason": "processing"},
+                idem_key=idem_key, status="processing",
             )
             db.execute("COMMIT")
             return "reserved", {
@@ -425,13 +447,65 @@ class Mirror:
             raise
 
     def _finish_intent(self, idem_key, status, result, new_revision=None):
+        _need(status in ("applied", "failed", "uncertain"), "invalid")
         db = self.db
         db.execute("BEGIN IMMEDIATE")
         try:
+            row = db.execute(
+                "SELECT link_id, canonical, version, state, base_version,"
+                " expected_revision, status, result"
+                " FROM mirror_intents WHERE idem_key=?",
+                (idem_key,),
+            ).fetchone()
+            _need(row is not None, "unknown")
+            (link_id, canonical, version, state, base_version,
+             expected_revision, cur_status, stored) = row
+            if cur_status in ("applied", "failed"):
+                out = _loads(stored)
+                if not out:
+                    out = {"status": cur_status,
+                           "idempotency_key": idem_key}
+                db.execute("COMMIT")
+                return out
+            if status == "applied":
+                _need(_positive(new_revision)
+                      and new_revision > expected_revision, "conflict")
+                cur = db.execute(
+                    "UPDATE mirror_links SET canonical_version=?,"
+                    " canonical_state=?, "
+                    + ("github_version=?, github_state=?, "
+                       if canonical == "github" else
+                       "linear_version=?, linear_state=?, ")
+                    + "job_revision=? WHERE link_id=?"
+                    " AND canonical_version=?",
+                    (version, state, version, state, new_revision, link_id,
+                     base_version),
+                )
+                if cur.rowcount != 1:
+                    result = {"status": "uncertain",
+                              "reason": "revision_mismatch",
+                              "idempotency_key": idem_key}
+                    status = "uncertain"
+                else:
+                    link = _link(db.execute(
+                        "SELECT " + _LINK_COLS + " FROM mirror_links"
+                        " WHERE link_id=?",
+                        (link_id,),
+                    ).fetchone())
+                    result = {
+                        "status": "applied",
+                        "link_id": link_id,
+                        "job_id": link["job_id"],
+                        "idempotency_key": idem_key,
+                        "version": version,
+                        "state": state,
+                        "job_revision": new_revision,
+                    }
             db.execute(
                 "UPDATE mirror_intents SET status=?, result=?,"
                 " new_revision=COALESCE(?, new_revision) WHERE idem_key=?",
-                (status, _dumps(result), new_revision, idem_key),
+                (status, _dumps(result),
+                 new_revision if status == "applied" else None, idem_key),
             )
             db.execute(
                 "UPDATE mirror_deliveries SET status=?, result=? "
@@ -440,6 +514,7 @@ class Mirror:
                  else "uncertain", _dumps(result), idem_key),
             )
             db.execute("COMMIT")
+            return result
         except Exception:
             db.execute("ROLLBACK")
             raise
@@ -448,16 +523,14 @@ class Mirror:
         db = self.db
         db.execute("BEGIN IMMEDIATE")
         try:
-            row = db.execute(
-                "SELECT status, result FROM mirror_deliveries "
-                "WHERE tenant=? AND project=? AND provider=? "
-                "AND delivery_id=?",
-                (link["tenant"], link["project"], provider,
-                 event["delivery_id"]),
-            ).fetchone()
-            if row is not None:
+            link = self._link_by_ref(
+                link["tenant"], link["project"], provider, event["ref"]
+            )
+            _need(link is not None, "unknown")
+            seen = self._delivery_seen(link, provider, event)
+            if seen is not None:
                 db.execute("COMMIT")
-                return _loads(row[1]) or {"status": "uncertain"}
+                return seen
             version, state = self._provider_version_state(link, provider)
             current = db.execute(
                 "SELECT canonical_version, canonical_state FROM mirror_links "
@@ -484,13 +557,7 @@ class Mirror:
                     result = {"status": "mirrored",
                               "version": event["version"],
                               "state": event["state"]}
-            db.execute(
-                "INSERT INTO mirror_deliveries VALUES (?, ?, ?, ?, ?, ?,"
-                " 'complete', ?)",
-                (link["tenant"], link["project"], provider,
-                 event["delivery_id"], link["link_id"], None,
-                 _dumps(result)),
-            )
+            self._remember(link, provider, event, result)
             db.execute("COMMIT")
             return result
         except Exception:
@@ -532,9 +599,7 @@ class Mirror:
             tenant, project, provider, event["ref"]
         )
         _need(link is not None, "unmapped")
-        seen = self._delivery_seen(
-            tenant, project, provider, event["delivery_id"]
-        )
+        seen = self._delivery_seen(link, provider, event)
         if seen is not None:
             return seen
         if provider != link["canonical"]:
@@ -554,66 +619,16 @@ class Mirror:
         try:
             revision = self.update_job(dict(request))
         except Exception:
-            result = {"status": "uncertain",
-                      "idempotency_key": idem_key}
-            self._finish_intent(idem_key, "uncertain", result)
-            return result
+            return self._finish_intent(idem_key, "uncertain", {
+                "status": "uncertain", "idempotency_key": idem_key,
+            })
         if (type(revision) is not int
                 or revision <= detail["expected_revision"]
                 or revision > _MAX_INT):
-            result = {"status": "uncertain",
-                      "idempotency_key": idem_key}
-            self._finish_intent(idem_key, "uncertain", result)
-            return result
-        result = {
-            "status": "applied",
-            "link_id": link["link_id"],
-            "job_id": link["job_id"],
-            "idempotency_key": idem_key,
-            "version": event["version"],
-            "state": event["state"],
-            "job_revision": revision,
-        }
-        db = self.db
-        db.execute("BEGIN IMMEDIATE")
-        try:
-            cur = db.execute(
-                "SELECT canonical_version FROM mirror_links WHERE link_id=?",
-                (link["link_id"],),
-            ).fetchone()
-            _need(cur is not None and cur[0] == detail["base_version"],
-                  "conflict")
-            cur = db.execute(
-                "UPDATE mirror_links SET canonical_version=?,"
-                " canonical_state=?, "
-                + ("github_version=?, github_state=?, "
-                   if provider == "github" else
-                   "linear_version=?, linear_state=?, ")
-                + "job_revision=? WHERE link_id=?"
-                " AND canonical_version=?",
-                (event["version"], event["state"], event["version"],
-                 event["state"], revision, link["link_id"],
-                 detail["base_version"]),
-            )
-            _need(cur.rowcount == 1, "conflict")
-            db.execute(
-                "UPDATE mirror_intents SET status='applied', result=?,"
-                " new_revision=? WHERE idem_key=?",
-                (_dumps(result), revision, idem_key),
-            )
-            db.execute(
-                "UPDATE mirror_deliveries SET status='complete', result=? "
-                "WHERE idem_key=?",
-                (_dumps(result), idem_key),
-            )
-            db.execute("COMMIT")
-        except Exception:
-            db.execute("ROLLBACK")
-            self._finish_intent(idem_key, "uncertain", {
+            return self._finish_intent(idem_key, "uncertain", {
                 "status": "uncertain", "idempotency_key": idem_key,
             })
-            return {"status": "uncertain", "idempotency_key": idem_key}
-        return result
+        return self._finish_intent(idem_key, "applied", None, revision)
 
     def reconcile(self, idempotency_key):
         _need(_id(idempotency_key), "invalid")
@@ -662,82 +677,23 @@ class Mirror:
         try:
             answer = self.reconcile_update(dict(intent))
         except Exception:
-            result = {"status": "uncertain",
-                      "idempotency_key": idempotency_key}
-            self._finish_intent(idempotency_key, "uncertain", result)
-            return result
+            return self._finish_intent(idempotency_key, "uncertain", {
+                "status": "uncertain", "idempotency_key": idempotency_key,
+            })
         _need(type(answer) is dict, "uncertain")
         applied = answer.get("applied")
         _need(type(applied) is bool, "uncertain")
         if not applied:
-            result = {"status": "failed", "reason": "not_applied",
-                      "idempotency_key": idempotency_key}
-            self._finish_intent(idempotency_key, "failed", result)
-            return result
+            return self._finish_intent(idempotency_key, "failed", {
+                "status": "failed", "reason": "not_applied",
+                "idempotency_key": idempotency_key,
+            })
         revision = answer.get("revision")
         _need(_positive(revision) and revision > expected_revision,
               "uncertain")
-        db = self.db
-        db.execute("BEGIN IMMEDIATE")
-        try:
-            cur = db.execute(
-                "SELECT canonical_version FROM mirror_links WHERE link_id=?",
-                (link_id,),
-            ).fetchone()
-            _need(cur is not None, "unknown")
-            if cur[0] != base_version:
-                result = {"status": "failed", "reason": "stale",
-                          "idempotency_key": idempotency_key}
-                db.execute(
-                    "UPDATE mirror_intents SET status='failed', result=? "
-                    "WHERE idem_key=?",
-                    (_dumps(result), idempotency_key),
-                )
-                db.execute(
-                    "UPDATE mirror_deliveries SET status='complete', result=? "
-                    "WHERE idem_key=?",
-                    (_dumps(result), idempotency_key),
-                )
-                db.execute("COMMIT")
-                return result
-            result = {
-                "status": "applied",
-                "link_id": link_id,
-                "job_id": link["job_id"],
-                "idempotency_key": idempotency_key,
-                "version": version,
-                "state": state,
-                "job_revision": revision,
-            }
-            cur = db.execute(
-                "UPDATE mirror_links SET canonical_version=?,"
-                " canonical_state=?, "
-                + ("github_version=?, github_state=?, "
-                   if canonical == "github" else
-                   "linear_version=?, linear_state=?, ")
-                + "job_revision=? WHERE link_id=? AND canonical_version=?",
-                (version, state, version, state, revision, link_id,
-                 base_version),
-            )
-            _need(cur.rowcount == 1, "conflict")
-            db.execute(
-                "UPDATE mirror_intents SET status='applied', result=?,"
-                " new_revision=? WHERE idem_key=?",
-                (_dumps(result), revision, idempotency_key),
-            )
-            db.execute(
-                "UPDATE mirror_deliveries SET status='complete', result=? "
-                "WHERE idem_key=?",
-                (_dumps(result), idempotency_key),
-            )
-            db.execute("COMMIT")
-        except Exception:
-            db.execute("ROLLBACK")
-            result = {"status": "uncertain",
-                      "idempotency_key": idempotency_key}
-            self._finish_intent(idempotency_key, "uncertain", result)
-            return result
-        return result
+        return self._finish_intent(
+            idempotency_key, "applied", None, revision
+        )
 
 
 IssueMirror = Mirror
