@@ -96,7 +96,7 @@ Use the conformance registry. Each exact platform version requires independently
 | R04 | Pending |
 | R07 | ssh-digest manual-local-only synthetic-offline-v1 conformance, exact snapshot-digest-v1 command on synthetic bytes via one-use 127.0.0.1 relay to OpenSSH 10.0p2 endpoint for Python 3.9 and 3.15, no host remote login, no general remote support. [evidence](ssh-evidence.json) [review](ssh-review.json) |
 | R08 | Local manual verification only for `vm-digest` at component `da6b4bac6734f41a50801a9ce25ab7c410396755` and core `4ce3fdeeba74d046f669ed2a2c077f839117f0af` on Darwin25.3.0 arm64 using synthetic `snapshot-digest-v1` data. Certification applies only to this exact local evidence under manual review. No installed PT0, release, cloud, hardware attestation or general VM certification is claimed. See [evidence](vm-evidence.json) and [review](vm-review.json). External certification pending. |
-| R09 | injected Kubernetes with local kubectl 1.32.2. External certification pending. |
+| R09 | Offline K3s v1.33.12+k3s1 with kubectl v1.32.2. Manual local synthetic digest only at ca54f31 using a disposable guest. [evidence](kubernetes-evidence.json) [review](kubernetes-review.json). External certification pending. |
 | R10 | 12 injected Worker MCP checks. External certification pending. |
 
 Pending entries have no live evidence. Remote identifier mapping is not assumed without supplied data.

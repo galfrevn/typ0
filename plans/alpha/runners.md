@@ -72,3 +72,20 @@ Total ms covers main setup to cleanup. Child CPU ms covers children only. Self C
 Cancellation and expiry use a latched guest marker. Continuous tracking is not performed. Marker detection alone does not prove absence. Exact absence means the container ID is absent. Cancellation and expiry timings run from marker detection through proof checks. For Python 3.9 and 3.15, cancellation from marker detection through proof took 641 ms and 621 ms, respectively. Expiry through proof took 1391 ms and 726 ms.
 
 See [evidence](vm-evidence.json), [metrics](vm-metrics.json) and [review](vm-review.json).
+
+## Local Kubernetes digest verification
+
+R09 covers narrow manual local conformance only in the isolated QEMU guest. Declared version, digest, grant refusal, controlled cancellation, revocation and cleanup matched.
+
+| Python run | Cancellation marker to proof s | Cost replay marker to proof s | Host tree peak KiB | Expanded cgroup peak MiB | Cost replay cgroup peak MiB |
+| --- | --- | --- | --- | --- | --- |
+| 3.9 | 9.812 | 9.695 | 49,536 | 2432 | 2415 |
+| 3.15 | 56.637 | 59.741 | 56,384 | 2403 | 2420 |
+
+Both timing columns cover cancellation marker to proof. Cgroup peaks come from separate runs on the same backend and must not be added. Host tree RSS was sampled on replay only and excludes VM and meter. Cgroup accounting includes setup and lacks per-command attribution. The spread is unexplained. No speed or causation claim applies. Only a synthetic workload ran.
+
+Cluster version was v1.33.12+k3s1 and kubectl was v1.32.2. The synthetic non-root digest ran as UID 1000 without a shell via `kubectl exec --namespace default alpha-digest --container digest --stdin --tty=false --quiet -- sha256sum`. No PT0 profile was installed. Teardown checked the recorded PID, API absence and runtime absence.
+
+Evidence is valid for eight hours from recording after measurements. The expiry test used a separate 1 ms grant before dispatch. Limitations include trust in host and guest control planes, no independent audit, no other writers, shared backend measurement overlap and no hardware attestation.
+
+Evidence is in [kubernetes-evidence.json](kubernetes-evidence.json), [kubernetes-review.json](kubernetes-review.json) and [kubernetes-metrics.json](kubernetes-metrics.json).
