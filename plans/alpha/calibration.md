@@ -75,3 +75,22 @@ No 7200 episode projection is made.
 No generalization beyond this data is claimed.
 
 These numbers authorize no external spending.
+
+## Headless effort diagnostic
+
+On 2027-01-01 UTC on Darwin arm64, the candidate was 339864 bytes. [Observed trials](effort.json) records the SHA256 hashes and observed pairs. The local headless ask forwards each approved synthetic prompt through a loopback harness with no retries. Exact answer checking stripped surrounding whitespace and matched one reference without executing generated code. The fixed model was `deepseek/deepseek-v4.1-flash-1214` via OpenRouter Baidu with a 2048 output cap and no fallback. Prompt and output prices were quoted at USD 0.03 and 0.12 per million tokens. An independent ledger check matched all 24 entries, with receipts rounded up to nanodollars and total charges of 179339 nanodollars.
+
+Twelve fresh synthetic Python multiple-choice replacements placed each correct option three times. Each pair was answered both ways, with none first on odd cases and low first on even cases. Only low was correct on q03, and both were correct on the other eleven.
+
+Per-match cost includes misses and excludes developer time and experiment setup. Overall correctness was 23 of 24. A single run of one family cannot establish a saving on complete tasks. No change to defaults or the sealed study follows.
+
+| Setting | Correct | Prompt tokens | Completion tokens | Reasoning tokens | Charged nanodollars |
+|---|---|---:|---:|---:|---:|
+| none | 11 | 1335 | 65 | 0 | 47377 |
+| low | 12 | 1647 | 699 | 632 | 131962 |
+
+| Setting | Per-match cost including failures nanodollars | Median local harness wall time ms including endpoint quote |
+|---|---:|---:|
+| none | 4307.0 | 1134.0 |
+| low | 10996.833 | 1344.0 |
+| Overall | 7797.347826 | 1256.5 |
