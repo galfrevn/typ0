@@ -69,8 +69,51 @@ def credential(path):
         return key.decode("ascii")
 
 
+_PRIVATE_OCTET = rb"(?:25[0-5]|2[0-4]\d|1?\d?\d)"
+_PRIVATE_V4 = re.compile(
+    (rb"(?<!\d)(?:10(?:\.%s){3}|172\.(?:1[6-9]|2\d|3[01])(?:\.%s){2}"
+     rb"|192\.168(?:\.%s){2}|169\.254(?:\.%s){2})(?!\d)")
+    % ((_PRIVATE_OCTET,) * 4)
+)
+_PRIVATE_V6 = re.compile(rb"(?i)(?<![0-9a-f:])(?:f[cd][0-9a-f]{2}|fe[89ab][0-9a-f]):")
+_BEARER = re.compile(rb"(?i)Bearer\s{1,8}[A-Za-z0-9._~+/-]{24,}={0,2}")
+_URLUSER = re.compile(
+    rb"[A-Za-z][A-Za-z0-9+.-]{0,30}://[^/\s:@?#\[\]${}<>]{0,64}"
+    rb"(?::[^/\s@?#\[\]${}<>]{0,64})?@"
+)
+_TOKEN = re.compile(
+    rb"(?<![A-Za-z0-9_-])(?:"
+    rb"gh[pousr]_[A-Za-z0-9]{36,}"
+    rb"|github_pat_[A-Za-z0-9_]{20,}"
+    rb"|xox[baprs]-[0-9A-Za-z-]{10,}"
+    rb"|xapp-[0-9A-Za-z-]{10,}"
+    rb"|AKIA[0-9A-Z]{16}"
+    rb"|ASIA[0-9A-Z]{16}"
+    rb")(?![A-Za-z0-9_-])"
+)
+_HOMEPATH = re.compile(
+    rb"(?:/(?:home|Users)/[A-Za-z0-9._-]{1,64}(?![A-Za-z0-9._-])"
+    rb"|[A-Za-z]:[\\/]Users[\\/][A-Za-z0-9._-]{1,64}(?![A-Za-z0-9._-]))"
+)
+
+
+def _review_brief(data):
+    # Limited preflight for obvious embedded secrets and private addresses.
+    if b"\x00" in data:
+        raise ValueError("Invalid brief")
+    if ((b"." in data and _PRIVATE_V4.search(data))
+            or (b":" in data and _PRIVATE_V6.search(data))
+            or _BEARER.search(data)
+            or (b"://" in data and b"@" in data and _URLUSER.search(data))
+            or ((b"g" in data or b"xox" in data or b"xapp" in data
+                 or b"AKIA" in data or b"ASIA" in data) and _TOKEN.search(data))
+            or ((b"/" in data or b"\\" in data) and _HOMEPATH.search(data))):
+        raise ValueError("Invalid brief")
+
+
 def dispatch(request, path):
     prompt = sys.stdin.buffer.read(65537)
+    _review_brief(prompt)
     if not 0 < len(prompt) <= 65536 or b"sk-or-" in prompt or b"PRIVATE KEY" in prompt:
         raise ValueError("Invalid brief")
     body = json.dumps(dict(
