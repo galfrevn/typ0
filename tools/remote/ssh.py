@@ -355,6 +355,7 @@ def _pump(
                         host_authorize, grant, host, port, user, known_hosts,
                         identity
                     )
+                    _require(registry, grant, "active", deadline)
                     try:
                         count = os.write(
                             fd, payload[written:written + 65536]
@@ -521,6 +522,7 @@ def verify_snapshot(
         _validate_path(identity, "identity")
 
         args = _args(host, port, user, known_hosts, identity)
+        _require(registry, grant, "active", deadline)
         try:
             child = subprocess.Popen(
                 args,
@@ -558,6 +560,7 @@ def verify_snapshot(
             raise _Fail("digest")
 
         if defer_finalize:
+            _require(registry, grant, "active", deadline)
             process_costs = _costs(usage_before)
             deferred_ok = True
             return {
@@ -566,6 +569,7 @@ def verify_snapshot(
                 "process_costs": process_costs,
             }
 
+        _require(registry, grant, "active", deadline)
         try:
             registry.finalize(
                 grant.principal, grant.project, grant.runner_id, grant.epoch,
