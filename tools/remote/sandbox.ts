@@ -1,6 +1,7 @@
-import type { Command, Sandbox } from "@vercel/sandbox";
+import type { Command, Sandbox } from "@vercel/sandbox" with { "resolution-mode": "import" };
 import { Buffer } from "node:buffer";
 import { createHash } from "node:crypto";
+import { performance } from "node:perf_hooks";
 
 export type SandboxAction = "start" | "write" | "wait" | "complete";
 
@@ -95,7 +96,10 @@ function abortReason(signal: AbortSignal): Error {
 }
 
 function raceSignal<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
-  if (signal.aborted) return Promise.reject(abortReason(signal));
+  if (signal.aborted) {
+    promise.catch(() => {});
+    return Promise.reject(abortReason(signal));
+  }
   return new Promise<T>((resolve, reject) => {
     const onAbort = () => {
       signal.removeEventListener("abort", onAbort);
@@ -115,11 +119,19 @@ function raceSignal<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
   });
 }
 
+interface Deadline {
+  readonly signal: AbortSignal;
+  timedOut(): boolean;
+  expired(): boolean;
+  dispose(): void;
+}
+
 function makeDeadlineSignal(
   parent: AbortSignal | undefined,
   ms: number
-): { signal: AbortSignal; timedOut: () => boolean; dispose: () => void } {
+): Deadline {
   const controller = new AbortController();
+  const deadlineAt = performance.now() + ms;
   let timedOut = false;
   const onParentAbort = () => controller.abort(parent?.reason);
 
@@ -132,11 +144,11 @@ function makeDeadlineSignal(
     timedOut = true;
     controller.abort(new Error("deadline exceeded"));
   }, ms);
-  timer.unref();
 
   return {
     signal: controller.signal,
     timedOut: () => timedOut,
+    expired: () => performance.now() >= deadlineAt,
     dispose: () => {
       clearTimeout(timer);
       parent?.removeEventListener("abort", onParentAbort);
@@ -179,14 +191,14 @@ function pinHost(
 
   return {
     sandbox,
-    claim: {
+    claim: Object.freeze({
       sandboxId: host.sandboxId,
       sessionId: host.sessionId,
       version: host.version,
       snapshot: host.authorizedSnapshot,
       sha256,
       length
-    }
+    })
   };
 }
 
@@ -244,14 +256,23 @@ async function authorize(
   return allowed === true;
 }
 
+function ensureLive(deadline: Deadline): void {
+  if (deadline.timedOut() || deadline.expired()) {
+    throw new SafeError("deadline exceeded");
+  }
+  if (deadline.signal.aborted) throw new SafeError("aborted");
+}
+
 async function authorizeLive(
   host: SandboxHost,
   pin: Pinned,
   action: SandboxAction,
-  signal: AbortSignal
+  deadline: Deadline
 ): Promise<void> {
   verifyPin(host, pin);
-  const allowed = await authorize(host, action, pin.claim, signal);
+  ensureLive(deadline);
+  const allowed = await authorize(host, action, pin.claim, deadline.signal);
+  ensureLive(deadline);
   if (allowed !== true) throw new SafeError("authorization denied");
   verifyPin(host, pin);
 }
@@ -261,16 +282,18 @@ async function authorizeLive(
 async function finalAuthorizeAfterCleanup(
   host: SandboxHost,
   pin: Pinned,
+  parent: AbortSignal | undefined,
   budgetMs: number
 ): Promise<boolean> {
-  const deadline = makeDeadlineSignal(undefined, budgetMs);
+  const deadline = makeDeadlineSignal(parent, budgetMs);
   try {
     verifyPinnedImmutable(host, pin);
-    if (deadline.signal.aborted) return false;
+    if (deadline.signal.aborted || deadline.expired()) return false;
     const allowed = await raceSignal(
       host.authorize("complete", pin.claim, deadline.signal),
       deadline.signal
     );
+    if (deadline.signal.aborted || deadline.expired()) return false;
     if (allowed !== true) return false;
     verifyPinnedImmutable(host, pin);
     return true;
@@ -283,21 +306,19 @@ async function finalAuthorizeAfterCleanup(
 
 type LogCapture = {
   stdout: string;
-  stderr: string;
   stdoutBytes: number;
-  stderrBytes: number;
 };
 
 async function consumeLogs(
   command: Command,
-  signal: AbortSignal,
+  deadline: Deadline,
   maxBytes: number
 ): Promise<LogCapture> {
+  const signal = deadline.signal;
   const gen = command.logs({ signal });
-  const stdoutChunks: string[] = [];
-  const stderrChunks: string[] = [];
+  let stdout = "";
+  const stdoutLimit = Math.min(maxBytes, 68);
   let stdoutBytes = 0;
-  let stderrBytes = 0;
   let closed = false;
 
   const close = () => {
@@ -313,19 +334,29 @@ async function consumeLogs(
   signal.addEventListener("abort", onAbort, { once: true });
 
   try {
+    let records = 0;
     for await (const line of gen) {
-      if (signal.aborted) throw new SafeError("aborted");
-      const data = line.data;
+      ensureLive(deadline);
+      records += 1;
+      if (records > 256) throw new SafeError("too many log records");
+      if (line.stream !== "stdout") {
+        throw new SafeError(
+          line.stream === "stderr"
+            ? "unexpected stderr"
+            : "unexpected stream"
+        );
+      }
+      const data: unknown = line.data;
+      if (typeof data !== "string") {
+        throw new SafeError("unexpected digest output");
+      }
       const size = Buffer.byteLength(data, "utf8");
-      if (line.stream === "stdout") stdoutBytes += size;
-      else if (line.stream === "stderr") stderrBytes += size;
-      else continue;
-
-      if (stdoutBytes + stderrBytes > maxBytes) {
+      if (size === 0) continue;
+      stdoutBytes += size;
+      if (stdoutBytes > stdoutLimit) {
         throw new SafeError("output limit exceeded");
       }
-      if (line.stream === "stdout") stdoutChunks.push(data);
-      else stderrChunks.push(data);
+      stdout += data;
     }
   } finally {
     signal.removeEventListener("abort", onAbort);
@@ -334,10 +365,8 @@ async function consumeLogs(
 
   if (signal.aborted) throw new SafeError("aborted");
   return {
-    stdout: stdoutChunks.join(""),
-    stderr: stderrChunks.join(""),
-    stdoutBytes,
-    stderrBytes
+    stdout,
+    stdoutBytes
   };
 }
 
@@ -345,15 +374,15 @@ async function boundedPhase<T>(
   totalDeadline: number,
   phasesLeft: number,
   fn: (signal: AbortSignal) => Promise<T>,
-  fallback: T
+  fallback: T,
+  abortFinally = false
 ): Promise<T> {
-  const remaining = totalDeadline - Date.now();
+  const remaining = totalDeadline - performance.now();
   if (remaining <= 0) return fallback;
 
   const slice = Math.max(1, Math.floor(remaining / phasesLeft));
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), slice);
-  timer.unref();
 
   try {
     return await raceSignal(fn(controller.signal), controller.signal);
@@ -361,6 +390,7 @@ async function boundedPhase<T>(
     return fallback;
   } finally {
     clearTimeout(timer);
+    if (abortFinally) controller.abort();
   }
 }
 
@@ -378,30 +408,29 @@ async function runCleanup(
   exitCode: number | null,
   budgetMs: number
 ): Promise<CleanupOutcome> {
-  const totalDeadline = Date.now() + budgetMs;
+  const totalDeadline = performance.now() + budgetMs;
   const claim = pin.claim;
 
   const stopped = await boundedPhase(
     totalDeadline,
     3,
     async (signal) => {
-      const tasks: Promise<unknown>[] = [
-        host
-          .retireById(claim.sandboxId, claim.sessionId, signal)
-          .then((value) => value === true, () => false)
-      ];
+      const retire = host
+        .retireById(claim.sandboxId, claim.sessionId, signal)
+        .then((value) => value === true, () => false);
       if (killNeeded && command) {
-        tasks.push(
-          command.kill(undefined, { abortSignal: signal }).then(
-            () => true,
-            () => false
-          )
-        );
+        try {
+          void Promise.resolve(
+            command.kill(undefined, { abortSignal: signal })
+          ).catch(() => {});
+        } catch {
+          // kill is best effort
+        }
       }
-      const results = await Promise.all(tasks);
-      return results[0] === true;
+      return await retire;
     },
-    false
+    false,
+    killNeeded
   );
 
   const teardownAttested = await boundedPhase(
@@ -443,11 +472,11 @@ async function runCleanup(
 
 function workFailureReason(
   error: unknown,
-  deadline: ReturnType<typeof makeDeadlineSignal> | null,
+  deadline: Deadline | null,
   signal: AbortSignal
 ): string {
   if (error instanceof SafeError) return error.reason;
-  if (deadline?.timedOut()) return "deadline exceeded";
+  if (deadline?.timedOut() || deadline?.expired()) return "deadline exceeded";
   if (signal.aborted) return "aborted";
   return "operation failed";
 }
@@ -461,6 +490,8 @@ export async function hashApprovedBytes(
 ): Promise<HashResult> {
   const maxOutputBytes = options.maxOutputBytes ?? 128;
   const cleanupMs = options.stopTimeoutMs ?? 5000;
+  const parent = options.signal;
+  const workMs = options.deadlineMs;
 
   let exitCode: number | null = null;
   let failure: string | null = null;
@@ -472,20 +503,24 @@ export async function hashApprovedBytes(
     stderrBytes: number;
   } | null = null;
   let publishAllowed = false;
-  let deadline: ReturnType<typeof makeDeadlineSignal> | null = null;
+  let deadline: Deadline | null = null;
   let pin: Pinned | null = null;
   let claimed = false;
   let command: Command | null = null;
   let killNeeded = false;
 
   try {
-    if (!Number.isFinite(options.deadlineMs) || options.deadlineMs <= 0) {
+    if (!Number.isSafeInteger(workMs) || workMs < 1 || workMs > 2147483647) {
       throw new SafeError("invalid deadline");
     }
     if (!Number.isSafeInteger(maxOutputBytes) || maxOutputBytes <= 0) {
       throw new SafeError("invalid output limit");
     }
-    if (!Number.isSafeInteger(cleanupMs) || cleanupMs <= 0) {
+    if (
+      !Number.isSafeInteger(cleanupMs) ||
+      cleanupMs < 1 ||
+      cleanupMs > 2147483647
+    ) {
       throw new SafeError("invalid cleanup timeout");
     }
     if (!Number.isSafeInteger(maxBytes) || maxBytes <= 0) {
@@ -509,15 +544,16 @@ export async function hashApprovedBytes(
       throw new SafeError("payload digest mismatch");
     }
 
-    deadline = makeDeadlineSignal(options.signal, options.deadlineMs);
-    const signal = deadline.signal;
-    const startedAt = Date.now();
+    deadline = makeDeadlineSignal(parent, workMs);
+    const work = deadline;
+    const signal = work.signal;
+    const startedAt = performance.now();
 
     const activePin = pinHost(host, expectedSha256, copy.byteLength);
     pin = activePin;
 
     verifyPin(host, activePin);
-    if (signal.aborted) throw new SafeError("aborted");
+    ensureLive(work);
 
     let allowed: boolean;
     try {
@@ -533,8 +569,11 @@ export async function hashApprovedBytes(
     if (allowed !== true) throw new SafeError("start denied");
     claimed = true;
     verifyPin(host, activePin);
+    ensureLive(work);
 
-    const remaining = Math.max(1, options.deadlineMs - (Date.now() - startedAt));
+    const remaining = Math.floor(
+      workMs - (performance.now() - startedAt)
+    );
     if (!Number.isSafeInteger(remaining) || remaining <= 0) {
       throw new SafeError("deadline exceeded");
     }
@@ -554,28 +593,32 @@ export async function hashApprovedBytes(
     killNeeded = true;
     verifyPin(host, activePin);
 
-    await authorizeLive(host, activePin, "write", signal);
+    await authorizeLive(host, activePin, "write", work);
+    ensureLive(work);
     await raceSignal(cmd.writeStdin(copy, { abortSignal: signal }), signal);
     verifyPin(host, activePin);
 
-    await authorizeLive(host, activePin, "write", signal);
+    await authorizeLive(host, activePin, "write", work);
+    ensureLive(work);
     await raceSignal(cmd.closeStdin({ abortSignal: signal }), signal);
     verifyPin(host, activePin);
 
-    await authorizeLive(host, activePin, "wait", signal);
+    await authorizeLive(host, activePin, "wait", work);
+    ensureLive(work);
     const finished = await raceSignal(cmd.wait({ signal }), signal);
     exitCode = finished.exitCode;
     verifyPin(host, activePin);
 
-    const logs = await consumeLogs(cmd, signal, maxOutputBytes);
-    if (logs.stderrBytes !== 0) {
-      throw new SafeError("unexpected stderr");
-    }
+    ensureLive(work);
+    const logs = await raceSignal(
+      consumeLogs(cmd, work, maxOutputBytes),
+      signal
+    );
     if (exitCode !== 0) {
       throw new SafeError("remote command failed");
     }
 
-    const match = /^([0-9a-f]{64})  -$/.exec(logs.stdout.trim());
+    const match = /^([0-9a-f]{64})  -\n$/.exec(logs.stdout);
     if (!match) throw new SafeError("unexpected digest output");
     if (match[1] !== expectedSha256) {
       throw new SafeError("remote digest mismatch");
@@ -586,11 +629,11 @@ export async function hashApprovedBytes(
       exitCode: 0,
       bytesWritten: copy.byteLength,
       stdoutBytes: logs.stdoutBytes,
-      stderrBytes: logs.stderrBytes
+      stderrBytes: 0
     };
     killNeeded = false;
 
-    await authorizeLive(host, activePin, "complete", signal);
+    await authorizeLive(host, activePin, "complete", work);
     publishAllowed = true;
   } catch (error) {
     const signal = deadline?.signal ?? new AbortController().signal;
@@ -625,25 +668,32 @@ export async function hashApprovedBytes(
     (typeof host?.version === "string" ? host.version : "");
 
   if (completed && publishAllowed && finalized && pin) {
-    const finalAuthMs = Math.min(cleanupMs, 250);
-    const finalAllowed = await finalAuthorizeAfterCleanup(
-      host,
-      pin,
-      finalAuthMs
-    );
-    if (finalAllowed === true) {
-      return {
-        ok: true,
-        ...completed,
-        sandboxId,
-        sessionId,
-        version,
-        stopped: true,
-        teardownAttested: true,
-        costsReconciled: true
-      };
+    if (parent?.aborted) {
+      failure = "aborted";
+    } else {
+      const finalAuthMs = Math.min(cleanupMs, 250);
+      const finalAllowed = await finalAuthorizeAfterCleanup(
+        host,
+        pin,
+        parent,
+        finalAuthMs
+      );
+      if (finalAllowed === true && !parent?.aborted) {
+        return {
+          ok: true,
+          ...completed,
+          sandboxId,
+          sessionId,
+          version,
+          stopped: true,
+          teardownAttested: true,
+          costsReconciled: true
+        };
+      }
+      failure = parent?.aborted
+        ? "aborted"
+        : "final authorization failed";
     }
-    failure = "final authorization failed";
   }
 
   return {
