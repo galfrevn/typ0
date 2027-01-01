@@ -14,9 +14,14 @@ Scope and transport limits:
 - Webhooks cover signed Issue create/update events for already bound issues.
   Issue removal is not applied automatically; cancel is explicit.
 - SQLite stores only one-to-one issue/job bindings and signed change dedupe.
-  Failed external calls do not roll back. Invalidated decisions stay invalid
-  and incomplete reservations remain closed. Local binding delivery requires
-  no GitHub transport.
+  Failed external calls do not roll back. Invalidated decisions stay invalid.
+  Unresolved incomplete reservations remain closed. Local binding delivery
+  requires no GitHub transport.
+- reconcile_edit is only for a trusted supervisor after worker quiescence.
+  False means authoritative no effect: original issue version and job revision
+  stay intact, the incomplete seen reservation is deleted for replay, and the
+  decision remains zero. Otherwise it requires an exact positive int as the
+  new job revision.
 """
 
 import hashlib
@@ -157,6 +162,17 @@ class IssueAdapter:
             "change_id TEXT PRIMARY KEY, issue_id TEXT NOT NULL,"
             "complete INTEGER NOT NULL)"
         )
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS adapter_pending ("
+            "issue_id TEXT PRIMARY KEY, change_id TEXT NOT NULL UNIQUE,"
+            "expected_issue_version INTEGER NOT NULL,"
+            "expected_job_revision INTEGER NOT NULL,"
+            "target_version INTEGER NOT NULL)"
+        )
+        db.execute(
+            "CREATE INDEX IF NOT EXISTS adapter_seen_issue "
+            "ON adapter_seen (issue_id) WHERE complete=0"
+        )
 
     def _fetch(self, issue_id):
         try:
@@ -194,63 +210,55 @@ class IssueAdapter:
         _need(value > expected, "stale")
         return value
 
-    def _reserve(self, change_id, issue_id):
-        db = self.db
-        db.execute("BEGIN IMMEDIATE")
-        try:
-            row = db.execute(
-                "SELECT complete FROM adapter_seen WHERE change_id=?",
-                (change_id,),
-            ).fetchone()
-            if row is not None:
-                _need(row[0] == 1, "conflict")
-                db.execute("COMMIT")
-                return False
-            db.execute(
-                "INSERT INTO adapter_seen VALUES (?, ?, 0)",
-                (change_id, issue_id),
-            )
-            db.execute("COMMIT")
-            return True
-        except Exception:
-            db.execute("ROLLBACK")
-            raise
+    def _assert_clear(self, issue_id):
+        row = self.db.execute(
+            "SELECT 1 FROM adapter_pending WHERE issue_id=? "
+            "UNION ALL "
+            "SELECT 1 FROM adapter_seen WHERE issue_id=? AND complete=0 "
+            "LIMIT 1",
+            (issue_id, issue_id),
+        ).fetchone()
+        _need(row is None, "pending")
 
-    def _release(self, change_id):
+    def _finish_pending(self, issue_id, change_id, job_id, expected_version,
+                        expected_revision, target_version, new_revision):
         db = self.db
         db.execute("BEGIN IMMEDIATE")
         try:
-            db.execute(
-                "DELETE FROM adapter_seen WHERE change_id=? AND complete=0",
-                (change_id,),
-            )
-            db.execute("COMMIT")
-        except Exception:
-            db.execute("ROLLBACK")
-            raise
-
-    def _complete(self, change_id):
-        db = self.db
-        db.execute("BEGIN IMMEDIATE")
-        try:
-            db.execute(
-                "UPDATE adapter_seen SET complete=1 WHERE change_id=?",
-                (change_id,),
-            )
-            db.execute("COMMIT")
-        except Exception:
-            db.execute("ROLLBACK")
-            raise
-
-    def _invalidates(self, issue_id, old_version):
-        db = self.db
-        db.execute("BEGIN IMMEDIATE")
-        try:
+            version = (expected_version if new_revision is None
+                       else target_version)
+            revision = (expected_revision if new_revision is None
+                        else new_revision)
             cur = db.execute(
-                "UPDATE adapter_bindings SET decision_version=0 "
-                "WHERE issue_id=? AND issue_version=? AND workspace_id=? "
-                "AND team_id=?",
-                (issue_id, old_version, self.workspace_id, self.team_id),
+                "UPDATE adapter_bindings SET issue_version=?, "
+                "job_revision=?, decision_version=0 "
+                "WHERE issue_id=? AND job_id=? AND issue_version=? "
+                "AND job_revision=? AND workspace_id=? AND team_id=?",
+                (version, revision, issue_id, job_id,
+                 expected_version, expected_revision, self.workspace_id,
+                 self.team_id),
+            )
+            _need(cur.rowcount == 1, "conflict")
+            if new_revision is None:
+                cur = db.execute(
+                    "DELETE FROM adapter_seen WHERE change_id=? AND "
+                    "issue_id=? AND complete=0",
+                    (change_id, issue_id),
+                )
+                _need(cur.rowcount == 1, "conflict")
+            else:
+                cur = db.execute(
+                    "UPDATE adapter_seen SET complete=1 "
+                    "WHERE change_id=? AND issue_id=? AND complete=0",
+                    (change_id, issue_id),
+                )
+                _need(cur.rowcount == 1, "conflict")
+            cur = db.execute(
+                "DELETE FROM adapter_pending WHERE issue_id=? AND "
+                "change_id=? AND expected_issue_version=? AND "
+                "expected_job_revision=? AND target_version=?",
+                (issue_id, change_id, expected_version, expected_revision,
+                 target_version),
             )
             _need(cur.rowcount == 1, "conflict")
             db.execute("COMMIT")
@@ -262,6 +270,7 @@ class IssueAdapter:
         db = self.db
         db.execute("BEGIN IMMEDIATE")
         try:
+            self._assert_clear(issue_id)
             cur = db.execute(
                 "UPDATE adapter_bindings SET decision_version=0 "
                 "WHERE issue_id=? AND issue_version=? AND decision_version=? "
@@ -279,67 +288,126 @@ class IssueAdapter:
         event = verify_webhook(raw, signature, secret, now_ms)
         change_id = event["change_id"]
         issue_id = event["issue_id"]
-        if not self._reserve(change_id, issue_id):
+        seen = self.db.execute(
+            "SELECT complete FROM adapter_seen WHERE change_id=?",
+            (change_id,),
+        ).fetchone()
+        if seen is not None:
+            _need(seen[0] == 1, "conflict")
             return None
-        kept = False
+        _need(event["action"] != "remove", "unsupported")
+        self._assert_clear(issue_id)
+        issue = self._fetch(issue_id)
+        job_id = self._map(issue)
+        db = self.db
+        db.execute("BEGIN IMMEDIATE")
         try:
-            _need(event["action"] != "remove", "unsupported")
-            issue = self._fetch(issue_id)
-            row = self.db.execute(
+            seen = db.execute(
+                "SELECT complete FROM adapter_seen WHERE change_id=?",
+                (change_id,),
+            ).fetchone()
+            if seen is not None:
+                _need(seen[0] == 1, "conflict")
+                db.execute("COMMIT")
+                return None
+            self._assert_clear(issue_id)
+            row = db.execute(
                 "SELECT job_id, issue_version, job_revision "
                 "FROM adapter_bindings WHERE issue_id=? AND workspace_id=? "
                 "AND team_id=?",
                 (issue_id, self.workspace_id, self.team_id),
             ).fetchone()
             _need(row is not None, "unknown")
-            job_id, old_version, old_revision = row
-            _need(self._map(issue) == job_id, "conflict")
+            bound_job, old_version, old_revision = row
+            _need(job_id == bound_job, "conflict")
             _need(issue["version"] >= old_version, "stale")
             if issue["version"] == old_version:
-                self._complete(change_id)
-                kept = True
-                raise AdapterError("stale")
-            self._invalidates(issue_id, old_version)
-            new_revision = self._revision(
-                job_id, old_revision, issue_id, issue["version"],
-                change_id, "partial",
-            )
-            db = self.db
-            db.execute("BEGIN IMMEDIATE")
-            try:
-                cur = db.execute(
-                    "UPDATE adapter_bindings SET issue_version=?, "
-                    "job_revision=?, decision_version=0 "
-                    "WHERE issue_id=? AND job_id=? AND issue_version=? "
-                    "AND workspace_id=? AND team_id=?",
-                    (issue["version"], new_revision, issue_id, job_id,
-                     old_version, self.workspace_id, self.team_id),
+                db.execute(
+                    "INSERT INTO adapter_seen VALUES (?, ?, 1)",
+                    (change_id, issue_id),
                 )
-                _need(cur.rowcount == 1, "conflict")
+                db.execute("COMMIT")
+                stale = True
+            else:
+                db.execute(
+                    "INSERT INTO adapter_seen VALUES (?, ?, 0)",
+                    (change_id, issue_id),
+                )
+                db.execute(
+                    "INSERT INTO adapter_pending VALUES (?, ?, ?, ?, ?)",
+                    (issue_id, change_id, old_version, old_revision,
+                     issue["version"]),
+                )
                 cur = db.execute(
-                    "UPDATE adapter_seen SET complete=1 "
-                    "WHERE change_id=? AND complete=0",
-                    (change_id,),
+                    "UPDATE adapter_bindings SET decision_version=0 "
+                    "WHERE issue_id=? AND job_id=? AND issue_version=? "
+                    "AND job_revision=? AND workspace_id=? AND team_id=?",
+                    (issue_id, bound_job, old_version, old_revision,
+                     self.workspace_id, self.team_id),
                 )
                 _need(cur.rowcount == 1, "conflict")
                 db.execute("COMMIT")
-                kept = True
-            except Exception:
-                db.execute("ROLLBACK")
-                raise
-            return {
-                "issue_id": issue_id,
-                "job_id": job_id,
-                "issue_version": issue["version"],
-                "job_revision": new_revision,
-            }
+                stale = False
         except Exception:
-            if not kept:
-                try:
-                    self._release(change_id)
-                except Exception:
-                    pass
+            db.execute("ROLLBACK")
             raise
+        if stale:
+            raise AdapterError("stale")
+        new_revision = self._revision(
+            bound_job, old_revision, issue_id, issue["version"],
+            change_id, "partial",
+        )
+        self._finish_pending(
+            issue_id, change_id, bound_job, old_version, old_revision,
+            issue["version"], new_revision,
+        )
+        return {
+            "issue_id": issue_id,
+            "job_id": bound_job,
+            "issue_version": issue["version"],
+            "job_revision": new_revision,
+        }
+
+    def reconcile_edit(self, issue_id, observe):
+        """Reconcile a pending edit from a trusted supervisor only.
+
+        Call only after worker quiescence. Return False for authoritative no
+        effect, which leaves original issue and job revisions intact, deletes
+        the incomplete seen reservation for replay, and keeps decision zero.
+        Otherwise require an exact positive int newer than expected revision.
+        """
+        _need(_id(issue_id) and callable(observe), "invalid")
+        row = self.db.execute(
+            "SELECT p.change_id, p.expected_issue_version, "
+            "p.expected_job_revision, p.target_version, b.job_id "
+            "FROM adapter_pending p JOIN adapter_bindings b "
+            "ON b.issue_id=p.issue_id AND b.workspace_id=? "
+            "AND b.team_id=? WHERE p.issue_id=?",
+            (self.workspace_id, self.team_id, issue_id),
+        ).fetchone()
+        _need(row is not None, "unknown")
+        change_id, expected_version, expected_revision, target, job_id = row
+        try:
+            value = observe(
+                job_id, expected_revision, issue_id, target, change_id
+            )
+        except AdapterError:
+            raise
+        except Exception:
+            raise AdapterError("unknown") from None
+        if value is False:
+            self._finish_pending(
+                issue_id, change_id, job_id, expected_version,
+                expected_revision, target, None,
+            )
+            return False
+        _need(type(value) is int and 0 < value <= _MAX_INT, "unknown")
+        _need(value > expected_revision, "stale")
+        self._finish_pending(
+            issue_id, change_id, job_id, expected_version,
+            expected_revision, target, value,
+        )
+        return value
 
     def bind(self, issue_id, job_id):
         _need(_id(issue_id) and _id(job_id), "invalid")
@@ -354,6 +422,7 @@ class IssueAdapter:
                 (issue_id, self.workspace_id, self.team_id, job_id),
             ).fetchone()
             _need(taken is None, "conflict")
+            self._assert_clear(issue_id)
             revision = self._revision(
                 job_id, 0, issue_id, issue["version"], "bind", "unknown"
             )
@@ -373,6 +442,7 @@ class IssueAdapter:
                 "issue_version": issue["version"], "job_revision": revision}
 
     def record_decision(self, issue_id):
+        self._assert_clear(issue_id)
         issue = self._fetch(issue_id)
         row = self.db.execute(
             "SELECT job_id FROM adapter_bindings "
@@ -385,6 +455,7 @@ class IssueAdapter:
         db = self.db
         db.execute("BEGIN IMMEDIATE")
         try:
+            self._assert_clear(issue_id)
             cur = db.execute(
                 "UPDATE adapter_bindings SET decision_version=? "
                 "WHERE issue_id=? AND issue_version=? AND workspace_id=? "
@@ -410,6 +481,7 @@ class IssueAdapter:
         ).fetchone()
         _need(row is not None, "unknown")
         issue_id, bound_version, decision = row
+        self._assert_clear(issue_id)
         issue = self._fetch(issue_id)
         _need(issue["version"] == bound_version, "stale")
         _need(self._map(issue) == job_id, "conflict")
@@ -477,12 +549,14 @@ class IssueAdapter:
         ).fetchone()
         _need(row is not None, "unknown")
         issue_id, bound_version, revision = row
+        self._assert_clear(issue_id)
         issue = self._fetch(issue_id)
         _need(issue["version"] == bound_version, "stale")
         _need(self._map(issue) == job_id, "conflict")
         db = self.db
         db.execute("BEGIN IMMEDIATE")
         try:
+            self._assert_clear(issue_id)
             cur = db.execute(
                 "UPDATE adapter_bindings SET decision_version=0 "
                 "WHERE job_id=? AND issue_id=? AND issue_version=? "

@@ -133,3 +133,17 @@ Caller supplies prompt, requestSignal, sandboxId, owner, project and an authoriz
 ### Current merge state
 
 The host must provide an authentic immutable ledger and a trusted independent read-only verifier that checks lineage and freshness. `reconcile_merge(key, verify)` reads only. `verify` receives `iid`, `{"id": rid, "owner": owner, "name": name}`, `dict(result)`. It must return exactly `project_id`, `job_id`, `pr_number`, `merge_commit_sha`, `head_sha`, `reverted`. Identity must match. Reverted with `head_sha == merge_sha` is rejected. Success returns `key`, `state` as `verified`, and those fields. The verdict is ephemeral and never persisted. Missing rows, invalid or mismatched evidence, and verifier errors return `state` as `indeterminate`. Actual synthetic Git covers local squash, revert, and revert of revert at tip by tree equality. Later commits are not handled. No hosted calls occur.
+
+## Issue delivery recovery
+
+Before reconcile_edit or reconcile, stop workers and confirm quiescence.
+
+`observe(job_id,expected_revision,issue_id,target_version,change_id)` returns a strictly newer int or `False`. `reconcile_update(intent)` returns a dict with `applied` bool and `revision` required when applied is true.
+
+Negative outcomes differ. For the issue adapter, `observe` returning `False` is authoritative no effect. It releases the incomplete seen reservation, keeps decision zero, leaves issue version and job revision intact, and permits retry. For the mirror, a negative reconcile result is terminal and recorded under the same intent key as failed.
+
+Unknown callback results fail closed and remain uncertain. They do not permit canonical progress or automatic retry.
+
+Legacy upgrades are additive. Existing incomplete reservations remain closed until explicit recovery. Unpinned legacy records receive defaults and do not gain authority or automatic replay. New columns and tables are added in place. Migration rewrites no existing binding or link.
+
+Upgrade only with one writer version. Quiesce and stop old writers, migrate the local database, start one new writer, then allow traffic. Never run mixed versions against one database. Keep unresolved reservations and uncertain intents closed until resolved. These modules make no hosted service or provider durability claims.
