@@ -481,6 +481,7 @@ class GitHubConnector:
 
     def deliver_pull_request(self, request):
         _require(type(request) is dict, "invalid")
+        request = dict(request)
         iid = request.get("installation_id")
         rid = request.get("repo_id")
         project = request.get("project_id")
