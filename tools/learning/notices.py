@@ -1,0 +1,584 @@
+"""Local notices backend for the optional alerts component.
+
+Notices(root, capture, actor, authorize, resolve) returns a callable that
+accepts the trimmed terminal arguments string. It stores only fact state and
+evidence digests. Evidence bytes are never stored.
+"""
+
+import contextlib
+import hashlib
+import os
+import sqlite3
+import stat
+import time
+from pathlib import Path
+
+from tools.factory.protocol import _id
+from tools.learning.warnings import Rule, build
+
+MAX_DISPLAY = 1800
+
+
+def _out(text: str) -> str:
+    if not isinstance(text, str):
+        return "Unavailable."
+    text = text.strip()
+    if not text:
+        return "Unavailable."
+    try:
+        text.encode("ascii")
+    except Exception:
+        return "Unavailable."
+    for ch in text:
+        code = ord(ch)
+        if code < 32 or code == 127:
+            return "Unavailable."
+    if len(text) > MAX_DISPLAY:
+        text = text[: MAX_DISPLAY - 3] + "..."
+    return text
+
+
+def _id_ok(value) -> bool:
+    if not isinstance(value, str) or not value or not value.isascii():
+        return False
+    try:
+        return bool(_id(value))
+    except Exception:
+        return False
+
+
+def _ensure_private_dir(path: Path, create: bool) -> None:
+    try:
+        if not path.is_absolute():
+            raise PermissionError("denied")
+        if os.path.lexists(str(path)):
+            st = os.lstat(str(path))
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                raise PermissionError("denied")
+            if st.st_uid != os.geteuid() or (st.st_mode & 0o077):
+                raise PermissionError("denied")
+        else:
+            if not create:
+                raise PermissionError("denied")
+            os.mkdir(str(path), 0o700)
+            st = os.lstat(str(path))
+            if (
+                stat.S_ISLNK(st.st_mode)
+                or not stat.S_ISDIR(st.st_mode)
+                or st.st_uid != os.geteuid()
+                or (st.st_mode & 0o077)
+            ):
+                raise PermissionError("denied")
+    except PermissionError:
+        raise
+    except OSError:
+        raise PermissionError("denied")
+
+
+class Notices:
+    def __init__(self, root, capture, actor, authorize, resolve):
+        try:
+            root_path = Path(root)
+        except Exception:
+            raise PermissionError("denied")
+
+        self.project = getattr(capture, "project_id", None)
+        if not _id_ok(self.project) or not _id_ok(actor):
+            raise PermissionError("denied")
+        if not callable(authorize) or not callable(resolve):
+            raise PermissionError("denied")
+        if not hasattr(capture, "withdraw") or not callable(capture.withdraw):
+            raise PermissionError("denied")
+
+        self.root = root_path
+        self.capture = capture
+        self.actor = actor
+        self.authorize = authorize
+        self.resolve = resolve
+        self._init_storage()
+
+    def _init_storage(self) -> None:
+        _ensure_private_dir(self.root, True)
+        project_name = hashlib.sha256(
+            ("project:" + self.project).encode("ascii")
+        ).hexdigest()
+        actor_name = hashlib.sha256(
+            ("actor:" + self.actor).encode("ascii")
+        ).hexdigest()
+        project_dir = self.root / project_name
+        actor_dir = project_dir / actor_name
+        _ensure_private_dir(project_dir, True)
+        _ensure_private_dir(actor_dir, True)
+        self.db_path = actor_dir / "notices.sqlite3"
+
+        if os.path.lexists(str(self.db_path)):
+            self._validate_db_file()
+        else:
+            try:
+                fd = os.open(
+                    str(self.db_path),
+                    os.O_CREAT | os.O_EXCL | os.O_RDWR,
+                    0o600,
+                )
+            except OSError:
+                raise PermissionError("denied")
+            os.close(fd)
+            self._validate_db_file()
+
+        con = sqlite3.connect(
+            self.db_path.as_uri() + "?mode=rw", uri=True
+        )
+        con.execute("PRAGMA secure_delete=ON")
+        con.execute("PRAGMA temp_store=MEMORY")
+        con.isolation_level = None
+        try:
+            con.execute("BEGIN IMMEDIATE")
+            con.execute(
+                "CREATE TABLE IF NOT EXISTS meta("
+                "k TEXT PRIMARY KEY, v TEXT NOT NULL)"
+            )
+            con.execute(
+                "CREATE TABLE IF NOT EXISTS notices("
+                "fact_id TEXT PRIMARY KEY, "
+                "status TEXT NOT NULL, "
+                "digest TEXT NOT NULL, "
+                "updated_at REAL NOT NULL, "
+                "CHECK(status IN ('reviewed','enabled','revoked')))"
+            )
+            for key, value in (
+                ("project", self.project),
+                ("actor", self.actor),
+            ):
+                row = con.execute(
+                    "SELECT v FROM meta WHERE k=?", (key,)
+                ).fetchone()
+                if row is None:
+                    con.execute(
+                        "INSERT INTO meta(k, v) VALUES(?, ?)",
+                        (key, value),
+                    )
+                elif row[0] != value:
+                    raise PermissionError("denied")
+            con.execute("COMMIT")
+        except Exception:
+            try:
+                con.execute("ROLLBACK")
+            except Exception:
+                pass
+            raise
+        finally:
+            con.close()
+
+    def _validate_db_file(self) -> None:
+        try:
+            st = os.lstat(str(self.db_path))
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                raise PermissionError("denied")
+            if (
+                st.st_uid != os.geteuid()
+                or (st.st_mode & 0o077)
+                or st.st_nlink != 1
+            ):
+                raise PermissionError("denied")
+        except PermissionError:
+            raise
+        except OSError:
+            raise PermissionError("denied")
+
+    @contextlib.contextmanager
+    def _tx(self, write: bool):
+        self._validate_db_file()
+        con = sqlite3.connect(
+            self.db_path.as_uri() + "?mode=rw", uri=True
+        )
+        con.execute("PRAGMA secure_delete=ON")
+        con.execute("PRAGMA temp_store=MEMORY")
+        con.isolation_level = None
+        try:
+            con.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+            p = con.execute(
+                "SELECT v FROM meta WHERE k='project'"
+            ).fetchone()
+            a = con.execute(
+                "SELECT v FROM meta WHERE k='actor'"
+            ).fetchone()
+            if (
+                p is None
+                or a is None
+                or p[0] != self.project
+                or a[0] != self.actor
+            ):
+                raise PermissionError("denied")
+            yield con
+            con.execute("COMMIT")
+        except Exception:
+            try:
+                con.execute("ROLLBACK")
+            except Exception:
+                pass
+            raise
+        finally:
+            con.close()
+
+    def _auth(self, action, fact, digest) -> bool:
+        if not isinstance(action, str) or not action:
+            return False
+        if not _id_ok(fact) or not isinstance(digest, str):
+            return False
+        try:
+            return (
+                self.authorize(
+                    action,
+                    self.project,
+                    self.actor,
+                    fact,
+                    digest,
+                )
+                is True
+            )
+        except Exception:
+            return False
+
+    def _resolve_evidence(self, oid):
+        if not _id_ok(oid):
+            return None
+        try:
+            ev = self.resolve(oid)
+        except Exception:
+            return None
+        if type(ev) is not tuple or len(ev) != 4:
+            return None
+        before, after, visibility, contract_version = ev
+        if type(before) is not bytes or type(after) is not bytes:
+            return None
+        if type(visibility) is bytes:
+            vis = visibility
+        elif type(visibility) is str:
+            try:
+                vis = visibility.encode("ascii")
+            except Exception:
+                return None
+        else:
+            return None
+        if type(contract_version) is not str:
+            return None
+        if not _id_ok(contract_version):
+            return None
+        return (
+            before,
+            after,
+            visibility,
+            contract_version,
+            vis,
+            contract_version.encode("ascii"),
+        )
+
+    def _digest(self, oid, ev) -> str:
+        before, after, _, _, vis, cv = ev
+        h = hashlib.sha256()
+
+        def add(data: bytes) -> None:
+            h.update(len(data).to_bytes(8, "big"))
+            h.update(data)
+
+        add(b"notices-evidence-v1")
+        add(self.project.encode("ascii"))
+        add(self.actor.encode("ascii"))
+        add(oid.encode("ascii"))
+        add(before)
+        add(after)
+        add(vis)
+        add(cv)
+        return h.hexdigest()
+
+    def _build_rule(self, fact, ev):
+        before, after, visibility, contract_version, _, _ = ev
+        try:
+            rule = build(
+                self.capture,
+                fact,
+                self.actor,
+                before,
+                after,
+                visibility,
+                contract_version,
+            )
+        except Exception:
+            return None
+        if not isinstance(rule, Rule):
+            return None
+        if (
+            rule.fact_id != fact
+            or rule.actor != self.actor
+            or rule.project != self.project
+            or rule.contract_version != contract_version
+        ):
+            return None
+        return rule
+
+    def _review(self, fact) -> str:
+        if not _id_ok(fact):
+            return "Invalid fact."
+        ev = self._resolve_evidence(fact)
+        if ev is None:
+            return "Invalid fact."
+        digest = self._digest(fact, ev)
+        rule = self._build_rule(fact, ev)
+        with self._tx(True) as con:
+            row = con.execute(
+                "SELECT status, digest FROM notices WHERE fact_id=?",
+                (fact,),
+            ).fetchone()
+            if row is not None and row[0] == "enabled":
+                if not self._auth("review", fact, digest):
+                    return "Denied."
+                if row[1] == digest:
+                    return "Already enabled " + fact + "."
+                return "Revoke before review " + fact + "."
+            if rule is None:
+                if not self._auth("review", fact, digest):
+                    return "Denied."
+                return "No alert candidate for " + fact + "."
+            if not self._auth("review", fact, digest):
+                return "Denied."
+            con.execute(
+                "INSERT OR REPLACE INTO notices("
+                "fact_id, status, digest, updated_at"
+                ") VALUES(?, ?, ?, ?)",
+                (fact, "reviewed", digest, time.time()),
+            )
+        return (
+            "Reviewed "
+            + fact
+            + " evidence "
+            + digest[:12]
+            + ". Not enabled. No execution."
+        )
+
+    def _enable(self, fact) -> str:
+        if not _id_ok(fact):
+            return "Invalid fact."
+        with self._tx(False) as con:
+            row = con.execute(
+                "SELECT status, digest FROM notices WHERE fact_id=?",
+                (fact,),
+            ).fetchone()
+        if row is None or row[0] not in ("reviewed", "enabled"):
+            return "Review required."
+        status, old_digest = row
+        ev = self._resolve_evidence(fact)
+        if ev is None:
+            return "Review required."
+        digest = self._digest(fact, ev)
+        rule = self._build_rule(fact, ev)
+        if rule is None or digest != old_digest:
+            return "Review required."
+        if not self._auth("enable", fact, digest):
+            return "Denied."
+        if status == "enabled":
+            return "Already enabled " + fact + "."
+        with self._tx(True) as con:
+            cur = con.execute(
+                "UPDATE notices SET status='enabled', updated_at=? "
+                "WHERE fact_id=? AND status='reviewed' AND digest=?",
+                (time.time(), fact, digest),
+            )
+            if cur.rowcount != 1:
+                row2 = con.execute(
+                    "SELECT status, digest FROM notices WHERE fact_id=?",
+                    (fact,),
+                ).fetchone()
+                if row2 == ("enabled", digest):
+                    return "Already enabled " + fact + "."
+                return "Review required."
+        return (
+            "Enabled "
+            + fact
+            + " evidence "
+            + digest[:12]
+            + ". Notice only. No execution."
+        )
+
+    def _check(self, fact, diff) -> str:
+        if not _id_ok(fact) or not _id_ok(diff):
+            return "Invalid request."
+        with self._tx(False) as con:
+            row = con.execute(
+                "SELECT status, digest FROM notices WHERE fact_id=?",
+                (fact,),
+            ).fetchone()
+        if row is None or row[0] != "enabled":
+            return "No enabled alert."
+        expected_digest = row[1]
+        fact_ev = self._resolve_evidence(fact)
+        if fact_ev is None:
+            return "Review required."
+        fact_digest = self._digest(fact, fact_ev)
+        rule = self._build_rule(fact, fact_ev)
+        if rule is None or fact_digest != expected_digest:
+            return "Review required."
+        diff_ev = self._resolve_evidence(diff)
+        if diff_ev is None:
+            return "Invalid diff."
+        diff_digest = self._digest(diff, diff_ev)
+        if not self._auth("check", fact, diff_digest):
+            return "Denied."
+        denied = [False]
+
+        def rule_auth(action, f, a, p, cv):
+            if (
+                action != "warn"
+                or f != fact
+                or a != self.actor
+                or p != self.project
+            ):
+                denied[0] = True
+                return False
+            if self._auth("warn", fact, diff_digest):
+                return True
+            denied[0] = True
+            return False
+
+        before, after, visibility, contract_version, _, _ = diff_ev
+        try:
+            result = rule.check(
+                self.capture,
+                contract_version,
+                before,
+                after,
+                visibility,
+                authorize=rule_auth,
+            )
+        except Exception:
+            return "Unavailable."
+        if result is None:
+            if denied[0]:
+                return "Denied."
+            return "No matching alert for " + diff + ". No execution."
+        if not isinstance(result, str) or not result:
+            return "Unavailable."
+        return (
+            "Notice: "
+            + fact
+            + " against "
+            + diff
+            + ": "
+            + result
+            + " No execution."
+        )
+
+    def _revoke(self, fact) -> str:
+        if not _id_ok(fact):
+            return "Invalid fact."
+        with self._tx(True) as con:
+            row = con.execute(
+                "SELECT status, digest FROM notices WHERE fact_id=?",
+                (fact,),
+            ).fetchone()
+            digest = row[1] if row is not None else ""
+            if not self._auth("revoke", fact, digest):
+                return "Denied."
+            if row is None:
+                con.execute(
+                    "INSERT INTO notices("
+                    "fact_id, status, digest, updated_at"
+                    ") VALUES(?, ?, ?, ?)",
+                    (fact, "revoked", "", time.time()),
+                )
+            elif row[0] != "revoked":
+                con.execute(
+                    "UPDATE notices SET status='revoked', updated_at=? "
+                    "WHERE fact_id=?",
+                    (time.time(), fact),
+                )
+        return "Revoked " + fact + ". No execution."
+
+    def _purge(self, fact) -> str:
+        if not _id_ok(fact):
+            return "Invalid fact."
+        with self._tx(False) as con:
+            row = con.execute(
+                "SELECT status, digest FROM notices WHERE fact_id=?",
+                (fact,),
+            ).fetchone()
+        digest = row[1] if row is not None else ""
+        if row is None:
+            ev = self._resolve_evidence(fact)
+            if ev is not None:
+                digest = self._digest(fact, ev)
+        if not self._auth("purge", fact, digest):
+            return "Denied."
+        try:
+            self.capture.withdraw([fact])
+        except PermissionError:
+            return "Denied."
+        except Exception:
+            return "Purge failed."
+        try:
+            with self._tx(True) as con:
+                con.execute(
+                    "DELETE FROM notices WHERE fact_id=?", (fact,)
+                )
+        except Exception:
+            return "Purge failed."
+        return "Purged " + fact + ". No execution."
+
+    def _list(self) -> str:
+        with self._tx(False) as con:
+            rows = con.execute(
+                "SELECT fact_id, status, digest FROM notices "
+                "ORDER BY fact_id LIMIT 129"
+            ).fetchall()
+        parts = []
+        used = 0
+        truncated = len(rows) > 128
+        for fact, status, digest in rows[:128]:
+            if (
+                not _id_ok(fact)
+                or not isinstance(status, str)
+                or not isinstance(digest, str)
+            ):
+                continue
+            if not self._auth("list", fact, digest):
+                continue
+            label = status.upper()
+            if label not in ("REVIEWED", "ENABLED", "REVOKED"):
+                continue
+            line = label + " " + fact
+            if digest:
+                line += " " + digest[:12]
+            if used + len(line) + 2 > 1500:
+                truncated = True
+                break
+            parts.append(line)
+            used += len(line) + 2
+        if truncated and parts:
+            parts.append("More omitted")
+        if not parts:
+            return "No alerts."
+        return "; ".join(parts)
+
+    def __call__(self, args: str) -> str:
+        try:
+            if not isinstance(args, str):
+                return _out("Invalid request.")
+            s = args.strip()
+            if s == "" or s == "list":
+                return _out(self._list())
+            parts = s.split()
+            if len(parts) == 2 and parts[0] == "review":
+                return _out(self._review(parts[1]))
+            if len(parts) == 2 and parts[0] == "enable":
+                return _out(self._enable(parts[1]))
+            if len(parts) == 3 and parts[0] == "check":
+                return _out(self._check(parts[1], parts[2]))
+            if len(parts) == 2 and parts[0] == "revoke":
+                return _out(self._revoke(parts[1]))
+            if len(parts) == 2 and parts[0] == "purge":
+                return _out(self._purge(parts[1]))
+            return _out(
+                "Usage: /alerts | review FACT | enable FACT | "
+                "check FACT DIFF | revoke FACT | purge FACT"
+            )
+        except Exception:
+            return _out("Unavailable.")
