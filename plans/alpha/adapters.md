@@ -70,7 +70,7 @@ Use the conformance registry. Each exact platform version requires independently
 |---|---|
 | I01 | Local interoperability verified with synthetic identities, external certification pending. No live GitHub REST calls or actual GitHub changes. |
 | I02 | Local interoperability verified with synthetic identities, external certification pending. No live provider execution. |
-| I03 | Local interoperability verified with synthetic identities, external certification pending. No live board transport. |
+| I03 | Local development checkpoint b770dfa with real @vercel/board 0.89.0 on Node 24.14.1 and Python 3.9.6 Darwin arm64. 31 unit checks plus four executions covered actual board normal and cancellation paths with synthetic local admin and coordinator plus two execution controls. Local in-process authenticated fetch replies and separate in-memory stores. Exact root and last ID pagination. Version negatives are local event envelope and package pin only. No GitHub or hosted HTTPS. Eight-hour expiry. See [evidence](board-evidence.json) and [review](board-review.json). External certification pending. |
 | I05 | Local development conformance approved at revision `37aec3ec5384bf92d64a15416a76af4c8f9188c1` with Node 24.14.1 and `@ai-sdk/harness` 2.0.17. External certification pending. Hosted and editor releases pending. See [evidence](harness-evidence.json) and [review](harness-review.json). |
 | I06 | Narrow local development approval at 3ba5e3e only for the two-file JSON subset. [evidence](factory-spec-evidence.json), [review](factory-spec-review.json) |
 | I07 | generic Python process fallback 9 local checks, no confirmed native Agent Factory protocol. External certification pending. |
