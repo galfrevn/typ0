@@ -165,3 +165,9 @@ jumped = store.inspect_change(
 if jumped is None:
     raise RuntimeError("inspect_change returned None")
 ```
+
+## Delivery database compatibility
+
+v1 stores replacement blobs in `patches`. New v2 stores delivery content in `files` and omits `patches.replacement`. Logical artifact hashes remain exact for both versions, with patch integrity reconstructed and verified from delivery content. The database path must be private and absolute, with private parent and file modes, ownership and link checks. Schema checks use SQLite `PRAGMA table_xinfo(patches)` and require exactly the expected columns. The database project must match the configured project and ledger, with separate ledger storage.
+
+There is no automatic conversion. New databases use v2. Rollback must not restore a revoked approval or replay a delivery. v1 remains readable and writable by the new binary. Old binaries refuse v2 databases.

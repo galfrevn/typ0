@@ -12,7 +12,7 @@ from . import protocol, trees
 from .snapshot import apply
 from .verdict import Result
 
-VERSION = 1
+VERSION = 2
 SCHEMA = (
     "CREATE TABLE meta (project TEXT NOT NULL)",
     "CREATE TABLE artifacts ("
@@ -24,12 +24,37 @@ SCHEMA = (
     "PRIMARY KEY (approval_id, path))",
     "CREATE TABLE patches ("
     "approval_id TEXT NOT NULL, seq INTEGER NOT NULL, path TEXT NOT NULL, "
-    "old_sha TEXT NOT NULL, replacement BLOB NOT NULL, "
+    "old_sha TEXT NOT NULL, "
     "PRIMARY KEY (approval_id, seq), UNIQUE (approval_id, path))",
     "CREATE TABLE reviews ("
     "approval_id TEXT NOT NULL, ref TEXT NOT NULL, actor TEXT NOT NULL, "
     "PRIMARY KEY (approval_id, ref))",
 )
+
+_PATCH_BASE = (
+    (0, "approval_id", "TEXT", 1, None, 1, 0),
+    (1, "seq", "INTEGER", 1, None, 2, 0),
+    (2, "path", "TEXT", 1, None, 0, 0),
+    (3, "old_sha", "TEXT", 1, None, 0, 0),
+)
+_PATCH_COLUMNS = {
+    1: _PATCH_BASE + ((4, "replacement", "BLOB", 1, None, 0, 0),),
+    2: _PATCH_BASE,
+}
+
+
+def _check_schema(db):
+    row = db.execute("PRAGMA user_version").fetchone()
+    if row is None or type(row[0]) is not int:
+        raise ValueError("unsupported schema version")
+    version = row[0]
+    expected = _PATCH_COLUMNS.get(version)
+    if expected is None:
+        raise ValueError("unsupported schema version")
+    actual = tuple(db.execute("PRAGMA table_xinfo(patches)").fetchall())
+    if actual != expected:
+        raise ValueError("unsupported schema")
+    return version
 
 
 def _valid_id(value):
@@ -257,16 +282,7 @@ class DeliveryStore:
     def _open(self):
         self._check()
         uri = self.path.as_uri() + "?mode=rw"
-        db = sqlite3.connect(uri, uri=True, isolation_level=None)
-        version = db.execute("PRAGMA user_version").fetchone()[0]
-        if version != VERSION:
-            db.close()
-            raise ValueError("unsupported schema version")
-        project = db.execute("SELECT project FROM meta").fetchone()
-        if project is None or project[0] != self.project_id:
-            db.close()
-            raise ValueError("project mismatch")
-        return db
+        return sqlite3.connect(uri, uri=True, isolation_level=None)
 
     @contextlib.contextmanager
     def _tx(self):
@@ -275,6 +291,10 @@ class DeliveryStore:
             db.execute("PRAGMA synchronous=FULL")
             db.execute("BEGIN IMMEDIATE")
             try:
+                _check_schema(db)
+                project = db.execute("SELECT project FROM meta").fetchone()
+                if project is None or project[0] != self.project_id:
+                    raise ValueError("project mismatch")
                 yield db
             except BaseException:
                 with contextlib.suppress(sqlite3.Error):
@@ -297,29 +317,45 @@ class DeliveryStore:
         identity = _dec_identity(ident_text)
         verification = _dec_identity(ver_text)
 
-        files = []
+        file_map = {}
         for path, content in db.execute(
             "SELECT path, content FROM files WHERE approval_id=?", (approval_id,)
-        ).fetchall():
+        ):
             if type(path) is not str or type(content) is not bytes:
                 raise ValueError("files")
-            files.append((path, content))
-        delivery = tuple(sorted(files))
+            if path in file_map:
+                raise ValueError("files")
+            file_map[path] = content
+        delivery = tuple(sorted(file_map.items()))
 
         patches = []
-        rows = db.execute(
-            "SELECT seq, path, old_sha, replacement FROM patches "
-            "WHERE approval_id=? ORDER BY seq",
+        seen_paths = set()
+        for index, row in enumerate(db.execute(
+            "SELECT * FROM patches WHERE approval_id=? ORDER BY seq",
             (approval_id,),
-        ).fetchall()
-        for index, row in enumerate(rows):
-            seq, path, old_sha, replacement = row
+        )):
+            if type(row) is not tuple:
+                raise ValueError("patches")
+            width = len(row)
+            if width == 5:
+                stored_approval, seq, path, old_sha, replacement = row
+            else:
+                stored_approval, seq, path, old_sha = row
+                replacement = None
+            if stored_approval != approval_id:
+                raise ValueError("patches")
             if type(seq) is not int or seq != index:
                 raise ValueError("patches")
             if type(path) is not str or type(old_sha) is not str:
                 raise ValueError("patches")
-            if type(replacement) is not bytes:
+            if path in seen_paths or path not in file_map:
                 raise ValueError("patches")
+            seen_paths.add(path)
+            if width == 5:
+                if type(replacement) is not bytes:
+                    raise ValueError("patches")
+            else:
+                replacement = file_map[path]
             patches.append((path, old_sha, replacement))
 
         return Revision(
@@ -524,13 +560,24 @@ class DeliveryStore:
                             "INSERT INTO files (approval_id, path, content) VALUES (?,?,?)",
                             (approval_id, path, content),
                         )
+                    version = db.execute("PRAGMA user_version").fetchone()[0]
                     for seq, (path, old_sha, replacement) in enumerate(patches):
-                        db.execute(
-                            "INSERT INTO patches "
-                            "(approval_id, seq, path, old_sha, replacement) "
-                            "VALUES (?,?,?,?,?)",
-                            (approval_id, seq, path, old_sha, replacement),
-                        )
+                        if version == 1:
+                            db.execute(
+                                "INSERT INTO patches "
+                                "(approval_id, seq, path, old_sha, replacement) "
+                                "VALUES (?,?,?,?,?)",
+                                (approval_id, seq, path, old_sha, replacement),
+                            )
+                        elif version == 2:
+                            db.execute(
+                                "INSERT INTO patches "
+                                "(approval_id, seq, path, old_sha) "
+                                "VALUES (?,?,?,?)",
+                                (approval_id, seq, path, old_sha),
+                            )
+                        else:
+                            raise ValueError("unsupported schema version")
 
             journal.reconcile(intent[0], receipt_id)
 
@@ -663,8 +710,9 @@ class DeliveryStore:
                 rows = db.execute(
                     "SELECT ref FROM reviews WHERE approval_id=? ORDER BY ref",
                     (approval_id,),
-                ).fetchall()
-        return tuple(row[0] for row in rows)
+                )
+                result = tuple(row[0] for row in rows)
+        return result
 
 
 Store = DeliveryStore
