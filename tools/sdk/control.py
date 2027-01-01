@@ -38,12 +38,39 @@ def _encode_event(event):
 class FollowPage:
     """Immutable result of one bounded follow call."""
 
-    __slots__ = ("events", "cursor", "anchor_event")
+    __slots__ = ("_events", "_cursor", "_anchor_event")
 
     def __init__(self, events, cursor, anchor_event):
-        object.__setattr__(self, "events", events)
-        object.__setattr__(self, "cursor", cursor)
-        object.__setattr__(self, "anchor_event", anchor_event)
+        object.__setattr__(
+            self, "_events", tuple(dict(event) for event in events),
+        )
+        object.__setattr__(self, "_cursor", cursor)
+        object.__setattr__(
+            self, "_anchor_event",
+            None if anchor_event is None else dict(anchor_event),
+        )
+
+    @classmethod
+    def _from_validated(cls, events, cursor, anchor_event):
+        page = object.__new__(cls)
+        object.__setattr__(page, "_events", events)
+        object.__setattr__(page, "_cursor", cursor)
+        object.__setattr__(page, "_anchor_event", anchor_event)
+        return page
+
+    @property
+    def events(self):
+        return tuple(dict(event) for event in self._events)
+
+    @property
+    def cursor(self):
+        return self._cursor
+
+    @property
+    def anchor_event(self):
+        if self._anchor_event is None:
+            return None
+        return dict(self._anchor_event)
 
     def __setattr__(self, name, value):
         raise AttributeError("FollowPage is immutable")
@@ -255,15 +282,15 @@ class ControlClient:
         if cursor == 0:
             if anchor_event is not None:
                 raise protocol.ProtocolError("invalid")
+            anchor_snapshot = None
         else:
-            if type(anchor_event) is not dict:
+            anchor_snapshot = protocol.Cursor._snapshot_event(anchor_event)
+            protocol.validate(anchor_snapshot)
+            if anchor_snapshot.get("seq") != cursor:
                 raise protocol.ProtocolError("invalid")
-            protocol.validate(anchor_event)
-            if anchor_event.get("seq") != cursor:
-                raise protocol.ProtocolError("invalid")
-            if (anchor_event.get("project_id") != self._project
-                    or anchor_event.get("stream_kind") != "job"
-                    or anchor_event.get("stream_id") != object_id):
+            if (anchor_snapshot.get("project_id") != self._project
+                    or anchor_snapshot.get("stream_kind") != "job"
+                    or anchor_snapshot.get("stream_id") != object_id):
                 raise protocol.ProtocolError("scope")
         record = {
             "v": 1,
@@ -287,16 +314,13 @@ class ControlClient:
         if len(events) > _MAX_FOLLOW_EVENTS:
             raise protocol.ProtocolError("limit")
         stream_cursor = protocol.Cursor(
-            self._project, "job", object_id, last=anchor_event,
+            self._project, "job", object_id, last=anchor_snapshot,
         )
         accepted = []
         for event in events:
-            if type(event) is not dict:
-                raise protocol.ProtocolError("invalid")
-            got = stream_cursor.accept(_encode_event(event))
-            if got is None:
-                raise protocol.ProtocolError("conflict")
-            accepted.append(got)
+            got = stream_cursor.accept_event(event)
+            if got is not None:
+                accepted.append(got)
         if accepted:
             if accepted[-1]["seq"] != new_cursor:
                 raise protocol.ProtocolError("invalid")
@@ -304,5 +328,7 @@ class ControlClient:
         else:
             if new_cursor != cursor:
                 raise protocol.ProtocolError("invalid")
-            new_anchor = anchor_event
-        return FollowPage(tuple(accepted), new_cursor, new_anchor)
+            new_anchor = anchor_snapshot
+        return FollowPage._from_validated(
+            tuple(accepted), new_cursor, new_anchor,
+        )

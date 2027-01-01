@@ -273,7 +273,20 @@ class Cursor:
         _require(self._scope == (event["project_id"], event["stream_kind"], event["stream_id"]), "scope")
 
     def accept(self, line):
-        event = decode(line)
+        return self._advance(decode(line))
+
+    # Canonical event fits 4096 bytes: fixed schema, at most 16 fields,
+    # ASCII IDs max 128 or uint53, no escaping.
+    @staticmethod
+    def _snapshot_event(event):
+        _require(type(event) is dict and len(event) <= 16
+                 and all(type(key) is str for key in event))
+        return event.copy()
+
+    def accept_event(self, event):
+        return self._advance(validate(self._snapshot_event(event)))
+
+    def _advance(self, event):
         self._check_scope(event)
         last = self._last
         if last:
