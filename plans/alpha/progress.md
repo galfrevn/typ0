@@ -266,3 +266,9 @@ PA0, PA1 and PA2 passed 15 staging checks per Python version and disposable macO
 I07 and three remote adapters entered local integration. Real destination certification remains separate from injected checks.
 
 I07 passed nine process and callback checks per Python version, including a subprocess edit with the expected digest, refusal, cancellation and publication races. The process fallback requires a trusted queue owner and host bootstrap. No native external worker contract or destination certification established.
+
+G10 reproduced provider response loss and reconciliation against a disposable project and an injected provider. The earlier F15 live authorized challenge is separate evidence.
+
+G10 passed nine checks per interpreter with a real scheduler and durable budget. Oversized inputs, unauthorized scope and excess token requests reached no provider. One timed out invocation retained its maximum across reopen. Wrong evidence failed, valid settlement reconciled once and changed replay caused zero new calls. No deliberate live provider fault or external certification.
+
+R10 passed 12 local Worker MCP contract checks per interpreter including revocation during reservation, deployment drift, lost start, cancellation, malformed patches and accounting rejection. Host callbacks supply identity, verification, compensation and independent teardown evidence. No deployment, production traffic or external certification.
