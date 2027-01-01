@@ -5,6 +5,8 @@ resolve_answer). runner._sched must be a Scheduler over that exact journal path
 and project. resolve_job authorizes the create record and returns its job.
 resolve_answer authorizes an answer against the trusted coordinator. Runner
 and Scheduler callbacks must enforce ongoing authorization.
+confirm_retired(tenant, project, attempt) must be idempotent, read-only, and
+return True only when the attempt is retired.
 """
 
 import hashlib
@@ -18,11 +20,14 @@ from .team import Denied
 
 
 class ExecutionService(Service):
-    def __init__(self, *args, bind, **kwargs):
+    def __init__(self, *args, bind, confirm_retired=None, **kwargs):
         if not callable(bind):
             raise ValueError("bind must be callable")
+        if confirm_retired is not None and not callable(confirm_retired):
+            raise ValueError("confirm_retired must be callable")
         super().__init__(*args, **kwargs)
         self._bind = bind
+        self._confirm_retired = confirm_retired
         self._bound = {}
 
     def _binding(self, tenant, project):
@@ -122,7 +127,7 @@ class ExecutionService(Service):
                         sched, resolve_job
                     )
                 elif action in ("pause", "cancel", "resume"):
-                    self._require_no_lease(sched, record["object_id"])
+                    self._require_no_lease(sched, record["object_id"], action)
                     self._apply_command(tenant, project, record, receipt)
                     self._api.acknowledge(
                         credential, tenant, project, receipt
@@ -140,12 +145,79 @@ class ExecutionService(Service):
             raise Denied("denied")
         return actor
 
-    def _require_no_lease(self, sched, job_id):
+    def _recovery_scope(self, attempt, job, event, project, job_id,
+                        attempt_id=None, generation=None):
+        job = protocol.validate(job, "job")
+        attempt = protocol.validate(attempt, "attempt")
+        event = protocol.validate(event)
+        protocol._require(
+            (job["project_id"], job["job_id"]) == (project, job_id)
+            and (attempt["project_id"], attempt["job_id"]) == (project, job_id)
+            and job["job_revision"] == attempt["job_revision"]
+            and (event["project_id"], event["stream_kind"], event["stream_id"], event.get("job_id")) == (project, "job", job_id, job_id)
+            and (attempt_id is None or attempt["attempt_id"] == attempt_id) and (generation is None or attempt["generation"] == generation), "conflict",
+        )
+        if attempt_id is not None:
+            protocol._require(event["job_revision"] == job["job_revision"]
+                               and event.get("attempt_id") == attempt_id, "conflict")
+        event_id = "evt_" + hashlib.sha256(
+            (project + "\0" + job_id + "\0" + attempt["attempt_id"]
+             + "\0" + str(attempt["generation"])).encode("utf-8")
+        ).hexdigest()[:40]
+        return attempt, job, event, event_id
+
+    def _recovery_event(self, attempt, job, actor, seq, event_id):
+        protocol._require(protocol._id(actor) and protocol._positive(seq), "invalid")
+        event = {
+            "v": 1, "project_id": job["project_id"], "event_id": event_id,
+            "stream_kind": "job", "stream_id": job["job_id"],
+            "job_id": job["job_id"], "seq": seq,
+            "job_revision": attempt["job_revision"], "attempt_id": attempt["attempt_id"],
+            "actor": actor, "type": "job.retried", "at": attempt["expires_at"],
+            "state": "queued", "reason": "lease_expired",
+            "payload_ref": attempt["attempt_id"],
+        }
+        return protocol.validate(event)
+
+    def _require_no_lease(self, sched, job_id, action=None):
         latest = sched._latest(job_id)
-        if isinstance(latest, dict):
-            records = latest.get("records")
-            if isinstance(records, dict) and records.get("attempt") is not None:
-                raise protocol.ProtocolError("conflict")
+        if not isinstance(latest, dict):
+            return
+        records = latest.get("records")
+        attempt = records.get("attempt") if isinstance(records, dict) else None
+        if attempt is None:
+            return
+        event = latest.get("event")
+        protocol._require(isinstance(attempt, dict) and isinstance(event, dict)
+                           and action in ("pause", "resume", "cancel"), "conflict")
+        job = sched._job_record(job_id, latest)
+        project = sched.journal.project_id
+        protocol._require(isinstance(job, dict) and protocol._id(project)
+                           and protocol._id(job_id), "conflict")
+        attempt, job, event, event_id = self._recovery_scope(
+            attempt, job, event, project, job_id
+        )
+        latest_seq = event["seq"]
+        try:
+            projection = sched._event_projection(job_id, event_id)
+            stored = protocol.validate(
+                projection.get("event") if isinstance(projection, dict) else None
+            )
+            protocol._require(stored["seq"] <= latest_seq, "conflict")
+            expected = self._recovery_event(
+                attempt, job, stored.get("actor"), stored["seq"], event_id
+            )
+        except Exception:
+            raise protocol.ProtocolError("conflict") from None
+        protocol._require(stored == expected, "conflict")
+        if event["type"] == "job.retried":
+            protocol._require(event == stored, "conflict")
+            return
+        protocol._require(
+            event["type"] in ("job.paused", "job.resumed", "job.closed")
+            and "attempt_id" not in event and event["job_revision"] == attempt["job_revision"]
+            and stored["seq"] < latest_seq, "conflict",
+        )
 
     def _process_create(self, credential, tenant, project, record, receipt,
                         sched, resolve_job):
@@ -207,6 +279,48 @@ class ExecutionService(Service):
             raise protocol.ProtocolError("conflict") from None
         self._apply_command(tenant, project, record, receipt)
         self._api.acknowledge(credential, tenant, project, receipt)
+
+
+    def recover_attempt(self, credential, tenant, project, job_id, attempt_id, generation):
+        protocol._require(protocol._id(job_id) and protocol._id(attempt_id) and protocol._positive(generation), "invalid")
+        self._coordinator(credential, tenant, project)
+        self._resolve(tenant, project)
+        runner, _, _, sched = self._binding(tenant, project)
+        with self._coordinator_lock(tenant, project):
+            actor = self._coordinator(credential, tenant, project)
+            latest = sched._latest(job_id)
+            protocol._require(isinstance(latest, dict), "conflict")
+            records = latest.get("records")
+            attempt = records.get("attempt") if isinstance(records, dict) else None
+            event = latest.get("event")
+            job = sched._job_record(job_id, latest)
+            protocol._require(isinstance(attempt, dict) and isinstance(event, dict) and isinstance(job, dict), "conflict")
+            attempt, job, event, event_id = self._recovery_scope(
+                attempt, job, event, project, job_id, attempt_id, generation
+            )
+            seq = (event["seq"] if event["type"] == "job.retried"
+                   else sched._current_seq(job_id) + 1)
+            expected = self._recovery_event(attempt, job, actor, seq, event_id)
+            protocol._require(time.time() >= attempt["expires_at"], "conflict")
+            if event["type"] == "job.retried":
+                protocol._require(event == expected, "conflict")
+                self._sync_queue(tenant, project, runner, job_id)
+                return False
+            protocol._require(event["state"] in ("preflight", "running")
+                              and attempt["phase"] in ("preflight", "running"), "conflict")
+            try:
+                protocol._require(callable(self._confirm_retired), "denied")
+                confirmed = self._confirm_retired(tenant, project, dict(attempt))
+            except Exception:
+                raise Denied("denied") from None
+            if confirmed is not True:
+                raise Denied("denied")
+            try:
+                committed = runner.expire(event=expected, retired=True)
+            except ValueError:
+                raise protocol.ProtocolError("conflict") from None
+            self._sync_queue(tenant, project, runner, job_id)
+            return committed
 
     def _sync_queue(self, tenant, project, runner, job_id):
         latest = runner._sched._latest(job_id)

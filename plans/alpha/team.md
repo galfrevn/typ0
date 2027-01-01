@@ -53,3 +53,9 @@ R06 `recovery.py` API host obligations are per source, including quiesced host p
 Both coordinator and answering actor roles require host enforcement. `ExecutionService` requires `bind(tenant, project, journal_path)` returning runner, `resolve_job`, and `resolve_answer`, with ongoing authorization over tenant, project, actor, role, job, and trusted coordinator.
 
 Acknowledgement is idempotent. An answer requires the current question, same actor, and attempt revision. Pending or stale admission rejects without stopping. Ambiguous processing may stop for manual `admin_reject` and recovery. Default schedules no workers.
+
+## Recovery
+
+`ExecutionService.recover_attempt` requires coordinator authentication and role. It validates tenant, project, job, attempt, generation, current event and attempt, revision, and preflight or running state. The clock must show expiry. The trusted host supplies `confirm_retired(tenant, project, attempt)` as an idempotent, read-only callback returning true only for an immutable retired process. Recovery commits `runner.expire` and repairs the queue from the journal. It neither settles budget nor terminates a live worker.
+
+The recovery event is idempotent and returns false when already recorded. Recovery does not authorize dispatch. Next dispatch reauthorizes the creator and requires no pending actions before starting. Retry separately complies with the original attempt cap. Host binding must enforce ongoing authorization, exact journal scope, project locking, and trusted coordinator identity.
