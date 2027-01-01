@@ -5,7 +5,13 @@ Setup:
   Service API before running this tool. The config must be an absolute path
   to a user-owned single-link regular 0600 JSON file under a 0700 parent
   outside the project. Keys: root, tenant, project, quota_microusd,
-  coordinator_token, and optional port. No token belongs in arguments.
+  coordinator_token, and optional port and learning_cwd. learning_cwd is a
+  canonical absolute path to an existing private local route with memory and
+  the fixed Service project. When set, the console receives an opt-in memory
+  callback. It requires a live credential for the exact private route actor
+  and fixed tenant/project, project liveness via Service.queue, admin for
+  mutations and noncoordinator for reads. cwd is never accepted from HTTP.
+  Otherwise the callback is disabled. No token belongs in arguments.
 
 Usage:
   python -I -B tools/factory/serve.py --config /absolute/private/config.json
@@ -92,6 +98,21 @@ def _validate_parent(path):
         _fail("invalid config parent")
 
 
+def _validate_learning_cwd(path):
+    if type(path) is not str or not path:
+        _fail("invalid learning cwd")
+    if not os.path.isabs(path) or path.startswith("//"):
+        _fail("invalid learning cwd")
+    try:
+        if os.path.normpath(path) != path or os.path.realpath(path) != path:
+            _fail("invalid learning cwd")
+        st = os.lstat(path)
+    except OSError:
+        _fail("invalid learning cwd")
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid():
+        _fail("invalid learning cwd")
+
+
 def _read_config(path):
     if not os.path.isabs(path):
         _fail("config path must be absolute")
@@ -154,7 +175,7 @@ def _read_config(path):
         "quota_microusd",
         "coordinator_token",
     }
-    allowed = required | {"port"}
+    allowed = required | {"port", "learning_cwd"}
     keys = set(data.keys())
     if not (required <= keys <= allowed):
         _fail("invalid config keys")
@@ -173,6 +194,8 @@ def _read_config(path):
         port = data["port"]
         if type(port) is not int or port < 0 or port > 65535 or port == 80:
             _fail("invalid port")
+    if "learning_cwd" in data:
+        _validate_learning_cwd(data["learning_cwd"])
     return data
 
 
@@ -210,6 +233,61 @@ def _require_console():
     if not stat.S_ISREG(st.st_mode):
         _fail("missing console")
     return path
+
+
+def _make_learning(service, tenant, project, cwd):
+    from tools.alpha.local import (
+        _load_config, _match_route, _resolve_component,
+    )
+
+    try:
+        config, digest = _load_config()
+        route = _match_route(config, cwd, False)
+        if (route is None or "memory" not in route["components"] or
+                route["project"] != project):
+            raise ValueError
+    except Exception:
+        raise ValueError("invalid learning")
+    bound_actor = route["actor"]
+
+    def learning(credential, request_tenant, request_project, actor, command):
+        try:
+            with service._local_lock:
+                if request_tenant != tenant or request_project != project:
+                    raise Denied("denied")
+                if actor != bound_actor:
+                    raise Denied("denied")
+                auth_actor, role = service._api._authenticate_request(
+                    credential, tenant, project
+                )
+                if auth_actor != bound_actor:
+                    raise Denied("denied")
+                op = command.split(" ", 1)[0]
+                if op in ("status", "list"):
+                    if role == "coordinator":
+                        raise Denied("denied")
+                elif role != "admin":
+                    raise Denied("denied")
+                service.queue(credential, tenant, project, 0, 1)
+                config, digest = _load_config()
+                route = _match_route(config, cwd, False)
+                if (route is None or route["actor"] != bound_actor or
+                        route["project"] != project or
+                        "memory" not in route["components"]):
+                    raise Denied("denied")
+                handler = _resolve_component(
+                    config, digest, "memory", cwd
+                )
+                text = handler(command)
+                if text == "Denied.":
+                    raise Denied("denied")
+                return text
+        except Denied:
+            raise
+        except Exception:
+            raise Denied("denied") from None
+
+    return learning
 
 
 def _serve(server, stop, failed):
@@ -319,6 +397,15 @@ def main(argv=None):
     if actual_quota != quota:
         _fail("conflict")
 
+    learning = None
+    if "learning_cwd" in data:
+        try:
+            learning = _make_learning(
+                service, tenant, project, data["learning_cwd"]
+            )
+        except Exception:
+            _fail("invalid learning")
+
     try:
         server = web.make_server(
             service.web_api,
@@ -327,6 +414,7 @@ def main(argv=None):
             service.queue,
             console_path,
             port=port,
+            learning=learning,
         )
     except Exception:
         _fail("invalid server")

@@ -258,6 +258,32 @@ pre {
         <div class="btn-row">
           <button id="loadMoreBtn" type="button" hidden>Load more</button>
         </div>
+        <section class="subpanel" aria-labelledby="learningHeading">
+          <h3 id="learningHeading">Learning service (optional)</h3>
+          <p class="small">Explicit commands only. No automatic requests or credential storage. Evidence grants are independent: each mutation needs its own evidence and does not authorize other actions.</p>
+          <form id="learningForm" novalidate>
+            <div class="field">
+              <label for="learningCommand">Command</label>
+              <input id="learningCommand" type="text" autocomplete="off" autocapitalize="none" spellcheck="false" required>
+              <p class="small mono">status | list | pause VERSION | revoke VERSION | promote DECISION | rollback VERSION GENERATION</p>
+            </div>
+            <div class="btn-row">
+              <button id="learningSendBtn" class="btn-primary" type="submit">Send command</button>
+              <button id="learningClearBtn" type="button">Clear</button>
+            </div>
+          </form>
+          <div id="learningConfirmBox" class="banner warn" role="alert" hidden>
+            <div id="learningConfirmText"></div>
+            <div class="btn-row">
+              <button id="learningConfirmBtn" class="btn-primary" type="button">Confirm</button>
+              <button id="learningCancelBtn" type="button">Cancel</button>
+            </div>
+          </div>
+          <div id="learningResultBox" class="banner info" role="status" aria-live="polite" hidden>
+            <div id="learningResultMeta" class="small"></div>
+            <pre id="learningResultPre" class="mono"></pre>
+          </div>
+        </section>
       </section>
 
       <section class="panel" aria-labelledby="jobHeading">
@@ -389,6 +415,10 @@ pre {
     snapshotPre: $("snapshotPre")
   };
 
+  const ldom = { form: $("learningForm"), cmd: $("learningCommand"), send: $("learningSendBtn"), clear: $("learningClearBtn"),
+    confBox: $("learningConfirmBox"), confText: $("learningConfirmText"), confBtn: $("learningConfirmBtn"), cancel: $("learningCancelBtn"),
+    resBox: $("learningResultBox"), resMeta: $("learningResultMeta"), resPre: $("learningResultPre") };
+
   const state = {
     conn: 0,
     connected: false,
@@ -403,7 +433,8 @@ pre {
     jobView: 0,
     job: null,
     mutationBusy: false,
-    unknown: null
+    unknown: null,
+    learning: { req: 0, pending: false, confirm: null, unknown: null, unavailable: false, inFlight: null }
   };
 
   let messageTimer = null;
@@ -532,6 +563,93 @@ pre {
     }
   }
 
+  function plainAscii(v) {
+    if (typeof v !== "string") return null;
+    const t = v.length > 8000 ? v.slice(0, 8000) : v;
+    return /[^\x09\x0A\x20-\x7E]/.test(t) ? null : t;
+  }
+
+  function parseLearning(raw) {
+    const s = raw.trim().replace(/\s+/g, " ");
+    if (!s || s.length > 240) return null;
+    if (s === "status" || s === "list") return { text: s, mut: false };
+    const m = /^(pause|revoke|promote|rollback) ([A-Za-z0-9][A-Za-z0-9._:-]{0,127})(?: ([A-Za-z0-9][A-Za-z0-9._:-]{0,127}))?$/.exec(s);
+    if (!m || (m[1] === "rollback" ? !m[3] : Boolean(m[3]))) return null;
+    return { text: m[1] + " " + m[2] + (m[3] ? " " + m[3] : ""), mut: true };
+  }
+
+  function renderLearning() {
+    const l = state.learning;
+    const idle = state.connected && !l.pending && !l.unknown && !l.unavailable;
+    ldom.send.disabled = !idle; ldom.clear.disabled = l.pending;
+    ldom.cmd.disabled = !state.connected || l.pending || l.unavailable;
+    if (l.unknown) {
+      ldom.resBox.hidden = false; ldom.resBox.className = "banner warn";
+      ldom.resMeta.textContent = "Unknown outcome";
+      ldom.resPre.textContent = "Mutation outcome unknown for: " + l.unknown + "\nDo not resend. Clear, then check status.";
+    } else if (l.unavailable) {
+      ldom.resBox.hidden = false; ldom.resBox.className = "banner warn";
+      ldom.resMeta.textContent = ""; ldom.resPre.textContent = "Optional learning service unavailable.";
+    }
+  }
+
+  function clearLearning(resetUnknown) {
+    const l = state.learning;
+    l.req += 1; l.pending = false; l.confirm = null; l.unavailable = false; l.inFlight = null;
+    if (resetUnknown) l.unknown = null;
+    ldom.cmd.value = ""; ldom.confBox.hidden = true; ldom.confText.textContent = "";
+    if (!l.unknown) {
+      ldom.resBox.hidden = true; ldom.resBox.className = "banner info";
+      ldom.resPre.textContent = ""; ldom.resMeta.textContent = "";
+    }
+    renderLearning();
+  }
+
+  function showLearningResult(kind, meta, text) {
+    ldom.resBox.hidden = false; ldom.resBox.className = "banner " + kind;
+    ldom.resMeta.textContent = meta; ldom.resPre.textContent = text;
+  }
+
+  async function sendLearning(parsed) {
+    const l = state.learning;
+    if (!state.connected || l.pending || l.unknown || l.unavailable) return;
+    const conn = state.conn; const req = ++l.req;
+    l.pending = true; l.confirm = null; l.inFlight = parsed.mut ? parsed.text : null; ldom.confBox.hidden = true;
+    ldom.resBox.hidden = true; ldom.resPre.textContent = ""; ldom.resMeta.textContent = "";
+    renderLearning();
+    try {
+      const data = await apiPost("/v1/learning",
+        { actor: state.actor, project_id: state.project, args: parsed.text }, conn);
+      if (conn !== state.conn || req !== l.req || !state.connected) return;
+      const text = plainAscii(data && data.text);
+      if (text === null) throw new ApiError("invalid", 200);
+      l.unavailable = false;
+      showLearningResult("ok", "Memory response", text);
+    } catch (err) {
+      if (isAbort(err)) {
+        if (conn === state.conn && req === l.req) {
+          l.pending = false;
+          if (parsed.mut) l.unknown = parsed.text;
+          renderLearning();
+        }
+        return;
+      }
+      if (conn !== state.conn || req !== l.req) return;
+      if (err instanceof NetworkError) {
+        if (parsed.mut) l.unknown = parsed.text;
+        goOffline(parsed.mut ? "Connection lost while sending a mutation. Reconnect before checking status." : "Connection lost while querying the learning service. Reconnect to retry.");
+        return;
+      }
+      if (err instanceof ApiError) {
+        if (parsed.mut && err.status >= 500) l.unknown = parsed.text;
+        else if (err.status === 404 || err.code === "invalid") { l.unavailable = true; showLearningResult("warn", "", "Optional learning service unavailable."); }
+        else showLearningResult("error", "Command refused", "Command refused: " + err.code + ".");
+      } else showLearningResult("error", "", "Command failed.");
+    } finally {
+      if (conn === state.conn && req === l.req) { l.pending = false; l.inFlight = null; renderLearning(); }
+    }
+  }
+
   async function apiPost(path, payload, connToken) {
     if (!state.credential) throw new ApiError("denied", 0);
     if (!isSameOriginUrl(path)) throw new ApiError("origin", 0);
@@ -570,7 +688,8 @@ pre {
       throw new NetworkError();
     }
     if (response.status === 401 || response.status === 403) {
-      if (connToken === state.conn) handleDenied();
+      const refused = response.headers.get("X-Command-Refused") === "denied";
+      if (connToken === state.conn && !refused) handleDenied();
       throw new ApiError("denied", response.status);
     }
     let data;
@@ -614,6 +733,8 @@ pre {
     renderQueue();
     renderJob();
     updateQueueSelection();
+    if (state.learning.inFlight) state.learning.unknown = state.learning.inFlight;
+    clearLearning(false);
   }
 
   function openConnection(isReconnect) {
@@ -662,6 +783,7 @@ pre {
     state.queue = { jobs: [], cursor: 0, hasMore: false, loading: false };
     state.job = null;
     clearSensitiveDom();
+    clearLearning(true);
     dom.signinError.hidden = true;
     dom.signinPanel.hidden = true;
     dom.appPanel.hidden = false;
@@ -703,6 +825,7 @@ pre {
     dom.projectInput.value = "";
     dom.tokenInput.value = "";
     clearMessage();
+    clearLearning(true);
     renderQueue();
     renderJob();
     updateQueueSelection();
@@ -803,6 +926,7 @@ pre {
       renderQueue();
       updateQueueSelection();
       renderJob();
+    renderLearning();
       return { ok: true };
     } catch (err) {
       if (isAbort(err)) return { stale: true };
@@ -1294,6 +1418,7 @@ pre {
   function renderAll() {
     renderQueue();
     renderJob();
+    renderLearning();
     updateQueueSelection();
   }
 
@@ -1310,6 +1435,10 @@ pre {
     if (state.mutationBusy) return;
     if (state.unknown) {
       setMessage("Resolve the unknown submission first.", "warn");
+      return;
+    }
+    if (!job.ready || job.pendingReceipt !== null || job.refreshRequired) {
+      setMessage("Wait for job events to catch up before sending commands.", "warn");
       return;
     }
     if (guard && (guard.rev !== job.revision || guard.seq !== job.cursor)) {
@@ -1536,8 +1665,46 @@ pre {
 
   dom.retryUnknownBtn.addEventListener("click", retryUnknown);
 
+  ldom.cmd.addEventListener("input", function () {
+    const l = state.learning;
+    if (l.confirm) {
+      l.confirm = null;
+      ldom.confBox.hidden = true;
+      ldom.confText.textContent = "";
+    }
+  });
+
+  ldom.form.addEventListener("submit", function (event) {
+    event.preventDefault();
+    const l = state.learning;
+    if (l.pending) return;
+    if (l.unknown) { setMessage("Clear the unknown mutation notice before sending another learning command.", "warn"); return; }
+    if (l.unavailable) { setMessage("Optional learning service unavailable.", "warn"); return; }
+    const parsed = parseLearning(ldom.cmd.value);
+    if (!parsed) { setMessage("Invalid learning command.", "error"); return; }
+    if (!state.connected) { setMessage("Reconnect before using the learning service.", "warn"); return; }
+    if (parsed.mut) {
+      l.confirm = parsed;
+      ldom.confText.textContent = "Confirm learning mutation: " + parsed.text + ". This changes service state. Evidence grants are independent and do not authorize other actions.";
+      ldom.confBox.hidden = false; ldom.confBtn.focus();
+    } else sendLearning(parsed);
+  });
+  ldom.confBtn.addEventListener("click", function () {
+    const l = state.learning;
+    if (!l.confirm || l.pending) return;
+    const parsed = l.confirm; l.confirm = null; ldom.confBox.hidden = true; sendLearning(parsed);
+  });
+  ldom.cancel.addEventListener("click", function () {
+    state.learning.confirm = null; ldom.confBox.hidden = true; ldom.cmd.focus();
+  });
+  ldom.clear.addEventListener("click", function () {
+    if (state.learning.pending) return;
+    clearLearning(true); ldom.cmd.focus();
+  });
+
   renderQueue();
   renderJob();
+  renderLearning();
 })();
 </script>
 </body>

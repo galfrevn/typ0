@@ -2,8 +2,9 @@
 
 Optional stdlib Python 3.9 server. Not launched automatically.
 
-make_server(api, tenant, project, queue, html, *, port=0)
+make_server(api, tenant, project, queue, html, *, port=0, learning=None)
     Returns a bound HTTPServer (not started). Call serve_forever() yourself.
+    learning enables POST /v1/learning when provided; default disabled.
 
 Queue contract:
     queue(credential, tenant, project, cursor, limit) -> dict
@@ -19,7 +20,18 @@ HTTP:
         TeamAPI.request result or {"error": "<error>"}.
     POST /v1/queue -> JSON {"cursor": int}; queue result or
         {"error": "<error>"}.
-    Both POSTs require exact Host and Origin matching
+    POST /v1/learning -> optional JSON {"actor": str, "project_id": str,
+        "args": str}. Default disabled 404. Exact keys only. actor must
+        match live authenticated actor; project_id pinned; same-origin auth.
+        status and list require effective reader; pause, revoke, promote and
+        rollback require admin alone. Coordinator rejected. Args is one strict
+        ASCII string with exact commands: "status", "list", "pause ID",
+        "revoke ID", "promote ID", "rollback ID GENERATION". IDs are string
+        protocol IDs; GENERATION is a positive canonical decimal uint.
+        Injected learning(credential, tenant, project, actor, command)
+        receives the validated string directly and returns bounded nonempty
+        ASCII text (<=3500). Reply {"text": str} only.
+    All POSTs require exact Host and Origin matching
     http://127.0.0.1:<port>, Authorization: Bearer <opaque ASCII>,
     Content-Type: application/json, Content-Length. No transfer encoding.
 
@@ -70,6 +82,7 @@ _MAX_CURSOR = protocol._MAX_INT
 _QUEUE_LIMIT = 6
 _MAX_BODY_CONTROL = protocol.MAX_LINE
 _MAX_BODY_QUEUE = 4096
+_MAX_BODY_LEARNING = _MAX_BODY_QUEUE
 _MAX_JOBS = 6
 _MAX_THREADS = 8
 _TIMEOUT = 10
@@ -105,6 +118,40 @@ def _safe_code(code):
     return code if type(code) is str and code in _ERROR_CODES else "invalid"
 
 
+def _learning_args(args):
+    if type(args) is not str or not args:
+        return None
+    for ch in args:
+        o = ord(ch)
+        if o < 0x20 or o > 0x7E:
+            return None
+    parts = args.split(" ")
+    op = parts[0]
+    if op in ("status", "list"):
+        return args if len(parts) == 1 else None
+    if op in ("pause", "revoke", "promote"):
+        if len(parts) != 2:
+            return None
+        if not protocol._id(parts[1]):
+            return None
+        return args
+    if op == "rollback":
+        if len(parts) != 3:
+            return None
+        if not protocol._id(parts[1]):
+            return None
+        g = parts[2]
+        if not g or any(ch < "0" or ch > "9" for ch in g):
+            return None
+        if g[0] == "0" and len(g) > 1:
+            return None
+        gen = int(g)
+        if not (0 < gen <= _MAX_CURSOR):
+            return None
+        return args
+    return None
+
+
 def _strict_json(data):
     def pairs(p):
         out = {}
@@ -132,12 +179,13 @@ class _Server(ThreadingHTTPServer):
     allow_reuse_address = True
 
     def __init__(self, addr, handler, *, api, tenant, project, queue,
-                 html_bytes, max_threads=_MAX_THREADS):
+                 html_bytes, learning=None, max_threads=_MAX_THREADS):
         self.api = api
         self.tenant = tenant
         self.project = project
         self.queue = queue
         self.html_bytes = html_bytes
+        self.learning = learning
         self._sem = threading.Semaphore(max_threads)
         super().__init__(addr, handler)
 
@@ -238,7 +286,7 @@ class _Handler(BaseHTTPRequestHandler):
             remaining -= len(chunk)
         return b"".join(chunks)
 
-    def _send_json(self, obj, status=200):
+    def _send_json(self, obj, status=200, refused=False):
         try:
             body = json.dumps(
                 obj, separators=(",", ":"), ensure_ascii=False
@@ -252,14 +300,16 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
         self.send_header("Pragma", "no-cache")
         self.send_header("X-Content-Type-Options", "nosniff")
+        if refused:
+            self.send_header("X-Command-Refused", "denied")
         self.end_headers()
         self.wfile.write(body)
 
-    def _error(self, code, status=None):
+    def _error(self, code, status=None, refused=False):
         code = _safe_code(code)
         if status is None:
             status = _status(code)
-        self._send_json({"error": code}, status)
+        self._send_json({"error": code}, status, refused)
 
     def _send_html(self):
         body = self.server.html_bytes
@@ -306,7 +356,10 @@ class _Handler(BaseHTTPRequestHandler):
             self._error("invalid", 400)
             return
         path = self.path
-        if path not in ("/v1/control", "/v1/queue"):
+        allowed = ["/v1/control", "/v1/queue"]
+        if self.server.learning is not None:
+            allowed.append("/v1/learning")
+        if path not in allowed:
             self._error("invalid", 404)
             return
         if "Transfer-Encoding" in self.headers:
@@ -327,7 +380,12 @@ class _Handler(BaseHTTPRequestHandler):
             self._error("invalid", 400)
             return
         length = int(clen)
-        max_len = _MAX_BODY_CONTROL if path == "/v1/control" else _MAX_BODY_QUEUE
+        if path == "/v1/control":
+            max_len = _MAX_BODY_CONTROL
+        elif path == "/v1/queue":
+            max_len = _MAX_BODY_QUEUE
+        else:
+            max_len = _MAX_BODY_LEARNING
         if length > max_len:
             self._error("limit", 400)
             return
@@ -337,12 +395,14 @@ class _Handler(BaseHTTPRequestHandler):
             return
         credential = self._credential()
         if credential is None:
-            self._error("denied", 403)
+            self._error("denied", 401 if path == "/v1/learning" else 403)
             return
         if path == "/v1/control":
             self._handle_control(credential, body)
-        else:
+        elif path == "/v1/queue":
             self._handle_queue(credential, body)
+        else:
+            self._handle_learning(credential, body)
 
     def _handle_control(self, credential, body):
         line = body
@@ -392,6 +452,74 @@ class _Handler(BaseHTTPRequestHandler):
             return
         self._send_json(clean, 200)
 
+    def _handle_learning(self, credential, body):
+        req = _strict_json(body)
+        if type(req) is not dict or set(req.keys()) != {
+            "actor", "project_id", "args"
+        }:
+            self._error("invalid", 400)
+            return
+        actor = req["actor"]
+        project_id = req["project_id"]
+        args = req["args"]
+        if not (type(actor) is str and protocol._id(actor)):
+            self._error("invalid", 400)
+            return
+        if not (type(project_id) is str and protocol._id(project_id)):
+            self._error("invalid", 400)
+            return
+        if project_id != self.server.project:
+            self._error("scope", 400)
+            return
+        parsed = _learning_args(args)
+        if parsed is None:
+            self._error("invalid", 400)
+            return
+        try:
+            auth_actor, role = self.server.api._authenticate_request(
+                credential, self.server.tenant, self.server.project
+            )
+        except Denied:
+            self._error("denied", 401)
+            return
+        except Exception:
+            self._error("indeterminate", 500)
+            return
+        if auth_actor != actor:
+            self._error("denied", 403)
+            return
+        if role == "coordinator":
+            self._error("denied", 403, refused=True)
+            return
+        op = parsed.split(" ", 1)[0]
+        if op not in ("status", "list"):
+            if role != "admin":
+                self._error("denied", 403, refused=True)
+                return
+        try:
+            text = self.server.learning(
+                credential, self.server.tenant, self.server.project, actor,
+                parsed,
+            )
+        except Denied:
+            self._error("denied", 403)
+            return
+        except protocol.ProtocolError as exc:
+            self._error(exc.code)
+            return
+        except Exception:
+            self._error("indeterminate", 500)
+            return
+        if not (type(text) is str and 1 <= len(text) <= 3500):
+            self._error("indeterminate", 500)
+            return
+        for ch in text:
+            o = ord(ch)
+            if o > 0x7E or (o < 0x20 and ch not in ("\n", "\t")):
+                self._error("indeterminate", 500)
+                return
+        self._send_json({"text": text}, 200)
+
     @staticmethod
     def _clean_queue(result, request_cursor):
         if type(result) is not dict:
@@ -436,7 +564,7 @@ class _Handler(BaseHTTPRequestHandler):
         return {"jobs": jobs, "cursor": cursor}
 
 
-def make_server(api, tenant, project, queue, html, *, port=0):
+def make_server(api, tenant, project, queue, html, *, port=0, learning=None):
     """Create a bound loopback server. Not started automatically."""
     if not isinstance(api, TeamAPI):
         raise ValueError("api must be TeamAPI")
@@ -445,6 +573,8 @@ def make_server(api, tenant, project, queue, html, *, port=0):
         raise ValueError("invalid tenant or project")
     if not callable(queue):
         raise ValueError("queue must be callable")
+    if learning is not None and not callable(learning):
+        raise ValueError("learning must be callable")
     if type(port) is not int or port < 0 or port > 65535 or port == 80:
         raise ValueError("invalid port")
     if isinstance(html, (str, pathlib.Path)):
@@ -464,4 +594,5 @@ def make_server(api, tenant, project, queue, html, *, port=0):
         project=project,
         queue=queue,
         html_bytes=html_bytes,
+        learning=learning,
     )
