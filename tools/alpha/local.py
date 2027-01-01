@@ -65,6 +65,11 @@ exactly and retain its dev and inode pins. Routes are rejected when policy,
 storage, or trusted directories are inside a project, persistent storage
 aliases across routes, or route roots overlap.
 
+Every configured project pin must match its live directory even when the
+route is inactive. Hardlinked private files are refused. Guards cover only
+existing identities, and new files are rechecked when opened. Ancestors must
+remain stable.
+
 Use components ["alerts"] and omit the memory fields for an alerts-only
 profile. In that profile Versions and Memory are neither imported nor
 initialized. Capture and Versions files must already exist for serving and are
@@ -100,7 +105,7 @@ if _TRUSTED_ROOT in sys.path:
     sys.path.remove(_TRUSTED_ROOT)
 sys.path.insert(0, _TRUSTED_ROOT)
 
-from tools.alpha.terminal import serve  # noqa: E402
+from tools.alpha.terminal import serve, _ancestors_safe  # noqa: E402
 
 _CONFIG_MAX = 1024 * 1024
 _MAX_JSON_DEPTH = 32
@@ -559,31 +564,29 @@ def _validate_config(config):
         pin = (route["dev"], route["ino"])
         _require(pin not in pinned)
         pinned.add(pin)
+        _require(_check_pin(route))
 
     base, config_path = _config_paths()
-    roots = [route["cwd"] for route in routes]
-    for root in roots:
-        _require(not _within(base, root))
-        _require(not _within(config_path, root))
-        _require(not _within(_TRUSTED_ROOT, root))
-
-    for route in routes:
-        root = route["cwd"]
-        for other in roots:
-            if other != root:
-                _require(not _within(root, other))
-        for storage in _route_storage(route):
-            for project_root in roots:
-                _require(not _within(storage, project_root))
-
+    cache = {}
+    _require(_ancestors_safe((base, config_path, _TRUSTED_ROOT), pinned, cache))
+    trusted = cache.get(_TRUSTED_ROOT)
+    _require(isinstance(trusted, tuple) and len(trusted) == 3 and trusted[2] is True)
+    blocked = pinned | {trusted[:2]}
     owners = {}
     for route in routes:
-        for storage in _route_storage(route):
-            owner = owners.get(storage)
-            if owner is None:
-                owners[storage] = route["cwd"]
+        root = route["cwd"]
+        if root != "/":
+            _require(_ancestors_safe((os.path.dirname(root),), blocked, cache))
+        storage_paths = _route_storage(route)
+        _require(_ancestors_safe(storage_paths, pinned, cache))
+        owner = route["cwd"]
+        for storage in storage_paths:
+            entry = cache[storage]
+            if entry is False:
+                key = ("path", storage)
             else:
-                _require(owner == route["cwd"])
+                key = ("identity", entry[0], entry[1])
+            _require(owners.setdefault(key, owner) == owner)
 
 
 def _check_pin(route):
@@ -632,15 +635,17 @@ def _require_unchanged(route, digest):
         raise PermissionError("denied")
 
 
-def _within(child, parent):
-    try:
-        return os.path.commonpath([child, parent]) == parent
-    except Exception:
-        return False
-
-
 def _ensure_trusted_outside(cwd):
-    if _within(_TRUSTED_ROOT, cwd):
+    cache = {}
+    if not _ancestors_safe((cwd, _TRUSTED_ROOT), set(), cache):
+        raise PermissionError("denied")
+    entries = (cache.get(cwd), cache.get(_TRUSTED_ROOT))
+    if any(not isinstance(e, tuple) or len(e) != 3 or e[2] is not True
+           for e in entries):
+        raise PermissionError("denied")
+    if not _ancestors_safe((_TRUSTED_ROOT,), {entries[0][:2]}, cache):
+        raise PermissionError("denied")
+    if not _ancestors_safe((cwd,), {entries[1][:2]}, cache):
         raise PermissionError("denied")
 
 

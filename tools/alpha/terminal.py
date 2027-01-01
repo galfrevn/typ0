@@ -15,6 +15,7 @@ error.
 """
 import json
 import os
+import stat
 
 __all__ = ["serve"]
 
@@ -25,6 +26,52 @@ _BIDI = frozenset((
     0x202A, 0x202B, 0x202C, 0x202D, 0x202E,
     0x2066, 0x2067, 0x2068, 0x2069,
 ))
+
+
+def _ancestors_safe(paths, project_ids, cache=None):
+    cache = {} if cache is None else cache
+    for path in paths:
+        if not isinstance(path, str) or not os.path.isabs(path):
+            return False
+        p = path
+        leaf = True
+        while p:
+            if p in cache:
+                entry = cache[p]
+            else:
+                try:
+                    st = os.lstat(p)
+                except FileNotFoundError:
+                    entry = False
+                except OSError:
+                    entry = None
+                else:
+                    if stat.S_ISLNK(st.st_mode):
+                        entry = None
+                    elif stat.S_ISREG(st.st_mode):
+                        if st.st_nlink != 1:
+                            entry = None
+                        else:
+                            entry = (st.st_dev, st.st_ino, False)
+                    elif stat.S_ISDIR(st.st_mode):
+                        entry = (st.st_dev, st.st_ino, True)
+                    else:
+                        entry = None
+                cache[p] = entry
+            if entry is None:
+                return False
+            if entry is not False:
+                ident = (entry[0], entry[1])
+                if ident in project_ids:
+                    return False
+                if not leaf and not entry[2]:
+                    return False
+            parent = os.path.dirname(p)
+            if parent == p:
+                break
+            p = parent
+            leaf = False
+    return True
 
 
 def _valid_component(name):

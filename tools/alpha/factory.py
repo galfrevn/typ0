@@ -140,13 +140,6 @@ def _canonical_dir(path):
     return st
 
 
-def _within(path, parent):
-    try:
-        return os.path.commonpath((path, parent)) == parent
-    except ValueError:
-        return False
-
-
 def _verify_home(home):
     st = _canonical_dir(home)
     if st.st_uid != os.geteuid():
@@ -292,12 +285,16 @@ def _validate_scope(cfg, request_cwd, config_path):
         raise Denied("denied")
     if stat.S_IMODE(root_st.st_mode) & 0o077:
         raise Denied("denied")
-    if (
-        _within(cfg["service_root"], cfg["cwd"])
-        or _within(cfg["cwd"], cfg["service_root"])
-    ):
+    project_id = (cfg["dev"], cfg["ino"])
+    root_id = (root_st.st_dev, root_st.st_ino)
+    cache = {}
+    if not terminal._ancestors_safe(
+            (_INSTALL_ROOT, cfg["service_root"], config_path), {project_id}, cache):
         raise Denied("denied")
-    if _within(config_path, cfg["cwd"]):
+    install = cache.get(_INSTALL_ROOT)
+    if not (isinstance(install, tuple) and len(install) == 3 and install[2] is True):
+        raise Denied("denied")
+    if not terminal._ancestors_safe((cfg["cwd"],), {root_id, install[:2]}, cache):
         raise Denied("denied")
     return root_st
 
