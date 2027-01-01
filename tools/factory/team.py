@@ -216,7 +216,18 @@ class TeamBackend:
         if not (type(job_id) is str and protocol._id(job_id)):
             raise protocol.ProtocolError("invalid")
         with self._tx((0,)):
-            return self._journal().snapshot("job", job_id)
+            snap = self._journal().snapshot("job", job_id)
+            if snap is None:
+                return None
+            event = snap["event"]
+            records = snap["records"]
+            attempt_id = event.get("attempt_id")
+            candidate = records.get("candidate")
+            if isinstance(candidate, dict) and candidate.get("attempt_id") not in (None, attempt_id):
+                records.pop("candidate", None)
+            if attempt_id is None:
+                records.pop("attempt", None)
+            return snap
 
     def follow_job(self, job_id, after):
         if not (type(job_id) is str and protocol._id(job_id)):
