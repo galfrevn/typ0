@@ -60,10 +60,14 @@ class Capture:
         return con
 
     @contextlib.contextmanager
-    def _tx(self):
+    def _tx(self, write=True):
         con = self._connect()
         try:
-            con.execute("BEGIN IMMEDIATE")
+            if write:
+                con.execute("BEGIN IMMEDIATE")
+            else:
+                con.execute("PRAGMA query_only=ON")
+                con.execute("BEGIN")
             row = con.execute(
                 "SELECT v FROM meta WHERE k='project'"
             ).fetchone()

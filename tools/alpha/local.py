@@ -812,10 +812,15 @@ def _make_memory_resolve(route, digest):
     return resolve
 
 
-def _wrap_handler(inner, route, digest):
+def _wrap_handler(inner, route, digest, alerts=False):
     def handler(args):
         _require_unchanged(route, digest)
-        return inner(args)
+        result = inner(args)
+        if alerts:
+            words = args.split(None, 1)
+            if not words or words[0] in ("available", "list", "check"):
+                _require_unchanged(route, digest)
+        return result
     return handler
 
 
@@ -837,7 +842,7 @@ def _make_handler(route, digest, component):
             high,
             resolve,
         )
-        return _wrap_handler(notices.local_handler(route["grants"]), route, digest)
+        return _wrap_handler(notices.local_handler(route["grants"]), route, digest, True)
 
     if component == "memory":
         _check_private_file(route["capture"], True)

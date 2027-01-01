@@ -640,10 +640,92 @@ class Notices:
         except Exception:
             return _out("Unavailable.")
 
+    def _note_expiry(self, fact, binding, grants):
+        exps = {}
+        for g in grants:
+            if (
+                g["scope"] == "high"
+                and g["purpose"] == "note"
+                and g["project"] == self.project
+                and g["actor"] == self.actor
+                and g["reference"] == fact
+                and g["digest"] == binding
+            ):
+                exps["high"] = g["expires"]
+            elif (
+                g["scope"] == "low"
+                and g["purpose"] in ("observe", "persist")
+                and g["object"] == fact
+                and g["actor"] == self.actor
+            ):
+                exps[g["purpose"]] = g["expires"]
+        if set(exps) != {"high", "observe", "persist"}:
+            return None
+        return min(exps.values())
+
+    def _available(self, grants):
+        seen = set()
+        ok = []
+        for g in grants:
+            if len(seen) >= 32:
+                break
+            if not isinstance(g, dict):
+                continue
+            if (g.get("scope") != "high" or g.get("purpose") != "list"
+                    or g.get("project") != self.project
+                    or g.get("actor") != self.actor):
+                continue
+            fact = g.get("reference")
+            if (not isinstance(fact, str) or len(fact) != 69 or not fact.startswith("corr-")):
+                continue
+            if fact in seen:
+                continue
+            seen.add(fact)
+            try:
+                ev = self._resolve_evidence(fact)
+                if ev is None:
+                    continue
+                binding = self._digest(fact, ev)
+                if g.get("digest") != binding:
+                    continue
+                expiry = self._note_expiry(fact, binding, grants)
+                if expiry is None:
+                    continue
+                expiry = min(expiry, g["expires"])
+                if not (self._auth("list", fact, binding)
+                        and self._auth("note", fact, binding)):
+                    continue
+                if any(self.capture.authorize(p, fact, self.actor, expiry)
+                       is not True for p in ("observe", "persist")):
+                    continue
+                ok.append((fact, expiry))
+            except Exception:
+                continue
+        if not ok:
+            return "No available inputs."
+        out = []
+        try:
+            with self.capture._tx(write=False) as con:
+                for fact, expiry in ok:
+                    row = con.execute(
+                        "SELECT 1 FROM facts WHERE id=? UNION ALL SELECT 1 FROM tomb WHERE id=? LIMIT 1",
+                        (fact, fact)).fetchone()
+                    if row is None:
+                        out.append((fact, expiry))
+                        if len(out) >= 12:
+                            break
+        except Exception:
+            return "No available inputs."
+        now = time.time()
+        lines = ["note " + fact for fact, expiry in out if expiry > now]
+        return " | ".join(lines) if lines else "No available inputs."
+
     def local_handler(self, grants):
         def handler(args):
             try:
                 parts = args.split() if isinstance(args, str) else []
+                if len(parts) == 1 and parts[0] == "available":
+                    return self._available(grants)
                 if len(parts) == 2 and parts[0] == "note":
                     fact = parts[1]
                     if (
@@ -659,27 +741,9 @@ class Notices:
                     ):
                         return "Denied."
                     binding = self._digest(fact, ev)
-                    exps = {}
-                    for g in grants:
-                        if (
-                            g["scope"] == "high"
-                            and g["purpose"] == "note"
-                            and g["project"] == self.project
-                            and g["actor"] == self.actor
-                            and g["reference"] == fact
-                            and g["digest"] == binding
-                        ):
-                            exps["high"] = g["expires"]
-                        elif (
-                            g["scope"] == "low"
-                            and g["purpose"] in ("observe", "persist")
-                            and g["object"] == fact
-                            and g["actor"] == self.actor
-                        ):
-                            exps[g["purpose"]] = g["expires"]
-                    if set(exps) != {"high", "observe", "persist"}:
+                    expiry = self._note_expiry(fact, binding, grants)
+                    if expiry is None:
                         return "Denied."
-                    expiry = min(exps.values())
 
                     def guard(purpose, oid, actor, when):
                         try:

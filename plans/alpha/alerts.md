@@ -53,3 +53,9 @@ The run covered review-before-enable gating, repeated enable handling, duplicate
 1. Run `/control:alerts revoke FACT`.
 
 1. Run `/control:alerts purge FACT`. Purge tombstones the record. The host separately retires private config evidence.
+
+## Find a correction
+
+Run `/control:alerts available`. The output lists unsaved corrections as copyable `note corr-...` arguments. Copy one `note corr-...` result after `/control:alerts `.
+
+Discovery requires pre-attestation, same actor and project, high list and note grants, and low observe and persist grants. `note` rechecks note, observe, and persist. The scan checks the first 32 distinct list correction IDs and returns at most 12 results. No auto activation. No inference.
