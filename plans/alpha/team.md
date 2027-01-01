@@ -37,3 +37,11 @@ Host obligations. Bind callbacks and ongoing authorization must enforce tenant, 
 Known limits. Execution enablement is project-specific and requires host code and private config. Failures after acknowledgement may need host recovery.
 
 A real terminal delegated, entered waiting, accepted an answer, closed the terminal, then produced the exact new generation candidate on macOS Python 3.9 and 3.15. Scenarios used synthetic local roles. This is not live publication or production testing.
+
+## Operations note
+
+`service.py` local authority schema 3 stores `spent_microusd` per tenant and project outside project restores. Updates to this authority and queue charge are atomic through SQLite ATTACH with delete journal and full synchronous.
+
+Restoring an older project queue with mismatched spend blocks reads and charges. It cannot automatically replace data or reset costs. Keep external authority and attested totals even after purge. v2 requires explicit offline reconciliation using trusted external evidence.
+
+R06 `recovery.py` API host obligations are per source, including quiesced host proof and retired backend attestation. Local trials cover five cases per interpreter with injected external store and retirement, isolated admin, pending work, restored old project while token stayed revoked, quota drift, and missing file restore. No cloud deployment.
