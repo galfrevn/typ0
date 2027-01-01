@@ -81,7 +81,9 @@ class Rule(NamedTuple):
                 return None
             if authorize('warn', self.fact_id, self.actor, self.project, self.contract_version) is not True:
                 return None
-            return "Public command added without a menu entry."
+            return "Public command added without a menu entry. Line %d." % (
+                pa[0].count(b"\n") + pos + 2
+            )
         except Exception:
             return None
 
