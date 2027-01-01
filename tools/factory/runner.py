@@ -173,6 +173,10 @@ class Runner:
             raise ValueError("operation shape")
         if not isinstance(facts, dict):
             raise ValueError("facts")
+        if not protocol._id(destination):
+            raise ValueError("candidate identity")
+        if not protocol._id(verifier):
+            raise ValueError("candidate identity")
 
         op_path = operation["path"]
         if not isinstance(op_path, str) or op_path not in paths:
