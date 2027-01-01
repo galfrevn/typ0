@@ -282,3 +282,5 @@ R05 and G05 passed a packed terminal trial on both Python versions. An operator 
 Started development-only recovery, ablation accounting and quarantine synchronization. No managed deployment, activation, reserved data or publication authorized.
 
 G06 reproduced two incorrect successes in the old build when the last base read changed contract generation or withdrew memory permission. After reordering validation, nine composition and five independent verification checks passed on both interpreters with a real Blood recipe, two exact files and unchanged sentinel. Successful independent trial wall times were 0.855402 and 0.838369 seconds. The host must supply a monotonic generation reference and serialize revocations through delivery. Approval remains separate.
+
+G08 paired analysis passed 17 checks per interpreter including missing, invalid, duplicated and censored observations, unknown costs, losses exceeding known spend, oracle separation and leave-one-out comparisons against joint execution. Synthetic observations validate analysis only. See [ablation status](ablation.md) for missing measurements and historical native results. No activation.

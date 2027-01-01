@@ -1,0 +1,9 @@
+# G08 Development Measurement Status
+
+`ablation.py` adds `analyze(plan, observations)` for frozen development trial summaries. The plan declares `plan_id`, unique `task_id` and `initial_input_digest` pairs, required configurations `baseline`, `joint` and nine `loo_<component>` entries, metrics `calls`, `tokens`, `cost`, `wall`, `cpu`, `peak_memory`, `discarded_branches` and `losing_costs`, runtime modes `warm_interpreter` and `native_export`, and `selection_and_checks_included=true`. Observations identify task, digest, configuration, mode, status and optional metrics. Oracle observations use oracle configuration and mode. Analysis covers both runtime modes and reports counts, sums, means and candidate-minus-reference deltas, separating missing, failed, censored, unknown and invalid states. Ablations compare each LOO configuration with `joint`. Output sets `benefit_inferred=false`.
+
+Units are `cost` and `losing_costs` in USD micro, `wall` and `cpu` in ns, `peak_memory` in bytes, and the remaining metrics as counts. Losing branch costs are included in `cost` and `losing_costs`.
+
+Historical notes provide local mechanism measurements only. Cold native compile runs measured 1.40, 1.37 and 1.36 s for reference, insert and replace, with peak RSS 255721472, 256835584 and 256393216 bytes. Specialized versus reference insert median and p95 were 303.291 and 371.625 µs versus 298.708 and 364.167 µs. Replace values were 315.375 and 391.125 µs versus 315.333 and 693.542 µs. These are not paired component ablation trials.
+
+Nine paired LOO contrasts against `joint` are missing in both runtime modes for map, policies, programs, disagreement, selective_invalidation, prediction, optimistic_execution, speculation and evolution. No warm interpreter or native export component contrast is established. Historical notes report no release, no recommended speed gain, no net gain and interpreter fallback. Synthetic data must not support a benefit recommendation.
