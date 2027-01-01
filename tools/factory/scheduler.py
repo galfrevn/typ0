@@ -21,24 +21,18 @@ class Scheduler:
         self.epoch = epoch
         self.guard = guard
 
-    def _latest_jobs(self):
-        with self.journal._tx() as db:
-            rows = db.execute(
-                "SELECT e.sid, e.projection FROM events e "
-                "WHERE e.kind='job' AND e.seq = ("
-                "SELECT MAX(x.seq) FROM events x "
-                "WHERE x.kind='job' AND x.sid=e.sid)"
-            ).fetchall()
-        return {sid: json.loads(raw) for sid, raw in rows}
+    @staticmethod
+    def _latest_in(db, sid):
+        row = db.execute(
+            "SELECT projection FROM events "
+            "WHERE kind='job' AND sid=? ORDER BY seq DESC LIMIT 1",
+            (sid,),
+        ).fetchone()
+        return json.loads(row[0]) if row else None
 
     def _latest(self, sid):
         with self.journal._tx() as db:
-            row = db.execute(
-                "SELECT projection FROM events "
-                "WHERE kind='job' AND sid=? ORDER BY seq DESC LIMIT 1",
-                (sid,),
-            ).fetchone()
-        return json.loads(row[0]) if row else None
+            return self._latest_in(db, sid)
 
     def _stream(self, sid):
         with self.journal._tx() as db:
@@ -132,16 +126,29 @@ class Scheduler:
                     return True
         return False
 
+    def _job_record_in(self, db, sid, proj=None):
+        if proj is not None:
+            record = proj.get("records", {}).get("job")
+            if record is not None:
+                return record
+        cursor = db.execute(
+            "SELECT projection FROM events "
+            "WHERE kind='job' AND sid=? ORDER BY seq DESC",
+            (sid,),
+        )
+        for (raw,) in cursor:
+            record = json.loads(raw).get("records", {}).get("job")
+            if record is not None:
+                return record
+        return None
+
     def _job_record(self, sid, proj=None):
         if proj is not None:
             record = proj.get("records", {}).get("job")
             if record is not None:
                 return record
-        for item in reversed(self._stream(sid)):
-            record = item.get("records", {}).get("job")
-            if record is not None:
-                return record
-        return None
+        with self.journal._tx() as db:
+            return self._job_record_in(db, sid)
 
     def _has_pending_permit(self, attempt):
         ref = attempt.get("reservation_ref")
@@ -165,24 +172,25 @@ class Scheduler:
             raise ValueError("event state mismatch")
 
     def _has_cycle(self, graph):
-        nodes = set(graph)
-        reverse = {node: [] for node in nodes}
+        reverse = {}
         outdegree = {}
         for node, deps in graph.items():
-            present = [dep for dep in deps if dep in nodes]
-            outdegree[node] = len(present)
-            for dep in present:
-                reverse[dep].append(node)
-        ready = [node for node in nodes if outdegree[node] == 0]
+            count = 0
+            for dep in deps:
+                if dep in graph:
+                    count += 1
+                    reverse.setdefault(dep, []).append(node)
+            outdegree[node] = count
+        ready = [node for node, count in outdegree.items() if count == 0]
         visited = 0
         while ready:
             node = ready.pop()
             visited += 1
-            for parent in reverse[node]:
+            for parent in reverse.get(node, ()):
                 outdegree[parent] -= 1
                 if outdegree[parent] == 0:
                     ready.append(parent)
-        return visited != len(nodes)
+        return visited != len(graph)
 
     def _legal_transition(self, previous, event):
         pstate = previous["state"]
@@ -228,7 +236,7 @@ class Scheduler:
             raise ValueError("job id mismatch")
         if event.get("job_revision") != job["job_revision"]:
             raise ValueError("revision mismatch")
-        deps = list(job["depends_on"])
+        deps = job["depends_on"]
         if len(set(deps)) != len(deps):
             raise ValueError("duplicate dependency")
 
@@ -255,46 +263,56 @@ class Scheduler:
                     return False
                 raise ValueError("event conflict")
 
-            latest_jobs = self._latest_jobs()
-            latest = latest_jobs.get(sid)
+            latest_event = None
+            graph = {}
+            dependency_in_use = False
 
-            if latest is not None:
-                last = latest["event"]
-                if revision != last["job_revision"] + 1:
+            with self.journal._tx() as db:
+                cursor = db.execute(
+                    "SELECT e.sid, e.projection FROM events e "
+                    "WHERE e.kind='job' AND e.seq = ("
+                    "SELECT MAX(x.seq) FROM events x "
+                    "WHERE x.kind='job' AND x.sid=e.sid) "
+                    "ORDER BY e.sid"
+                )
+                for row_sid, raw in cursor:
+                    proj = json.loads(raw)
+                    if row_sid == sid:
+                        latest_event = proj["event"]
+                        continue
+                    record = self._job_record_in(db, row_sid, proj)
+                    if record is None:
+                        graph[row_sid] = None
+                        continue
+                    graph[row_sid] = record["depends_on"]
+                    other_event = proj["event"]
+                    if (sid in record["depends_on"]
+                            and other_event.get("state") in refused_states):
+                        dependency_in_use = True
+
+            if latest_event is not None:
+                if revision != latest_event["job_revision"] + 1:
                     raise ValueError("revision mismatch")
-                if last.get("state") in refused_states:
+                if latest_event.get("state") in refused_states:
                     raise ValueError("revision while active")
             elif revision != 1:
                 raise ValueError("revision mismatch")
 
             for dep in deps:
-                if dep not in latest_jobs:
+                if dep == sid:
+                    if latest_event is None:
+                        raise ValueError("unknown dependency")
+                elif dep not in graph:
                     raise ValueError("unknown dependency")
 
-            records = {}
-            for other_sid, proj in latest_jobs.items():
-                if other_sid == sid:
-                    continue
-                record = self._job_record(other_sid, proj)
-                if record is None:
-                    raise ValueError("missing job record")
-                records[other_sid] = record
+            if None in graph.values():
+                raise ValueError("missing job record")
 
-            if latest is not None:
-                for other_sid, proj in latest_jobs.items():
-                    if other_sid == sid:
-                        continue
-                    record = records[other_sid]
-                    if sid in record["depends_on"]:
-                        other_event = proj["event"]
-                        if other_event.get("state") in refused_states:
-                            raise ValueError("dependency in use")
+            if latest_event is not None and dependency_in_use:
+                raise ValueError("dependency in use")
 
-            graph = {}
-            for other_sid, record in records.items():
-                graph[other_sid] = list(record["depends_on"])
             graph[sid] = deps
-            if self._has_cycle(graph):
+            if any(graph.values()) and self._has_cycle(graph):
                 raise ValueError("dependency cycle")
 
             expected = self._current_seq(sid)
@@ -335,27 +353,32 @@ class Scheduler:
             if time.time() >= attempt["expires_at"]:
                 raise ValueError("attempt expired")
 
-            latest_jobs = self._latest_jobs()
-            latest = latest_jobs.get(sid)
-            if latest is None:
-                raise ValueError("unknown job")
-            last = latest["event"]
-            if last["state"] != "queued":
-                raise ValueError("job not queued")
-            if last.get("job_revision") != attempt["job_revision"]:
-                raise ValueError("revision mismatch")
+            with self.journal._tx() as db:
+                latest = self._latest_in(db, sid)
+                if latest is None:
+                    raise ValueError("unknown job")
+                last = latest["event"]
+                if last["state"] != "queued":
+                    raise ValueError("job not queued")
+                if last.get("job_revision") != attempt["job_revision"]:
+                    raise ValueError("revision mismatch")
 
-            job_record = self._job_record(sid, latest)
-            if job_record is None:
-                raise ValueError("missing job record")
-            if lease_count >= job_record["limits"]["attempts"]:
-                raise ValueError("attempt limit")
-            for dep in job_record["depends_on"]:
-                dep_proj = latest_jobs.get(dep)
-                if dep_proj is None or dep_proj["event"]["state"] != "delivered":
-                    raise ValueError("dependency not delivered")
+                job_record = self._job_record_in(db, sid, latest)
+                if job_record is None:
+                    raise ValueError("missing job record")
+                if lease_count >= job_record["limits"]["attempts"]:
+                    raise ValueError("attempt limit")
+                for dep in job_record["depends_on"]:
+                    dep_proj = self._latest_in(db, dep)
+                    if dep_proj is None or dep_proj["event"]["state"] != "delivered":
+                        raise ValueError("dependency not delivered")
 
-            expected = self._current_seq(sid)
+                row = db.execute(
+                    "SELECT COALESCE(MAX(seq), 0) FROM events WHERE kind='job' AND sid=?",
+                    (sid,),
+                ).fetchone()
+                expected = row[0]
+
             return self.journal.append(event, expected=expected, records={"attempt": attempt})
 
     def commit(self, event, attempt_id, generation):
