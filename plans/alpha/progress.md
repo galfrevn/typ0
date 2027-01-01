@@ -262,3 +262,7 @@ I06 reduced Open Factory Spec 0.2.0 handoff passed seven checks per interpreter 
 I05 type-checked the control bridge against the published @ai-sdk/harness 2.0.17 declarations with TypeScript 5.9.3 strict mode and dependency declaration checking skipped. Eleven Node 24 exercises with injected effect and log contexts passed, including refusal, cancellation, cursor and revision syntax, changed ownership, sanitized outputs and uncertain dispatch without retry. No hosted workflow or durable backend certification.
 
 PA0, PA1 and PA2 passed 15 staging checks per Python version and disposable macOS arm64 PTYs against the packed 340328-byte core. PA1 completed 16 operations in 2.518 s wall time. PA2 observation reached 23887872 active helper RSS bytes across 30 samples. Export canary preserved. Unsigned staging only. PA2 operations, independent migration, rollback and release certification remain open.
+
+I07 and three remote adapters entered local integration. Real destination certification remains separate from injected checks.
+
+I07 passed nine process and callback checks per Python version, including a subprocess edit with the expected digest, refusal, cancellation and publication races. The process fallback requires a trusted queue owner and host bootstrap. No native external worker contract or destination certification established.
