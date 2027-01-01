@@ -95,7 +95,7 @@ Use the conformance registry. Each exact platform version requires independently
 | R03 | Local standalone technical conformance only for single-process SHA-256 at revision `8c98809` with Docker 28.3.3 on Darwin arm64 and pinned cached Alpine 3.22 only. No release, installed profile, generic descendants, or external target. External certification pending. See [evidence](docker-evidence.json) and [review](docker-review.json). |
 | R04 | Pending |
 | R07 | ssh-digest manual-local-only synthetic-offline-v1 conformance, exact snapshot-digest-v1 command on synthetic bytes via one-use 127.0.0.1 relay to OpenSSH 10.0p2 endpoint for Python 3.9 and 3.15, no host remote login, no general remote support. [evidence](ssh-evidence.json) [review](ssh-review.json) |
-| R08 | VM simulated only. External certification pending. |
+| R08 | Local manual verification only for `vm-digest` at component `da6b4bac6734f41a50801a9ce25ab7c410396755` and core `4ce3fdeeba74d046f669ed2a2c077f839117f0af` on Darwin25.3.0 arm64 using synthetic `snapshot-digest-v1` data. Certification applies only to this exact local evidence under manual review. No installed PT0, release, cloud, hardware attestation or general VM certification is claimed. See [evidence](vm-evidence.json) and [review](vm-review.json). External certification pending. |
 | R09 | injected Kubernetes with local kubectl 1.32.2. External certification pending. |
 | R10 | 12 injected Worker MCP checks. External certification pending. |
 

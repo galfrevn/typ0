@@ -53,3 +53,22 @@ Limit use to one controlled single-file SHA-256 subsystem in `tools/remote/ssh.p
 Offline synthetic tests use OpenSSH in a disposable local container. One sleep child still ran inside after local termination. Confirmed container absence took 262 ms and 285 ms from cancellation.
 
 Use `verify_snapshot(..., defer_finalize=True)` because default immediate finalization would be unsafe here. Call `registry.verify_dedicated_claim` first. Invoke `registry.finalize_dedicated` only after verifying digest, cost receipt, authorization, and teardown proof bound to the exact instance. On revocation withhold the result, terminate, and verify descendants. Quarantine unknown state.
+
+## Local VM digest verification
+
+Local manual verification only for `vm-digest` at component `da6b4bac6734f41a50801a9ce25ab7c410396755` and core `4ce3fdeeba74d046f669ed2a2c077f839117f0af` on Darwin25.3.0 arm64. Scope covers a disposable offline host with a pinned base, limits 512 MiB, 64 pids and 1 CPU, QEMU process UID 65534 under TCG, a 192 MiB guest and kernel `6.12.123-0-virt` arm64. Guest digest work runs as UID 1000. The command is one 1024-byte `snapshot-digest-v1` payload on synthetic bytes. Certification applies only to this exact local evidence under manual review. No installed PT0, independently reproducible initrd, hardware attestation, release, cloud or general VM certification is claimed.
+
+Host checks the running binary version, kernel and initrd digest consistency and boot UUID. Loopback forwarding uses one single-use relay. After a digest match, registry finalization or cleanup completion requires container ID absence and dedicated teardown proof. A replay then conflicts.
+
+Costs and peaks are rounded from supplied metrics. Time columns use ms. The cgroup peak uses bytes. Host RSS uses KiB.
+
+| Python | Total ms | Child CPU ms | Self CPU ms | Verify ms | Cgroup CPU ms | Pre-removal peak bytes | Host peak RSS KiB |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 3.9 | 13295 | 2246 | 173 | 3742 | 6763 | 496762880 | 79680 |
+| 3.15 | 13424 | 2297 | 169 | 3765 | 6668 | 496934912 | 88624 |
+
+Total ms covers main setup to cleanup. Child CPU ms covers children only. Self CPU ms is separate. Verify ms covers the SSH verifier only. The cgroup counter before removal includes preparation. The shared vmcost, virtualization and backend counters overlap. Do not sum them or make an attribution claim. For the target case, host RSS sampling targets 40 ms intervals and excludes the meter and VM.
+
+Cancellation and expiry use a latched guest marker. Continuous tracking is not performed. Marker detection alone does not prove absence. Exact absence means the container ID is absent. Cancellation and expiry timings run from marker detection through proof checks. For Python 3.9 and 3.15, cancellation from marker detection through proof took 641 ms and 621 ms, respectively. Expiry through proof took 1391 ms and 726 ms.
+
+See [evidence](vm-evidence.json), [metrics](vm-metrics.json) and [review](vm-review.json).
