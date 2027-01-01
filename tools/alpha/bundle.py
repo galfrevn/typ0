@@ -90,6 +90,8 @@ ALLOWLISTS = {
         "tools/learning/recipe.blood",
     }),
     "PT0": _FACTORY_COMMON | frozenset({
+        "tools/factory/offboard.py",
+        "tools/factory/recovery.py",
         "tools/remote/authority.py",
         "tools/remote/runners.py",
     }),
