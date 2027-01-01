@@ -56,7 +56,7 @@ from urllib.parse import quote, urlsplit
 
 from tools.factory import protocol
 
-__all__ = ["BoardError", "BoardPoller"]
+__all__ = ["BoardError", "BoardPoller", "BoardThreadFetch"]
 
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\Z")
 _MAX_PAGES = 1000
@@ -85,6 +85,28 @@ def _pin(value, limit=512):
 
 def _posint(value):
     return type(value) is int and value > 0
+
+
+_DECIMAL = re.compile(r"[1-9][0-9]{0,19}\Z")
+_UUID = re.compile(
+    r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z")
+
+
+def _pos_id(value):
+    return type(value) is str and _DECIMAL.fullmatch(value) is not None
+
+
+def _uuid_key(value):
+    return type(value) is str and _UUID.fullmatch(value) is not None
+
+
+def _https_board(value):
+    _require(_pin(value, 2048) and not any(c.isspace() for c in value),
+             "board")
+    parts = urlsplit(value)
+    _require(parts.scheme == "https" and parts.hostname
+             and parts.username is None and parts.password is None
+             and not parts.query and not parts.fragment, "board")
 
 
 def _digest(value):
@@ -176,6 +198,78 @@ def _open_private(path):
     return db
 
 
+class BoardThreadFetch:
+    """Pinned thread fetch wrapper.
+
+    Cursor is a watermark. Authenticated fetch and root verification are
+    required. Identifiers do not establish identity. Omitting after defaults
+    to the pinned root.
+    """
+
+    def __init__(self, board_url, thread, thread_key, channel, fetch):
+        _https_board(board_url)
+        _require(_pos_id(thread), "thread")
+        _require(_uuid_key(thread_key), "thread_key")
+        _require(_pin(channel), "channel")
+        _require(callable(fetch), "fetch")
+        self._board = board_url
+        self._thread = thread
+        self._thread_key = thread_key
+        self._channel = channel
+        self._fetch = fetch
+
+    def __call__(self, board_url, path, query):
+        _require(board_url == self._board, "board")
+        expected = "/messages/" + quote(self._thread, safe="")
+        _require(path == expected, "path")
+        _require(type(query) is dict, "query")
+        keys = set(query)
+        _require(keys <= {"limit", "after"} and "limit" in keys, "query")
+        limit = query["limit"]
+        _require(type(limit) is int and 1 <= limit <= 500, "query")
+        after = query["after"] if "after" in query else self._thread
+        _require(_pos_id(after), "query")
+        after_int = int(after)
+        _require(after_int >= int(self._thread), "cursor")
+        raw = self._fetch(self._board, expected,
+                          {"limit": limit, "after": after})
+        _require(type(raw) is dict, "envelope")
+        _require(set(raw) in ({"message", "replies", "cursor"},
+                              {"message", "replies", "cursor",
+                               "schedules"}), "envelope")
+        message = raw["message"]
+        _require(type(message) is dict, "message")
+        _require(message.get("id") == self._thread
+                 and "re" in message and message["re"] is None
+                 and "deleted" in message and message["deleted"] is False
+                 and message.get("thread") == self._thread_key
+                 and message.get("channel") == self._channel, "message")
+        replies = raw["replies"]
+        _require(type(replies) is list and len(replies) <= limit, "replies")
+        cursor = raw["cursor"]
+        _require(_pos_id(cursor), "cursor")
+        cursor_int = int(cursor)
+        _require(cursor_int >= after_int, "cursor")
+        last_int = None
+        for reply in replies:
+            _require(type(reply) is dict, "reply")
+            rid = reply.get("id")
+            _require(_pos_id(rid), "reply")
+            _require(reply.get("re") == self._thread
+                     and reply.get("thread") == self._thread_key
+                     and reply.get("channel") == self._channel, "reply")
+            rid_int = int(rid)
+            _require(rid_int > after_int, "order")
+            if last_int is not None:
+                _require(rid_int > last_int, "order")
+            last_int = rid_int
+        _require(last_int is None or cursor_int >= last_int, "cursor")
+        cursor = replies[-1]["id"] if replies else None
+        return {"message": message, "replies": replies,
+                "cursor": cursor,
+                "schedules": raw.get("schedules")}
+
+
 class BoardPoller:
     def __init__(self, *, db_path, tenant, project, board_url, thread,
                  principals, fetch, verify, team_api, team=None, limit=100,
@@ -185,13 +279,7 @@ class BoardPoller:
                  and callable(getattr(team_api, "request", None)), "config")
         _require(callable(fetch) and callable(verify) and callable(clock),
                  "config")
-        _require(_pin(board_url, 2048) and not any(c.isspace()
-                                                   for c in board_url),
-                 "board")
-        parts = urlsplit(board_url)
-        _require(parts.scheme == "https" and parts.hostname
-                 and parts.username is None and parts.password is None
-                 and not parts.query and not parts.fragment, "board")
+        _https_board(board_url)
         _require(_pin(thread), "thread")
         _require(team is None or _pin(team), "team")
         team = tenant if team is None else team
