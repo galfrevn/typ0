@@ -164,6 +164,11 @@ class Budget:
             row = db.execute("SELECT * FROM holds WHERE id=?", (request,)).fetchone()
             if not row:
                 raise PermissionError("unknown_reservation")
+            breach = db.execute(
+                "SELECT 1 FROM breaches WHERE id=?", (request,)
+            ).fetchone()
+            if breach:
+                raise PermissionError("suspended")
             record = (request, receipt, *astuple(actual))
             old = db.execute("SELECT * FROM receipts WHERE id=?", (request,)).fetchone()
             if old == record:
@@ -197,5 +202,9 @@ class Budget:
             raise ValueError("invalid_cursor")
         with self._write() as db:
             return [r[0] for r in db.execute(
-                "SELECT id FROM holds LEFT JOIN receipts USING(id) "
-                "WHERE receipt IS NULL AND id>? ORDER BY id LIMIT 256", (after,))]
+                "SELECT holds.id FROM holds LEFT JOIN receipts USING(id) "
+                "WHERE receipt IS NULL AND id>? "
+                "UNION SELECT id FROM breaches WHERE id>? "
+                "ORDER BY id LIMIT 256",
+                (after, after),
+            )]
