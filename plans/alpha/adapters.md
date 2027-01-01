@@ -73,9 +73,9 @@ Use the conformance registry. Each exact platform version requires independently
 | I06 | reduced factory spec mapping 7 local checks. External certification pending. |
 | I07 | generic Python process fallback 9 local checks, no confirmed native Agent Factory protocol. External certification pending. |
 | I08 | SQLite mirror of two synthetic issue identities 8 local checks, no hosted write. External certification pending. |
-| I09 | Local interoperability verified, independent certification pending |
-| I10 | Local interoperability verified, independent certification pending |
-| I11 | Local interoperability verified, independent certification pending |
+| I09 | Python 3.9.6 and 3.15.2 local stdio clients against real Service verified. See local control evidence. External certification pending. |
+| I10 | Node 24.14.1 local stdio client against real Service verified. See local control evidence. External certification pending. |
+| I11 | Apple clang 21.0.0 C11 POSIX callback mutations only against real Service verified. Host reads history. See local control evidence. External certification pending. |
 | I12 MCP v2025-06-18 stdio subset | Local interoperability verified with synthetic identities and the Node 24.14.1 official MCP SDK 1.32.3 client on 2027-01-01. External certification pending. No live editor or certified clients. |
 | I13 ACP v1 stdio subset | Local interoperability verified with synthetic identities and the Node 24.14.1 ACP SDK 2.16.1 stable v1 client on 2027-01-01. External certification pending. No live editor or certified external clients. |
 | I14 | Local interoperability verified for Vim terminal integration only, external certification pending. Other editors pending. |
@@ -95,3 +95,11 @@ Pending entries have no live evidence. Remote identifier mapping is not assumed 
 `factory_spec.py` maps factory specification inputs. It does not parse YAML, read files, or verify signatures. A trusted external validator must validate raw `factory.yaml` version 0.2.0 and its full tree, reject duplicates, symlinks, and bad paths, and return `Attestation` with exact digest, version, and worker identity. The host must verify `host_authorization` signature and expiry. Seven local checks per Python version with actual `Service` passed. External YAML attestation validation remains missing. See [factory specification](https://github.com/warpdotdev/open-factory-spec/blob/main/SPEC.md).
 
 `external_worker.py` is a generic process fallback. No documented worker SDK is confirmed, and the agent factory guide does not certify it. Hosts must supply `authorize`, `claim`, `cancel`, `resolve`, `verify`, and `publish_if_live` with race-safe behavior and no identity replay. Raw result bytes stay in process. See [agent factory guide](https://github.com/vercel/board/blob/main/packages/board/docs/03-guides/05-agent-factory.md).
+
+## I09 to I11 local control evidence
+
+Local development only at commit c9b0a82 on Darwin 25.3.0 arm64. Actual local stdio clients exercised a real Service on Python 3.9.6 and 3.15.2, Node 24.14.1, and Apple clang 21.0.0 C11. Independent DeepSeek role reviews of specific proof IDs used OpenRouter approved local development only. Human or external certification remains pending. No hosted claim or authority to release. See [review](sdk-review.json) and [checks](sdk-evidence.json). Evidence timestamps, where present, are Unix seconds.
+
+Reproduction uses a temporary private service root with random credentials, an isolated operator project, and a coordinator as queue owner. First create, kill the client after processing but before receipt, reopen the service, then retry twice with the same idempotency key to yield one receipt. Cancel rev1. Actual follow runs only for Python and Node. C performs POSIX callback mutations only and the host reads history.
+
+Cases cover wrong tenant and project, reader denial, revoked token, and 50ms real expiry enforced only in host transport. Malformed input and unsupported version are checked at boundary and per client. Registry replay is checked with different version and expiry. No automatic inheritance.
