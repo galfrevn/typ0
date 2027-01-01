@@ -49,7 +49,7 @@ import threading
 import time
 from typing import Any, Callable, Optional
 
-from .runners import LeaseGrant, RunnerRegistry
+from .runners import LeaseGrant, Rejected, RunnerRegistry
 
 __all__ = (
     "Adapter",
@@ -290,19 +290,20 @@ class Adapter:
             summary, _ = self._parse_summary(data, allow_patch=False)
             if summary.status != "queued" or summary.requests != 0:
                 raise ProtocolError("start response")
+            self._job_id = summary.id
+            self._start_accepted = True
+            self._require_live_lease()
         except Blocked:
             self._revoke_open()
-            self._require_reconcile(None, "start_failed")
+            self._require_reconcile(self._job_id, "start_failed")
             raise
         except (Uncertain, ProtocolError, RemoteError) as exc:
             self._revoke_open()
-            self._require_reconcile(None, "start_failed")
+            self._require_reconcile(self._job_id, "start_failed")
             if type(exc) is Uncertain or type(exc) is RemoteError:
                 raise
             raise Uncertain("start response uncertain") from exc
 
-        self._start_accepted = True
-        self._job_id = summary.id
         self._job_status = summary.status
         return summary
 
@@ -319,6 +320,7 @@ class Adapter:
             summary, _ = self._parse_summary(data, allow_patch=False)
             if summary.id != job_id:
                 raise ProtocolError("job id")
+            self._require_live_lease()
         except RemoteError as exc:
             self._revoke_open()
             self._require_reconcile(job_id, "status_rejected")
@@ -355,6 +357,7 @@ class Adapter:
             summary, patch = self._parse_summary(data, allow_patch=True)
             if summary.id != job_id:
                 raise ProtocolError("job id")
+            self._require_live_lease()
         except RemoteError as exc:
             self._revoke_open()
             self._require_reconcile(job_id, "result_rejected")
@@ -476,13 +479,11 @@ class Adapter:
 
     def _require_live_lease(self):
         try:
-            items = self._registry.status()
+            item = self._registry.status_for(self._grant.lease_id)
+        except Rejected as exc:
+            raise Blocked("lease missing") from exc
         except Exception as exc:
             raise Blocked("registry status") from exc
-        matches = [item for item in items if item.lease_id == self._grant.lease_id]
-        if len(matches) != 1:
-            raise Blocked("lease missing")
-        item = matches[0]
         grant = self._grant
         actual = (
             item.principal,
@@ -506,6 +507,8 @@ class Adapter:
             raise Blocked("lease identity")
         if item.status != "active":
             raise Blocked("lease not active")
+        if time.monotonic_ns() >= self._grant.deadline_ns:
+            raise Blocked("lease expired")
 
     def _revalidate(self):
         if (
@@ -516,8 +519,6 @@ class Adapter:
         ):
             raise Blocked("revalidation state")
         self._require_live_lease()
-        if time.monotonic_ns() >= self._grant.deadline_ns:
-            raise Blocked("lease expired")
         try:
             deployment = self._authorize(
                 self._grant, self._files, self._revision, self._task
@@ -527,6 +528,7 @@ class Adapter:
         self._validate_deployment(deployment, self._revision)
         if deployment != self._deployment:
             raise Blocked("deployment changed")
+        self._require_live_lease()
 
     def _require_reconcile(self, job_id, outcome):
         if self._deployment is None:
