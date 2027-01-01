@@ -831,7 +831,7 @@ def _make_handler(route, digest, component):
             high,
             resolve,
         )
-        return _wrap_handler(notices, route, digest)
+        return _wrap_handler(notices.local_handler(route["grants"]), route, digest)
 
     if component == "memory":
         _check_private_file(route["capture"], True)

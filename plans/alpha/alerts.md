@@ -33,3 +33,23 @@ The run covered review-before-enable gating, repeated enable handling, duplicate
 - The denial path is tested only for missing warn authorization.
 - SQLite and local filesystem assumptions remain deployment-sensitive.
 - A single pass provides regression evidence for this case. Broad reliability proof remains outside this evidence.
+
+## Save a correction from a clean installation
+
+1. Use `low administer` for `init-capture` and for private alerts-only host configuration. Each action and each warning requires a separate grant.
+
+1. Build evidence digests with SHA-256 over exactly eight fields in this order `notices-evidence-v1`, `project`, `actor`, `reference`, `before`, `after`, `visibility`, `contract version`. Encode each field as an 8-byte big endian length followed by the actual bytes. Use ASCII for text fields.
+
+1. For FACT identity use the `reference` literal `correction` in the form `corr-` followed by 64 lowercase hex digest. Use the actual FACT as the reference to derive the `high note` digest.
+
+1. Run `/control:alerts note FACT`. The `note` action requires a preattested explicit correction under `alerts_evidence`, a `high note` grant, and separate `low observe` and `low persist` grants. The stored correction expires at the earliest of those three expirations. The `note` action never enables alerts.
+
+1. Run `/control:alerts review FACT`.
+
+1. Run `/control:alerts enable FACT`.
+
+1. Run `/control:alerts check FACT DIFF`.
+
+1. Run `/control:alerts revoke FACT`.
+
+1. Run `/control:alerts purge FACT`. Purge tombstones the record. The host separately retires private config evidence.

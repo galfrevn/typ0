@@ -264,7 +264,7 @@ class Notices:
             return None
         if not _id_ok(contract_version):
             return None
-        return (
+        ev = (
             before,
             after,
             visibility,
@@ -272,6 +272,13 @@ class Notices:
             vis,
             contract_version.encode("ascii"),
         )
+        if (
+            oid.startswith("corr-")
+            and len(oid) == 69
+            and oid != "corr-" + self._digest("correction", ev)
+        ):
+            return None
+        return ev
 
     def _digest(self, oid, ev) -> str:
         before, after, _, _, vis, cv = ev
@@ -352,7 +359,8 @@ class Notices:
             + fact
             + " evidence "
             + digest[:12]
-            + ". Not enabled. No execution."
+            + ". Not enabled. No execution. "
+            + rule.review()
         )
 
     def _enable(self, fact) -> str:
@@ -595,8 +603,93 @@ class Notices:
             if len(parts) == 2 and parts[0] == "purge":
                 return _out(self._purge(parts[1]))
             return _out(
-                "Usage: /alerts | review FACT | enable FACT | "
+                "Usage: /alerts | review FACT | enable FACT | note FACT | "
                 "check FACT DIFF | revoke FACT | purge FACT"
             )
         except Exception:
             return _out("Unavailable.")
+
+    def local_handler(self, grants):
+        from tools.factory.product import Effect
+        from tools.learning.capture import Capture
+
+        def handler(args):
+            try:
+                parts = args.split() if isinstance(args, str) else []
+                if len(parts) == 2 and parts[0] == "note":
+                    fact = parts[1]
+                    if (
+                        not isinstance(fact, str)
+                        or len(fact) != 69
+                        or not fact.startswith("corr-")
+                    ):
+                        return "Denied."
+                    ev = self._resolve_evidence(fact)
+                    if (
+                        ev is None
+                        or fact != "corr-" + self._digest("correction", ev)
+                    ):
+                        return "Denied."
+                    binding = self._digest(fact, ev)
+                    exps = {}
+                    for g in grants:
+                        if (
+                            g["scope"] == "high"
+                            and g["purpose"] == "note"
+                            and g["project"] == self.project
+                            and g["actor"] == self.actor
+                            and g["reference"] == fact
+                            and g["digest"] == binding
+                        ):
+                            exps["high"] = g["expires"]
+                        elif (
+                            g["scope"] == "low"
+                            and g["purpose"] in ("observe", "persist")
+                            and g["object"] == fact
+                            and g["actor"] == self.actor
+                        ):
+                            exps[g["purpose"]] = g["expires"]
+                    if set(exps) != {"high", "observe", "persist"}:
+                        return "Denied."
+                    expiry = min(exps.values())
+
+                    def guard(purpose, oid, actor, when):
+                        try:
+                            if not (
+                                purpose in ("observe", "persist")
+                                and oid == fact
+                                and actor == self.actor
+                                and when == expiry
+                            ):
+                                return False
+                            high_ok = self._auth("note", fact, binding)
+                            low_ok = (
+                                self.capture.authorize(
+                                    purpose, oid, actor, when
+                                )
+                                is True
+                            )
+                            return high_ok and low_ok
+                        except Exception:
+                            return False
+
+                    scoped = Capture(self.capture.path, self.project, guard)
+                    if (
+                        scoped.remember(
+                            Effect("corrected", fact),
+                            self.actor,
+                            expiry,
+                        )
+                        is not True
+                    ):
+                        return "Denied."
+                    return (
+                        "Saved correction "
+                        + fact
+                        + ". No new alert or execution."
+                    )
+                return self(args)
+            except Exception:
+                return "Denied."
+
+        return handler
