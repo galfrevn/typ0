@@ -31,6 +31,7 @@ _CORE_MAX_BYTES = 358400
 _FACTORY_COMMON = frozenset({
     "tools/alpha/factory.py",
     "tools/alpha/terminal.py",
+    "tools/factory/authority.py",
     "tools/factory/delivery.py",
     "tools/factory/dispatch.py",
     "tools/factory/evaluator.py",
