@@ -20,6 +20,7 @@ import asyncio
 import json
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from datetime import date
 
 SUPPORTED = "2025-06-18"
 MAX_LINE = 32768
@@ -256,7 +257,14 @@ class _Session:
                 raise _Rpc(-32600, "Already initialized")
             if set(params) != {"protocolVersion", "capabilities", "clientInfo"}:
                 raise _Rpc(-32602, "Invalid params")
-            if params["protocolVersion"] != SUPPORTED:
+            protocol_version = params["protocolVersion"]
+            if type(protocol_version) is not str:
+                raise _Rpc(-32602, "Unsupported protocol version")
+            try:
+                offered = date.fromisoformat(protocol_version)
+            except ValueError:
+                raise _Rpc(-32602, "Unsupported protocol version")
+            if offered.isoformat() != protocol_version:
                 raise _Rpc(-32602, "Unsupported protocol version")
             if (type(params["capabilities"]) is not dict
                     or type(params["clientInfo"]) is not dict):

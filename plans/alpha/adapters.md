@@ -18,6 +18,8 @@ TypeScript API import `./control.ts`. `events.ts` requires Node 24 with `--exper
 
 Limits are 32 KiB lines, 1024 command bytes, 4 in-flight requests, one session, one serialized monitor worker, and 3500 text characters. `get` reads one project-scoped authorized queue page snapshot. No identity or authority comes from MCP input. `initialize` is not cancellable. `notifications/cancelled` stops only the wait for an in-flight stdio response. It does not cancel durable job work. Use the `cancel` tool for durable job cancellation. A synchronous `monitor` call is not interrupted by request cancellation and keeps the single worker occupied until done.
 
+The server responds with `protocolVersion` 2025-06-18 to any differing well formed date offer.
+
 Unsupported are prompts, resources, sampling, roots, logging, progress, batching, server-initiated requests, and capabilities beyond tools. No network or shell is provided. Integration is local stdio only. No live editor and no certified MCP clients are claimed.
 
 ## Local ACP v1 stdio subset
@@ -41,6 +43,10 @@ Executed with Python 3.9 and 3.15, plus Node 24.14.1 with `--experimental-transf
 The disposable `mcpcheck.py` executed two checks on Python 3.9 and 3.15. Both succeeded with temporary `TeamBackend`, a test coordinator, and synthetic identities. Cases included MCP initialization gating, `ping`, `tools/list`, parse errors, duplicate JSON keys, invalid tool arguments, delegate, follow, cancel, receipt deduplication, `get` pagination, cancelled slow `get`, worker completion, and clean exit. No live editor or certified clients were used.
 
 The disposable `acpcheck.py` executed one lifecycle test on Python 3.9 and 3.15. Both passed with temporary `TeamBackend`, a test coordinator, and synthetic identities. Cases included initialization, unauthorized cwd, session creation, queue pagination, delegate, follow, cancel, empty queue, cancelled slow queue, invalid session, and clean exit. No live editor or certified external clients were used.
+
+I12 additional local verification on 2027-01-01 used Node 24.14.1 and the official `@modelcontextprotocol/sdk` 1.32.3 client against the reduced local stdio server. The `mcp.mjs` workflow passed with a private synthetic `TeamAPI` under `/usr/bin/python3` 3.9 after the server was fixed to respond with protocol version 2025-06-18 to a differing well formed date offer. Lifecycle reference https://modelcontextprotocol.io/specification/2025-06-18/basic/lifecycle. No new runtime dependencies were added. No editor or hosted certification is claimed.
+
+I13 additional local verification on 2027-01-01 used Node 24.14.1 and the `@agentclientprotocol/sdk` 2.16.1 stable v1 client for ACP against the reduced local stdio server. The `acp.mjs` workflow passed with a private synthetic `TeamAPI` under `/usr/bin/python3` 3.9 after the ACP test notification context was corrected. SDK reference https://github.com/agentclientprotocol/typescript-sdk. No new runtime dependencies were added. No editor or hosted certification is claimed.
 
 Five local tests per interpreter passed for each adapter on Python 3.9 and 3.15 with injected transports. I02 covered signed synthetic changes, authorization, duplicate event, edit, consumed status decision, independent workspace, and local `TeamAPI` jobs. I03 covered two boards and tenants, pending response, expiration, rejection of bare choices, conflict, and restart. No external certification is claimed.
 
@@ -70,8 +76,8 @@ Use the conformance registry. Each exact platform version requires independently
 | I09 | Local interoperability verified, independent certification pending |
 | I10 | Local interoperability verified, independent certification pending |
 | I11 | Local interoperability verified, independent certification pending |
-| I12 MCP v2025-06-18 stdio subset | Local interoperability verified with synthetic identities, external certification pending. No live editor or certified clients. |
-| I13 ACP v1 stdio subset | Local interoperability verified with synthetic identities, external certification pending. No live editor or certified external clients. |
+| I12 MCP v2025-06-18 stdio subset | Local interoperability verified with synthetic identities and the Node 24.14.1 official MCP SDK 1.32.3 client on 2027-01-01. External certification pending. No live editor or certified clients. |
+| I13 ACP v1 stdio subset | Local interoperability verified with synthetic identities and the Node 24.14.1 ACP SDK 2.16.1 stable v1 client on 2027-01-01. External certification pending. No live editor or certified external clients. |
 | I14 | Local interoperability verified for Vim terminal integration only, external certification pending. Other editors pending. |
 | R03 | Docker 28.3.3 Alpine 3.22 digest and cancellation locally, daemon costs unknown. External certification pending. |
 | R04 | Pending |
