@@ -248,6 +248,26 @@ class Service:
     def _authority_path(self):
         return self.root / "authority.sqlite"
 
+    def _retire_marker_path(self, tenant, project):
+        digest = hashlib.sha256(
+            b"factory-retired-project\x00"
+            + tenant.encode("utf-8") + b"\x00" + project.encode("utf-8")
+        ).hexdigest()
+        return self.root / ("retired-" + digest)
+
+    def _retired_status(self, tenant, project):
+        try:
+            os.lstat(self._retire_marker_path(tenant, project))
+            return True
+        except FileNotFoundError:
+            return False
+        except OSError:
+            raise Denied("denied") from None
+
+    def _ensure_not_retired(self, tenant, project):
+        if self._retired_status(tenant, project):
+            raise Denied("denied")
+
     def _init_authority(self):
         path = self._authority_path()
         created = _ensure_private_file(path)
@@ -356,6 +376,7 @@ class Service:
         if (type(quota_microusd) is not int or quota_microusd < 0
                 or quota_microusd > _MAX_PROJECT_QUOTA):
             raise ValueError("invalid quota")
+        self._ensure_not_retired(tenant, project)
         with self._auth_tx(False) as db:
             row = db.execute(
                 "SELECT quota_microusd FROM projects WHERE tenant=? AND project=?",
@@ -867,6 +888,7 @@ class Service:
 
     def _resolved_state(self, tenant, project):
         authority_state = self._authority_state(tenant, project)
+        self._ensure_not_retired(tenant, project)
         quota = authority_state[0]
         key = (tenant, project)
         backend = self._backends.get(key)
@@ -1179,6 +1201,57 @@ class Service:
         with self._coordinator_lock(tenant, project):
             return self._api.admin_revoke(credential, tenant, project)
 
+    def admin_retire(self, credential, tenant, project, host_quiesced):
+        _actor, role = self._api._authenticate_request(
+            credential, tenant, project
+        )
+        if role != "admin":
+            raise Denied("denied")
+        if not callable(host_quiesced):
+            raise protocol.ProtocolError("unsupported")
+        marker = self._retire_marker_path(tenant, project)
+        with self._coordinator_lock(tenant, project):
+            try:
+                quiesced = host_quiesced(tenant, project)
+            except Exception:
+                raise protocol.ProtocolError("conflict") from None
+            if quiesced is not True:
+                raise protocol.ProtocolError("conflict")
+            try:
+                fd = os.open(
+                    str(marker),
+                    os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW,
+                    0o600,
+                )
+            except FileExistsError:
+                try:
+                    fd = os.open(
+                        str(marker), os.O_RDWR | os.O_NOFOLLOW
+                    )
+                except OSError:
+                    raise PermissionError("unsafe retire marker") from None
+                try:
+                    st = os.fstat(fd)
+                    if (not stat.S_ISREG(st.st_mode)
+                            or st.st_uid != os.geteuid()
+                            or st.st_nlink != 1
+                            or st.st_size != 0
+                            or (st.st_mode & 0o077) != 0):
+                        raise PermissionError("unsafe retire marker")
+                except BaseException:
+                    os.close(fd)
+                    raise
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            dir_fd = os.open(str(self.root), os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        return True
+
     def admin_purge(self, credential, tenant, project):
         _actor, role = self._api._authenticate_request(
             credential, tenant, project
@@ -1187,6 +1260,14 @@ class Service:
             raise Denied("denied")
         if not callable(self._attest):
             raise protocol.ProtocolError("unsupported")
+        if self._retired_status(tenant, project):
+            with self._coordinator_lock(tenant, project):
+                backend = TeamBackend(
+                    self.root, tenant, project,
+                    attest_retired=self._attest_retired_for_backend,
+                    journal_purge=self._journal_purge_callback,
+                )
+                return backend.purge()
         self._resolve(tenant, project)
         with self._coordinator_lock(tenant, project):
             return self._api.admin_purge(credential, tenant, project)
