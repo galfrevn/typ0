@@ -2,7 +2,7 @@
 " Manual source-only terminal integration for Vim 9.1 with +terminal +job +channel.
 " Limitations:
 " - Requires Vim 9.1 and +terminal +job +channel.
-" - Requires explicit g:agent_terminal_path: absolute canonical executable outside cwd.
+" - Requires g:agent_terminal_path: canonical immutable standalone single-link executable outside cwd (Vim can't check hardlinks).
 " - No arguments, shell, project detection, autocmds, or automatic cleanup.
 " - Project boundary is canonical cwd. If cwd is a filesystem root, no executable is outside it.
 " - No modelines are trusted in the terminal buffer.
@@ -30,19 +30,27 @@ function! s:IsAbsolute(path) abort
   return a:path =~# '^/'
 endfunction
 
-function! s:NormPath(path) abort
-  let l:path = substitute(a:path, '\\', '/', 'g')
-  if has('win32') || has('mac') || has('macunix') || (exists('+fileignorecase') && &fileignorecase)
-    return tolower(l:path)
-  endif
-  return l:path
-endfunction
-
 function! s:IsUnder(path, root) abort
-  let l:path = s:NormPath(a:path)
-  let l:root = s:NormPath(a:root)
-  let l:root = substitute(l:root, '/\+$', '', '')
-  return l:path ==# l:root || stridx(l:path, l:root . '/') == 0
+  " Compare components until ASCII proves disjoint. Non-ASCII is uncertain.
+  let l:ci = has('win32') || has('mac') || has('macunix') || (exists('+fileignorecase') && &fileignorecase)
+  let l:sep = has('win32') ? '[\\/]' : '/'
+  let l:p = split(a:path, l:sep)
+  let l:r = split(a:root, l:sep)
+  let l:n = min([len(l:p), len(l:r)])
+  for l:i in range(l:n)
+    let l:a = l:p[l:i]
+    let l:b = l:r[l:i]
+    if l:a ==# l:b
+      continue
+    endif
+    if l:a =~# '^[ -~]*$' && l:b =~# '^[ -~]*$'
+      if l:ci && tolower(l:a) ==# tolower(l:b)
+        continue
+      endif
+      return 0
+    endif
+  endfor
+  return len(l:p) >= len(l:r)
 endfunction
 
 function! s:Start() abort
