@@ -17,3 +17,5 @@ Never delete or overwrite any file. Hold the exclusive operator lock before diag
 3. For incomplete initialization, confirm the file is fresh, meaning no `meta` row, no events, no intents, and schema artifacts consistent with a single interrupted creation. Only if provably fresh may you re-run initialization after moving the original aside under a unique name. Otherwise stop and preserve.
 
 No recovery step assumes network, secrets, or unreported results.
+
+The events_by_lease optional partial index exists only for a newly initialized journal and is on (kind,sid,seq) matching job requests with the attempt.leased marker. Existing v1 and v2 files including migrations stay unchanged with respect to this index and use the same query and exact event validation, potentially slower.

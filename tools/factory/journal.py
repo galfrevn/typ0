@@ -66,6 +66,11 @@ class Journal:
             db.execute("BEGIN IMMEDIATE")
             for stmt in SCHEMA:
                 db.execute(stmt)
+            # Leading kind lets the planner choose this sparse lease index.
+            db.execute(
+                "CREATE INDEX events_by_lease ON events(kind, sid, seq) "
+                "WHERE kind='job' AND instr(request, 'attempt.leased') > 0"
+            )
             db.execute("INSERT INTO meta (project) VALUES (?)", (self.project_id,))
             db.execute("PRAGMA user_version=%d" % VERSION)
             db.execute("COMMIT")
