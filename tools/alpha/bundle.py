@@ -385,11 +385,17 @@ def _private_external_target(repo, target_root):
         raise BundleError("target root must be private with mode 0700")
     if hasattr(os, "geteuid") and st.st_uid != os.geteuid():
         raise BundleError("target root must be owned by the current user")
+    repo_rel = repo.lstrip("/")
+    depth = len(repo_rel.split("/")) if repo_rel else 0
+    if depth == 0:
+        raise BundleError("target must be external to the repository")
+    parts = target.lstrip("/").split("/")
+    ancestor = "/" + "/".join(parts[:depth])
     try:
-        common = os.path.commonpath((repo, target))
-    except ValueError as exc:
+        same = os.path.samefile(repo, ancestor)
+    except OSError as exc:
         raise BundleError("target must be external to the repository") from exc
-    if common == repo:
+    if same:
         raise BundleError("target must be external to the repository")
     return target
 
