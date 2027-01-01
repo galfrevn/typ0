@@ -5,7 +5,11 @@ Setup:
   Service API before running this tool. The config must be an absolute path
   to a user-owned single-link regular 0600 JSON file under a 0700 parent
   outside the project. Keys: root, tenant, project, quota_microusd,
-  coordinator_token, and optional port and learning_cwd. learning_cwd is a
+  coordinator_token, and optional port, learning_cwd, and library_store.
+  library_store is an absolute path to an existing user-owned single-link
+  regular 0600 SQLite file outside the project. When set, the console
+  receives an opt-in admin revoke callback that creates a per-operation
+  LocalSyncStore and live rechecks admin credentials. learning_cwd is a
   canonical absolute path to an existing private local route with memory and
   the fixed Service project. When set, the console receives an opt-in memory
   callback. It requires a live credential for the exact private route actor
@@ -113,6 +117,24 @@ def _validate_learning_cwd(path):
         _fail("invalid learning cwd")
 
 
+def _validate_library_store(path):
+    if type(path) is not str or not path:
+        _fail("invalid library store")
+    if path.startswith("//"):
+        _fail("invalid library store")
+    try:
+        from tools.learning.sync_store import _validate_path
+    except Exception:
+        _fail("invalid library store")
+    try:
+        _validate_path(path)
+    except ValueError:
+        _fail("invalid library store")
+    if not _outside_project(path):
+        _fail("invalid library store")
+    _validate_parent(path)
+
+
 def _read_config(path):
     if not os.path.isabs(path):
         _fail("config path must be absolute")
@@ -175,7 +197,7 @@ def _read_config(path):
         "quota_microusd",
         "coordinator_token",
     }
-    allowed = required | {"port", "learning_cwd"}
+    allowed = required | {"port", "learning_cwd", "library_store"}
     keys = set(data.keys())
     if not (required <= keys <= allowed):
         _fail("invalid config keys")
@@ -196,6 +218,8 @@ def _read_config(path):
             _fail("invalid port")
     if "learning_cwd" in data:
         _validate_learning_cwd(data["learning_cwd"])
+    if "library_store" in data:
+        _validate_library_store(data["library_store"])
     return data
 
 
@@ -288,6 +312,75 @@ def _make_learning(service, tenant, project, cwd):
             raise Denied("denied") from None
 
     return learning
+
+
+def _make_library(service, tenant, project, store_path):
+    try:
+        from tools.learning.sync_store import LocalSyncStore
+    except Exception:
+        raise ValueError("invalid library store")
+
+    def library(credential, request_tenant, request_project, actor,
+                digest, expected_revision):
+        with service._local_lock:
+            if request_tenant != tenant or request_project != project:
+                raise Denied("denied")
+            try:
+                auth_actor, role = service._api._authenticate_request(
+                    credential, tenant, project
+                )
+            except Exception:
+                raise Denied("denied") from None
+            if auth_actor != actor or role != "admin":
+                raise Denied("denied")
+            try:
+                service.queue(credential, tenant, project, 0, 1)
+            except Exception:
+                raise Denied("denied") from None
+
+            def authorize(t, p, d, action):
+                if t != tenant or p != project or d != digest:
+                    return False
+                if action != "revoke":
+                    return False
+                try:
+                    a_actor, a_role = service._api._authenticate_request(
+                        credential, tenant, project
+                    )
+                except Exception:
+                    return False
+                if a_actor != actor or a_role != "admin":
+                    return False
+                try:
+                    service.queue(credential, tenant, project, 0, 1)
+                except Exception:
+                    return False
+                return True
+
+            try:
+                store = LocalSyncStore(store_path, authorize=authorize)
+            except Exception:
+                raise Denied("denied") from None
+            try:
+                result = store.web_admin_revoke(
+                    tenant, project, digest, expected_revision
+                )
+            except PermissionError:
+                raise Denied("denied") from None
+            except protocol.ProtocolError:
+                raise
+            except Exception:
+                raise Denied("denied") from None
+            finally:
+                try:
+                    store.close()
+                except Exception:
+                    pass
+            if result is True:
+                return True
+            raise protocol.ProtocolError("conflict")
+
+    return library
 
 
 def _serve(server, stop, failed):
@@ -406,6 +499,15 @@ def main(argv=None):
         except Exception:
             _fail("invalid learning")
 
+    library = None
+    if "library_store" in data:
+        try:
+            library = _make_library(
+                service, tenant, project, data["library_store"]
+            )
+        except Exception:
+            _fail("invalid library store")
+
     try:
         server = web.make_server(
             service.web_api,
@@ -415,6 +517,7 @@ def main(argv=None):
             console_path,
             port=port,
             learning=learning,
+            library=library,
         )
     except Exception:
         _fail("invalid server")

@@ -5,6 +5,7 @@ Optional stdlib Python 3.9 server. Not launched automatically.
 make_server(api, tenant, project, queue, html, *, port=0, learning=None)
     Returns a bound HTTPServer (not started). Call serve_forever() yourself.
     learning enables POST /v1/learning when provided; default disabled.
+    library enables POST /v1/library when provided; default disabled.
 
 Queue contract:
     queue(credential, tenant, project, cursor, limit) -> dict
@@ -31,6 +32,16 @@ HTTP:
         Injected learning(credential, tenant, project, actor, command)
         receives the validated string directly and returns bounded nonempty
         ASCII text (<=3500). Reply {"text": str} only.
+    POST /v1/library -> optional JSON {"actor": str, "project_id": str,
+        "digest": str, "expected_revision": int, "action": "revoke"}.
+        Default disabled 404. Exact keys only. actor and project_id are
+        protocol IDs with project_id pinned; digest is 64 lowercase hex
+        characters; expected_revision is a positive int <= 2**53-1.
+        Same auth and CSRF checks as other POSTs. Injected
+        library_revoke(credential, tenant, project, actor, digest,
+        expected_revision) performs live admin, project and exact
+        revision checks; only literal True replies {"ok": true}.
+        Everything else fails closed.
     All POSTs require exact Host and Origin matching
     http://127.0.0.1:<port>, Authorization: Bearer <opaque ASCII>,
     Content-Type: application/json, Content-Length. No transfer encoding.
@@ -83,6 +94,7 @@ _QUEUE_LIMIT = 6
 _MAX_BODY_CONTROL = protocol.MAX_LINE
 _MAX_BODY_QUEUE = 4096
 _MAX_BODY_LEARNING = _MAX_BODY_QUEUE
+_MAX_BODY_LIBRARY = _MAX_BODY_QUEUE
 _MAX_JOBS = 6
 _MAX_THREADS = 8
 _TIMEOUT = 10
@@ -152,6 +164,15 @@ def _learning_args(args):
     return None
 
 
+def _digest_ok(digest):
+    if type(digest) is not str or len(digest) != 64:
+        return False
+    for ch in digest:
+        if not (("0" <= ch <= "9") or ("a" <= ch <= "f")):
+            return False
+    return True
+
+
 def _strict_json(data):
     def pairs(p):
         out = {}
@@ -179,13 +200,15 @@ class _Server(ThreadingHTTPServer):
     allow_reuse_address = True
 
     def __init__(self, addr, handler, *, api, tenant, project, queue,
-                 html_bytes, learning=None, max_threads=_MAX_THREADS):
+                 html_bytes, learning=None, library=None,
+                 max_threads=_MAX_THREADS):
         self.api = api
         self.tenant = tenant
         self.project = project
         self.queue = queue
         self.html_bytes = html_bytes
         self.learning = learning
+        self.library = library
         self._sem = threading.Semaphore(max_threads)
         super().__init__(addr, handler)
 
@@ -359,6 +382,8 @@ class _Handler(BaseHTTPRequestHandler):
         allowed = ["/v1/control", "/v1/queue"]
         if self.server.learning is not None:
             allowed.append("/v1/learning")
+        if self.server.library is not None:
+            allowed.append("/v1/library")
         if path not in allowed:
             self._error("invalid", 404)
             return
@@ -384,8 +409,10 @@ class _Handler(BaseHTTPRequestHandler):
             max_len = _MAX_BODY_CONTROL
         elif path == "/v1/queue":
             max_len = _MAX_BODY_QUEUE
-        else:
+        elif path == "/v1/learning":
             max_len = _MAX_BODY_LEARNING
+        else:
+            max_len = _MAX_BODY_LIBRARY
         if length > max_len:
             self._error("limit", 400)
             return
@@ -395,14 +422,19 @@ class _Handler(BaseHTTPRequestHandler):
             return
         credential = self._credential()
         if credential is None:
-            self._error("denied", 401 if path == "/v1/learning" else 403)
+            if path in ("/v1/learning", "/v1/library"):
+                self._error("denied", 401)
+            else:
+                self._error("denied", 403)
             return
         if path == "/v1/control":
             self._handle_control(credential, body)
         elif path == "/v1/queue":
             self._handle_queue(credential, body)
-        else:
+        elif path == "/v1/learning":
             self._handle_learning(credential, body)
+        else:
+            self._handle_library(credential, body)
 
     def _handle_control(self, credential, body):
         line = body
@@ -520,6 +552,56 @@ class _Handler(BaseHTTPRequestHandler):
                 return
         self._send_json({"text": text}, 200)
 
+    def _handle_library(self, credential, body):
+        req = _strict_json(body)
+        if type(req) is not dict or set(req.keys()) != {
+            "actor", "project_id", "digest", "expected_revision", "action"
+        }:
+            self._error("invalid", 400)
+            return
+        actor = req["actor"]
+        project_id = req["project_id"]
+        digest = req["digest"]
+        expected_revision = req["expected_revision"]
+        action = req["action"]
+        if not (type(actor) is str and protocol._id(actor)):
+            self._error("invalid", 400)
+            return
+        if not (type(project_id) is str and protocol._id(project_id)):
+            self._error("invalid", 400)
+            return
+        if project_id != self.server.project:
+            self._error("scope", 400)
+            return
+        if not _digest_ok(digest):
+            self._error("invalid", 400)
+            return
+        if not (type(expected_revision) is int
+                and 0 < expected_revision <= _MAX_CURSOR):
+            self._error("invalid", 400)
+            return
+        if type(action) is not str or action != "revoke":
+            self._error("invalid", 400)
+            return
+        try:
+            result = self.server.library(
+                credential, self.server.tenant, self.server.project,
+                actor, digest, expected_revision,
+            )
+        except Denied:
+            self._error("denied", 403)
+            return
+        except protocol.ProtocolError as exc:
+            self._error(exc.code)
+            return
+        except Exception:
+            self._error("indeterminate", 500)
+            return
+        if result is not True:
+            self._error("indeterminate", 500)
+            return
+        self._send_json({"ok": True}, 200)
+
     @staticmethod
     def _clean_queue(result, request_cursor):
         if type(result) is not dict:
@@ -564,7 +646,8 @@ class _Handler(BaseHTTPRequestHandler):
         return {"jobs": jobs, "cursor": cursor}
 
 
-def make_server(api, tenant, project, queue, html, *, port=0, learning=None):
+def make_server(api, tenant, project, queue, html, *, port=0, learning=None,
+                library=None):
     """Create a bound loopback server. Not started automatically."""
     if not isinstance(api, TeamAPI):
         raise ValueError("api must be TeamAPI")
@@ -575,6 +658,8 @@ def make_server(api, tenant, project, queue, html, *, port=0, learning=None):
         raise ValueError("queue must be callable")
     if learning is not None and not callable(learning):
         raise ValueError("learning must be callable")
+    if library is not None and not callable(library):
+        raise ValueError("library must be callable")
     if type(port) is not int or port < 0 or port > 65535 or port == 80:
         raise ValueError("invalid port")
     if isinstance(html, (str, pathlib.Path)):
@@ -595,4 +680,5 @@ def make_server(api, tenant, project, queue, html, *, port=0, learning=None):
         queue=queue,
         html_bytes=html_bytes,
         learning=learning,
+        library=library,
     )

@@ -265,7 +265,8 @@ pre {
             <div class="field">
               <label for="learningCommand">Command</label>
               <input id="learningCommand" type="text" autocomplete="off" autocapitalize="none" spellcheck="false" required>
-              <p class="small mono">status | list | pause VERSION | revoke VERSION | promote DECISION | rollback VERSION GENERATION</p>
+              <p class="small mono">status | list | pause VERSION | revoke VERSION | promote DECISION | rollback VERSION GENERATION | revoke-shared DIGEST REVISION</p>
+              <p class="small">revoke-shared revokes a shared quarantined digest. DIGEST is the full lowercase 64 hex digest. REVISION is a positive safe integer.</p>
             </div>
             <div class="btn-row">
               <button id="learningSendBtn" class="btn-primary" type="submit">Send command</button>
@@ -573,6 +574,13 @@ pre {
     const s = raw.trim().replace(/\s+/g, " ");
     if (!s || s.length > 240) return null;
     if (s === "status" || s === "list") return { text: s, mut: false };
+    if (s.startsWith("revoke-shared ")) {
+      const m = /^revoke-shared ([0-9a-f]{64}) ([1-9][0-9]*)$/.exec(s);
+      if (!m) return null;
+      const revision = Number(m[2]);
+      if (!Number.isSafeInteger(revision) || revision <= 0) return null;
+      return { text: "revoke-shared " + m[1] + " " + m[2], mut: true, action: "revoke-shared", digest: m[1], revision };
+    }
     const m = /^(pause|revoke|promote|rollback) ([A-Za-z0-9][A-Za-z0-9._:-]{0,127})(?: ([A-Za-z0-9][A-Za-z0-9._:-]{0,127}))?$/.exec(s);
     if (!m || (m[1] === "rollback" ? !m[3] : Boolean(m[3]))) return null;
     return { text: m[1] + " " + m[2] + (m[3] ? " " + m[3] : ""), mut: true };
@@ -618,13 +626,22 @@ pre {
     ldom.resBox.hidden = true; ldom.resPre.textContent = ""; ldom.resMeta.textContent = "";
     renderLearning();
     try {
-      const data = await apiPost("/v1/learning",
-        { actor: state.actor, project_id: state.project, args: parsed.text }, conn);
+      const shared = parsed.action === "revoke-shared";
+      const data = await apiPost(shared ? "/v1/library" : "/v1/learning",
+        shared
+          ? { actor: state.actor, project_id: state.project, digest: parsed.digest, expected_revision: parsed.revision, action: "revoke" }
+          : { actor: state.actor, project_id: state.project, args: parsed.text }, conn);
       if (conn !== state.conn || req !== l.req || !state.connected) return;
-      const text = plainAscii(data && data.text);
-      if (text === null) throw new ApiError("invalid", 200);
-      l.unavailable = false;
-      showLearningResult("ok", "Memory response", text);
+      if (shared) {
+        if (!data || data.ok !== true) throw new ApiError("invalid", 200);
+        l.unavailable = false;
+        showLearningResult("ok", "Shared digest revoked", "Shared digest revoked.");
+      } else {
+        const text = plainAscii(data && data.text);
+        if (text === null) throw new ApiError("invalid", 200);
+        l.unavailable = false;
+        showLearningResult("ok", "Memory response", text);
+      }
     } catch (err) {
       if (isAbort(err)) {
         if (conn === state.conn && req === l.req) {
@@ -642,6 +659,7 @@ pre {
       }
       if (err instanceof ApiError) {
         if (parsed.mut && err.status >= 500) l.unknown = parsed.text;
+        else if (parsed.action === "revoke-shared") showLearningResult("error", "Shared digest revoke refused", "Revoke revision " + parsed.revision + " of shared recipe " + parsed.digest + " refused.");
         else if (err.status === 404 || err.code === "invalid") { l.unavailable = true; showLearningResult("warn", "", "Optional learning service unavailable."); }
         else showLearningResult("error", "Command refused", "Command refused: " + err.code + ".");
       } else showLearningResult("error", "", "Command failed.");
@@ -1685,7 +1703,9 @@ pre {
     if (!state.connected) { setMessage("Reconnect before using the learning service.", "warn"); return; }
     if (parsed.mut) {
       l.confirm = parsed;
-      ldom.confText.textContent = "Confirm learning mutation: " + parsed.text + ". This changes service state. Evidence grants are independent and do not authorize other actions.";
+      ldom.confText.textContent = parsed.action === "revoke-shared"
+        ? "Revoke revision " + parsed.revision + " of shared recipe " + parsed.digest + "? This cannot be undone."
+        : "Confirm learning mutation: " + parsed.text + ". This changes service state. Evidence grants are independent and do not authorize other actions.";
       ldom.confBox.hidden = false; ldom.confBtn.focus();
     } else sendLearning(parsed);
   });
