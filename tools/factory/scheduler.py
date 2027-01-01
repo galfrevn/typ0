@@ -56,22 +56,22 @@ class Scheduler:
             ).fetchone()
         return row[0]
 
-    def _find_event_projection(self, sid, event):
+    def _event_projection(self, sid, event_id):
         with self.journal._tx() as db:
-            rows = db.execute(
+            row = db.execute(
                 "SELECT projection FROM events "
-                "WHERE kind='job' AND sid=? ORDER BY seq",
-                (sid,),
-            ).fetchall()
-        target_id = event["event_id"]
-        for row in rows:
-            proj = json.loads(row[0])
-            stored = proj["event"]
-            if stored == event:
-                return proj
-            if stored.get("event_id") == target_id:
-                raise ValueError("event conflict")
-        return None
+                "WHERE kind='job' AND sid=? AND eid=?",
+                (sid, event_id),
+            ).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def _find_event_projection(self, sid, event):
+        proj = self._event_projection(sid, event["event_id"])
+        if proj is None:
+            return None
+        if proj["event"] == event:
+            return proj
+        raise ValueError("event conflict")
 
     def _attempt_scan(self, sid, attempt_id):
         max_generation = 0
