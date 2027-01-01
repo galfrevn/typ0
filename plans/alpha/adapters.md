@@ -113,6 +113,8 @@ Pending entries have no live evidence. Remote identifier mapping is not assumed 
 
 `external_worker.py` is a generic process fallback. No documented worker SDK is confirmed, and the agent factory guide does not certify it. Hosts must supply `authorize`, `claim`, `cancel`, `resolve`, `verify`, and `publish_if_live` with race-safe behavior and no identity replay. Raw result bytes stay in process. See [agent factory guide](https://github.com/vercel/board/blob/main/packages/board/docs/03-guides/05-agent-factory.md).
 
+Generic external worker fallback integration validates the same v1 record schema for direct `run(record, host)` calls and for a single LF JSON frame through `main`. The host `authorize(identity)` check must be a repeatable live check. Execution rechecks authorization before reading source, editing, passing raw data to the verifier and publishing. A late denial returns `failed` with best-effort cancellation. The host owns atomic `publish_if_live`, serializes revocation and must avoid duplicate effects on ambiguous results. This integration does not imply native worker certification.
+
 ## I09 to I11 local control evidence
 
 Local development only at commit c9b0a82 on Darwin 25.3.0 arm64. Actual local stdio clients exercised a real Service on Python 3.9.6 and 3.15.2, Node 24.14.1, and Apple clang 21.0.0 C11. Independent DeepSeek role reviews of specific proof IDs used OpenRouter approved local development only. Human or external certification remains pending. No hosted claim or authority to release. See [review](sdk-review.json) and [checks](sdk-evidence.json). Evidence timestamps, where present, are Unix seconds.

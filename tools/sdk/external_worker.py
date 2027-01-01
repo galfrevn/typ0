@@ -87,50 +87,65 @@ def _reject(token):
     raise ProtocolError("invalid")
 
 
+_BAD_BYTES = re.compile(rb"[\x00-\x1f\x7f]")
+_DECODER = json.JSONDecoder(
+    object_pairs_hook=_unique,
+    parse_int=_integer,
+    parse_float=_reject,
+    parse_constant=_reject,
+)
+
+
 def _id(value):
     return type(value) is str and _ID.fullmatch(value) is not None
+
+
+def _valid(record):
+    if type(record) is not dict:
+        return False
+    for key in record:
+        if type(key) is not str:
+            return False
+    action = record.get("action")
+    if type(action) is not str:
+        return False
+    if action == "execute":
+        if len(record) != 8:
+            return False
+    elif action == "cancel":
+        if len(record) != 7:
+            return False
+    else:
+        return False
+    v = record.get("v")
+    if type(v) is not int or v != 1:
+        return False
+    if not _id(record.get("external_owner")):
+        return False
+    if not _id(record.get("project")):
+        return False
+    if not _id(record.get("job")):
+        return False
+    if not _id(record.get("correlation")):
+        return False
+    revision = record.get("revision")
+    if type(revision) is not int or not 0 < revision <= MAX_INT:
+        return False
+    if action == "execute" and not _id(record.get("reference")):
+        return False
+    return True
 
 
 def _decode(line):
     if type(line) is not bytes or len(line) > MAX_IN or not line.endswith(b"\n"):
         raise ProtocolError("invalid")
-    if any(b < 32 or b == 127 for b in line[:-1]):
+    if _BAD_BYTES.search(line, 0, len(line) - 1) is not None:
         raise ProtocolError("invalid")
     try:
-        record = json.loads(
-            line.decode("utf-8"),
-            object_pairs_hook=_unique,
-            parse_int=_integer,
-            parse_float=_reject,
-            parse_constant=_reject,
-        )
-    except (UnicodeError, json.JSONDecodeError):
+        record = _DECODER.decode(line.decode("utf-8"))
+    except (UnicodeError, json.JSONDecodeError, RecursionError):
         raise ProtocolError("invalid") from None
-    if type(record) is not dict:
-        raise ProtocolError("invalid")
-    if type(record.get("v")) is not int or record["v"] != 1:
-        raise ProtocolError("invalid")
-    action = record.get("action")
-    if action == "execute":
-        required = {
-            "v", "external_owner", "project", "job", "revision",
-            "correlation", "action", "reference",
-        }
-    elif action == "cancel":
-        required = {
-            "v", "external_owner", "project", "job", "revision",
-            "correlation", "action",
-        }
-    else:
-        raise ProtocolError("invalid")
-    if set(record) != required:
-        raise ProtocolError("invalid")
-    for key in ("external_owner", "project", "job", "correlation"):
-        if not _id(record[key]):
-            raise ProtocolError("invalid")
-    if type(record["revision"]) is not int or not 0 < record["revision"] <= MAX_INT:
-        raise ProtocolError("invalid")
-    if action == "execute" and not _id(record["reference"]):
+    if not _valid(record):
         raise ProtocolError("invalid")
     return record
 
@@ -154,6 +169,11 @@ def _abandon(host, identity):
         pass
 
 
+def _require_live(host, identity):
+    if host.authorize(identity) is not True:
+        raise ValueError("policy_revoked")
+
+
 def _execute(host, identity):
     try:
         if host.authorize(identity) is not True:
@@ -167,7 +187,9 @@ def _execute(host, identity):
     if token is None:
         return "conflict", None
     try:
+        _require_live(host, identity)
         edit = host.resolve(identity)
+        _require_live(host, identity)
         if type(edit) is not Edit:
             raise ValueError("invalid_edit")
         result = edit_range(
@@ -179,8 +201,10 @@ def _execute(host, identity):
             max_bytes=edit.max_bytes,
         )
         digest = hashlib.sha256(result).hexdigest()
+        _require_live(host, identity)
         if host.verify(identity, digest, result) is not True:
             raise ValueError("verification_failed")
+        _require_live(host, identity)
         if host.publish_if_live(token, identity, digest, result) is not True:
             raise ValueError("publish_rejected")
         return "ok", digest
@@ -201,6 +225,17 @@ def _cancel(host, identity):
 
 
 def run(record, host):
+    if type(record) is not dict or len(record) not in (7, 8):
+        return "invalid", None
+    record = record.copy()
+    if not _valid(record):
+        return "invalid", None
+    if host is None:
+        return "denied", None
+    return _run_validated(record, host)
+
+
+def _run_validated(record, host):
     identity = _identity(record)
     if record["action"] == "cancel":
         return _cancel(host, identity)
@@ -231,7 +266,7 @@ def main(host, stdin=None, stdout=None):
         _emit(stdout, "denied")
         return 1
     try:
-        status, digest = run(record, host)
+        status, digest = _run_validated(record, host)
     except Exception:
         status, digest = "failed", None
     _emit(stdout, status, digest)
