@@ -26,9 +26,9 @@ HTTP:
         match live authenticated actor; project_id pinned; same-origin auth.
         status and list require effective reader; pause, revoke, promote and
         rollback require admin alone. Coordinator rejected. Args is one strict
-        ASCII string with exact commands: "status", "list", "pause ID",
-        "revoke ID", "promote ID", "rollback ID GENERATION". IDs are string
-        protocol IDs; GENERATION is a positive canonical decimal uint.
+        ASCII string with exact commands "status", "list", "list ID",
+        "pause ID", "revoke ID", "promote ID", "rollback ID GENERATION".
+        IDs are string protocol IDs. GENERATION is a positive canonical decimal uint.
         Injected learning(credential, tenant, project, actor, command)
         receives the validated string directly and returns bounded nonempty
         ASCII text (<=3500). Reply {"text": str} only.
@@ -139,8 +139,14 @@ def _learning_args(args):
             return None
     parts = args.split(" ")
     op = parts[0]
-    if op in ("status", "list"):
+    if op == "status":
         return args if len(parts) == 1 else None
+    if op == "list":
+        if len(parts) == 1:
+            return args
+        if len(parts) == 2 and protocol._id(parts[1]):
+            return args
+        return None
     if op in ("pause", "revoke", "promote"):
         if len(parts) != 2:
             return None

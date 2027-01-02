@@ -265,7 +265,7 @@ pre {
             <div class="field">
               <label for="learningCommand">Command</label>
               <input id="learningCommand" type="text" autocomplete="off" autocapitalize="none" spellcheck="false" required>
-              <p class="small mono">status | list | pause VERSION | revoke VERSION | promote DECISION | rollback VERSION GENERATION | revoke-shared DIGEST REVISION</p>
+              <p class="small mono">status | list | list ID | pause VERSION | revoke VERSION | promote DECISION | rollback VERSION GENERATION | revoke-shared DIGEST REVISION</p>
               <p class="small">revoke-shared revokes a shared quarantined digest. DIGEST is the full lowercase 64 hex digest. REVISION is a positive safe integer.</p>
             </div>
             <div class="btn-row">
@@ -577,6 +577,11 @@ pre {
     const s = raw.trim().replace(/\s+/g, " ");
     if (!s || s.length > 240) return null;
     if (s === "status" || s === "list") return { text: s, mut: false };
+    if (s.startsWith("list ")) {
+      const id = s.slice(5);
+      if (!isId(id)) return null;
+      return { text: "list " + id, mut: false };
+    }
     if (s.startsWith("revoke-shared ")) {
       const m = /^revoke-shared ([0-9a-f]{64}) ([1-9][0-9]*)$/.exec(s);
       if (!m) return null;
@@ -649,7 +654,12 @@ pre {
         const text = plainAscii(data.text);
         if (text === null) throw new ApiError("invalid", 200);
         l.unavailable = false;
-        showLearningResult("ok", "Memory response", text);
+        let shown = text;
+        if (!parsed.mut && (parsed.text === "list" || parsed.text.startsWith("list "))) {
+          const m = / Next: \/control:memory list ([^ ]+)$/.exec(text);
+          if (m && isId(m[1])) shown = text.slice(0, m.index) + " Next: list " + m[1];
+        }
+        showLearningResult("ok", "Memory response", shown);
       }
     } catch (err) {
       if (isAbort(err)) {

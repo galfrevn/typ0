@@ -50,6 +50,10 @@ Child process memory is counted on use. Integration validation is pending.
 
 Each page needs a separate high grant for `memory_list`. The first reference is `list` and digest input `("list", total, shown)`. Later reference is a cursor ID and input `("list_after", cursor, has_more, shown)`. `shown` is ordered pairs of version ID and display state. `has_more` is boolean. The digest is SHA-256 over sorted compact ASCII JSON.
 
+### Reading version pages in the web console
+
+Use `list ID` in the web console to read one version page. Each page needs its own grant. The console makes no automatic requests. A successful read may show the Next hint for `list VERSION`, but you must run it yourself.
+
 ## Factory decisions
 
 List up to six jobs with `/control:factory queue 0`. Resume with the returned cursor separately for each feed. Costs are recorded to date in millionths USD. The historical event `decision.required waiting_input question a1 r7` is not a live prompt. Send a synthetic yes only if the current trusted coordinator confirms that choice.
