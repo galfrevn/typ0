@@ -15,38 +15,6 @@ _AGG_KEYS = ("n", "cs", "as", "cc_known", "ac_known", "cc_missing", "ac_missing"
 _MAX_NS = (1 << 63) - 1
 
 
-def _check_rows(rows):
-    if type(rows) not in (list, tuple) or not rows:
-        raise ValueError("rows must be a nonempty list or tuple")
-    seen = set()
-    out = []
-    for i, r in enumerate(rows):
-        if type(r) is not dict or frozenset(r.keys()) != _KSET:
-            raise ValueError("row %d must have exactly the required keys" % i)
-        p, t = r["project"], r["ticket"]
-        if type(p) is not str or type(t) is not str or not p or not t:
-            raise ValueError("project and ticket must be nonempty strings")
-        cs, as_ = r["control_success"], r["candidate_success"]
-        if type(cs) is not bool or type(as_) is not bool:
-            raise ValueError("success values must be booleans")
-        costs = []
-        for k in ("control_nanousd", "candidate_nanousd"):
-            v = r[k]
-            if v is None:
-                costs.append(None)
-                continue
-            if type(v) is not int or v < 0 or v > _MAX_NS:
-                raise ValueError("cost must be an integer nanodollar amount in 0..2**63-1 or None")
-            costs.append(v)
-        if (p, t) in seen:
-            raise ValueError("duplicate project and ticket")
-        seen.add((p, t))
-        out.append({"project": p, "ticket": t, "control_success": cs,
-                    "candidate_success": as_, "control_nanousd": costs[0],
-                    "candidate_nanousd": costs[1]})
-    return out
-
-
 def _new_agg():
     return {k: 0 for k in _AGG_KEYS}
 
@@ -114,31 +82,55 @@ def _mul(x, y, label):
     return x * y
 
 
-def _row_agg(r):
-    cs = int(r["control_success"])
-    as_ = int(r["candidate_success"])
-    cc, ac = r["control_nanousd"], r["candidate_nanousd"]
-    return {"n": 1, "cs": cs, "as": as_,
-            "cc_known": 0 if cc is None else cc,
-            "ac_known": 0 if ac is None else ac,
-            "cc_missing": int(cc is None), "ac_missing": int(ac is None),
-            "both": int(cs and as_), "both_fail": int(not cs and not as_),
-            "control_only": int(cs and not as_),
-            "candidate_only": int(not cs and as_)}
-
-
-def analyze(rows):
-    rows = _check_rows(rows)
-    order, project_aggs = [], {}
+def _collect(rows):
+    if type(rows) not in (list, tuple) or not rows:
+        raise ValueError("rows must be a nonempty list or tuple")
+    seen = set()
+    order = []
+    project_aggs = {}
     total = _new_agg()
-    for r in rows:
-        part = _row_agg(r)
-        _add_into(total, part)
-        p = r["project"]
+    out = []
+    for i, r in enumerate(rows):
+        if type(r) is not dict or frozenset(r.keys()) != _KSET:
+            raise ValueError("row %d must have exactly the required keys" % i)
+        p, t = r["project"], r["ticket"]
+        if type(p) is not str or type(t) is not str or not p or not t or p != p.strip() or t != t.strip():
+            raise ValueError("project and ticket must be nonempty strings without surrounding whitespace")
+        cs, as_ = r["control_success"], r["candidate_success"]
+        if type(cs) is not bool or type(as_) is not bool:
+            raise ValueError("success values must be booleans")
+        cc = r["control_nanousd"]
+        ac = r["candidate_nanousd"]
+        for v in (cc, ac):
+            if v is not None and (type(v) is not int or v < 0 or v > _MAX_NS):
+                raise ValueError("cost must be an integer nanodollar amount in 0..2**63-1 or None")
+        if (p, t) in seen:
+            raise ValueError("duplicate project and ticket")
+        seen.add((p, t))
+        cs_i, as_i = int(cs), int(as_)
         if p not in project_aggs:
             order.append(p)
             project_aggs[p] = _new_agg()
-        _add_into(project_aggs[p], part)
+        a = project_aggs[p]
+        a["n"] += 1
+        a["cs"] += cs_i
+        a["as"] += as_i
+        a["cc_known"] += 0 if cc is None else cc
+        a["ac_known"] += 0 if ac is None else ac
+        a["cc_missing"] += int(cc is None)
+        a["ac_missing"] += int(ac is None)
+        a["both"] += int(cs_i and as_i)
+        a["both_fail"] += int(not cs_i and not as_i)
+        a["control_only"] += int(cs_i and not as_i)
+        a["candidate_only"] += int(not cs_i and as_i)
+        out.append((cs_i, as_i, cc, ac))
+    for p in order:
+        _add_into(total, project_aggs[p])
+    return order, project_aggs, total, out
+
+
+def analyze(rows):
+    order, project_aggs, total, rows = _collect(rows)
 
     per_project = {}
     for p in order:
@@ -167,18 +159,23 @@ def analyze(rows):
                    "relative_savings_per_success": _savings(cc, ac, a["cs"], a["as"])}
 
     full_delta = _delta(total)
-    excl_deltas, excl_savings = [], []
-    for r in rows:
-        a = _sub(total, _row_agg(r))
-        d = _delta(a)
-        if d is not None:
-            excl_deltas.append(d)
-        cc = _agg_cost(a, "cc_known", "cc_missing")
-        ac = _agg_cost(a, "ac_known", "ac_missing")
-        s = _savings(cc, ac, a["cs"], a["as"])
+    lo = hi = s_lo = s_hi = None
+    count = 0
+    n = total["n"] - 1
+    for cs_r, as_r, cc, ac in rows:
+        cs = total["cs"] - cs_r
+        as_ = total["as"] - as_r
+        if n != 0:
+            d = (as_ - cs) / n
+            lo = d if lo is None or d < lo else lo
+            hi = d if hi is None or d > hi else hi
+        if total["cc_missing"] > int(cc is None) or total["ac_missing"] > int(ac is None):
+            continue
+        s = _savings(total["cc_known"] - (cc or 0), total["ac_known"] - (ac or 0), cs, as_)
         if s is not None:
-            excl_savings.append(s)
-
+            s_lo = s if s_lo is None or s < s_lo else s_lo
+            s_hi = s if s_hi is None or s > s_hi else s_hi
+            count += 1
     any_missing = total["cc_missing"] > 0 or total["ac_missing"] > 0
     clusters = [project_aggs[p] for p in order]
     np = len(clusters)
@@ -209,8 +206,6 @@ def analyze(rows):
         s = None if missing else _savings(cck, ack, dc, da)
         if s is None:
             undefined_savings = _DRAWS
-        else:
-            sdraws = [s] * _DRAWS
     else:
         for _ in range(_DRAWS):
             dc = da = dt = 0
@@ -257,8 +252,8 @@ def analyze(rows):
     complete = not any_missing
     ctrl_p95 = cand_p95 = episode_allow = episode_total = None
     if complete:
-        ctrl_p95 = _p95([r["control_nanousd"] for r in rows])
-        cand_p95 = _p95([r["candidate_nanousd"] for r in rows])
+        ctrl_p95 = _p95([r[2] for r in rows])
+        cand_p95 = _p95([r[3] for r in rows])
         episode_allow = max(ctrl_p95, cand_p95)
         episode_total = _mul(_EPISODES_7200, episode_allow, "illustrative total")
 
@@ -291,12 +286,12 @@ def analyze(rows):
         "per_project": per_project,
         "leave_one_project_out": lopo,
         "leave_one_ticket_out": {
-            "success_delta_min": min(excl_deltas) if excl_deltas else None,
-            "success_delta_max": max(excl_deltas) if excl_deltas else None,
-            "max_abs_delta_shift": max(abs(x - full_delta) for x in excl_deltas) if excl_deltas and full_delta is not None else None,
-            "relative_savings_defined_cases": len(excl_savings),
-            "relative_savings_min": min(excl_savings) if excl_savings else None,
-            "relative_savings_max": max(excl_savings) if excl_savings else None
+            "success_delta_min": lo,
+            "success_delta_max": hi,
+            "max_abs_delta_shift": max(abs(lo - full_delta), abs(hi - full_delta)) if lo is not None and full_delta is not None else None,
+            "relative_savings_defined_cases": count,
+            "relative_savings_min": s_lo,
+            "relative_savings_max": s_hi
         },
         "bootstrap": {
             "draws": _DRAWS, "seed": _SEED, "cluster_unit": "project",
@@ -304,7 +299,7 @@ def analyze(rows):
             "success_delta_ci95": None if np < 2 else _ci(ddraws),
             "relative_savings_ci95": None if any_missing or np < 2 else _ci(sdraws),
             "interval_note": "percentile intervals suppressed when fewer than two project clusters",
-            "defined_savings_draws": len(sdraws),
+            "defined_savings_draws": _DRAWS - undefined_savings,
             "undefined_savings_draws": undefined_savings,
             "missing_cost_draws": missing_cost_draws,
             "zero_control_success_draws": zero_c,
