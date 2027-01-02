@@ -89,3 +89,24 @@ On 2027-01-01 an M3 Pro Darwin arm64 shared development host ran Blood 0.0.26. B
 |---|---|---|---|---|
 | Frame ms | 3.733/3.969/4.29/4.756 | 3.736/4.000/4.178/4.571 | -0.0095 | -0.022 / +0.0055 |
 | Idle RSS bytes | 2,457,600/2,473,984/2,473,984/2,473,984 | 2,179,072/2,195,456/2,195,456/2,195,456 | -262,144 | -278,528 / -262,144 |
+
+## Alpine Linux profile checks, 2027-01-02
+
+This comparison covers baseline bfb6daa and candidate 427daac with [raw samples and staging records](linux-427daac.json). Host environment was M3 Pro arm64 macOS with Docker LinuxKit 6.10.14, Alpine 3.22.8, Python 3.12.16, and unprivileged offline containers. Each run used 31 alternating pairs with one warmup each, PTY launch to a synchronized frame containing /help, and /proc VmRSS after two seconds idle. Cross builds used Blood 0.0.26, LLVM 23.1.7, and Alpine musl.
+
+The first series partly overlapped, then aarch64 was repeated without x86_64. ARM median increased both times. Emulated x86_64 results cannot predict native performance.
+
+| Arch | Metric | bfb6daa | 427daac |
+| --- | --- | --- | --- |
+| aarch64 | packed bytes | 336696 | 339491 |
+| aarch64 | median RSS bytes | 1617920 | 1626112 |
+| aarch64 run 1 | p50 ms | 5.930 | 6.236 |
+| aarch64 run 1 | p95 ms | 7.207 | 7.197 |
+| aarch64 repeat | p50 ms | 5.974 | 6.183 |
+| aarch64 repeat | p95 ms | 6.926 | 7.100 |
+| x86_64 | packed bytes | 342163 | 344375 |
+| x86_64 | median RSS bytes | 4726784 | 4734976 |
+| x86_64 | p50 ms | 27.827 | 28.018 |
+| x86_64 | p95 ms | 29.673 | 30.152 |
+
+No idle children. No speed claim. Both passed headless and interactive smoke, seven control PTY checks, two native exits, 20 PA1 operations and six PA2 commands. Sampled PA2 active tree peaks 20885504 aarch64 and 35516416 x86_64. Both ran 176 Factory checks (PF0 24 PF1 10 PT0 85 PW0 29 PS0 28). G06 uses separate fixture binary cross compiled from identical recipe.blood (no compiler in guest), outside package bytes. Staging version 427daac for Factory and disposable signatures, 0.2.9 local fixture. Separately verified eight Linux-target manifests per arch using temporary Ed25519 keys on Darwin, each with 3 negative checks. Unsigned temporary installs. No release. No production or hosted certification.
