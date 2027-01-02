@@ -452,6 +452,16 @@ static void draft(void) {
     type(fd, "\032");
     type(fd, "\r");
     check(shows(fd, "finished.", 10) && strstr(last_request, "\"text\":\"черновик\""), "Undo while browsing restores the draft without an edit", last_request);
+    pause_ms = 500;
+    type(fd, "older\r");
+    check(shows(fd, "Smoke", 10), "a reply is streaming", seen);
+    type(fd, "queued\runsent\33[A\33[A\33");
+    check(shows(fd, "Cancelled", 5), "Esc returns the queued prompt above the recalled one", seen);
+    pause_ms = 0;
+    type(fd, "\032");
+    check(shows(fd, "unsent", 5), "Undo after cancellation restores the draft", seen);
+    type(fd, "\33[122;6ux\032\r"); /* Redo, type, undo just the typing, submit. */
+    check(shows(fd, "finished.", 10) && strstr(last_request, "\"text\":\"queued\\nolder\""), "Redo restores both lines as a single edit", last_request);
     close_session(pid, fd);
 }
 
