@@ -4,6 +4,7 @@ Public API:
   GitHubConnector(transport, team_api, secret, pins, ledger_path,
                   map_issue, is_loop, approve_delivery, map_merge, now=None)
   handle_issue(headers, raw_body)
+  retry_issue(headers, raw_body)
   deliver_pull_request(request)
   reconcile_delivery(key)
   reconcile_merge(key, verify)
@@ -17,6 +18,7 @@ map_issue receives (installation_id, repo, latest_issue) after a fresh
 REST read. It verifies trusted state and returns a mapping with tenant,
 project, credential, actor, objective, origin_ref, selection and optional
 object_id, or None. The connector never authorizes from webhook body users.
+retry_issue requires explicit authorization, a stopped prior attempt and the original durable TeamAPI inbox.
 is_loop receives (event, installation_id, repo_id, payload) and returns bool.
 approve_delivery receives a request copy and returns bool at the live boundary.
 map_merge receives (installation_id, repo, pull_request, merge_commit_sha).
@@ -200,6 +202,18 @@ class _Ledger:
         self.db.commit()
         return cur.rowcount == 1
 
+    def finish_issue(self, key, state):
+        updated_at = int(self.now())
+        cur = self.db.execute(
+            "UPDATE ledger SET state=?, updated_at=? "
+            "WHERE kind='issue' AND key=? AND state IN ('intent','uncertain')",
+            (state, updated_at, key),
+        )
+        self.db.commit()
+        if cur.rowcount == 1:
+            return state
+        return self.get("issue", key)["state"]
+
 
 class GitHubConnector:
     def __init__(self, *, transport, team_api, secret, pins, ledger_path,
@@ -300,7 +314,7 @@ class GitHubConnector:
         _require(type(loop) is bool, "indeterminate")
         return loop
 
-    def handle_issue(self, headers, raw):
+    def _issue_control(self, headers, raw, retry):
         payload = self._verified(headers, raw, "issues")
         if payload.get("action") != "opened":
             return {"ignored": "action"}
@@ -313,7 +327,12 @@ class GitHubConnector:
         _require(_pos(issue_id) and _pos(number), "invalid")
         key = _key("gh", iid, rid, issue_id, "opened")
         old = self.ledger.get("issue", key)
-        if old:
+        if retry:
+            _require(old is not None, "unknown")
+            if old["state"] == "created":
+                return {"key": key, "state": "created"}
+            _require(old["state"] in ("intent", "uncertain"), "conflict")
+        elif old:
             return {"key": key, "state": old["state"]}
         status, _, data = self._call(
             "GET", self._path(iid, rid, "/issues/%d" % number), {}, None)
@@ -355,18 +374,40 @@ class GitHubConnector:
             "objective": objective, "origin_ref": origin_ref,
             "selection": selection,
         }
-        line = json.dumps(record, separators=(",", ":"),
-                          sort_keys=True).encode("utf-8") + b"\n"
-        if not self.ledger.insert("issue", key, "intent", iid, rid):
-            old = self.ledger.get("issue", key)
-            return {"key": key, "state": old["state"]}
+        line = json.dumps(record, separators=(",", ":"), sort_keys=True) + "\n"
+        digest = _key("req", tenant, number, line)
+        binding = {"digest": digest}
+        if retry:
+            prior = old.get("result")
+            _require(type(prior) is dict and prior == binding, "conflict")
+            current = self.ledger.get("issue", key)
+            _require(current is not None, "unknown")
+            if current["state"] == "created":
+                return {"key": key, "state": "created"}
+            _require(current["state"] in ("intent", "uncertain"), "conflict")
+            _require(current.get("result") == binding, "conflict")
+        else:
+            if not self.ledger.insert("issue", key, "intent", iid, rid,
+                                      result=binding):
+                old = self.ledger.get("issue", key)
+                return {"key": key, "state": old["state"]}
         try:
-            self.team_api.request(credential, tenant, project, line)
+            receipt = self.team_api.request(credential, tenant, project,
+                                            line.encode("utf-8"))
         except Exception:
-            self.ledger.update("issue", key, "uncertain")
-            return {"key": key, "state": "uncertain"}
-        self.ledger.update("issue", key, "created")
-        return {"key": key, "state": "created"}
+            receipt = None
+        state = "created" if receipt is not None and _sid(receipt) else "uncertain"
+        return {"key": key, "state": self.ledger.finish_issue(key, state)}
+
+    def handle_issue(self, headers, raw):
+        return self._issue_control(headers, raw, False)
+
+    def retry_issue(self, headers, raw):
+        """Explicit retry for prior intent or uncertain issue create.
+
+        Caller must quiesce the original attempt and authorize the retry.
+        """
+        return self._issue_control(headers, raw, True)
 
     def _branch_sha(self, iid, rid, branch):
         path = self._path(iid, rid, "/git/ref/heads/" +
