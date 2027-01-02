@@ -52,6 +52,7 @@ static enum { USUAL, PIECES, OLD, FORGETFUL, SLOW_END } way; /* how the gateway 
 static const char *binary;
 static char root[] = "/tmp/typ0-smoke.XXXXXX";
 static int port;
+static _Atomic int mcp_header, mcp_invalid, mcp_skipped;
 static _Atomic int connections;    /* how many the gateway has had */
 static char seen[1 << 20];         /* what the program wrote since the last check, without escape sequences */
 static int with_escapes;           /* keep them in `seen` */
@@ -187,6 +188,11 @@ static void *serve(void *arg) {
         if (!strncasecmp(line, "authorization: Bearer ", 22) && strlen(keys_sent) + sizeof path + strlen(line) < sizeof keys_sent) sprintf(keys_sent + strlen(keys_sent), "%s %s", path, line + 22);
         if (strstr(line, " HTTP/1.1")) open = page || strstr(line, "/models"), known = 0;
         if (wanted_key && !strncasecmp(line, "authorization: Bearer ", 22)) known = !strncmp(line + 22, wanted_key, strcspn(line + 22, "\r")) && strlen(wanted_key) == strcspn(line + 22, "\r");
+        if (!strcmp(path, "/v1/skip")) mcp_skipped = 1;
+        if (!strcmp(path, "/v1/mcp")) {
+            if (!strcasecmp(line, "X-Test: one:two:-three\r\n")) mcp_header = 1;
+            if (!strncasecmp(line, "X-Bad", 5) || !strncasecmp(line, "X-Injected", 10)) mcp_invalid = 1;
+        }
         if (!strncasecmp(line, "content-length:", 15)) length = strtoul(line + 15, NULL, 10);
         if (!strncasecmp(line, "authorization: Bearer ", 22)) snprintf(key, sizeof key, "%.*s", (int)strcspn(line + 22, "\r"), line + 22);
         if (strcmp(line, "\r\n")) continue;
@@ -1221,6 +1227,20 @@ static void codes(void) {
     ask("wrong-option", "\"$TYP0\" commit --base main; code=$?; [ -e main ] || exit $code", ANSWER, ANSWER, 2, "an option of pr is wrong with commit, and makes no file");
 }
 
+static void mcp(void) {
+    ask("mcp", "mkdir ~/.typ0; printf '%s' '{\"mcpServers\":{"
+        "\"bad\":{\"command\":\"sh\",\"args\":[\"-c\",\"echo ran > started\",\"${MISSING_ARG}/${OTHER_ARG}/${MISSING_ARG}\"]},"
+        "\"web\":{\"url\":\"${TYP0_BASE_URL}/skip\",\"headers\":{\"X-Test\":\"${MISSING_HEADER}\"}},"
+        "\"good\":{\"command\":\"sh\",\"args\":[\"server.sh\"]}}}' > ~/.typ0/mcp.json; "
+        "cat >server.sh <<'EOF'\n"
+        "read -r request; echo '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"supportedVersions\":[\"2026-07-28\"]}}'\n"
+        "read -r request; echo '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"healthy_tool\",\"inputSchema\":{\"type\":\"object\"}}]}}'\n"
+        "read -r request\nEOF\nexec \"$TYP0\" ask --mode full 'list tools'", CALL("0", "mcp", "{}") FINISH("tool_calls"), ANSWER, 0, "MCP discovery continues past missing variables");
+    check(!*file("mcp/started") && !mcp_skipped && strstr(results(), "bad: missing environment variable MISSING_ARG; missing environment variable OTHER_ARG") &&
+          !strstr(results(), "OTHER_ARG; missing environment variable MISSING_ARG") &&
+          strstr(results(), "web: missing environment variable MISSING_HEADER") && strstr(results(), "healthy_tool"), "only healthy servers run and their tools are listed alongside errors", results());
+}
+
 /* One answer for the release, the models and the credits. */
 static void doctor(void) {
     static const char *const ALL = "{\"tag_name\":\"v99.0.0\",\"balance\":\"5\",\"total_used\":\"1.5\",\"data\":[{\"id\":\"smoke/model\"}]}";
@@ -1232,6 +1252,27 @@ static void doctor(void) {
     check(strstr(seen, "1 wait for your yes") && !*file("doctor/started"), "it starts no server of the project", seen);
     ask("doctor-json", "export AI_GATEWAY_API_KEY=not-to-be-shown TYP0_RELEASES=${TYP0_BASE_URL%/v1}; exec \"$TYP0\" doctor --json", ANSWER, ANSWER, 1, "a model that is missing makes that code 1");
     check(strstr(seen, "{\"state\":\"fail\",\"name\":\"model\",") && !strstr(seen, "not-to-be-shown") && !strstr(seen, root), "as JSON it names the model, but neither key nor home folder", seen);
+    ask("doctor-env", "mkdir ~/.typ0; printf '%s' '{\"mcpServers\":{"
+        "\"ok\":{\"command\":\"${TEST_CMD:-sh}\",\"args\":[\"-c\",\"echo \\\"$@\\\" > expanded\",\"sh\","
+        "\"${TEST_EMPTY:-one}/${TEST_SET}/${TEST_SET:-two}\",\"${API_BASE:-https://api.example.com}/mcp\","
+        "\"${TEST_SET:-${OTHER}}/${NONE:-${TEST_SET}}/${BAD-NAME}/${}/${1BAD:-x}/${:-x}/${NONE:-}\"]},"
+        "\"bad\":{\"command\":\"sh\",\"args\":[\"-c\",\"echo ran > started\"],\"env\":{\"X\":\"${TEST_REQUIRED}\"}},"
+        "\"web\":{\"url\":\"${TEST_URL}\"},\"empty\":{\"command\":\"${TEST_EMPTY}\"}}}' > ~/.typ0/mcp.json; "
+        "export TEST_EMPTY= TEST_SET=a:b TYP0_RELEASES=${TYP0_BASE_URL%/v1}; exec \"$TYP0\" doctor -m smoke/model", ANSWER, ANSWER, 0, "missing MCP variables do not prevent diagnosis");
+    check(!strcmp(file("doctor-env/expanded"), "one/a:b/a:b https://api.example.com/mcp a:b/${TEST_SET}/${BAD-NAME}/${}/${1BAD:-x}/${:-x}/\n"), "MCP expands defaults and leaves malformed names literal", seen);
+    check(strstr(seen, "not started: bad (missing environment variable TEST_REQUIRED)") && strstr(seen, "web (missing environment variable TEST_URL)") &&
+          strstr(seen, "empty (missing environment variable TEST_EMPTY)") && !*file("doctor-env/started") && strstr(seen, "1 asked") && strstr(seen, "no answer from ok"), "only attempted servers count as asked", seen);
+    ask("doctor-http", "mkdir ~/.typ0; printf '%s' '{\"mcpServers\":{"
+        "\"docs\":{\"url\":\"${API_BASE:-'\"$TYP0_BASE_URL\"'}/mcp\",\"headers\":{\"${KEY:-X-Test}\":\"${VALUE:-one:two:-three}\"}},"
+        "\"badkey\":{\"url\":\"${TYP0_BASE_URL}/skip\",\"headers\":{\"${INVALID}\":\"bad\"}},"
+        "\"badvalue\":{\"url\":\"${TYP0_BASE_URL}/skip\",\"headers\":{\"X-Bad-Value\":\"${BREAK}\"}},"
+        "\"skip\":{\"url\":\"${TYP0_BASE_URL}\",\"headers\":{\"Authorization\":\"Bearer ${REQUIRED}\"}}}}' > ~/.typ0/mcp.json; "
+        "export INVALID=X-Bad:Key BREAK=\"$(printf 'oops\\r\\nX-Injected: yes')\" TYP0_RELEASES=${TYP0_BASE_URL%/v1}; exec \"$TYP0\" doctor --json -m smoke/model", ANSWER, ANSWER, 0, "doctor checks HTTP MCP defaults");
+    check(mcp_header && !mcp_invalid && !mcp_skipped, "only valid expanded headers reach the default URL", seen);
+    check(strstr(seen, "\"name\":\"mcp\",\"text\":\"not started: badkey (invalid HTTP header name)") &&
+          strstr(seen, "badvalue (invalid HTTP header value)") && !strstr(seen, "X-Injected") &&
+          strstr(seen, "skip (missing environment variable REQUIRED)") &&
+          strstr(seen, "\"text\":\"no answer from docs\"") && strstr(seen, "1 asked"), "JSON separates missing variables from connection failures", seen);
     pid_t pid = open_session("doctor-session", "export TYP0_RELEASES=${TYP0_BASE_URL%/v1}; ", &fd);
     type(fd, "/doctor\r");
     check(shows(fd, "with /model", 10) && strstr(seen, "The gateway answers"), "/doctor shows the same in a session", seen);
@@ -1880,7 +1921,7 @@ static const struct {
     {"diff", diff}, {"resume", resume}, {"bang", bang}, {"theme", theme}, {"earlier", earlier}, {"script", script}, {"upgrade", upgrade}, {"each", each}, {"stuck", stuck}, {"left", left}, {"thinking", thinking}, {"repeats", repeats}, {"loops", loops}, {"broken-edits", broken_edits}, {"habits", habits}, {"job-wait", job_wait}, {"own-check", own_check}, {"messages", messages}, {"slow", slow}, {"nowhere", nowhere}, {"review", review}, {"rules", rules}, {"hooks", hooks}, {"back", back}, {"thoughts", thoughts}, {"reviews", reviews}, {"fitting", fitting}, {"again", again}, {"budget", budget},
     {"search", web_search}, {"secrets", secrets}, {"ignored", ignored}, {"pr", pull_request},
     {"tricks", tricks}, {"git-settings", git_settings}, {"other-git", other_git}, {"strict", strict},
-    {"codes", codes}, {"doctor", doctor}, {"broken", broken}, {"responses", responses}, {"chatgpt", chatgpt}, {"endless", endless}, {"login", sign_in}, {"connect", connect_server}, {"address", address}, {"key", key}, {"late-key", late_key}, {"whose-key", whose_key}, {"found", found}, {"local", local}, {"starts", starts}, {"refused", refused},
+    {"codes", codes}, {"mcp", mcp}, {"doctor", doctor}, {"broken", broken}, {"responses", responses}, {"chatgpt", chatgpt}, {"endless", endless}, {"login", sign_in}, {"connect", connect_server}, {"address", address}, {"key", key}, {"late-key", late_key}, {"whose-key", whose_key}, {"found", found}, {"local", local}, {"starts", starts}, {"refused", refused},
 };
 
 int main(int argc, char **argv) {
