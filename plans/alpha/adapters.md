@@ -1,6 +1,6 @@
 # v1 Development Interoperability
 
-Scope local evidence only. No external account, provider execution, published package, or end to end work execution claim.
+The matrix distinguishes local checks from live trials on isolated targets. Each result applies only to the stated surface. No package publication or production activation.
 
 ## Roles
 
@@ -36,7 +36,7 @@ The issue adapter in `linear.py` uses injected transports and no network, creden
 
 Both adapters decode UTF-8 JSON and reject duplicate keys, nonfinite numbers, integer tokens over 309 decimal digits, and more than 64 nested containers. GitHub and Linear signed raw webhook bodies are capped at 1 MiB and parsed only after signature verification. The same parser handles GitHub REST response bytes without a connector size limit, but the host must bound REST response sizes. The parser accepts fractional `sortOrder` and `estimate` metadata as defined in [@linear/sdk 104.3.0](https://www.npmjs.com/package/@linear/sdk/v/104.3.0). Neither field grants authority. `webhookTimestamp` must be an exact integer.
 
-GitHub REST reads require both the issue number and `id` to be exact positive integers matching the signed event. A filtered request to the [pulls endpoint](https://docs.github.com/en/rest/pulls/pulls#list-pull-requests) retrieves at most two filtered records. Any `Link` header or a second record leaves delivery uncertain. Create operations require a complete empty list and explicit approvals. Hosted certification remains open.
+GitHub REST reads require both the issue number and `id` to be exact positive integers matching the signed event. A filtered request to the [pulls endpoint](https://docs.github.com/en/rest/pulls/pulls#list-pull-requests) retrieves at most two filtered records. Any `Link` header or a second record leaves delivery uncertain. Create operations require a complete empty list and explicit approvals. The live REST trial below excludes GitHub App webhook delivery.
 
 `GitHubConnector.handle_issue(headers, raw)` deduplicates by issue identity across every recorded state. `retry_issue(headers, raw)` serves unresolved bound intent or uncertain rows only. The connector checks signature, scope, loop policy, fresh open issue and exact mapped request digest before resubmitting. Changed or unbound legacy requests are rejected and created issues reach a terminal state. For host duties, stop the prior attempt, reauthorize mapping and reuse the durable TeamAPI inbox with idempotency history intact.
 
@@ -85,7 +85,7 @@ Use the conformance registry. Each exact platform version requires independently
 
 | Adapter | Status |
 |---|---|
-| I01 | Local interoperability verified with synthetic identities, external certification pending. No live GitHub REST calls or actual GitHub changes. |
+| I01 | Private GitHub REST fixture on Darwin arm64 with gh 2.106.0. One PR recovered after a lost 201 response. Locally signed events only. No GitHub App delivery claim. [Evidence](github-rest-evidence.json) and [independent review](github-rest-review.json). |
 | I02 | Local interoperability verified with synthetic identities, external certification pending. No live provider execution. |
 | I03 | Local development checkpoint b770dfa with real @vercel/board 0.89.0 on Node 24.14.1 and Python 3.9.6 Darwin arm64. 31 unit checks plus four executions covered actual board normal and cancellation paths with synthetic local admin and coordinator plus two execution controls. Local in-process authenticated fetch replies and separate in-memory stores. Exact root and last ID pagination. Version negatives are local event envelope and package pin only. No GitHub or hosted HTTPS. Eight-hour expiry. See [evidence](board-evidence.json) and [review](board-review.json). External certification pending. |
 | I05 | Local development conformance approved at revision `37aec3ec5384bf92d64a15416a76af4c8f9188c1` with Node 24.14.1 and `@ai-sdk/harness` 2.0.17. External certification pending. Hosted and editor releases pending. See [evidence](harness-evidence.json) and [review](harness-review.json). |
