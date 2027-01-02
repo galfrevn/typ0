@@ -30,6 +30,7 @@ _CORE_MAX_BYTES = 358400
 # separately as bin/<canonical basename> for every profile.
 _FACTORY_COMMON = frozenset({
     "tools/alpha/factory.py",
+    "tools/alpha/inspection.py",
     "tools/alpha/terminal.py",
     "tools/factory/authority.py",
     "tools/factory/delivery.py",

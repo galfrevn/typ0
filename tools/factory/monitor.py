@@ -26,6 +26,9 @@ Host contract:
   follow ID CURSOR
   answer ID REV QUESTION CHOICE KEY
   cancel ID REV KEY
+- Optional diff(approval, index, offset, artifact) returns bounded printable
+  ASCII display text for diff APPROVAL or diff APPROVAL INDEX OFFSET HASH.
+  If omitted, diff is unsupported.
 - Returned text is bounded ASCII display text. Mutations return only a pending
   receipt. follow returns the API cursor when all returned events fit. On
   overflow it returns the last displayed seq so no undisplayed event is
@@ -43,6 +46,10 @@ _FOLLOW_BUDGET = 2500
 _MAX_ARGS = 1024
 _PAGE_LIMIT = 6
 _MAX_CURSOR_TOKEN = 16
+_DIFF_INDEX_MAX = 255
+_DIFF_OFFSET_MAX = 1048575
+_DIFF_TEXT_MAX = 3000
+_DIFF_HASH_LEN = 64
 
 _JOB_STATES = frozenset((
     "queued", "preflight", "running", "verifying", "waiting_input",
@@ -103,6 +110,13 @@ def _parse_rev(token):
     return value
 
 
+def _parse_bounded(token, maximum):
+    value = _parse_uint(token)
+    if (len(token) > 1 and token[0] == "0") or value > maximum:
+        _invalid()
+    return value
+
+
 def _wire(record):
     protocol.validate(record, "control")
     line = json.dumps(record, sort_keys=True, separators=(",", ":"),
@@ -111,9 +125,11 @@ def _wire(record):
 
 
 class Monitor:
-    def __init__(self, api, credential, tenant, project, actor, resolve, queue):
+    def __init__(self, api, credential, tenant, project, actor, resolve, queue,
+                 *, diff=None):
         if (not callable(getattr(api, "request", None))
-                or not callable(resolve) or not callable(queue)):
+                or not callable(resolve) or not callable(queue)
+                or (diff is not None and not callable(diff))):
             raise ValueError("callbacks required")
         if not (protocol._id(tenant) and protocol._id(project)
                 and protocol._id(actor)):
@@ -125,6 +141,7 @@ class Monitor:
         self.actor = actor
         self.resolve = resolve
         self.queue = queue
+        self.diff = diff
 
     def __call__(self, args):
         try:
@@ -144,6 +161,10 @@ class Monitor:
                 return _display(self._answer(parts))
             if command == "cancel":
                 return _display(self._cancel(parts))
+            if command == "diff":
+                if self.diff is None:
+                    return _display("Unsupported command.")
+                return _display(self._diff(parts))
             return _display("Unsupported command.")
         except Exception as exc:
             return _display(_error_text(exc))
@@ -329,3 +350,22 @@ class Monitor:
         }
         receipt = self._submit(record)
         return "Pending receipt " + receipt + "."
+
+    def _diff(self, parts):
+        if len(parts) not in (2, 5) or not protocol._id(parts[1]):
+            _invalid()
+        approval = parts[1]
+        if len(parts) == 2:
+            index, offset, artifact = 0, 0, None
+        else:
+            index = _parse_bounded(parts[2], _DIFF_INDEX_MAX)
+            offset = _parse_bounded(parts[3], _DIFF_OFFSET_MAX)
+            artifact = parts[4]
+            if (len(artifact) != _DIFF_HASH_LEN
+                    or any(ch not in "0123456789abcdef" for ch in artifact)):
+                _invalid()
+        text = self.diff(approval, index, offset, artifact)
+        if (type(text) is not str or not 1 <= len(text) <= _DIFF_TEXT_MAX
+                or any(not (32 <= ord(ch) < 127) for ch in text)):
+            _invalid()
+        return text

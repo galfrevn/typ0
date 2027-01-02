@@ -39,6 +39,9 @@ Policy:
   attempt runs in this process.
 - Delegate resolution exposes only preapproved create records from delegates
   whose selection equals the reference and whose idempotency key differs.
+- With optional reviews, Monitor also supports diff APPROVAL and
+  diff APPROVAL INDEX OFFSET HASH. These commands are independent of
+  execution. See plans/alpha/terminal.md for observe grants and paths.
 - Supported Monitor commands are delegate REF, queue CURSOR, follow ID CURSOR,
   answer ID REV QUESTION CHOICE KEY and cancel ID REV KEY. answer is passed to
   the service boundary and fails as unsupported unless execution is enabled.
@@ -236,10 +239,13 @@ def _parse_config(raw):
     if type(cfg) is not dict:
         raise ValueError("keys")
     keys = frozenset(cfg.keys())
-    if keys != _CONFIG_KEYS and keys != _CONFIG_KEYS | {"execution"}:
+    if keys - {"execution", "reviews"} != _CONFIG_KEYS:
         raise ValueError("keys")
     if "execution" in cfg and cfg["execution"] is not True:
         raise ValueError("execution")
+    if "reviews" in cfg:
+        from tools.alpha.inspection import validate
+        validate(cfg)
     if type(cfg["v"]) is not int or cfg["v"] != 1:
         raise ValueError("version")
     for name in ("dev", "ino"):
@@ -430,6 +436,7 @@ class _Host:
             self._config["actor"],
             self._resolve,
             self._queue,
+            diff=self._diff if "reviews" in self._config else None,
         )
 
     def _guard(self):
@@ -469,6 +476,13 @@ class _Host:
         if record is None:
             raise protocol.ProtocolError("invalid")
         return copy.deepcopy(record)
+
+    def _diff(self, approval, index, offset, artifact):
+        try:
+            from tools.alpha.inspection import read
+            return read(self._config, self._authorize, approval, index, offset, artifact)
+        except Exception:
+            raise Denied("denied") from None
 
     def _queue(self, project, actor, cursor, limit):
         self._guard()

@@ -101,6 +101,67 @@ List up to six jobs with `/control:factory queue 0`. Resume with the returned cu
 
 For an answer, private config must include `"execution": true`. Use `/control:factory answer job1 7 a1 yes k1` only when confirmed. A pending receipt alone cannot prove execution, so use `/control:factory follow job1 0` to check.
 
+## Inspect a delivered diff in the terminal
+
+Open with `/control:factory diff APPROVAL` alone. Follow the printed continuation using exactly `/control:factory diff APPROVAL INDEX OFFSET HASH`. `INDEX` is a zero-based canonical decimal file index at most 255. `OFFSET` is a byte offset below 1048576. `HASH` is a lowercase 64 hex artifact hash. Each page displays up to 128 bytes per side. The command rechecks the full selected snapshot and delivered revision. Displayed ranges run from the first difference to the end before the common suffix. They are not individual hunks. Use the same live user for every page. The current working tree must match the exact approved base and selected paths. Inspection never executes delivered content.
+
+`diff` is read-only local inspection of a previously delivered change and never approves anything. A grant is always required. The live actor must be authenticated for the same project and match the delivery actor. `cfg` already provides `actor`, `tenant`, `project`, `cwd`, `dev`, `ino`, and `service_root`.
+
+Configure optional `cfg["reviews"]` with exactly the keys `authority`, `store`, `owner`, `epoch`, `entries`. `authority` and `store` are absolute canonical existing DB paths outside the project with dedicated private parents, distinct directories, and distinct file identities. `authority` must be outside `service_root` and backups. `owner` is a protocol ID and `epoch` is a positive protocol integer. `entries` is a nonempty dict of at most 32 approval IDs. Existing configuration size limits also apply. Each entry has exactly the keys `identity`, `artifact_hash`, `paths`, `ignored`, `grant_id`, `valid_from`, `expires_at`. `identity` is ten strings, the first four protocol IDs and the remaining six 64 lowercase hex strings. `artifact_hash` is 64 lowercase hex. `paths` is a nonempty list of at most 256 distinct relative strings with lengths 1..512. `ignored` is a list of at most 64 distinct relative strings with lengths 1..512. `grant_id` is a protocol ID. `valid_from` is a uint and `expires_at` is a positive integer greater than `valid_from`. Keep raw data out of config. Terminal scrollback and process memory can retain rendered pages.
+
+Reads cover at most 8MiB for each base and delivery. Grant limits are `Limits(16777216, 5, 0, 0)`. Use the real `Authority.guard` for authorization. Under that guard, `inspect_change` gets the actor from `contextlib.nullcontext(cfg["actor"])`. A trusted owner explicitly calls `authority.issue(owner,epoch,grant)`. The command never issues a grant or adds implicit authorization. The hash input is the ASCII encoding of `json.dumps` with `ensure_ascii=True` and `separators=(",", ":")` over `["diff", cfg["tenant"], approval, entry["artifact_hash"], entry["identity"], entry["paths"], entry["ignored"]]`. The object ID is the lowercase SHA-256 hex digest of that input.
+
+Standalone construction example from already verified data and optional reviews.
+
+```python
+import hashlib
+import json
+
+from tools.factory.policy import Grant, Limits, Scope
+
+
+def build_from_cfg(cfg, approval, entry):
+    reviews = cfg.get("reviews")
+    if reviews is None:
+        raise PermissionError("reviews_required")
+    object_id = hashlib.sha256(
+        json.dumps(
+            [
+                "diff",
+                cfg["tenant"],
+                approval,
+                entry["artifact_hash"],
+                entry["identity"],
+                entry["paths"],
+                entry["ignored"],
+            ],
+            ensure_ascii=True,
+            separators=(",", ":"),
+        ).encode("ascii")
+    ).hexdigest()
+    scope = Scope(
+        cfg["project"],
+        cfg["actor"],
+        entry["identity"][2],
+        "observe",
+        object_id,
+        1,
+        "local",
+    )
+    limits = Limits(16777216, 5, 0, 0)
+    grant = Grant(
+        entry["grant_id"],
+        scope,
+        reviews["epoch"],
+        entry["valid_from"],
+        entry["expires_at"],
+        limits,
+    )
+    return scope, limits, grant
+```
+
+Checks at opening and at return do not protect against a malicious same user swapping private SQLite files between those checks and restoring the original names. Keep trusted private state outside writable projects, backups, and untrusted processes, and do not store secret data in it.
+
 ## Measured explicit control dispatch
 
 With the bridge enabled, explicit `/control:` commands skip project and home skill scanning on submission. Opening the slash menu can still scan. Explicit `/skill:` commands are unchanged. Bare skill collisions still require a choice.
