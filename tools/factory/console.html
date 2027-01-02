@@ -922,7 +922,9 @@ pre {
     if (state.queue.loading) return { busy: true };
     const reqId = ++state.queueReq;
     state.queue.loading = true;
-    renderQueue();
+    renderQueueControls();
+    const activeJob = state.job;
+    const activeCursor = activeJob ? activeJob.cursor : null;
     try {
       const raw = await apiPost("/v1/queue", { cursor: cursor }, conn);
       if (conn !== state.conn || (!state.connected && !state.connecting) ||
@@ -937,21 +939,35 @@ pre {
       } else if (data.cursor !== cursor) {
         throw new ApiError("cursor", 200);
       }
-      let appendIndex = null;
-      if (mode === "append") {
-        appendIndex = new Map();
-        state.queue.jobs.forEach(function (job, i) { appendIndex.set(job.job_id, i); });
-        data.jobs.forEach(function (job) {
-          const i = appendIndex.get(job.job_id);
-          if (i !== undefined) {
-            const old = state.queue.jobs[i];
-            if (job.job_revision < old.job_revision ||
-                job.cost_microusd < old.cost_microusd) {
-              throw new ApiError("stale", 200);
-            }
+      const index = new Map();
+      data.jobs.forEach(function (job) { index.set(job.job_id, undefined); });
+      state.queue.jobs.forEach(function (job, i) {
+        if (index.has(job.job_id)) index.set(job.job_id, i);
+      });
+      data.jobs.forEach(function (job) {
+        const i = index.get(job.job_id);
+        const old = i !== undefined ? state.queue.jobs[i] : undefined;
+        if (old && (job.job_revision < old.job_revision ||
+            job.cost_microusd < old.cost_microusd)) {
+          throw new ApiError("stale", 200);
+        }
+        if (old && old.queueReq === reqId &&
+            job.job_revision === old.job_revision &&
+            job.state !== old.state) {
+          throw new ApiError("stale", 200);
+        }
+        const cur = state.job;
+        if (cur && job.job_id === cur.jobId) {
+          if ((cur.revision !== null && job.job_revision < cur.revision) ||
+              (cur.cost !== null && job.cost_microusd < cur.cost) ||
+              ((cur !== activeJob || cur.cursor !== activeCursor) &&
+               cur.cursor !== 0 && cur.revision !== null &&
+               job.job_revision === cur.revision &&
+               job.state !== cur.state)) {
+            throw new ApiError("stale", 200);
           }
-        });
-      }
+        }
+      });
       state.connected = true;
       state.connecting = false;
       dom.offlineBanner.hidden = true;
@@ -959,14 +975,14 @@ pre {
       dom.connectionPill.textContent = "Connected";
       dom.connectionPill.className = "badge badge-ok";
       if (mode === "replace") {
-        state.queue.jobs = data.jobs.slice();
+        state.queue.jobs = data.jobs;
       } else {
         data.jobs.forEach(function (job) {
-          const i = appendIndex.get(job.job_id);
+          const i = index.get(job.job_id);
           if (i !== undefined) {
             state.queue.jobs[i] = job;
           } else {
-            appendIndex.set(job.job_id, state.queue.jobs.length);
+            index.set(job.job_id, state.queue.jobs.length);
             state.queue.jobs.push(job);
           }
         });
@@ -975,7 +991,6 @@ pre {
       state.queue.hasMore = data.jobs.length === 6 && data.cursor > cursor;
       syncActiveJobFromQueue();
       renderQueue();
-      updateQueueSelection();
       renderJob();
     renderLearning();
       return { ok: true };
@@ -1002,7 +1017,7 @@ pre {
     } finally {
       if (conn === state.conn && reqId === state.queueReq) {
         state.queue.loading = false;
-        renderQueue();
+        renderQueueControls();
       }
     }
   }
@@ -1019,57 +1034,83 @@ pre {
     }
   }
 
-  function renderQueue() {
-    clearNode(dom.queueList);
+  function renderQueueControls() {
     if (state.queue.jobs.length === 0) {
       dom.queueEmpty.hidden = false;
       dom.queueEmpty.textContent = state.queue.loading ? "Loading queue." : "No jobs loaded.";
     } else {
       dom.queueEmpty.hidden = true;
     }
-    state.queue.jobs.forEach(function (job) {
-      const li = document.createElement("li");
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = "job-item";
-      btn.dataset.jobId = job.job_id;
-      btn.setAttribute("aria-pressed", state.job && state.job.jobId === job.job_id ? "true" : "false");
-
-      const line1 = el("span", null, "job-line");
-      line1.append(el("span", job.job_id, "mono job-id"), el("span", job.state, "badge job-state"));
-
-      const line2 = el("span", null, "job-line");
-      line2.append(
-        el("span", "Revision " + job.job_revision, "small job-revision"),
-        el("span", "Cost " + formatCost(job.cost_microusd), "small job-cost")
-      );
-
-      btn.append(line1, line2);
-      btn.addEventListener("click", function () { selectJob(job.job_id); });
-      li.append(btn);
-      dom.queueList.append(li);
-    });
     dom.loadMoreBtn.hidden = !state.queue.hasMore;
     dom.loadMoreBtn.disabled = state.queue.loading || !state.connected;
     dom.loadMoreBtn.textContent = state.queue.loading ? "Loading" : "Load more";
     dom.refreshQueueBtn.disabled = state.queue.loading || !state.connected;
     dom.queueList.setAttribute("aria-busy", state.queue.loading ? "true" : "false");
+  }
+
+  function renderQueue() {
+    const jobs = state.queue.jobs;
+    const list = dom.queueList;
+    let focusedId = null;
+    const active = document.activeElement;
+    if (active && list.contains(active)) {
+      const btn = active.closest("button.job-item");
+      if (btn && btn.dataset.jobId) focusedId = btn.dataset.jobId;
+    }
+    let focusedTarget = null;
+    for (let i = 0; i < jobs.length; i++) {
+      const job = jobs[i];
+      let li = list.children[i];
+      if (!li || li.queueJob !== job) {
+        const newLi = document.createElement("li");
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "job-item";
+        btn.dataset.jobId = job.job_id;
+        const line1 = el("span", null, "job-line");
+        line1.append(el("span", job.job_id, "mono job-id"), el("span", job.state, "badge job-state"));
+        const line2 = el("span", null, "job-line");
+        line2.append(
+          el("span", "Revision " + job.job_revision, "small job-revision"),
+          el("span", "Cost " + formatCost(job.cost_microusd), "small job-cost")
+        );
+        btn.append(line1, line2);
+        btn.addEventListener("click", function () { selectJob(job.job_id); });
+        newLi.append(btn);
+        newLi.queueJob = job;
+        if (li) list.replaceChild(newLi, li);
+        else list.append(newLi);
+        li = newLi;
+      }
+      if (focusedId && job.job_id === focusedId) focusedTarget = li.firstElementChild;
+    }
+    while (list.children.length > jobs.length) list.lastElementChild.remove();
+    renderQueueControls();
     updateQueueSelection();
+    if (focusedTarget && document.activeElement !== focusedTarget &&
+        (document.activeElement === document.body ||
+         !document.contains(document.activeElement))) {
+      focusedTarget.focus({ preventScroll: true });
+    }
   }
 
   function updateQueueSelection() {
     const buttons = dom.queueList.querySelectorAll("button.job-item");
     for (const btn of buttons) {
-      btn.setAttribute("aria-pressed",
-        state.job && btn.dataset.jobId === state.job.jobId ? "true" : "false");
+      const next = state.job && btn.dataset.jobId === state.job.jobId ? "true" : "false";
+      if (btn.getAttribute("aria-pressed") !== next) {
+        btn.setAttribute("aria-pressed", next);
+      }
     }
   }
 
   function updateQueueEntry(jobId, stateText, revision) {
     const item = state.queue.jobs.find(function (job) { return job.job_id === jobId; });
     if (item) {
+      if (revision < item.job_revision) return;
       item.state = stateText;
       item.job_revision = revision;
+      if (state.queue.loading) item.queueReq = state.queueReq;
     }
     const buttons = dom.queueList.querySelectorAll("button.job-item");
     for (const btn of buttons) {
