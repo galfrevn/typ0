@@ -205,3 +205,7 @@ The measured unsigned temporary Darwin arm64 packages used the 339864 byte core 
 ## PA2 memory measurement correction
 
 On 2027-01-01 UTC the core at fe35151 was 339864 bytes. This corrects previous measurements including report 06:34 UTC. Any PA2 measurement from a child-only installed monitor labeled active tree was actually maximum sampled individual child RSS excluding terminal. Two new runs collected 24 and 25 simultaneous samples with at least one child. Summing RSS for the PA2 observe-only terminal and all descendants in each ps sample gave peaks of 26099712 and 26411008 bytes respectively. Their individual child maxima were 23494656 and 23805952 bytes. Both used the same 6 installed operations with restart and denial. RSS sums can double-count shared pages and sampling can miss peaks. These are not idle or isolated memory. Prior totals cannot be reconstructed.
+
+## PA2 command boundary
+
+The exact staged PA2 terminal omits the development module `tools/learning/_activation.py`, so `promote`, `copy`, and `rollback` remain unavailable even with valid grants. Never copy privileged code into the installed tree. Preserve revoked state across package downgrades.
