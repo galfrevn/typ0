@@ -5,12 +5,13 @@ export function taskCharts(name: string, csv: string) {
     const [pass, task, id, solved, seconds, usd, duration] = line.split(",")
     if (!agents.has(id) || !/^[1-3]$/.test(pass) || !/^[01]$/.test(solved) || !(+seconds > 0 && +usd > 0)
         || !["measured", "lower-bound", "watchdog"].includes(duration)) throw Error("Invalid coding task result")
-    return { group: pass + "/" + task, id, solved: +solved, time: +seconds, cost: +usd, measured: duration === "measured" }
+    return { group: pass + "/" + task, task, id, solved: +solved, time: +seconds, cost: +usd, measured: duration === "measured" }
   })
   const groups = new Set(attempts.map(a => a.group))
-  const cases = new Set(attempts.map(a => a.group.split("/")[1]))
+  const cases = new Set(attempts.map(a => a.task))
+  const terminal = new Set(["constraints-scheduling", "fix-git", "multi-source-data-merger", "prove-plus-comm", "raman-fitting"])
   const pairs = new Set(attempts.map(a => a.group + "/" + a.id))
-  if (cases.size !== 26 || !cases.has("raman-fitting") || groups.size !== 78 ||
+  if (cases.size !== 26 || [...terminal].some(task => !cases.has(task)) || groups.size !== 78 ||
       attempts.length !== groups.size * agents.size || pairs.size !== attempts.length ||
       attempts.some(a => !a.measured && (a.solved || !a.group.endsWith("/raman-fitting")))) throw Error("Unpaired coding task results")
 
@@ -23,12 +24,16 @@ export function taskCharts(name: string, csv: string) {
       const cost = rows.reduce((sum, a) => sum + a.cost, 0) / solves
       const mid = rows.length / 2
       const time = (rows[Math.ceil(mid) - 1].time + rows[Math.floor(mid)].time) / 2
-      const rate = (solves * 100 / rows.length).toFixed(1) + "%"
-      return { id, label, time, cost, score: solves + "/" + rows.length, rate, counts, solves, total: rows.length }
+      return { id, label, time, cost, score: solves + "/" + rows.length, counts, total: rows.length }
     })
   }
 
   const all = summarize(false)
+  const self = all[0]
+  function score(inTerminalBench: boolean) {
+    const subset = attempts.filter(a => a.id === self.id && terminal.has(a.task) === inTerminalBench)
+    return subset.filter(a => a.solved).length + "/" + subset.length
+  }
   function table(rows: typeof all) {
     return `<table aria-label="Task results"><thead><tr><th scope="col">agent</th><th scope="col">solved</th><th scope="col">median</th><th scope="col">USD/solve</th></tr></thead>
       <tbody>${rows.map(a => `<tr><th scope="row">${a.label}</th><td>${a.score}</td><td>${a.time.toFixed(2)} s</td><td>$${a.cost.toFixed(6)}</td></tr>`).join("")}</tbody></table>`
@@ -41,38 +46,31 @@ export function taskCharts(name: string, csv: string) {
   }
 
   const complete = summarize(true)
-  const first = all[0]
-  const sample = (a: typeof first) => [a.time, a.cost, a.total, ...a.counts].join(",")
+  const sample = (a: typeof all[number]) => [a.time, a.cost, a.total, ...a.counts].join(",")
+  const rows = all.map((a, i) => {
+    const count = a.counts[1], rate = 100 * count / a.total
+    return { count, html: `<div class="runner" data-all="${sample(a)}" data-complete="${sample(complete[i])}"${i ? "" : " data-self"}>
+      <button type="button" aria-describedby="stats-${a.id}">
+        <span class="agent-name">${icon(a.id)}${a.label}</span>
+        <span class="track" aria-hidden="true"><span style="width:${rate}%"></span></span>
+        <b>${count}/${a.total}</b><span class="relative">${rate.toFixed(1)}%</span>
+      </button>
+      <div class="breakdown" role="tooltip" id="stats-${a.id}"></div>
+    </div>` }
+  }).sort((a,b) => b.count - a.count)
   return {
-    chart: `<div class="task-stats" aria-live="polite" aria-atomic="true">
-        <div class="task-agent"><label class="bs-stamp"><b>${first.label}</b><select aria-label="Select agent">
-          ${all.map(a => `<option>${a.label}</option>`).join("")}
-        </select></label><span>${first.score} solved</span></div>
-        <div><span>success rate</span><strong>${first.rate}</strong></div>
-        <div><span>median time</span><strong>${first.time.toFixed(2)} s</strong></div>
-        <div><span>cost / solve</span><strong class="active">$${first.cost.toFixed(6)}</strong></div>
-      </div>
-      <div class="kicker">
-        <span id="ylabel">USD per solve</span>
-        <div id="limits" role="group" aria-label="Time limit" hidden>
+    summary: `passed <strong>${self.score} attempts</strong>, including ${self.counts[1]} within 30 seconds. It passed ${score(false)} local attempts and ${score(true)} attempts on Terminal-Bench 2.1. Median time was ${self.time.toFixed(2)} s and cost per solve was $${self.cost.toFixed(6)}.`,
+    chart: `<div class="bench-key">
+        <div id="limits" role="group" aria-label="Time limit">
+          <span>Time limit</span>
           ${limits.map(t => `<button type="button" aria-pressed="${t === 30}">${t === Infinity ? "All" : t + "s"}</button>`).join("")}
         </div>
-        <span id="key">Pareto frontier</span>
+        <span class="metric" hidden></span>
+        <span class="legend">1 block = 1 attempt</span>
       </div>
-      <div id="field" role="group" aria-label="Select an agent for exact results">
-        <div id="grid" aria-hidden="true"></div>
-        <svg class="frontier" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="2"/></svg>
-        <div id="wash"></div>
-        <svg class="ink-drops" viewBox="0 0 200 18" preserveAspectRatio="none" shape-rendering="crispEdges" aria-hidden="true">
-            <path fill="#921022" d="M2 0h30v1h-9v1h-3v4h-2V3h-2V2h-5v1H8V1H2zM69 0h45v1H98v1h-7v2h-2v6h-1v3h1v2h-3v-2h1V5h-1V3h-2V2h-4V1H69zM95 1h3v4h-2V3h-1zM155 0h33v1h-6v1h-8v1h-2v5h-2V2h-6V1h-9z"/>
-            <path fill="#dc1f3a" d="M13 0h8v1h-2v3h-1V1h-5zM81 0h12v1h-4v2h-1v6h-1V2h-2V1h-4zM86 13h2v2h-2zM169 0h5v1h-3v5h-1V1h-1zM18 8h2v2h-2zM170 11h2v2h-2z"/>
-            <path fill="#ff897e" d="M86 13h1v1h-1zM18 8h1v1h-1zM170 11h1v1h-1z"/>
-          </svg>
-        ${all.map((a, i) => `<div class="point" data-all="${sample(a)}" data-complete="${sample(complete[i])}" hidden>
-          <span class="leader"></span><button type="button" class="dot" tabindex="-1" aria-hidden="true"></button>
-          <button type="button" class="tag" aria-pressed="${i === 0}">${icon(a.id)}${a.label}</button></div>`).join("")}
+      <div id="field" role="group" aria-label="Attempts solved within 30s" style="--blocks:${all[0].total}">
+        ${rows.map(r => r.html).join("")}
       </div>
-      <div class="caption"><span>↙ lower is better</span><span>median time · log →</span></div>
       <details class="bench-results task-results"><summary>all measurements</summary>${table(all)}${table(complete).replace("<table ", "<table hidden ")}</details>`,
     table: `<div class="bench-results">${table(all)}</div>`,
   }

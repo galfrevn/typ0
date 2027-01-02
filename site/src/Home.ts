@@ -7,221 +7,101 @@ import { clicks, playSfx } from "./blood/bloodSfx"
 const element = (selector: string) => document.querySelector<HTMLElement>(selector)!
 const still = matchMedia("(prefers-reduced-motion: reduce)")
 
-type Position = { x: number, y: number, left: number, top: number, endX: number, endY: number }
-type PlotPoint = Position & { width: number, height: number, tag: HTMLElement, dot: HTMLElement, line: HTMLElement }
-
-// Keep the measured coordinates fixed. Move the labels around crowded points.
-function arrange(points: PlotPoint[], width: number, height: number, pad: number) {
-  const placed: PlotPoint[] = []
-  const clamp = (n: number, lo: number, hi: number) => Math.max(lo, Math.min(n, hi))
-  const directions = [[0,-1],[0,1],[1,0],[-1,0],[.65,-1],[-.65,-1],[.65,1],[-.65,1],[1,.65],[1,-.65],[-1,.65],[-1,-.65]]
-  const order = points.map(p => ({ p, space: Math.min(...points.filter(q => q !== p).map(q => Math.hypot(q.x-p.x, q.y-p.y))) }))
-  for (const { p } of order.sort((a,b) => a.space-b.space || b.p.width-a.p.width)) {
-    let best = Infinity
-    for (let gap = width < 530 ? 27 : 34; gap < 190; gap += 7) {
-      for (const [dx,dy] of directions) {
-        const left = clamp(p.x + dx * (p.width/2 + gap) - p.width/2, pad+2, width-p.width-2)
-        const top = clamp(p.y + dy * (p.height/2 + gap) - p.height/2, 1, height-p.height-3)
-        const right = left+p.width, bottom = top+p.height
-        const endX = clamp(p.x, left+4, right-4), endY = clamp(p.y, top+3, bottom-3)
-        const dist = Math.hypot(endX-p.x, endY-p.y)
-        let cost = dist + gap*.12 + (dx && dy ? 9 : 0) + (dy ? 0 : 4)
-        if (p === points[0] && dy !== 1) cost += 26
-        if (top < points[0].y+5 && bottom > points[0].y-5 && right > points[0].x) cost += 44
-        if (p !== points[0] && left < points[0].x+4 && right > points[0].x-4 && top < points[0].y) cost += 26
-        if (cost >= best) continue
-        for (const q of placed) {
-          if (q.left+q.width+8 > left && q.left-8 < right && q.top+q.height+11 > top && q.top-11 < bottom) cost += 15000
-          for (let t=.1; t<1; t+=.1) {
-            const x = p.x+t*(endX-p.x), y = p.y+t*(endY-p.y)
-            const u = q.x+t*(q.endX-q.x), v = q.y+t*(q.endY-q.y)
-            if (x > q.left-3 && x < q.left+q.width+3 && y > q.top-3 && y < q.top+q.height+3) cost += 150
-            if (u > left-3 && u < right+3 && v > top-3 && v < bottom+3) cost += 150
-          }
-        }
-        for (const q of points) {
-          const d = q === p ? 16 : 13
-          if (q.x > left-d && q.x < right+d && q.y > top-d && q.y < bottom+d) cost += 8000
-          if (q === p) continue
-          const t = clamp(((q.x-p.x)*(endX-p.x)+(q.y-p.y)*(endY-p.y))/(dist*dist || 1), 0, 1)
-          if (Math.hypot(q.x-p.x-t*(endX-p.x), q.y-p.y-t*(endY-p.y)) < 7) cost += 65
-        }
-        if (cost < best) {
-          best = cost
-          Object.assign(p, { left, top, endX, endY })
-        }
-      }
-    }
-    placed.push(p)
-  }
-}
-
 function taskChart() {
   const section = element("#bench")
   const get = <T extends HTMLElement = HTMLElement>(s: string) => section.querySelector<T>(s)!
-  const field = get("#field"), grid = get("#grid"), ink = get("#wash")
-  const frontier = section.querySelector<SVGPathElement>(".frontier path")!
-  const drops = section.querySelector<SVGElement>(".ink-drops")!
-  const filter = get<HTMLInputElement>("input"), picker = get<HTMLSelectElement>("select")
+  const field = get("#field"), filter = get<HTMLInputElement>("input")
   const limits = Array.from(section.querySelectorAll<HTMLButtonElement>("#limits button"))
-  const stats = Array.from(section.querySelectorAll<HTMLElement>(".task-stats strong"))
   const nativeRows = Array.from(section.querySelectorAll<HTMLTableRowElement>("[data-native]"))
-  const agents = Array.from(section.querySelectorAll<HTMLElement>(".point"), el => {
-    const tag = el.querySelector<HTMLButtonElement>(".tag")!, name = tag.textContent!
+  const sample = (data: string) => {
+    const [time, cost, total, ...counts] = data.split(",").map(Number)
+    return { time, cost, total, counts }
+  }
+  let active: HTMLElement | undefined
+  function show(row?: HTMLElement) {
+    if (active === row) return
+    active?.removeAttribute("data-tip")
+    active = row
+    if (!row) return
+    const box = row.getBoundingClientRect()
+    const overControls = row === field.firstElementChild && box.width < 780 && box.bottom + 80 < innerHeight
+    row.dataset.tip = box.top < 80 || overControls ? "below" : "above"
+  }
+  const agents = Array.from(field.querySelectorAll<HTMLElement>(".runner"), el => {
+    const button = el.querySelector("button")!
+    let retap = false
+    button.onpointerdown = e => { retap = e.pointerType !== "mouse" && active === el }
+    el.onpointerenter = e => { if (e.pointerType === "mouse") show(el) }
+    el.onpointerleave = e => { if (e.pointerType === "mouse" && active === el) show() }
+    button.onfocus = () => { if (button.matches(":focus-visible")) show(el) }
+    button.onblur = () => { if (active === el) show() }
+    button.onclick = e => show(e.detail && retap ? undefined : el)
+    const name = el.querySelector(".agent-name")!.textContent!
     const native = nativeRows.find(row => row.cells[0].firstChild!.textContent!.trim() === name)
-    const [bytes, startup, rss] = native?.dataset.native?.split(",").map(Number) ?? []
-    const sample = (data: string) => {
-      const [time, cost, total, ...counts] = data.split(",").map(Number)
-      return { time, cost, total, counts }
-    }
-    const dot = el.querySelector<HTMLElement>(".dot")!, line = el.querySelector<HTMLElement>(".leader")!
-    return { name, el, tag, dot, line, native, disk: bytes/1e6, startup, memory: rss/1e6,
+    return { name, el, metrics: native?.dataset.native?.split(",").map(Number),
+      values: native && Array.from(native.cells).slice(1).map(c => c.textContent!),
+      version: native?.querySelector("span")!.textContent,
       samples: [sample(el.dataset.all!), sample(el.dataset.complete!)] }
   })
-  let tab = 0, limit = 1, selected = agents[0], frame = 0, width = 0
-  const live = new Map<HTMLElement, Position>()
-  const data = (agent: typeof selected) => agent.samples[Number(filter.checked)]
-  const solves = (agent: typeof selected) => data(agent).counts[tab === 1 ? limit : 4]
+  document.addEventListener("pointerdown", e => { if (active && !active.contains(e.target as Node)) show() })
+  document.addEventListener("keydown", e => { if (e.key === "Escape") show() })
+  const me = agents.find(a => a.el.hasAttribute("data-self"))!
   const money = (n: number) => "$" + n.toFixed(6)
-  const time = (n: number) => n.toFixed(2) + " s"
-  const when = () => tab === 1 && limit !== 4 ? " within " + limits[limit].textContent : ""
-  function select(agent: typeof selected) {
-    selected = agent
-    const a = data(agent), count = solves(agent), native = tab >= 2
-    const labels = native ? ["on disk", "first screen", "memory"] : [when() ? "in time" : "success rate", "median time", "cost / solve"]
-    const values = native ? Array.from(agent.native!.cells).slice(1).map(c => c.textContent!) :
-      [(100 * count / a.total).toFixed(1) + "%", time(a.time), money(a.cost)]
-    stats.forEach((el,i) => {
-      el.previousElementSibling!.textContent = labels[i]
-      el.textContent = values[i]
-      el.classList.toggle("active", i === [2,0,0,1,2][tab])
-    })
-    get(".task-agent b").textContent = picker.value = agent.name
-    get(".task-agent span").textContent = native ? agent.native!.querySelector("span")!.textContent : count + "/" + a.total + " solved" + when()
-    for (const a of agents) {
-      a.el.classList.toggle("selected", a === agent)
-      a.tag.ariaPressed = String(a === agent)
-    }
-  }
+  let tab = 0, limit = 1
 
-  function update(duration = 0) {
-    const native = tab >= 2, deadline = tab === 1
-    const rows = native ? agents.filter(a => a.native) : agents
-    const me = agents[0]
-    const score = (a: typeof me) => native ? [a.disk,a.startup,a.memory][tab-2] : -solves(a)
-    const next = rows.slice(1).sort((a,b) => score(a)-score(b))[0]
-    const lede = get("#lede")
-    const title = document.createElement("strong"), result = document.createElement("strong")
+  function update() {
+    show()
+    const native = tab >= 2, solves = tab === 0, subset = Number(filter.checked)
+    const data = (a: typeof me) => a.samples[subset]
+    const score = (a: typeof me) => native ? a.metrics![tab-2] : solves ? data(a).counts[limit] : data(a).cost
+    const rows = agents.filter(a => !native || a.metrics).sort((a,b) => solves ? score(b)-score(a) : score(a)-score(b))
+    const when = limit === limits.length-1 ? "" : " within " + limits[limit].textContent
+    const metric = ["Attempts solved" + when, "Cost per solve", "Size on disk", "First screen", "Memory at 2s"][tab]
+    const title = document.createElement("strong"), result = document.createElement("mark")
     title.textContent = me.name
-    result.textContent = native ? me.native!.cells[tab-1].textContent : solves(me) + " of " + data(me).total
-    const rival = native ? next.native!.cells[tab-1].textContent : solves(next)
-    lede.replaceChildren(title, [" solved ", " solved ", " takes ", " showed its first screen in ", " used "][tab], result,
-      [" attempts with the lowest cost per solve and the fastest median time.",
-       ` attempts${when()}. ${next.name} solved ${rival}.`,
-       ` on disk. The next smallest executable, ${next.name}, takes ${rival}.`,
-       `. ${next.name} came next at ${rival}.`, ` of memory. ${next.name} used ${rival}.`][tab])
+    result.className = "bs-stamp"
+    result.textContent = native ? me.values![tab-2] : solves ? score(me) + " of " + data(me).total : money(score(me))
+    get("#lede").replaceChildren(title, [" solved ", " cost ", " takes ", " started in ", " used "][tab], result,
+      [when + ".", " per solve.", " on disk.", ".", " of memory."][tab])
     get(".task-copy").hidden = get(".task-results").hidden = get(".bs-foot label").hidden = native
-    get(".native-copy").hidden = get(".native-metrics").hidden = get(".bs-foot span").hidden = !native
-    get(".task-copy span").textContent = filter.checked ? "4" : "5"
-    if (native) get(".native-copy span").textContent = ["We measured the executable alone.", "Startup includes setup or sign-in screens.",
-      "We measured resident memory two seconds after startup, excluding child processes."][tab-2]
+    get(".native-metrics").hidden = !native
     get<HTMLAnchorElement>(".bs-foot-detail").href = native ? "./compare.json" : "./tasks.csv"
-    section.querySelectorAll<HTMLTableElement>(".task-results table").forEach((table,i) => table.hidden = i !== Number(filter.checked))
-    get("#limits").hidden = !deadline
+    section.querySelectorAll<HTMLTableElement>(".task-results table").forEach((table,i) => table.hidden = i !== subset)
+    get("#limits").hidden = !solves
     limits.forEach((b,i) => b.ariaPressed = String(i === limit))
-    agents.forEach((a,i) => {
-      a.el.hidden = picker.options[i].hidden = picker.options[i].disabled = native && !a.native
-    })
-    select(selected.el.hidden ? me : selected)
-
-    width = field.clientWidth
-    const height = field.clientHeight, small = width < 610
-    const left = small ? 46 : 68, right = width - (small ? 16 : 23)
-    const missed = (a: typeof me) => data(a).total - solves(a)
-    const max = Math.min(data(me).total + 3, Math.ceil((Math.max(...rows.map(missed)) + 2)/5)*5)
-    const step = [1,2,3,5,10,15,20].find(v => max/v <= 7)!
-    const axis = (label: string, min: number, max: number, ticks: number[], value: (a: typeof me) => number,
-                  format: (v: number) => string = String, log = true) => ({
-      label: label + (log ? " · log" : ""), ticks, value, format,
-      at: (n: number) => log ? Math.log(n/min)/Math.log(max/min) : (n-min)/(max-min)
-    })
-    const speed = axis("median time", 10, 70, small ? [10,15,25,40,60] : [10,12,15,20,25,30,40,50,60], a => data(a).time, n => n+"s")
-    const cost = axis("USD per solve", .001, .007, [.001,.002,.003,.004,.005,.006,.007], a => data(a).cost, n => "$"+n.toFixed(3), false)
-    const misses = axis("unsolved" + (when() ? " at " + limits[limit].textContent : ""), 0, max,
-      Array.from({length: Math.floor(max/step)+1}, (_,i) => i*step), missed, String, false)
-    const disk = axis("on disk (MB)", .1, 800, small ? [.1,1,10,100,500] : [.1,.3,1,3,10,30,100,300,600], a => a.disk)
-    const start = axis("first screen (ms)", 2, 3200, small ? [5,25,100,500,2000] : [2,5,10,25,50,100,250,500,1000,2000], a => a.startup)
-    const memory = axis("memory (MB)", 1, 500, small ? [1,5,20,100,400] : [1,2,5,10,20,50,100,200,400], a => a.memory)
-    const x = [speed,speed,start,memory,disk][tab], y = [cost,misses,disk,start,memory][tab]
-    get("#ylabel").textContent = y.label
-    get(".caption span+span").textContent = x.label + " →"
-    grid.style.left = left + "px"
-    grid.style.width = right-left + "px"
-    const ticks = (a: typeof x, horizontal: boolean) => a.ticks.map(v => {
-      const tick = document.createElement("i"), label = document.createElement("span")
-      tick.className = horizontal ? "vert" : "hori"
-      tick.style[horizontal ? "left" : "top"] = (horizontal ? a.at(v) : 1-a.at(v))*100 + "%"
-      label.textContent = a.format(v)
-      tick.append(label)
-      return tick
-    })
-    grid.replaceChildren(...ticks(x,true), ...ticks(y,false))
-    if (still.matches) duration = 0
-    if (duration) grid.animate([{ opacity: .4 }, { opacity: 1 }], { duration: 110 })
-    const points = rows.map(a => {
-      const { tag, dot, line } = a
-      const sample = data(a)
-      const detail = native ? Array.from(a.native!.cells).slice(1).map(c => c.textContent).join(", ") :
-        `${solves(a)}/${sample.total} solved${when()}, ${time(sample.time)} median, ${money(sample.cost)} per solve`
-      tag.ariaLabel = a.name + ", " + detail
-      return { tag, dot, line, width: tag.offsetWidth, height: tag.offsetHeight,
-        x: left+x.at(x.value(a))*(right-left), y: (1-y.at(y.value(a)))*height, left: 0, top: 0, endX: 0, endY: 0 }
-    })
-    arrange(points, width, height, left)
-    const from = points.map(p => live.get(p.tag) ?? p)
-    const begin = performance.now()
-    const move = (el: HTMLElement, x: number, y: number) => el.style.transform = `translate(${x}px,${y}px)`
-    function draw(now: number) {
-      const t = duration ? Math.min(1, Math.max(0,(now-begin)/duration)) : 1
-      const ease = 1 - (1-t)**3
-      const positions = points.map((p,i) => {
-        const mix = (key: keyof Position) => from[i][key] + (p[key]-from[i][key])*ease
-        const pos = { x: mix("x"), y: mix("y"), left: mix("left"), top: mix("top"), endX: mix("endX"), endY: mix("endY") }
-        live.set(p.tag, pos)
-        move(p.tag, pos.left, pos.top)
-        move(p.dot, pos.x, pos.y)
-        const dx = pos.endX-pos.x, dy = pos.endY-pos.y
-        p.line.style.transform = `translate(${pos.x}px,${pos.y}px) rotate(${Math.atan2(dy,dx)}rad) scaleX(${Math.hypot(dx,dy)})`
-        return pos
-      })
-      // Trace the non-dominated points from left to right.
-      positions.sort((a,b) => a.x-b.x || b.y-a.y)
-      let path = "", bottom = -1, last = 0
-      for (const p of positions) {
-        if (p.y <= bottom) continue
-        path += (path ? "H"+p.x : "M"+p.x+" 0") + "V"+p.y
-        last = p.x
-        bottom = p.y
+    get(".metric").hidden = solves
+    get(".metric").textContent = metric + " ↓" + (native ? " · log scale" : "")
+    get(".legend").textContent = solves ? "1 block = 1 attempt" : "vs " + me.name
+    field.ariaLabel = metric
+    field.style.setProperty("--blocks", String(solves ? data(me).total : 60))
+    const baseline = score(me)
+    const scale = (n: number) => native ? Math.log1p(n / baseline) : n
+    const max = solves ? data(me).total : scale(score(rows[rows.length-1]))
+    for (const a of rows) {
+      const d = data(a), value = score(a), rate = 100 * scale(value) / max
+      const labels = native ? ["version", "on disk", "startup", "RSS"] : ["overall", "median", "per solve"]
+      const values = native ? [a.version!, ...a.values!] :
+        [d.counts.at(-1) + "/" + d.total, d.time.toFixed(2) + " s", money(d.cost)]
+      a.el.querySelector(".breakdown")!.replaceChildren(...values.map((value,i) => {
+        const span = document.createElement("span"), label = document.createElement("small")
+        label.textContent = labels[i]
+        span.append(label, value)
+        return span
+      }))
+      const fill = a.el.querySelector<HTMLElement>(".track span")!
+      if (!still.matches && fill.style.width !== rate + "%") {
+        fill.animate([{ width: fill.style.width }, { width: rate + "%" }], { duration: 260, easing: "ease-out" })
       }
-      path += "H"+right
-      frontier.setAttribute("d", path)
-      ink.style.clipPath = 'path("' + path + 'V0Z")'
-      drops.style.left = last + (right-last)*.24 + "px"
-      drops.style.top = bottom + "px"
-      drops.style.width = (right-last)*.7 + "px"
-      if (t < 1) frame = requestAnimationFrame(draw)
+      fill.style.width = rate + "%"
+      a.el.querySelector("b")!.textContent = native ? a.values![tab-2] : solves ? value + "/" + d.total : money(value)
+      a.el.querySelector(".relative")!.textContent = solves ? rate.toFixed(1) + "%" : (value / baseline).toFixed(2) + "×"
     }
-    cancelAnimationFrame(frame)
-    draw(begin)
+    field.replaceChildren(...rows.map(a => a.el))
   }
-  for (const agent of agents) agent.tag.onclick = agent.dot.onclick = () => select(agent)
-  picker.onchange = () => { select(agents[picker.selectedIndex]); playSfx("tick") }
-  filter.onchange = () => { playSfx("tick"); update(125) }
-  limits.forEach((button,i) => button.onclick = () => { if (limit !== i) { limit = i; update(125) } })
+  filter.onchange = () => { playSfx("tick"); update() }
+  limits.forEach((button,i) => button.onclick = () => { if (limit !== i) { limit = i; update() } })
   update()
-  void document.fonts.ready.then(() => update())
-  new ResizeObserver(() => { if (width !== field.clientWidth) update() }).observe(field)
-  return (index: number) => { tab = index; update(190) }
+  return (index: number) => { tab = index; update() }
 }
 
 function tabs() {

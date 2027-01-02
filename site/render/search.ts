@@ -4,6 +4,17 @@ import { markdown } from "./markdown"
 
 const mdPath = (path: string) => path.slice(0, -1) + ".md"
 
+// Editorial dates survive shallow checkouts and rebuilds without content changes.
+function lastModified(path: string) {
+  switch (path) {
+    case "/":
+    case "/benchmarks/": return "2027-01-02"
+    case "/github-actions/": return "2027-01-01"
+    case "/play/": return "2026-12-27"
+    default: return "2026-12-31"
+  }
+}
+
 function jsonLD(data: object) {
   const text = JSON.stringify({ "@context": "https://schema.org", ...data }).replaceAll("<", "\\u003c")
   return `<script type="application/ld+json">${text}</script>`
@@ -18,15 +29,19 @@ export async function search(out: string, pages: Awaited<ReturnType<typeof rende
   const root = site + "/"
   const software = root + "#software"
   const source = root + "#source-code"
+  const author = { "@id": root + "#author" }
   const license = repo + "/blob/HEAD/LICENSE"
   const home = jsonLD({ "@graph": [
-    { "@type": "WebSite", name, url: root, inLanguage: "en", about: { "@id": software } },
+    { "@type": "Person", ...author, name: "galfrevn", url: "https://github.com/galfrevn" },
+    { "@type": "WebSite", name, url: root, inLanguage: "en", about: { "@id": software }, author },
     { "@type": "SoftwareApplication", "@id": software, name, url: root, softwareVersion: version,
       description: "Open-source AI coding agent for the terminal with local and hosted models.",
       applicationCategory: "DeveloperApplication", operatingSystem: ["macOS", "Linux"], license,
+      author, sameAs: [repo], downloadUrl: repo + "/releases",
+      offers: { "@type": "Offer", price: 0, priceCurrency: "USD", url: site + "/docs/installation/" },
       isAccessibleForFree: true, softwareHelp: { "@type": "WebPage", url: site + "/docs/" } },
     { "@type": "SoftwareSourceCode", "@id": source, name, url: repo, codeRepository: repo,
-      programmingLanguage: ["Blood", "C"], license, targetProduct: { "@id": software } },
+      programmingLanguage: ["Blood", "C"], license, author, targetProduct: { "@id": software } },
   ] })
   const verification = [
     ["google-site-verification", process.env.GOOGLE_SITE_VERIFICATION],
@@ -68,7 +83,7 @@ export async function search(out: string, pages: Awaited<ReturnType<typeof rende
     if (path !== "/docs/") crumbs.push(["Docs", site + "/docs/"])
     crumbs.push([label, url])
     const schema = jsonLD({ "@type": "WebPage", url, name: title, description: summary, inLanguage: "en",
-      about: { "@id": software }, breadcrumb: { "@type": "BreadcrumbList",
+      dateModified: lastModified(path), about: { "@id": software }, breadcrumb: { "@type": "BreadcrumbList",
         itemListElement: crumbs.map(([name, item], i) => ({ "@type": "ListItem", position: i + 1, name, item })) } })
     await Bun.write(out + path + "index.html", preview(`<!doctype html>
 <html lang="en"><head>
@@ -127,7 +142,7 @@ ${next ? `<a rel="next" href="${next.path}"><span>Next →</span>${next.label}</
   await Bun.write(out + "/robots.txt", `User-agent: *\nAllow: /\nSitemap: ${site}/sitemap.xml\n`)
   await Bun.write(out + "/sitemap.xml", `<?xml version="1.0" encoding="UTF-8"?>
 <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
-${paths.map(path => `  <url><loc>${site}${path}</loc></url>`).join("\n")}
+${paths.map(path => `  <url><loc>${site}${path}</loc><lastmod>${lastModified(path)}</lastmod></url>`).join("\n")}
 </urlset>
 `)
   await Bun.write(out + "/llms.txt", `# ${name}
