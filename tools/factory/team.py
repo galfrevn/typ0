@@ -255,7 +255,8 @@ class TeamBackend:
                 start = 1
                 expected = after + 1
             events = []
-            for event in page[start:]:
+            for index in range(start, len(page)):
+                event = page[index]
                 if type(event) is not dict:
                     raise protocol.ProtocolError("invalid")
                 seq = event.get("seq")
@@ -263,9 +264,7 @@ class TeamBackend:
                     raise protocol.ProtocolError("invalid")
                 if seq != expected:
                     raise protocol.ProtocolError("gap")
-                line = (json.dumps(event, sort_keys=True, separators=(",", ":"),
-                                   ensure_ascii=False) + "\n").encode("utf-8")
-                accepted = cursor.accept(line)
+                accepted = cursor.accept_event(event)
                 if accepted is not None:
                     events.append(accepted)
                 expected += 1

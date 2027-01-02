@@ -136,7 +136,7 @@ class Journal:
                 raise
 
     def append(self, event, *, expected, records=None, intent=None):
-        ev = protocol.validate(event)
+        ev = protocol.validate(protocol.Cursor._snapshot_event(event))
         if ev["project_id"] != self.project_id:
             raise ValueError("project mismatch")
         kind = ev["stream_kind"]
@@ -169,7 +169,6 @@ class Journal:
             "intent": intent,
             "expected": expected,
         }, sort_keys=True)
-        event_line = (json.dumps(ev, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
         with self._tx() as db:
             prior = db.execute(
                 "SELECT eid, request FROM events WHERE kind=? AND sid=? AND seq=?",
@@ -192,7 +191,7 @@ class Journal:
                 prior_event = prior_proj["event"]
                 prior_records = prior_proj.get("records", {})
             cursor = protocol.Cursor(self.project_id, kind, sid, last=prior_event)
-            cursor.accept(event_line)
+            cursor.accept_event(ev)
             if intent is not None or ev["type"] in GATED:
                 unresolved = db.execute(
                     "SELECT 1 FROM intents WHERE receipt IS NULL LIMIT 1"
