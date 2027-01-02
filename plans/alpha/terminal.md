@@ -44,6 +44,12 @@ One request can be outstanding. If another component command is accepted, the te
 
 Child process memory is counted on use. Integration validation is pending.
 
+## Browsing memory versions
+
+`/control:memory list` shows up to eight versions in ASCII order. Follow `Next` e.g. `/control:memory list a07`. It requests IDs strictly after `a07`. Any existing project version ID can be the cursor. Restart from first page if data changes.
+
+Each page needs a separate high grant for `memory_list`. The first reference is `list` and digest input `("list", total, shown)`. Later reference is a cursor ID and input `("list_after", cursor, has_more, shown)`. `shown` is ordered pairs of version ID and display state. `has_more` is boolean. The digest is SHA-256 over sorted compact ASCII JSON.
+
 ## Factory decisions
 
 List up to six jobs with `/control:factory queue 0`. Resume with the returned cursor separately for each feed. Costs are recorded to date in millionths USD. The historical event `decision.required waiting_input question a1 r7` is not a live prompt. Send a synthetic yes only if the current trusted coordinator confirms that choice.

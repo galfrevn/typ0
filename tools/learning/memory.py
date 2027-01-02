@@ -12,8 +12,8 @@ Memory(versions, capture, actor, authorize, resolve)
 authorize actions and bindings:
   memory_status: reference "status", digest of ("status", active_id,
     generation, state) or ("status", None).
-  memory_list: reference "list", digest of ("list", total, displayed
-    (version_id, state) pairs).
+  memory_list: reference "list" or after, digest of ("list", total, displayed
+    (version_id, state) pairs) or ("list_after", after, has_more, displayed pairs).
   memory_remember: reference EFFECT, digest of effect kind, fact_id,
     withdrawn and sample.
   memory_forget: reference FACT, digest of ("forget", project, actor, FACT).
@@ -40,7 +40,7 @@ resolve kinds:
     current active generation for rollback. Digests bind the target version
     and its stored propose decision.
 
-Commands: list, status, remember EFFECT, forget FACT, shadow VERSION,
+Commands: list [CURSOR], status, remember EFFECT, forget FACT, shadow VERSION,
 promote DECISION, copy DECISION, revoke VERSION, pause VERSION,
 rollback VERSION GENERATION. copy only authorizes a separate private copy.
 """
@@ -633,22 +633,44 @@ class Memory:
         return "Active version %s, generation %d, state active." % (
             vid, generation)
 
-    def _cmd_list(self):
+    def _cmd_list(self, after=None):
         project = self.versions.project_id
+        if after is not None:
+            self._need(_id(after))
+
         def read(con):
-            total = con.execute(
-                "SELECT COUNT(*) FROM versions WHERE project_id=?", (project,)
-            ).fetchone()[0]
-            rows = con.execute(
-                "SELECT version_id,state FROM versions WHERE project_id=? "
-                "ORDER BY version_id LIMIT ?", (project, _LIMIT)
-            ).fetchall()
-            self._need(_uint(total))
+            has_more = False
+            if after is None:
+                total = con.execute(
+                    "SELECT COUNT(*) FROM versions WHERE project_id=?", (project,)
+                ).fetchone()[0]
+                self._need(_uint(total))
+                rows = con.execute(
+                    "SELECT version_id,state FROM versions WHERE project_id=? "
+                    "ORDER BY version_id LIMIT ?", (project, _LIMIT)
+                ).fetchall()
+            else:
+                self._need(con.execute(
+                    "SELECT 1 FROM versions WHERE project_id=? AND version_id=?",
+                    (project, after)
+                ).fetchone() is not None)
+                rows = con.execute(
+                    "SELECT version_id,state FROM versions WHERE project_id=? AND version_id>? "
+                    "ORDER BY version_id LIMIT ?", (project, after, _LIMIT + 1)
+                ).fetchall()
+                has_more = len(rows) > _LIMIT
+                if has_more:
+                    rows.pop()
             shown = []
             for version_id, state in rows:
                 self._need(_id(version_id))
                 shown.append((version_id, state if state in _STATES else "unknown"))
-            self._need(len(shown) <= total)
+            if after is None:
+                self._need(len(shown) <= total)
+                digest = ("list", total, shown)
+            else:
+                self._need(len(shown) <= _LIMIT)
+                digest = ("list_after", after, has_more, shown)
             act = [v for v, s in shown if s == "active"]
             self._need(len(act) <= 1)
             snap_active = deadline = binding = None
@@ -657,17 +679,27 @@ class Memory:
                 active = self.versions._active(con)
                 self._need(active is not None and active[0] == disp_vid)
                 snap_active, deadline, binding = self._snapshot_active(con, active)
-            return (("list", total, shown), snap_active, deadline, binding)
-        snap = self._auth_snapshot("memory_list", "list", read)
-        total = snap[0][1]
-        shown = snap[0][2]
-        if total == 0:
-            return "No versions."
+            return (digest, snap_active, deadline, binding)
+
+        value = self._auth_snapshot(
+            "memory_list", "list" if after is None else after, read
+        )[0]
+        shown = value[-1]
+        if not shown:
+            return "No versions." if after is None else "No more versions."
         parts = ["%s=%s" % (v, s) for v, s in shown]
-        more = total - len(shown)
-        if more > 0:
-            parts.append("more=%d" % more)
-        return "Versions %d: %s." % (total, ", ".join(parts))
+        if after is None:
+            total = value[1]
+            more = total - len(shown)
+            if more > 0:
+                parts.append("more=%d" % more)
+            result = "Versions %d: %s." % (total, ", ".join(parts))
+        else:
+            more = value[2]
+            result = "Versions: %s." % ", ".join(parts)
+        if more:
+            result += " Next: /control:memory list %s" % shown[-1][0]
+        return result
 
     @staticmethod
     def _display(text):
@@ -699,11 +731,12 @@ class Memory:
             parts = text.split()
             command = parts[0]
             if command in ("list", "status"):
-                self._need(len(parts) == 1)
-                if command == "list":
-                    result = self._cmd_list()
-                else:
+                if command == "status":
+                    self._need(len(parts) == 1)
                     result = self._cmd_status()
+                else:
+                    self._need(len(parts) <= 2)
+                    result = self._cmd_list(parts[1] if len(parts) == 2 else None)
             elif command in (
                 "remember",
                 "forget",
