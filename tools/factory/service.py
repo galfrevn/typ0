@@ -1164,6 +1164,11 @@ class Service:
             return processed
 
     def queue(self, credential, tenant, project, cursor=0, limit=64):
+        return self._queue_access(
+            credential, tenant, project, cursor, limit
+        )[2]
+
+    def _queue_access(self, credential, tenant, project, cursor=0, limit=64):
         actor, role = self._api._authenticate_request(
             credential, tenant, project
         )
@@ -1184,7 +1189,7 @@ class Service:
         )
         if rechecked_actor != actor or rechecked_role != role:
             raise Denied("denied")
-        return result
+        return rechecked_actor, rechecked_role, result
 
     def record_cost(self, credential, tenant, project, job_id,
                     cost_microusd):

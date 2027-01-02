@@ -642,6 +642,12 @@ def main(argv=None, *, bind_execution=None):
         except Exception:
             _fail("invalid inspection")
 
+    def access(credential, tenant, project, cursor, limit):
+        actor, role, result = service._queue_access(
+            credential, tenant, project, cursor, limit
+        )
+        return actor, role, result, bind_execution is not None
+
     try:
         server = web.make_server(
             service.web_api,
@@ -653,6 +659,7 @@ def main(argv=None, *, bind_execution=None):
             learning=learning,
             library=library,
             diff=diff,
+            access=access,
         )
     except Exception:
         _fail("invalid server")

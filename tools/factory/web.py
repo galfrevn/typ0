@@ -2,7 +2,10 @@
 
 Optional stdlib Python 3.9 server. Not launched automatically.
 
-make_server(api, tenant, project, queue, html, *, port=0, learning=None)
+make_server(
+        api, tenant, project, queue, html, *, port=0, learning=None,
+        library=None, diff=None, access=None
+    )
     Returns a bound HTTPServer (not started). Call serve_forever() yourself.
     learning enables POST /v1/learning when provided; default disabled.
     library enables POST /v1/library when provided; default disabled.
@@ -13,6 +16,11 @@ Queue contract:
     {"jobs": [...], "cursor": int}
     where each job is exactly
     {"job_id": str, "job_revision": int, "state": str, "cost_microusd": int}.
+
+    Optional access callback takes the same arguments as queue and returns
+    (actor, role, result, answers_enabled) after a live recheck.
+    X-Console-Actor and X-Console-Project opt in. X-Console-Access is
+    advisory for role and job feature only.
 
 HTTP:
     GET / -> trusted HTML with CSP (inline script/style allowed, no
@@ -277,7 +285,7 @@ class _Server(ThreadingHTTPServer):
 
     def __init__(self, addr, handler, *, api, tenant, project, queue,
                  html_bytes, learning=None, library=None,
-                 max_threads=_MAX_THREADS, diff=None):
+                 max_threads=_MAX_THREADS, diff=None, access=None):
         self.api = api
         self.tenant = tenant
         self.project = project
@@ -286,6 +294,7 @@ class _Server(ThreadingHTTPServer):
         self.learning = learning
         self.library = library
         self.diff = diff
+        self.access = access
         self._sem = threading.Semaphore(max_threads)
         super().__init__(addr, handler)
 
@@ -347,7 +356,8 @@ class _Handler(BaseHTTPRequestHandler):
         return any(
             len(self.headers.get_all(name, ())) > 1
             for name in ("Host", "Authorization", "Content-Length",
-                         "Content-Type", "Origin")
+                         "Content-Type", "Origin",
+                         "X-Console-Actor", "X-Console-Project")
         )
 
     def _header(self, name):
@@ -386,7 +396,7 @@ class _Handler(BaseHTTPRequestHandler):
             remaining -= len(chunk)
         return b"".join(chunks)
 
-    def _send_json(self, obj, status=200, refused=False):
+    def _send_json(self, obj, status=200, refused=False, *, access=None):
         try:
             body = json.dumps(
                 obj, separators=(",", ":"), ensure_ascii=False
@@ -402,6 +412,8 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         if refused:
             self.send_header("X-Command-Refused", "denied")
+        if status == 200 and access is not None:
+            self.send_header("X-Console-Access", access)
         self.end_headers()
         self.wfile.write(body)
 
@@ -547,11 +559,45 @@ class _Handler(BaseHTTPRequestHandler):
         if type(cursor) is not int or cursor < 0 or cursor > _MAX_CURSOR:
             self._error("invalid", 400)
             return
+        actor_header = self._header('X-Console-Actor')
+        project_header = self._header('X-Console-Project')
+        opted_in = actor_header is not None or project_header is not None
+        if opted_in:
+            if actor_header is None or project_header is None:
+                self._error("invalid", 400)
+                return
+            if not protocol._id(actor_header) or not protocol._id(project_header):
+                self._error("invalid", 400)
+                return
+            if project_header != self.server.project:
+                self._error("denied", 403)
+                return
+        access = getattr(self.server, "access", None)
+        access_value = None
         try:
-            result = self.server.queue(
-                credential, self.server.tenant, self.server.project,
-                cursor, _QUEUE_LIMIT,
-            )
+            if access is not None and opted_in:
+                actor, role, result, answers_enabled = access(
+                    credential, self.server.tenant, self.server.project,
+                    cursor, _QUEUE_LIMIT)
+                if (
+                    type(actor) is not str
+                    or not protocol._id(actor)
+                    or type(role) is not str
+                    or role not in ("reader", "reviewer", "operator", "admin")
+                    or type(answers_enabled) is not bool
+                ):
+                    self._error("indeterminate", 500)
+                    return
+                if actor != actor_header:
+                    self._error("denied", 403)
+                    return
+                access_value = role
+                if answers_enabled and role in ("operator", "admin"):
+                    access_value = role + "+answer"
+            else:
+                result = self.server.queue(
+                    credential, self.server.tenant, self.server.project,
+                    cursor, _QUEUE_LIMIT)
         except Denied:
             self._error("denied", 403)
             return
@@ -565,7 +611,7 @@ class _Handler(BaseHTTPRequestHandler):
         if clean is None:
             self._error("indeterminate", 500)
             return
-        self._send_json(clean, 200)
+        self._send_json(clean, 200, access=access_value)
 
     def _handle_learning(self, credential, body):
         req = _strict_json(body)
@@ -779,7 +825,7 @@ class _Handler(BaseHTTPRequestHandler):
 
 
 def make_server(api, tenant, project, queue, html, *, port=0, learning=None,
-                library=None, diff=None):
+                library=None, diff=None, access=None):
     """Create a bound loopback server. Not started automatically."""
     if not isinstance(api, TeamAPI):
         raise ValueError("api must be TeamAPI")
@@ -794,6 +840,8 @@ def make_server(api, tenant, project, queue, html, *, port=0, learning=None,
         raise ValueError("library must be callable")
     if diff is not None and not callable(diff):
         raise ValueError("diff must be callable")
+    if access is not None and not callable(access):
+        raise ValueError("access must be callable")
     if type(port) is not int or port < 0 or port > 65535 or port == 80:
         raise ValueError("invalid port")
     if isinstance(html, (str, pathlib.Path)):
@@ -816,4 +864,5 @@ def make_server(api, tenant, project, queue, html, *, port=0, learning=None,
         learning=learning,
         library=library,
         diff=diff,
+        access=access,
     )

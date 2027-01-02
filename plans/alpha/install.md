@@ -166,6 +166,12 @@ if jumped is None:
     raise RuntimeError("inspect_change returned None")
 ```
 
+## Console job permission headers
+
+The queue access badge shows your effective permissions. Reader or reviewer means you can view jobs. Operator or admin means you can cancel, pause, and resume active jobs. If answering is enabled, the badge also shows that. Refresh reloads effective access. Older hosts do not show the badge. Revocations can occur between refreshes and override what the badge displays.
+
+The built-in console opts in automatically on each queue request by sending `X-Console-Actor` and `X-Console-Project`. Clients may opt in by sending both request headers. Partial, duplicate, or invalid IDs return 400. A mismatch with the authenticated actor or server project returns generic 403. Successful opted-in responses include `X-Console-Access`, which carries only role and feature. Reader and reviewer are read-only for jobs only. Operators and admins can cancel, pause, and resume active jobs. Answering requires the `+answer` feature. Legacy clients and hosts without the optional callback continue previous behavior. Controls are advisory. Cancel, pause, resume, and answer are still checked individually.
+
 ## Review a delivered change in the local web console
 
 1. Confirm you have PW0 and the pre-provisioned local service.

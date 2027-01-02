@@ -206,6 +206,7 @@ pre {
     <div>
       <h1>Local team console</h1>
       <p id="sessionSummary" class="small">Not signed in.</p>
+      <p id="jobAccess" class="small" role="status"></p>
     </div>
     <div class="top-actions">
       <span id="connectionPill" class="badge" hidden>Connected</span>
@@ -929,7 +930,42 @@ pre {
     }
   }
 
-  async function apiPost(path, payload, connToken) {
+  let jobAccess = null;
+  const JOB_ACCESS_LABELS = {
+    reader: "Reader. Can view jobs.",
+    reviewer: "Reviewer. Can view jobs.",
+    operator: "Operator. Can pause, resume or cancel eligible jobs.",
+    admin: "Admin. Can pause, resume or cancel eligible jobs.",
+    "operator+answer": "Operator. Can pause, resume or cancel eligible jobs and answer questions.",
+    "admin+answer": "Admin. Can pause, resume or cancel eligible jobs and answer questions."
+  };
+  const JOB_ACCESS_VALUES = new Set(Object.keys(JOB_ACCESS_LABELS));
+
+  function setJobAccess(value) {
+    if (value !== null && !JOB_ACCESS_VALUES.has(value)) {
+      throw new ApiError("invalid", 200);
+    }
+    jobAccess = value;
+    const node = $("jobAccess");
+    node.textContent = value === null ? "" : JOB_ACCESS_LABELS[value];
+  }
+
+  function jobAllows(action) {
+    if (action !== "cancel" && action !== "answer" &&
+        action !== "pause" && action !== "resume") {
+      return false;
+    }
+    if (jobAccess === null) {
+      return true;
+    }
+    if (action === "cancel" || action === "pause" || action === "resume") {
+      return jobAccess === "operator" || jobAccess === "admin" ||
+        jobAccess === "operator+answer" || jobAccess === "admin+answer";
+    }
+    return jobAccess === "operator+answer" || jobAccess === "admin+answer";
+  }
+
+  async function apiPost(path, payload, connToken, receiveAccess) {
     if (!state.credential) throw new ApiError("denied", 0);
     if (!isSameOriginUrl(path)) throw new ApiError("origin", 0);
     const controller = new AbortController();
@@ -938,6 +974,10 @@ pre {
       "Content-Type": "application/json",
       "Authorization": "Bearer " + state.credential
     };
+    if (path === "/v1/queue" && state.actor && state.project) {
+      headers["X-Console-Actor"] = state.actor;
+      headers["X-Console-Project"] = state.project;
+    }
     let response;
     let text;
     try {
@@ -978,6 +1018,9 @@ pre {
       if (isPlainObject(data) && isId(data.error)) code = data.error;
       throw new ApiError(code, response.status);
     }
+    if (typeof receiveAccess === "function" && path === "/v1/queue") {
+      receiveAccess(response.headers.get("X-Console-Access"));
+    }
     return data;
   }
 
@@ -987,6 +1030,7 @@ pre {
   }
 
   function goOffline(message) {
+    setJobAccess(null);
     if (!state.credential) return;
     if (state.inFlight && !state.unknown) state.unknown = state.inFlight;
     state.inFlight = null;
@@ -1016,6 +1060,7 @@ pre {
   }
 
   function openConnection(isReconnect) {
+    setJobAccess(null);
     state.conn += 1;
     abortAll();
     clearFollowTimer();
@@ -1076,6 +1121,7 @@ pre {
   }
 
   function signOut() {
+    setJobAccess(null);
     state.conn += 1;
     abortAll();
     clearFollowTimer();
@@ -1180,8 +1226,11 @@ pre {
     renderQueueControls();
     const activeJob = state.job;
     const activeCursor = activeJob ? activeJob.cursor : null;
+    let access = null;
     try {
-      const raw = await apiPost("/v1/queue", { cursor: cursor }, conn);
+      const raw = await apiPost("/v1/queue", { cursor: cursor }, conn, function (value) {
+        access = value;
+      });
       if (conn !== state.conn || (!state.connected && !state.connecting) ||
           reqId !== state.queueReq) {
         return { stale: true };
@@ -1223,6 +1272,7 @@ pre {
           }
         }
       });
+      setJobAccess(access);
       state.connected = true;
       state.connecting = false;
       dom.offlineBanner.hidden = true;
@@ -1676,7 +1726,7 @@ pre {
     const pending = job.pendingReceipt !== null;
     const blocked = !bound || !state.connected || state.mutationBusy || state.unknown !== null ||
       pending || !job.ready || job.refreshRequired || job.answer.stale || !valid ||
-      !actorOk || !questionOk;
+      !actorOk || !questionOk || !jobAllows("answer");
     dom.answerSubmitBtn.disabled = blocked;
   }
 
@@ -1705,9 +1755,9 @@ pre {
     const blocked = !state.connected || state.mutationBusy || state.unknown !== null ||
       pending || !job.ready || job.refreshRequired || job.revision === null;
     const closed = job.terminal;
-    dom.pauseBtn.disabled = blocked || closed || job.state === "paused";
-    dom.resumeBtn.disabled = blocked || closed || job.state !== "paused";
-    dom.cancelBtn.disabled = blocked || closed;
+    dom.pauseBtn.disabled = blocked || closed || job.state === "paused" || !jobAllows("pause");
+    dom.resumeBtn.disabled = blocked || closed || job.state !== "paused" || !jobAllows("resume");
+    dom.cancelBtn.disabled = blocked || closed || !jobAllows("cancel");
     dom.refreshJobBtn.disabled = !state.connected || job.following;
 
     if (job.lastReceipt) {
@@ -1722,10 +1772,11 @@ pre {
 
     if (state.unknown) {
       dom.unknownBox.hidden = false;
+      const canRetry = jobAllows(state.unknown.action);
       dom.unknownText.textContent = "Submission outcome unknown for " +
         state.unknown.action + " on job " + state.unknown.record.object_id +
-        ". Reconnect, then retry the same submission.";
-      dom.retryUnknownBtn.disabled = !state.connected || state.mutationBusy ||
+        (canRetry ? ". Reconnect, then retry the same submission." : ". Reconnect to inspect the job state.");
+      dom.retryUnknownBtn.disabled = !canRetry || !state.connected || state.mutationBusy ||
         !job.ready || job.refreshRequired;
     } else {
       dom.unknownBox.hidden = true;
@@ -1749,7 +1800,7 @@ pre {
       } else if (bound && dom.answerQuestion.value === "" && !job.answer.stale) {
         dom.answerQuestion.value = decision.attempt_id;
       }
-      dom.answerChoice.disabled = !canAnswer;
+      dom.answerChoice.disabled = !canAnswer || !jobAllows("answer");
       if (actorNote) {
         if (!bound) {
           actorNote.hidden = false;
@@ -1811,6 +1862,22 @@ pre {
   }
 
   async function submitMutation(action, extra, guard) {
+    if (action === "cancel" && !jobAllows("cancel")) {
+      setMessage("Cancel not permitted.", "error");
+      return;
+    }
+    if (action === "answer" && !jobAllows("answer")) {
+      setMessage("Answer not permitted.", "error");
+      return;
+    }
+    if (action === "pause" && !jobAllows("pause")) {
+      setMessage("Pause not permitted.", "error");
+      return;
+    }
+    if (action === "resume" && !jobAllows("resume")) {
+      setMessage("Resume not permitted.", "error");
+      return;
+    }
     if (!state.connected) {
       setMessage("Reconnect before sending commands.", "warn");
       return;
@@ -1906,6 +1973,10 @@ pre {
   async function retryUnknown() {
     if (!state.connected || !state.unknown || state.mutationBusy) return;
     const unknown = state.unknown;
+    if (!jobAllows(unknown.action)) {
+      setMessage("Retry not permitted.", "error");
+      return;
+    }
     const record = unknown.record;
     if (!state.job || state.job.jobId !== record.object_id) {
       setMessage("Open the job for this submission first.", "warn");
