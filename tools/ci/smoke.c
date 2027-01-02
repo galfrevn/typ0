@@ -429,6 +429,42 @@ static void keys(void) {
     close_session(pid, fd);
 }
 
+static void draft(void) {
+    int fd;
+    first_reply = last_reply = ANSWER;
+    pid_t pid = open_session("draft", "", &fd);
+    type(fd, "previous\r");
+    check(shows(fd, "finished.", 20), "the prompt enters history", seen);
+    type(fd, "unsent\33[D\33[A");
+    check(shows(fd, "previous", 5), "Up recalls the previous prompt", seen);
+    type(fd, "\33[B");
+    check(shows(fd, "unsent", 5), "Down restores the draft", seen);
+    type(fd, "\33[Ax");
+    check(shows(fd, "previousx", 5), "the recalled prompt can be edited", seen);
+    type(fd, "\032");
+    check(shows(fd, "unsent", 5), "Undo brings back the draft", seen);
+    type(fd, "\33[122;6u"); /* Ctrl+Shift+Z */
+    check(shows(fd, "previousx", 5), "Redo brings back the edited prompt", seen);
+    type(fd, "\032!\r");
+    check(shows(fd, "finished.", 10) && strstr(last_request, "\"text\":\"unsen!t\""), "Undo restores the draft and its cursor", last_request);
+    type(fd, "черновик\33[A\33[A");
+    check(shows(fd, "previous", 5), "Up twice reaches the older prompt", seen);
+    type(fd, "\032");
+    type(fd, "\r");
+    check(shows(fd, "finished.", 10) && strstr(last_request, "\"text\":\"черновик\""), "Undo while browsing restores the draft without an edit", last_request);
+    pause_ms = 500;
+    type(fd, "older\r");
+    check(shows(fd, "Smoke", 10), "a reply is streaming", seen);
+    type(fd, "queued\runsent\33[A\33[A\33");
+    check(shows(fd, "Cancelled", 5), "Esc returns the queued prompt above the recalled one", seen);
+    pause_ms = 0;
+    type(fd, "\032");
+    check(shows(fd, "unsent", 5), "Undo after cancellation restores the draft", seen);
+    type(fd, "\33[122;6ux\032\r"); /* Redo, type, undo just the typing, submit. */
+    check(shows(fd, "finished.", 10) && strstr(last_request, "\"text\":\"queued\\nolder\""), "Redo restores both lines as a single edit", last_request);
+    close_session(pid, fd);
+}
+
 /* A slow link cuts a paste anywhere, and the end of one may never come. */
 static void paste(void) {
     struct timespec from, to;
@@ -1876,7 +1912,7 @@ static const struct {
     {"wire", wire},
     {"hostile", hostile},
 #endif
-    {"headless", headless}, {"interactive", interactive}, {"keys", keys}, {"clusters", clusters}, {"tabs", tabs}, {"paste", paste}, {"page", page}, {"moved", moved}, {"comment", comment}, {"long", long_reply}, {"undo", undo}, {"many", undo_many},
+    {"headless", headless}, {"interactive", interactive}, {"keys", keys}, {"draft", draft}, {"clusters", clusters}, {"tabs", tabs}, {"paste", paste}, {"page", page}, {"moved", moved}, {"comment", comment}, {"long", long_reply}, {"undo", undo}, {"many", undo_many},
     {"diff", diff}, {"resume", resume}, {"bang", bang}, {"theme", theme}, {"earlier", earlier}, {"script", script}, {"upgrade", upgrade}, {"each", each}, {"stuck", stuck}, {"left", left}, {"thinking", thinking}, {"repeats", repeats}, {"loops", loops}, {"broken-edits", broken_edits}, {"habits", habits}, {"job-wait", job_wait}, {"own-check", own_check}, {"messages", messages}, {"slow", slow}, {"nowhere", nowhere}, {"review", review}, {"rules", rules}, {"hooks", hooks}, {"back", back}, {"thoughts", thoughts}, {"reviews", reviews}, {"fitting", fitting}, {"again", again}, {"budget", budget},
     {"search", web_search}, {"secrets", secrets}, {"ignored", ignored}, {"pr", pull_request},
     {"tricks", tricks}, {"git-settings", git_settings}, {"other-git", other_git}, {"strict", strict},
