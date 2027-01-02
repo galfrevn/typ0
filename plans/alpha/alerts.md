@@ -56,6 +56,6 @@ The run covered review-before-enable gating, repeated enable handling, duplicate
 
 ## Find a correction
 
-Run `/control:alerts available`. The output lists unsaved corrections as copyable `note corr-...` arguments. Copy one `note corr-...` result after `/control:alerts `.
+Run `/control:alerts available` to see up to 12 unsaved corrections among the first 32 distinct correction IDs in this project's actor-specific list grants. Use `/control:alerts available 1` through `/control:alerts available 342` for explicit one-based non-overlapping page groups of 12 candidate slots before filtering in grant order. An empty group may have later entries. Unauthorized, expired, or withdrawn candidates reveal no IDs.
 
-Discovery requires pre-attestation, same actor and project, high list and note grants, and low observe and persist grants. `note` rechecks note, observe, and persist. The scan checks the first 32 distinct list correction IDs and returns at most 12 results. No auto activation. No inference.
+To save, copy the entire `note corr-...` after `/control:alerts `. List, note, observe, and persist are separate and explicit. Saving rechecks `note`, `observe` and `persist`. Expiry is the earliest matching live time of those three. Saving never activates an alert or execution.

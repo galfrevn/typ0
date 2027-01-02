@@ -663,34 +663,52 @@ class Notices:
         except Exception:
             return _out("Unavailable.")
 
-    def _note_expiry(self, fact, binding, grants):
-        exps = {}
+    def _note_expiry(self, fact, binding, grants, require_list=False):
+        now = time.time()
+        missing = {"note", "observe", "persist"}
+        if require_list:
+            missing.add("list")
+        expiry = None
         for g in grants:
-            if (
-                g["scope"] == "high"
-                and g["purpose"] == "note"
-                and g["project"] == self.project
-                and g["actor"] == self.actor
-                and g["reference"] == fact
-                and g["digest"] == binding
-            ):
-                exps["high"] = g["expires"]
-            elif (
-                g["scope"] == "low"
-                and g["purpose"] in ("observe", "persist")
-                and g["object"] == fact
-                and g["actor"] == self.actor
-            ):
-                exps[g["purpose"]] = g["expires"]
-        if set(exps) != {"high", "observe", "persist"}:
-            return None
-        return min(exps.values())
+            if not isinstance(g, dict):
+                continue
+            scope = g.get("scope")
+            purpose = g.get("purpose")
+            if scope == "high":
+                if purpose != "note" and not (require_list and purpose == "list"):
+                    continue
+                if (g.get("actor") != self.actor or g.get("project") != self.project
+                        or g.get("reference") != fact or g.get("digest") != binding):
+                    continue
+            elif scope == "low":
+                if purpose not in ("observe", "persist"):
+                    continue
+                if g.get("object") != fact or g.get("actor") != self.actor:
+                    continue
+                if "project" in g and g.get("project") != self.project:
+                    continue
+            else:
+                continue
+            exp = g.get("expires")
+            if type(exp) not in (int, float):
+                continue
+            if not (now < exp < float("inf")):
+                continue
+            missing.discard(purpose)
+            expiry = exp if expiry is None else min(expiry, exp)
+        return expiry if not missing else None
 
-    def _available(self, grants):
+    def _available(self, grants, page=None):
+        if page is None:
+            start = 0
+            limit = 32
+        else:
+            start = (page - 1) * 12
+            limit = 12
         seen = set()
-        ok = []
+        selected = {}
         for g in grants:
-            if len(seen) >= 32:
+            if len(seen) >= start + limit:
                 break
             if not isinstance(g, dict):
                 continue
@@ -699,22 +717,32 @@ class Notices:
                     or g.get("actor") != self.actor):
                 continue
             fact = g.get("reference")
-            if (not isinstance(fact, str) or len(fact) != 69 or not fact.startswith("corr-")):
+            if (not isinstance(fact, str) or len(fact) != 69
+                    or not fact.startswith("corr-")):
                 continue
             if fact in seen:
                 continue
             seen.add(fact)
+            if len(seen) > start:
+                selected[fact] = []
+        if not selected:
+            return "No available inputs."
+        for g in grants:
+            if not isinstance(g, dict):
+                continue
+            key = g.get("reference") if g.get("scope") == "high" else g.get("object")
+            if key in selected:
+                selected[key].append(g)
+        ok = []
+        for fact, bucket in selected.items():
             try:
                 ev = self._resolve_evidence(fact)
                 if ev is None:
                     continue
                 binding = self._digest(fact, ev)
-                if g.get("digest") != binding:
-                    continue
-                expiry = self._note_expiry(fact, binding, grants)
+                expiry = self._note_expiry(fact, binding, bucket, True)
                 if expiry is None:
                     continue
-                expiry = min(expiry, g["expires"])
                 if not (self._auth("list", fact, binding)
                         and self._auth("note", fact, binding)):
                     continue
@@ -735,20 +763,30 @@ class Notices:
                         (fact, fact)).fetchone()
                     if row is None:
                         out.append((fact, expiry))
-                        if len(out) >= 12:
-                            break
         except Exception:
             return "No available inputs."
         now = time.time()
-        lines = ["note " + fact for fact, expiry in out if expiry > now]
+        lines = []
+        for fact, expiry in out:
+            if expiry > now:
+                lines.append("note " + fact)
+                if len(lines) == 12:
+                    break
         return " | ".join(lines) if lines else "No available inputs."
 
     def local_handler(self, grants):
         def handler(args):
             try:
                 parts = args.split() if isinstance(args, str) else []
-                if len(parts) == 1 and parts[0] == "available":
-                    return self._available(grants)
+                if parts and parts[0] == "available":
+                    if len(parts) == 1:
+                        return self._available(grants)
+                    if len(parts) == 2:
+                        page = parts[1]
+                        if (len(page) <= 3 and page.isascii() and page.isdigit()
+                                and not page.startswith("0") and int(page) <= 342):
+                            return self._available(grants, int(page))
+                    return "Denied."
                 if len(parts) == 2 and parts[0] == "note":
                     fact = parts[1]
                     if (
