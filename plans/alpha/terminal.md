@@ -54,6 +54,47 @@ Each page needs a separate high grant for `memory_list`. The first reference is 
 
 Use `list ID` in the web console to read one version page. Each page needs its own grant. The console makes no automatic requests. A successful read may show the Next hint for `list VERSION`, but you must run it yourself.
 
+## Checking a recorded edit
+
+Use `/control:memory observe REF` in the experimental PA2 terminal. This manual F0 control covers synthetic registry edits only. It makes no inference or learning claim, performs no writes, and activates no recipe. Outcomes are `Shadow match. No edits.`, `Shadow mismatch. No edits.`, `Shadow unchanged. No edits.`, `Shadow abstained. No edits.`, or `Denied.`
+
+Exact match needs an independent check plus idempotence. Versions use schema registry-v1 and remain shadow. The host rechecks version and grant deadline after comparison. Evidence paths are `memory_evidence.observe[ref]` and `memory_evidence.version[v["version_id"]]`. Base64 uses standard canonical encoding and decodes to 1 to 65536 bytes each. Independent host stamps must bind the verifier and external tests before and after and match.
+
+```python
+import base64
+import hashlib
+import json
+
+e = {
+    "version_id": v["version_id"],
+    "before": base64.b64encode(before_bytes).decode("ascii"),
+    "after": base64.b64encode(after_bytes).decode("ascii"),
+    "protected_before": before_stamp,
+    "protected_after": after_stamp,
+    "name": name,
+    "category": category,
+    "description": description,
+    "visibility": visibility,
+    "position": position,
+}
+payload = json.dumps(
+    ("observe", e, v),
+    sort_keys=True,
+    separators=(",", ":"),
+    ensure_ascii=True,
+)
+digest = hashlib.sha256(payload.encode("ascii")).hexdigest()
+grant = dict(
+    scope="high",
+    purpose="memory_observe",
+    actor=actor,
+    project=project,
+    reference=ref,
+    digest=digest,
+    expires=expires,
+)
+```
+
 ## Factory decisions
 
 List up to six jobs with `/control:factory queue 0`. Resume with the returned cursor separately for each feed. Costs are recorded to date in millionths USD. The historical event `decision.required waiting_input question a1 r7` is not a live prompt. Send a synthetic yes only if the current trusted coordinator confirms that choice.

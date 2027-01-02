@@ -82,6 +82,7 @@ ALLOWLISTS = {
         "tools/factory/product.py",
         "tools/factory/protocol.py",
         "tools/factory/policy.py",
+        "tools/factory/scenarios.py",
     }),
     "PF0": _FACTORY_COMMON,
     "PF1": _FACTORY_COMMON | frozenset({

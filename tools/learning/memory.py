@@ -21,10 +21,12 @@ authorize actions and bindings:
     the exact version mapping.
   memory_promote: reference DECISION, digest of the exact proposal mapping.
   memory_copy: reference DECISION, digest of the exact copy mapping.
+  memory_observe binds REF to the digest of ("observe", observation, version).
   memory_rollback: reference VERSION, digest of the exact generation mapping.
 Canonical digest is SHA-256 over sorted compact ASCII JSON.
 
 resolve kinds:
+  The "observe" resolver kind returns immutable host evidence.
   "effect": tools.factory.product.Effect, the consented capture effect.
   "version": mapping with version_id, digest, schema_ref, author,
     policy_ref, epoch, cutoff, expires.
@@ -40,7 +42,7 @@ resolve kinds:
     current active generation for rollback. Digests bind the target version
     and its stored propose decision.
 
-Commands: list [CURSOR], status, remember EFFECT, forget FACT, shadow VERSION,
+Commands: list [CURSOR], status, remember EFFECT, forget FACT, shadow VERSION, observe REF,
 promote DECISION, copy DECISION, revoke VERSION, pause VERSION,
 rollback VERSION GENERATION. copy only authorizes a separate private copy.
 """
@@ -121,6 +123,82 @@ def _parse_generation(text):
     if not _uint(value) or value < 1:
         raise PermissionError("denied")
     return value
+
+
+def _observation(e):
+    import base64
+    from tools.learning.commands import _valid_token, _valid_desc
+
+    keys = {
+        "version_id",
+        "before",
+        "after",
+        "protected_before",
+        "protected_after",
+        "name",
+        "category",
+        "description",
+        "visibility",
+        "position",
+    }
+    if not isinstance(e, Mapping) or set(e.keys()) != keys or not _id(e["version_id"]):
+        raise ValueError
+    if not _hex(e["protected_before"]) or not _hex(e["protected_after"]):
+        raise ValueError
+    if not _valid_token(e["name"]) or not _valid_desc(e["description"]):
+        raise ValueError
+    if type(e["category"]) is not str or e["category"] not in ("basic", "advanced"):
+        raise ValueError
+    if type(e["visibility"]) is not str or e["visibility"] not in ("public", "internal"):
+        raise ValueError
+    if type(e["position"]) is not int or not 0 <= e["position"] <= 255:
+        raise ValueError
+
+    def decode(value):
+        if type(value) is not str or not 4 <= len(value) <= 87384 or len(value) % 4:
+            raise ValueError
+        try:
+            raw = base64.b64decode(value, validate=True)
+        except Exception:
+            raise ValueError from None
+        if not 1 <= len(raw) <= 65536 or base64.b64encode(raw).decode("ascii") != value:
+            raise ValueError
+        return raw
+
+    return decode(e["before"]), decode(e["after"])
+
+
+def _preview(e):
+    from tools.learning.commands import register
+    from tools.factory.scenarios import check
+
+    before, after = _observation(e)
+    fields = (e["name"], e["category"], e["description"], e["visibility"], e["position"])
+    if e["protected_before"] != e["protected_after"]:
+        raise PermissionError("denied")
+    result = register(before, *fields)
+    if type(result) is not tuple or len(result) != 2:
+        raise PermissionError("denied")
+    status, value = result
+    if status == "abstain" and value is None:
+        return "Shadow abstained. No edits."
+    if status == "unchanged" and value is None:
+        return "Shadow unchanged. No edits." if before == after else "Shadow mismatch. No edits."
+    if status != "proposed" or type(value) is not bytes:
+        raise PermissionError("denied")
+    if value != after:
+        return "Shadow mismatch. No edits."
+    if check(
+        before,
+        after,
+        *fields,
+        protected_before=bytes.fromhex(e["protected_before"]),
+        protected_after=bytes.fromhex(e["protected_after"]),
+    ) is not True:
+        return "Shadow mismatch. No edits."
+    if register(value, *fields) != ("unchanged", None):
+        return "Shadow mismatch. No edits."
+    return "Shadow match. No edits."
 
 
 class Memory:
@@ -365,6 +443,30 @@ class Memory:
             and row[7] == evidence["cutoff"]
             and row[8] == evidence["expires"]
         )
+
+    def _cmd_observe(self, reference):
+        self._need(_id(reference))
+        source = self._resolve("observe", reference)
+        self._need(isinstance(source, Mapping))
+        e = dict(source)
+        self._need(_id(e["version_id"]))
+        v = self._ev_version(e["version_id"])
+        self._need(v["schema_ref"] == "registry-v1")
+        row0 = self._read_version(v["version_id"])
+        self._need(self._version_matches(row0, v))
+        self._need(row0[10] == "shadow")
+        self._need(row0[8] > int(time.time()))
+        digest = _digest(("observe", e, v))
+        self._auth("memory_observe", reference, digest)
+        row1 = self._read_version(v["version_id"])
+        self._need(row1 == row0)
+        self._need(row1[8] > int(time.time()))
+        result = _preview(e)
+        row2 = self._read_version(v["version_id"])
+        self._need(row2 == row0)
+        self._need(row2[8] > int(time.time()))
+        self._observed = row0
+        return result
 
     def _cmd_remember(self, reference):
         self._need(_id(reference))
@@ -745,6 +847,7 @@ class Memory:
                 "copy",
                 "revoke",
                 "pause",
+                "observe",
             ):
                 self._need(len(parts) == 2)
                 method = getattr(self, "_cmd_" + command)

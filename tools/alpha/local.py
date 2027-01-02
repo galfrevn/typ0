@@ -40,7 +40,13 @@ contract_version (identifier). When alerts is absent, neither field is allowed.
 
 When memory is present, versions is an absolute private database path and
 memory_evidence maps keys effect, version, proposal, copy, and generation to
-objects. effect maps a reference to an explicit effect object with kind
+objects and optional observe to an object. observe maps a reference to
+exactly version_id, before, after, protected_before, protected_after, name,
+category, description, visibility (public or internal), and position. before
+and after are standard canonical base64 of 1 to 65536 bytes each.
+protected_before and protected_after are lowercase stamps matching SHA-256 of
+protected artifacts from an independent host.
+effect maps a reference to an explicit effect object with kind
 (accepted or corrected), fact_id, sample (a four-item list for accepted effects),
 and optional empty withdrawn. Nonempty withdrawn is rejected. version maps a
 version id to: version_id, digest, schema_ref, author, policy_ref, epoch,
@@ -450,9 +456,51 @@ def _validate_generation_evidence(ref, item):
     _require(_digest_ok(item["decision_digest"]))
 
 
+def _validate_observation(item):
+    _require(isinstance(item, dict))
+    _require(
+        set(item) == {
+            "version_id",
+            "before",
+            "after",
+            "protected_before",
+            "protected_after",
+            "name",
+            "category",
+            "description",
+            "visibility",
+            "position",
+        }
+    )
+    _require(_id_ok(item["version_id"]))
+    for key in ("before", "after"):
+        _require(isinstance(item[key], str))
+        _require(
+            4 <= len(item[key]) <= 87384
+            and len(item[key]) % 4 == 0
+        )
+    _require(
+        _digest_ok(item["protected_before"])
+        and _digest_ok(item["protected_after"])
+    )
+    _require(_id_ok(item["name"]) and len(item["name"]) <= 31)
+    _require(
+        isinstance(item["category"], str)
+        and item["category"] in ("basic", "advanced")
+        and isinstance(item["visibility"], str)
+        and item["visibility"] in ("public", "internal")
+    )
+    _require(
+        _ascii_text(item["description"])
+        and 1 <= len(item["description"]) <= 80
+        and "|" not in item["description"]
+    )
+    _require(_uint(item["position"]) and item["position"] <= 255)
+
+
 def _validate_memory_evidence(evidence, route):
     _require(isinstance(evidence, dict))
-    allowed = {"effect", "version", "proposal", "copy", "generation"}
+    allowed = {"effect", "version", "proposal", "copy", "generation", "observe"}
     _require(set(evidence.keys()) <= allowed)
     for kind, entries in evidence.items():
         _require(isinstance(entries, dict))
@@ -470,6 +518,8 @@ def _validate_memory_evidence(evidence, route):
                 _validate_copy_evidence(ref, item)
             elif kind == "generation":
                 _validate_generation_evidence(ref, item)
+            elif kind == "observe":
+                _validate_observation(item)
 
 
 def _validate_route(route):
@@ -692,7 +742,7 @@ def _make_high_auth(route, digest, read_until=None):
                 return False
             if not _verify_digest(digest) or not _check_pin(route):
                 return False
-            track = read_until is not None and action in ("memory_status", "memory_list")
+            track = read_until is not None and action in ("memory_status", "memory_list", "memory_observe")
             for grant in route["grants"]:
                 if (grant["scope"] == "high" and
                         grant["purpose"] == action and
@@ -777,9 +827,7 @@ def _freeze(value):
 def _make_memory_resolve(route, digest):
     def resolve(kind, reference):
         try:
-            if kind not in (
-                "effect", "version", "proposal", "copy", "generation"
-            ):
+            if kind not in ("effect", "version", "proposal", "copy", "generation", "observe"):
                 return None
             if not _id_ok(reference):
                 return None
@@ -820,7 +868,7 @@ def _wrap_handler(inner, route, digest, alerts=False):
         if alerts:
             if not words or words[0] in ("available", "list", "check"):
                 _require_unchanged(route, digest)
-        elif words and words[0] in ("status", "list"):
+        elif words and words[0] in ("status", "list", "observe"):
             _require_unchanged(route, digest)
         return result
     return handler
@@ -885,7 +933,7 @@ def _make_handler(route, digest, component, *, live=None, read_until=None):
             )
             text = _wrap_handler(memory, route, digest)(args)
             words = args.split(None, 1)
-            if words and words[0] in ("status", "list"):
+            if words and words[0] in ("status", "list", "observe"):
                 if text not in ("Denied.", "Unavailable."):
                     if len(local_until) != 1:
                         raise PermissionError("denied")
@@ -896,7 +944,21 @@ def _make_handler(route, digest, component, *, live=None, read_until=None):
                             raise PermissionError("denied") from None
                         if live_ok is not True:
                             raise PermissionError("denied")
-                    valid = local_until[0]
+                    if words[0] == "observe":
+                        row0 = memory._observed
+                        grant_valid = local_until[0]
+
+                        def valid():
+                            try:
+                                return (
+                                    memory._read_version(row0[0]) == row0
+                                    and row0[8] > int(time.time())
+                                    and grant_valid()
+                                )
+                            except Exception:
+                                return False
+                    else:
+                        valid = local_until[0]
                     if not valid():
                         raise PermissionError("denied")
                     if read_until is not None:
