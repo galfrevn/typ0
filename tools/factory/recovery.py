@@ -21,7 +21,7 @@ from .service import Service
 __all__ = ["Recovery", "RecoveryError"]
 
 _VERSION = 1
-_CHUNK = 1 << 20
+_CHUNK = 1 << 17
 _MAX_FILE_BYTES = 1 << 30
 _MAX_TOTAL_BYTES = 3 << 30
 _DATA_FILES = ("queue.sqlite", "journal.sqlite", "inbox.sqlite")
@@ -55,6 +55,11 @@ def _private_regular(path):
              and st.st_nlink == 1 and (st.st_mode & 0o077) == 0,
              "private")
     return st
+
+
+def _identity(st):
+    return (st.st_dev, st.st_ino, st.st_size,
+            st.st_mtime_ns, st.st_ctime_ns)
 
 
 def _private_dir(path):
@@ -91,10 +96,12 @@ def _project_dir_existing(service, tenant, project):
 def _hash_file(path, remaining):
     _no_sidecars(path)
     st = _private_regular(path)
+    ident = _identity(st)
     _require(st.st_size <= remaining and st.st_size <= _MAX_FILE_BYTES,
              "bounded")
     digest = hashlib.sha256()
     total = 0
+    limit = st.st_size + 1
     try:
         fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError:
@@ -104,20 +111,19 @@ def _hash_file(path, remaining):
         _require(stat.S_ISREG(opened.st_mode) and opened.st_uid == os.geteuid()
                  and opened.st_nlink == 1
                  and (opened.st_mode & 0o077) == 0, "private")
-        _require(opened.st_ino == st.st_ino and opened.st_dev == st.st_dev
-                 and opened.st_size == st.st_size, "changed")
-        while True:
-            chunk = os.read(fd, _CHUNK)
+        _require(_identity(opened) == ident, "changed")
+        while total < limit:
+            chunk = os.read(fd, min(_CHUNK, limit - total))
             if not chunk:
                 break
             total += len(chunk)
-            if total > remaining or total > _MAX_FILE_BYTES:
-                raise RecoveryError("bounded")
+            if total > st.st_size:
+                raise RecoveryError("changed")
             digest.update(chunk)
+            del chunk
         closed = os.fstat(fd)
-        _require(closed.st_ino == st.st_ino and closed.st_dev == st.st_dev
-                 and closed.st_size == st.st_size and total == st.st_size,
-                 "changed")
+        _require(_identity(closed) == _identity(opened), "changed")
+        _require(total == st.st_size, "changed")
     finally:
         os.close(fd)
     return digest.hexdigest(), total
@@ -162,22 +168,33 @@ def _queue_meta(project_dir, tenant, project, live_quota):
         _require(len(rows) == 1, "queue meta")
         row_tenant, row_project, quota, next_cursor = rows[0]
         _require(row_tenant == tenant and row_project == project, "identity")
-        _require(type(quota) is int and quota >= 0
-                 and quota == live_quota, "quota")
+        _require(type(quota) is int and quota >= 0 and quota == live_quota, "quota")
         _require(type(next_cursor) is int and next_cursor >= 0, "cursor")
         totals = db.execute(
-            "SELECT COUNT(*), COALESCE(SUM(cost_microusd), 0) FROM jobs"
+            "SELECT COUNT(*), COALESCE(SUM(cost_microusd), 0), "
+            "COUNT(CASE WHEN typeof(cost_microusd) <> 'integer' "
+            "OR cost_microusd < 0 OR typeof(cursor) <> 'integer' "
+            "OR cursor NOT BETWEEN 1 AND ? THEN 1 END) FROM jobs",
+            (next_cursor,),
         ).fetchone()
         _require(totals is not None, "queue totals")
-        jobs = int(totals[0])
-        cost = int(totals[1])
-        _require(jobs >= 0 and cost >= 0, "queue totals")
-        return {
-            "next_cursor": next_cursor,
-            "quota_microusd": quota,
-            "jobs": jobs,
-            "cost_microusd": cost,
-        }
+        jobs, cost, invalid = totals
+        _require(type(jobs) is int and jobs >= 0, "queue totals")
+        _require(invalid == 0, "job costs")
+        _require(type(cost) is int and cost >= 0 and cost <= quota, "quota cost")
+        mirror = db.execute("SELECT name, type FROM sqlite_master "
+                            "WHERE name = 'cost_mirror' COLLATE NOCASE LIMIT 2").fetchall()
+        if mirror:
+            _require(len(mirror) == 1 and mirror[0][0] == "cost_mirror"
+                     and mirror[0][1] == "table", "cost mirror schema")
+            row = db.execute("SELECT id, total_microusd FROM cost_mirror LIMIT 2").fetchall()
+            _require(len(row) == 1, "cost mirror row")
+            mirror_id, mirror_total = row[0]
+            _require(type(mirror_id) is int and mirror_id == 1
+                     and type(mirror_total) is int and mirror_total == cost,
+                     "cost mirror total")
+        return {"next_cursor": next_cursor, "quota_microusd": quota,
+                "jobs": jobs, "cost_microusd": cost}
     except sqlite3.Error:
         raise RecoveryError("queue read") from None
     finally:
@@ -220,7 +237,6 @@ def _journal_meta(project_dir, project):
         _require(type(column[2]) is str and column[2].upper() == "TEXT",
                  "journal meta schema")
         _require(column[3] == 1, "journal meta schema")
-        rows = db.execute("SELECT project FROM meta").fetchall()
         rows = db.execute("SELECT project FROM meta LIMIT 2").fetchall()
         _require(len(rows) == 1, "journal meta")
         _require(rows[0][0] == project, "identity")
@@ -235,19 +251,52 @@ def _journal_meta(project_dir, project):
         db.close()
 
 
+def _record(region, scope, meta):
+    return {
+        "v": _VERSION,
+        "region": region,
+        "scope": scope,
+        "files": [d.copy() for d in meta["files"]],
+        "queue": meta["queue"].copy(),
+        "inbox": meta["inbox"].copy(),
+        "journal": meta["journal"].copy(),
+    }
+
+
+def _same(actual, expected):
+    if type(actual) is not type(expected):
+        return False
+    if isinstance(expected, dict):
+        return len(actual) == len(expected) and all(
+            k in actual and _same(actual[k], v)
+            for k, v in expected.items()
+        )
+    if isinstance(expected, list):
+        return len(actual) == len(expected) and all(
+            _same(a, e) for a, e in zip(actual, expected)
+        )
+    return actual == expected
+
+
 def _collect(service, tenant, project, live_quota):
     project_dir = _project_dir_existing(service, tenant, project)
     remaining = _MAX_TOTAL_BYTES
-    files = []
+    snapshots = []
     for name in _DATA_FILES:
         path = project_dir / name
         _no_sidecars(path)
+        snapshots.append((path, _identity(_private_regular(path))))
+    files = []
+    for name in _DATA_FILES:
+        path = project_dir / name
         digest, size = _hash_file(path, remaining)
         remaining -= size
         files.append({"name": name, "sha256": digest, "size": size})
     queue = _queue_meta(project_dir, tenant, project, live_quota)
     inbox = _inbox_meta(project_dir, tenant, project)
     journal = _journal_meta(project_dir, project)
+    for path, ident in snapshots:
+        _require(_identity(_private_regular(path)) == ident, "changed")
     for name in _DATA_FILES:
         _no_sidecars(project_dir / name)
     return {
@@ -378,18 +427,16 @@ class Recovery:
                 spent = _project_spent(self._service, tenant, project)
                 _require(metadata["queue"]["cost_microusd"] == spent,
                          "spent")
-                record = {
-                    "v": _VERSION,
-                    "region": self.region,
-                    "scope": scope,
-                    "files": metadata["files"],
-                    "queue": metadata["queue"],
-                    "inbox": metadata["inbox"],
-                    "journal": metadata["journal"],
-                }
+                record = _record(self.region, scope, metadata)
                 self._require_quiesced(tenant, project)
                 _require_admin(self._service, credential, tenant, project)
                 seq = self._store_save(scope, record)
+                latest_seq, got = self._store_latest(scope)
+                _require(latest_seq == seq, "store")
+                _require(_same(got, _record(self.region, scope, metadata)),
+                         "store")
+                self._require_quiesced(tenant, project)
+                _require_admin(self._service, credential, tenant, project)
                 self._audit({"action": "recovery.checkpoint.done",
                              "scope": scope, "seq": seq})
         self._require_quiesced(tenant, project)
@@ -425,10 +472,7 @@ class Recovery:
                 spent = _project_spent(self._service, tenant, project)
                 _require(current["queue"]["cost_microusd"] == spent,
                          "spent")
-                _require(record.get("files") == current["files"], "tamper")
-                _require(record.get("queue") == current["queue"], "tamper")
-                _require(record.get("inbox") == current["inbox"], "tamper")
-                _require(record.get("journal") == current["journal"],
+                _require(_same(record, _record(self.region, scope, current)),
                          "tamper")
                 _require_admin(self._service, credential, tenant, project)
                 self._require_quiesced(tenant, project)
