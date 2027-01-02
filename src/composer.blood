@@ -102,18 +102,23 @@ priv fn snap_push(mut v: Vec<Snap>, text: str, cursor: u64) {
 }
 
 @overflow(wrap)
-priv fn save_undo(mut c: Composer, grp: u8) {
+priv fn save_undo(mut c: Composer, grp: u8, leaving_history: bool) {
     if grp != 0 && grp == c.undo_group { return }
     c.undo_group = grp
     c.redo.clear()
-    snap_push(mut c.undo, c.text, c.cursor)
+    // A recalled prompt is still in history; the draft would otherwise be lost.
+    if leaving_history && c.hist_at > 0 && !c.draft.is_empty() {
+        snap_push(mut c.undo, c.draft, c.draft_cursor)
+    } else {
+        snap_push(mut c.undo, c.text, c.cursor)
+    }
 }
 
 @overflow(wrap)
 priv fn edit(mut c: Composer, start: u64, cut: u64, t: str, grp: u8) -> Done {
     if start > cut || cut > c.text.len() { return .Ignored }
     if start == cut && t.len() == 0 { return .Ignored }
-    save_undo(mut c, grp)
+    save_undo(mut c, grp, true)
     c.text = "${c.text[0..start]}${t}${c.text[cut..]}"
     c.cursor = start + t.len()
     c.hist_at = 0
@@ -123,6 +128,10 @@ priv fn edit(mut c: Composer, start: u64, cut: u64, t: str, grp: u8) -> Done {
 
 @overflow(wrap)
 priv fn shift_snap(mut c: Composer, redo: bool) -> Done {
+    if !redo && c.hist_at > 0 && !c.draft.is_empty() {
+        c.hist_at = 0
+        return hist_set(mut c)
+    }
     if redo { std.mem.swap(mut c.undo, mut c.redo) }
     let found = (try c.undo.pop()).ok()
     if found is .Some(_) { snap_push(mut c.redo, c.text, c.cursor) }
@@ -464,7 +473,7 @@ pub fn Composer.put_before(mut c: Composer, text: str) {
         c.set(text)
         return
     }
-    save_undo(mut c, 0)
+    save_undo(mut c, 0, false)
     c.text = "$text\n${c.text}"
     c.cursor += text.len() + 1
 }
