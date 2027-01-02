@@ -30,6 +30,8 @@ priv struct Server {
     split: u64 = 0
     /// As the project's .mcp.json has it, for the user to judge; "" for a server that needs no trust.
     shown: str = ""
+    /// The first variable of its config that has no value and no default; "" when every one has a value.
+    missing: str = ""
     http: bool = false
     /// Which protocol it speaks: 0 not known yet, 1 MODERN, 2 LEGACY.
     era: u64 = 0
@@ -191,7 +193,18 @@ priv fn mcp_dec(raw: str) -> Option<str> {
     app.json.string_span(raw, 0, raw.len())
 }
 
-priv fn mcp_expand_to(mut out: std.bytes.Bytes, s: str) needs { std.sys.Env } {
+/// Where the `:-` of `${NAME:-default}` is, or `to` when there is none.
+priv fn mcp_cut(s: str, from: u64, to: u64) -> u64 {
+    let i: u64 = from
+    while i + 1 < to {
+        if s.byte(i) == ':' && s.byte(i + 1) == '-' { return i }
+        i += 1
+    }
+    to
+}
+
+/// Expands `${NAME}` and `${NAME:-default}` from the environment. `miss` takes the first name that has no value and no default.
+priv fn mcp_expand_to(mut out: std.bytes.Bytes, s: str, mut miss: str) needs { std.sys.Env } {
     let n: u64 = s.len()
     let pos: u64 = 0
     let go = true
@@ -204,9 +217,21 @@ priv fn mcp_expand_to(mut out: std.bytes.Bytes, s: str) needs { std.sys.Env } {
             } else {
                 if f > pos { bput(mut out, s[pos..f]) }
                 if e > f + 2 {
-                    let part: view str = s[f + 2..e]
+                    let cut = mcp_cut(s, f + 2, e)
+                    let part: view str = s[f + 2..cut]
                     let name: str = part.to_owned()
-                    if std.sys.Env.var(name) is .Some(v) { bput(mut out, v) }
+                    let val = std.sys.Env.var(name)
+                    if cut < e {
+                        if val is .Some(v) && !v.is_empty() {
+                            bput(mut out, v)
+                        } else {
+                            bput(mut out, s[cut + 2..e])
+                        }
+                    } else if val is .Some(v) && !v.is_empty() {
+                        bput(mut out, v)
+                    } else if miss.is_empty() {
+                        miss.push(name)
+                    }
                 }
                 pos = e + 1
             }
@@ -217,8 +242,11 @@ priv fn mcp_expand_to(mut out: std.bytes.Bytes, s: str) needs { std.sys.Env } {
     if pos < n { bput(mut out, s[pos..n]) }
 }
 
+/// "API_BASE is not set", for an error or a state that names the variable.
+pub fn missing_text(name: str) -> str { cat(name, " is not set", "") }
+
 /// Adds the strings of a list, or the pairs of an object as headers or environment.
-priv fn mcp_strings(mut out: std.bytes.Bytes, raw: str, open: u8, header: bool) needs { std.sys.Env } {
+priv fn mcp_strings(mut out: std.bytes.Bytes, raw: str, open: u8, header: bool, mut miss: str) needs { std.sys.Env } {
     let w = Walk {}
     let sep = if header { ":" } else { "=" }
     while mcp_step(raw, open, mut w) {
@@ -228,10 +256,10 @@ priv fn mcp_strings(mut out: std.bytes.Bytes, raw: str, open: u8, header: bool) 
             let .Some(key) = mcp_dec(raw[w.key..w.key_end]) else { continue }
             if key.is_empty() || key.contains("\n") || key.contains(sep) { continue }
             if header && (key.contains("\r") || value.contains("\n") || value.contains("\r")) { continue }
-            mcp_expand_to(mut out, key)
+            mcp_expand_to(mut out, key, mut miss)
             bput(mut out, if header { ": " } else { "=" })
         }
-        mcp_expand_to(mut out, value)
+        mcp_expand_to(mut out, value, mut miss)
         bbyt(mut out, if header { '\n' } else { 0 })
     }
 }
@@ -257,20 +285,22 @@ priv fn mcp_find_server(h: Hub, name: str) -> Option<u64> {
 pub fn Hub.add(mut h: Hub, name: str, st: view str, project: bool) needs { std.sys.Env } {
     if !mcp_name_ok(name) || !app.json.is_object(st) { return }
     let s: Server = Server { name: name.clone(), shown: if project { st.to_owned() } else { "" } }
+    let miss: str = ""
     if app.json.text_at(st, "url") is .Some(uv) {
         let out: std.bytes.Bytes = std.bytes.Bytes.new()
-        mcp_expand_to(mut out, uv)
+        mcp_expand_to(mut out, uv, mut miss)
         s.url = std.bytes.Bytes.into_str_lossy(move out)
         s.http = true
-        mcp_strings(mut s.data, mcp_raw_at(st, "headers"), '{', true)
+        mcp_strings(mut s.data, mcp_raw_at(st, "headers"), '{', true, mut miss)
     } else if app.json.text_at(st, "command") is .Some(cv) {
-        mcp_expand_to(mut s.data, cv)
+        mcp_expand_to(mut s.data, cv, mut miss)
         bbyt(mut s.data, 0)
-        mcp_strings(mut s.data, mcp_raw_at(st, "args"), '[', false)
+        mcp_strings(mut s.data, mcp_raw_at(st, "args"), '[', false, mut miss)
         s.split = s.data.len()
-        mcp_strings(mut s.data, mcp_raw_at(st, "env"), '{', false)
+        mcp_strings(mut s.data, mcp_raw_at(st, "env"), '{', false, mut miss)
     }
-    if s.split < 2 && s.url.is_empty() { return }
+    s.missing = miss
+    if s.split < 2 && s.url.is_empty() && s.missing.is_empty() { return }
     if mcp_find_server(h, s.name) is .Some(pos) {
         let _ = std.mem.replace(mut h.servers[pos], move s)
     } else if h.servers.len() < MAX_SERVERS {
@@ -616,6 +646,7 @@ priv fn mcp_go(mut h: Hub, phase: u64) needs { app.sys.C } {
 /// Goes on with the current server, or ends when there is none left.
 priv fn mcp_next(mut h: Hub) needs { app.sys.C } {
     if h.idx >= h.servers.len() { mcp_finish_all(mut h) }
+    else if !h.servers[h.idx].missing.is_empty() { mcp_lose(mut h, missing_text(h.servers[h.idx].missing), false) }
     else if h.servers[h.idx].era == 0 { mcp_go(mut h, PH_PROBE) }
     else if h.op == OP_CALL && h.only { mcp_go(mut h, PH_CALL) }
     else {
