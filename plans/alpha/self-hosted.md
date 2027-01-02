@@ -83,6 +83,10 @@ For backup, take the host offline. Fail if `-wal`, `-shm`, or `-journal` sidecar
 
 ## Recovery, offboarding, and removal
 
+Use the trusted external checkpoint store only through the `lock(scope)` context manager, `save(scope,record)` returning an increasing positive integer, and `latest(scope)` returning `(sequence, authenticated record)` under lock. Read back immediately and exactly, preserving field types. The store enforces durable monotone tombstones and never replaces them with backups.
+
+If save acknowledgement is missing, reconcile offline. Retry an existing tombstone only with a preexisting local retirement marker and the exact earlier checkpoint sequence. Missing or mismatched evidence blocks purge. Bounded verification cannot replace host quiescence or prove physical backup deletion.
+
 Construct `Recovery(service, checkpoint_store, audit, region, host_quiesced)`. `recovery.checkpoint(credential, tenant, project)` requires admin authentication, `host_quiesced` true, no pending commands or intents, and queue cost equal to live spend. It saves aggregate metadata.
 
 `recovery.verify_restore(credential, tenant, project)` requires admin authentication, quiesced host proof, retired backend attestation, and a latest record matching files, queue, active inbox, journal, and spend.

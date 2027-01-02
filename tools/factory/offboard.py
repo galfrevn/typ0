@@ -60,14 +60,23 @@ class Offboard:
             raise OffboardError("marker") from None
         _require(marked is True, "marker")
 
-    def _tomb(self, rec, scope):
-        _require(isinstance(rec, dict) and rec.get("tombstone") is True
-                 and rec.get("state") == "retired"
-                 and rec.get("v") == _VERSION
-                 and rec.get("region") == self._region
-                 and rec.get("scope") == scope
-                 and type(rec.get("checkpoint_seq")) is int
-                 and rec["checkpoint_seq"] > 0, "evidence")
+    def _tomb(self, rec, scope, seq):
+        _require(type(rec) is dict and len(rec) == 6, "evidence")
+        region = rec.get("region")
+        rec_scope = rec.get("scope")
+        state = rec.get("state")
+        version = rec.get("v")
+        tombstone = rec.get("tombstone")
+        checkpoint_seq = rec.get("checkpoint_seq")
+        _require(type(region) is str and region == self._region, "evidence")
+        _require(type(rec_scope) is str and rec_scope == scope, "evidence")
+        _require(type(state) is str and state == "retired", "evidence")
+        _require(type(version) is int and version == _VERSION, "evidence")
+        _require(tombstone is True, "evidence")
+        _require(
+            type(checkpoint_seq) is int and 0 < checkpoint_seq < seq,
+            "evidence",
+        )
 
     def _verify_erased(self, tenant, project):
         pdir = _r._project_dir_existing(self._service, tenant, project)
@@ -115,13 +124,15 @@ class Offboard:
         self._check(credential, tenant, project)
         scope = _scope_digest(self._region, tenant, project)
         try:
-            base_seq, base_rec = self._rec._store_latest(scope)
+            with self._rec._store_lock(scope):
+                base_seq, base_rec = self._rec._store_latest(scope)
         except RecoveryError as exc:
             raise OffboardError(str(exc)) from None
         is_retry = (base_rec.get("tombstone") is True
                     and base_rec.get("state") == "retired")
         if is_retry:
-            self._tomb(base_rec, scope)
+            self._require_marker(tenant, project)
+            self._tomb(base_rec, scope, base_seq)
         else:
             try:
                 self._rec.verify_restore(credential, tenant, project)
@@ -144,7 +155,9 @@ class Offboard:
                 seq, latest = self._rec._store_latest(scope)
                 _require(seq == base_seq and latest == base_rec, "concurrent")
                 if is_retry:
-                    self._tomb(latest, scope)
+                    self._tomb(latest, scope, seq)
+                    _require(latest.get("checkpoint_seq") == checkpoint_seq,
+                             "evidence")
                     tombstone_seq = seq
                 else:
                     for key, value in (("v", _VERSION),
@@ -163,7 +176,7 @@ class Offboard:
                     _require(saved > seq, "evidence")
                     sseq, srec = self._rec._store_latest(scope)
                     _require(sseq == saved, "evidence")
-                    self._tomb(srec, scope)
+                    self._tomb(srec, scope, saved)
                     _require(srec.get("checkpoint_seq") == checkpoint_seq, "evidence")
                     tombstone_seq = saved
         self._audit({"action": "offboard.tombstone", "scope": scope,
@@ -173,8 +186,9 @@ class Offboard:
                 self._check(credential, tenant, project)
                 self._require_marker(tenant, project)
                 fseq, frec = self._rec._store_latest(scope)
-                self._tomb(frec, scope)
                 _require(fseq == tombstone_seq, "evidence")
+                self._tomb(frec, scope, tombstone_seq)
+                _require(frec.get("checkpoint_seq") == checkpoint_seq, "evidence")
             try:
                 purged = self._service.admin_purge(
                     credential, tenant, project, host_quiesced=self._hq_cb
@@ -186,8 +200,9 @@ class Offboard:
             with self._service._coordinator_lock(tenant, project):
                 self._check(credential, tenant, project)
                 fseq, frec = self._rec._store_latest(scope)
-                self._tomb(frec, scope)
                 _require(fseq == tombstone_seq, "evidence")
+                self._tomb(frec, scope, tombstone_seq)
+                _require(frec.get("checkpoint_seq") == checkpoint_seq, "evidence")
                 self._audit({"action": "offboard.done", "scope": scope,
                              "seq": tombstone_seq, "managed_service": "purged",
                              "physical_files": "retained",
