@@ -1,6 +1,8 @@
 import { finder } from "./Finder"
+import { watchStars } from "./stars"
 
 finder()
+watchStars()
 if (!matchMedia("(prefers-reduced-motion: reduce)").matches) {
   const once = new AbortController()
   function animate() {

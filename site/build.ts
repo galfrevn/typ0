@@ -14,7 +14,7 @@ const main = await Bun.file("../src/main.blood").text()
 const name = main.match(/NAME: str = "([^"]+)"/)![1]
 const version = main.match(/VERSION: str = "([^"]+)"/)![1]
 const stars = process.env.VERCEL ? await fetchStars(name).catch(() => undefined) : undefined
-const pages = await render(name, version, stars ?? 72)
+const pages = await render(name, version, stars ?? 0)
 const tasks = taskCharts(name, await Bun.file("bench/tasks.csv").text())
 pages.home = pages.home.replace("<!-- task chart -->", () => tasks.chart)
 pages.report.body = pages.report.body.replace("<!-- task table -->", () => tasks.table)

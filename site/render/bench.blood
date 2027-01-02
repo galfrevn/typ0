@@ -40,7 +40,7 @@ priv fn results(agents: Vec<Agent>) -> str {
         <table aria-label="Coding agent benchmarks"><thead><tr><th scope="col">agent</th><th scope="col">on disk</th><th scope="col">startup</th><th scope="col">memory</th></tr></thead><tbody>
         """
     for a in agents {
-        html.push("<tr><th scope=\"row\">${a.name} <span>v${a.version}</span></th>")
+        html.push("<tr data-native=\"${a.size},${a.start},${a.memory}\"><th scope=\"row\">${a.name} <span>v${a.version}</span></th>")
         for i in 0..3 { html.push("<td>${measure(a, i)}</td>") }
         html.push("</tr>")
     }
@@ -48,72 +48,27 @@ priv fn results(agents: Vec<Agent>) -> str {
     html
 }
 
-priv fn chart_row(a: Agent, base: Agent, largest: Vec<f64>, first: bool) -> str {
-    let gains: Vec<str> = []
-    let widths: Vec<str> = []
-    let labels: Vec<str> = []
-    for i in 0..3 {
-        let ratio = value(a, i) / value(base, i)
-        let digits: u64 = if first || ratio >= 100.0 { 0 } else if ratio < 10.0 { 2 } else { 1 }
-        let gain = fixed(ratio, digits)
-        if digits == 0 && gain.len() > 3 && gain.len() <= 6 {
-            let at = gain.len() - 3
-            gain = "${gain[0..at]},${gain[at..gain.len()]}"
-        }
-        gains.push("$gain×")
-        widths.push("${fixed(value(a, i) * 100.0 / largest[i], 3)}%")
-        labels.push(measure(a, i))
-    }
-    let icon = if first {
-        "<svg viewBox=\"-341 -1776 1792 1792\" fill=\"white\" aria-hidden=\"true\"><use href=\"#zero\"/></svg>"
-    } else {
-        let slug = std.text.ascii_lower_str(a.name).replace(" ", "")
-        "<img src=\"./agents/$slug.svg\" loading=\"lazy\" width=\"19\" height=\"19\" alt=\"\">"
-    }
-    """
-        <div class="bs-row-text">
-          <span class="bs-lbl">$icon${a.name}</span>
-          <span class="bs-fb-wrap" aria-hidden="true"><span class="bs-fb-fill" data-widths="${widths[1]}|${widths[2]}" style="width:${widths[0]}"></span><span class="bs-fb-void"></span></span>
-          <span class="bs-cell-right bs-gain" data-values="${gains[1]}|${gains[2]}">${gains[0]}</span>
-          <span class="bs-cell-right bs-val-blood" data-values="${labels[1]}|${labels[2]}">${labels[0]}</span>
-          <span class="bs-cell-right bs-val-rival">${a.version}</span>
-        </div>
-        """
-}
-
 priv fn benchmarks(agents: Vec<Agent>, table: str) -> str {
-    let largest: Vec<f64> = [0.0, 0.0, 0.0]
-    for a in agents {
-        for i in 0..3 { largest[i] = std.num.max(largest[i], value(a, i)) }
-    }
-    let rows = ""
-    for i in 0..agents.len() { rows.push(chart_row(agents[i], agents[0], largest, i == 0)) }
-    let tabs = tab("tasks", true, "")
-    tabs.push(tab("solves", false, ""))
-    for label in ["on disk", "first screen", "memory"] { tabs.push(tab(label, false, "")) }
+    let tabs = tab("cost", true, "")
+    for label in ["solves", "disk", "startup", "memory"] { tabs.push(tab(label, false, "")) }
     """
         <section id="bench" class="bs-band" aria-label="Coding agent benchmarks">
           <div class="bs-rail">
             <h2>benchmarks</h2>
-            <p class="task-copy">Seven agents, three passes with <strong>DeepSeek V4.1 Flash 1214</strong>.</p>
-            <p class="task-copy"><span class="all-tasks">546 attempts across 21 local exercises and 5</span><span class="complete-tasks">525 attempts across 21 local exercises and 4</span> <strong>Terminal-Bench 2.1</strong> tasks.</p>
-            <p class="pareto-view all-tasks"><strong>${agents[0].name}</strong> solved 76 of 78 attempts, one more than the closest rivals. It also had the fastest median and lowest cost per solve.</p>
-            <p class="pareto-view complete-tasks">Without spectrum fitting, <strong>${agents[0].name}</strong> tied for most solves at 75/75 and led on median time and cost per solve.</p>
-            <p class="solves-view" hidden>Pick a time limit to see how many attempts passed the tests by then. Each square represents one attempt.</p>
-            <p class="native-copy" hidden aria-live="polite"><span class="bs-stamp bench-stamp" data-values="${measure(agents[0], 1)}|${measure(agents[0], 2)}">${measure(agents[0], 0)}</span>
-              <span data-values="to the first screen, including setup or sign-in.|of resident memory two seconds after the first screen. Child processes are excluded.">on disk. We count the native executable alone.</span></p>
+            <p id="lede"><strong>${agents[0].name}</strong> solved <strong>76 of 78</strong> attempts with the lowest cost per solve and the fastest median time.</p>
+            <p class="task-copy">Seven agents, three passes with <strong>DeepSeek V4.1 Flash 1214</strong> on 21 local exercises and <span>5</span> <strong>Terminal-Bench 2.1</strong> tasks.</p>
+            <p class="native-copy" hidden>Six agents on an <strong>Apple M3 Pro</strong>. <span></span></p>
             <a class="bs-rail-link" href="./benchmarks/">how we measured ${arrow()}</a>
           </div>
           <div class="bs-body agent-charts">
             <div class="bs-charts">
               <div class="bs-charts-head"><div class="bs-chart-tabs" role="tablist" aria-label="Benchmark metric">$tabs</div></div>
               <!-- task chart -->
-              <div class="native-metrics" hidden>
-                <div class="bs-col-head"><span>agent</span><span></span><span class="bs-ch-right">vs ${agents[0].name}</span>
-                  <span class="bs-ch-right" data-values="startup|memory">on disk</span><span class="bs-ch-right">version</span></div>
-                <div class="bs-rows-layer">$rows</div>
-                <div class="bs-foot"><span class="bs-foot-left">lower is better</span><a class="bs-foot-detail" href="./compare.json">raw data ${arrow()}</a></div>
-                <details class="bench-results"><summary>all measurements</summary>$table</details>
+              <details class="bench-results native-metrics" hidden><summary>all measurements</summary>$table</details>
+              <div class="bs-foot">
+                <label><input type="checkbox"> exclude spectrum fitting</label>
+                <span hidden>macOS · Apple M3 Pro</span>
+                <a class="bs-foot-detail" href="./tasks.csv">raw data ${arrow()}</a>
               </div>
             </div>
           </div>

@@ -178,6 +178,7 @@ export function clicks() {
     const hit = e.target.closest("button,a")
     if (!hit || hit.closest(".bs-command,.power,:disabled")) return
     if (hit.matches(".heart,.repo-link")) playSfx("ruby")
+    else if (hit.closest("#field,#limits")) playSfx("tick")
     else playSfx(hit.matches("[role=tab]") ? "tab" : "link")
   })
 }
