@@ -147,13 +147,28 @@ class Versions(_PrivateStore):
         return row[0]
 
     def _evidence_root(self, con, vid):
-        rows = con.execute(
+        cursor = con.execute(
             "SELECT sample_id,version_epoch,kind,ticket_id,observed_at,"
             "host_verified,natural,simulated,tuning,digest FROM evidence "
             "WHERE version_id=? ORDER BY sample_id",
             (vid,),
-        ).fetchall()
-        return _digest(rows)
+        )
+        batch = cursor.fetchmany(32)
+        if len(batch) < 32:
+            return _digest(batch)
+        h = hashlib.sha256(b"[")
+        first = True
+        while batch:
+            raw = json.dumps(
+                batch, separators=(",", ":"), ensure_ascii=True
+            ).encode("ascii")
+            if not first:
+                h.update(b",")
+            h.update(memoryview(raw)[1:-1])
+            first = False
+            batch = cursor.fetchmany(32)
+        h.update(b"]")
+        return h.hexdigest()
 
     def _decision(self, con, did):
         self._need(_id(did))
