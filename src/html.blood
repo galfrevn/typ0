@@ -2,7 +2,7 @@
 namespace app.html
 
 const TRUNC_NOTE: str = "\n[truncated]"
-const PARSE_CAP: u64 = 65536
+priv const INITIAL_CAP: u64 = 65536
 // Named entities, each followed by its character.
 priv const ENTITIES: str = "amp&|lt<|gt>|quot\"|apos'|nbsp |copy©|reg®|trade™|hellip…|mdash—|ndash–|lsquo‘|rsquo’|ldquo“|rdquo”|bull•|middot·|times×|divide÷|laquo«|raquo»|euro€|pound£|yen¥|cent¢|deg°|plusmn±|sect§|para¶|frac12½|sup2²|check✓|cross✗"
 
@@ -28,16 +28,21 @@ pub fn framed(from: str, text: str) -> str {
 }
 
 pub fn to_text(page: [u8], max: u64) -> str {
+    to_text_cut(page, max, false)
+}
+
+/// A cut download needs a note even when the extracted text is short.
+pub fn to_text_cut(page: [u8], max: u64, cut: bool) -> str {
     if !looks_like_html(page) {
-        return cut_plain(page, max)
+        let end = if page.len() > max { std.bytes.utf8_safe_prefix_len(page, max) } else { page.len() }
+        return limit_text(std.text.from_utf8_lossy(page[..end]), max, cut || page.len() > max)
     }
-    let cap = std.num.min(page.len(), PARSE_CAP)
     let p = Parser {
-        out: std.bytes.Bytes.with_capacity(cap),
+        out: std.bytes.Bytes.with_capacity(std.num.min(page.len(), INITIAL_CAP)),
         href: std.bytes.Bytes.new(),
         title: std.bytes.Bytes.new(),
     }
-    run(mut p, page[0..cap])
+    run(mut p, page)
     while p.out.len() > 0 {
         let b = p.out.byte(p.out.len() - 1)
         if b == '\n' || b == ' ' || b == '\r' || b == '\t' {
@@ -46,17 +51,19 @@ pub fn to_text(page: [u8], max: u64) -> str {
             break
         }
     }
-    if p.out.len() > max {
-        let note_len = TRUNC_NOTE.len()
-        if max <= note_len {
-            p.out.truncate(char_cut(p.out.view_of(), max))
-        } else {
-            let target = char_cut(p.out.view_of(), max - note_len)
-            p.out.truncate(target)
-            p.out.push_str(TRUNC_NOTE)
-        }
+    limit_text(p.out.into_str_lossy(), max, cut)
+}
+
+// Replacing malformed UTF-8 can make the text longer than the input.
+priv fn limit_text(move raw: str, max: u64, cut: bool) -> str {
+    let text = raw
+    if cut || text.len() > max {
+        let note = if max >= TRUNC_NOTE.len() { TRUNC_NOTE } else { "" }
+        let room = max - note.len()
+        if text.len() > room { text = text[..text.floor_char_boundary(room)].clone() }
+        text.push(note)
     }
-    p.out.into_str_lossy()
+    text
 }
 
 priv fn looks_like_html(page: [u8]) -> bool {
@@ -73,33 +80,6 @@ priv fn looks_like_html(page: [u8]) -> bool {
     let c = page[at + 1]
     let is_letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
     is_letter || c == '!' || c == '/'
-}
-
-priv fn cut_plain(page: [u8], max: u64) -> str {
-    if page.len() <= max {
-        return std.text.from_utf8_lossy(page)
-    }
-    let note_len = TRUNC_NOTE.len()
-    if max <= note_len {
-        let at = char_cut(page, max)
-        return std.text.from_utf8_lossy(page[0..at])
-    }
-    let at = char_cut(page, max - note_len)
-    let b = std.bytes.Bytes.with_capacity(at + note_len)
-    b.push_bytes(page[0..at])
-    b.push_str(TRUNC_NOTE)
-    b.into_str_lossy()
-}
-
-priv fn char_cut(data: [u8], max: u64) -> u64 {
-    if max >= data.len() {
-        return data.len()
-    }
-    let at = max
-    while at > 0 && (data[at] & 0xC0) == 0x80 {
-        at -= 1
-    }
-    at
 }
 
 priv fn is_ws(c: u8) -> bool {

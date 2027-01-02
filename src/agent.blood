@@ -2946,7 +2946,9 @@ priv fn agent_poll_fetches(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C,
     let keep: Vec<FetchJob> = []
     let now = app.sys.C.now_ms()
     for j in move jobs {
-        let eof = agent_drain(mut a.buf, mut j.net, mut j.body, FETCH_RAW_MAX)
+        // One extra byte distinguishes an exact fit from a cut download.
+        let cap = if j.search { FETCH_RAW_MAX } else { FETCH_RAW_MAX + 1 }
+        let eof = agent_drain(mut a.buf, mut j.net, mut j.body, cap)
         let status = j.net.status()
         if j.search && status == 200 && app.websearch.is_done(j.body.view_of()) { eof = true }
         let late = !eof && now >= j.deadline_ms
@@ -2971,7 +2973,9 @@ priv fn agent_poll_fetches(mut a: Agent, mut out: Vec<Event>) needs { app.sys.C,
         } else if eof && j.search {
             app.websearch.result(j.args, status, j.body.view_of())
         } else if eof && status == 200 {
-            let text = app.html.framed(j.at, app.html.to_text(j.body, FETCH_TEXT_MAX))
+            let cut = j.body.len() > FETCH_RAW_MAX
+            if cut { j.body.truncate(FETCH_RAW_MAX) }
+            let text = app.html.framed(j.at, app.html.to_text_cut(j.body, FETCH_TEXT_MAX, cut))
             app.types.ToolResult { ok: true, output: text, act: .Fetch, label: std.text.concat("Fetched ", j.host) }
         } else {
             let what = if j.search { "Search failed" } else { "Fetch failed" }
