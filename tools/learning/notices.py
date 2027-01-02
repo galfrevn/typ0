@@ -556,29 +556,34 @@ class Notices:
     def _purge(self, fact) -> str:
         if not _id_ok(fact):
             return "Invalid fact."
+        query = "SELECT status, digest, updated_at FROM notices WHERE fact_id=?"
         with self._tx(False) as con:
-            row = con.execute(
-                "SELECT status, digest FROM notices WHERE fact_id=?",
-                (fact,),
-            ).fetchone()
+            row = con.execute(query, (fact,)).fetchone()
         digest = row[1] if row is not None else ""
+        ev = None
         if row is None:
             ev = self._resolve_evidence(fact)
             if ev is not None:
                 digest = self._digest(fact, ev)
         if not self._auth("purge", fact, digest):
             return "Denied."
-        try:
-            self.capture.withdraw([fact])
-        except PermissionError:
-            return "Denied."
-        except Exception:
-            return "Purge failed."
+
+        def guard():
+            if row is None and self._resolve_evidence(fact) != ev:
+                return False
+            return self._auth("purge", fact, digest) is True
+
         try:
             with self._tx(True) as con:
+                locked_row = con.execute(query, (fact,)).fetchone()
+                if locked_row != row:
+                    return "Denied."
+                self.capture.withdraw([fact], guard=guard)
                 con.execute(
                     "DELETE FROM notices WHERE fact_id=?", (fact,)
                 )
+        except PermissionError:
+            return "Denied."
         except Exception:
             return "Purge failed."
         return "Purged " + fact + ". No execution."

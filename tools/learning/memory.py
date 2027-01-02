@@ -386,7 +386,12 @@ class Memory:
             ("forget", self.versions.project_id, self.actor, reference)
         )
         self._auth("memory_forget", reference, digest)
-        self.capture.withdraw([reference])
+
+        def guard():
+            self._auth("memory_forget", reference, digest)
+            return True
+
+        self.capture.withdraw([reference], guard=guard)
         return "Forgotten."
 
     def _cmd_shadow(self, reference):

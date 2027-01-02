@@ -330,9 +330,11 @@ class Capture(_PrivateStore):
                 "sample": sample,
             }
 
-    def withdraw(self, ids):
+    def withdraw(self, ids, *, guard=None):
         with self._tx() as con:
             self._purge(con, ids)
+            if guard is not None:
+                self._need(guard() is True)
 
     def expire(self):
         with self._tx() as con:
