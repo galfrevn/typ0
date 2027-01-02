@@ -588,12 +588,47 @@ class Notices:
             return "Purge failed."
         return "Purged " + fact + ". No execution."
 
-    def _list(self) -> str:
+    def _list_page(self, grants, page) -> str:
+        start = (page - 1) * 8
+        seen = set()
+        selected = []
+        if not grants:
+            return self._list(selected)
+        for i, g in enumerate(grants):
+            if i >= 4096:
+                break
+            if not isinstance(g, dict):
+                continue
+            if g.get("scope") != "high" or g.get("purpose") != "list":
+                continue
+            if g.get("actor") != self.actor or g.get("project") != self.project:
+                continue
+            ref = g.get("reference")
+            if not _id_ok(ref) or ref in seen:
+                continue
+            seen.add(ref)
+            if len(seen) > start:
+                selected.append(ref)
+                if len(selected) >= 8:
+                    break
+        return self._list(selected)
+
+    def _list(self, refs=None) -> str:
+        if refs is not None and not refs:
+            return "No alerts."
         with self._tx(False) as con:
-            rows = con.execute(
-                "SELECT fact_id, status, digest FROM notices "
-                "ORDER BY fact_id LIMIT 128"
-            ).fetchall()
+            if refs is None:
+                rows = con.execute(
+                    "SELECT fact_id, status, digest FROM notices "
+                    "ORDER BY fact_id LIMIT 128"
+                ).fetchall()
+            else:
+                marks = ",".join("?" for _ in refs)
+                rows = con.execute(
+                    "SELECT fact_id, status, digest FROM notices "
+                    "WHERE fact_id IN (" + marks + ") ORDER BY fact_id",
+                    refs,
+                ).fetchall()
         parts = []
         used = 0
         truncated = False
@@ -786,6 +821,15 @@ class Notices:
                         if (len(page) <= 3 and page.isascii() and page.isdigit()
                                 and not page.startswith("0") and int(page) <= 342):
                             return self._available(grants, int(page))
+                    return "Denied."
+                if parts and parts[0] == "list" and len(parts) > 1:
+                    if len(parts) != 2:
+                        return "Denied."
+                    page = parts[1]
+                    if (len(page) <= 3 and page.isascii() and page.isdigit()
+                            and not page.startswith("0")
+                            and 1 <= int(page) <= 512):
+                        return _out(self._list_page(grants, int(page)))
                     return "Denied."
                 if len(parts) == 2 and parts[0] == "note":
                     fact = parts[1]

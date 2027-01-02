@@ -59,3 +59,7 @@ The run covered review-before-enable gating, repeated enable handling, duplicate
 Run `/control:alerts available` to see up to 12 unsaved corrections among the first 32 distinct correction IDs in this project's actor-specific list grants. Use `/control:alerts available 1` through `/control:alerts available 342` for explicit one-based non-overlapping page groups of 12 candidate slots before filtering in grant order. An empty group may have later entries. Unauthorized, expired, or withdrawn candidates reveal no IDs.
 
 To save, copy the entire `note corr-...` after `/control:alerts `. List, note, observe, and persist are separate and explicit. Saving rechecks `note`, `observe` and `persist`. Expiry is the earliest matching live time of those three. Saving never activates an alert or execution.
+
+## Browsing saved alerts
+
+Run `/control:alerts list` for a bounded summary of the first 128 storage rows. Add N from 1 to 512 for an explicit group. A group contains eight distinct reference IDs in first seen order from actor and project high list grants. Stale or hidden slots count toward the group but cannot display. Only live matching authorized rows appear, ordered by ID within the group. An empty group does not imply later groups are empty. `available N` is separate for unsaved corrections.
