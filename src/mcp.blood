@@ -25,6 +25,7 @@ priv const OP_CALL: u64 = 2
 priv struct Server {
     name: str = ""
     url: str = ""
+    problem: str = ""
     /// The headers; or the command and its arguments up to `split` and then the environment, each with a zero byte after it.
     data: std.bytes.Bytes = std.bytes.Bytes.new()
     split: u64 = 0
@@ -191,22 +192,57 @@ priv fn mcp_dec(raw: str) -> Option<str> {
     app.json.string_span(raw, 0, raw.len())
 }
 
-priv fn mcp_expand_to(mut out: std.bytes.Bytes, s: str) needs { std.sys.Env } {
+/// Report each configuration problem once, never the expanded values.
+priv fn mcp_problem(mut problem: str, reason: str) {
+    if problem.len() >= 2048 { return }
+    for item in problem.split("; ") { if item == reason { return } }
+    if !problem.is_empty() { problem.push("; ") }
+    problem.push(reason)
+    if problem.len() >= 2048 { problem.push("; ...") }
+}
+
+/// Only shell variable names are references. Leave other expressions literal.
+priv fn mcp_variable(name: str) -> bool {
+    if name.is_empty() { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c == '_' || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (i > 0 && c >= '0' && c <= '9') { continue }
+        return false
+    }
+    true
+}
+
+/// Empty is like unset. Defaults are literal, including further colons.
+priv fn mcp_expand_to(mut out: std.bytes.Bytes, mut problem: str, s: str) needs { std.sys.Env } {
     let n: u64 = s.len()
     let pos: u64 = 0
     let go = true
     while go {
         let found = std.text.find_sub_in(s, pos, n, "$${")
         if found is .Some(f) {
-            let e = std.text.find_byte_in(s, f + 2, n, '}')
+            // Match braces without recursively expanding the default.
+            let e = f + 2
+            let depth: u64 = 0
+            while e < n {
+                if s.byte(e) == '{' { depth += 1 }
+                if s.byte(e) == '}' {
+                    if depth == 0 { break }
+                    depth -= 1
+                }
+                e += 1
+            }
             if e >= n {
                 go = false
             } else {
                 if f > pos { bput(mut out, s[pos..f]) }
-                if e > f + 2 {
-                    let part: view str = s[f + 2..e]
-                    let name: str = part.to_owned()
-                    if std.sys.Env.var(name) is .Some(v) { bput(mut out, v) }
+                let end = std.text.find_sub_in(s, f + 2, e, ":-") ?? e
+                let name = s[f + 2..end].clone()
+                if !mcp_variable(name) { bput(mut out, s[f..e + 1]) }
+                else {
+                    let value = std.sys.Env.var(name) ?? ""
+                    if !value.is_empty() { bput(mut out, value) }
+                    else if end < e { bput(mut out, s[end + 2..e]) }
+                    else { mcp_problem(mut problem, "missing environment variable $name") }
                 }
                 pos = e + 1
             }
@@ -217,21 +253,50 @@ priv fn mcp_expand_to(mut out: std.bytes.Bytes, s: str) needs { std.sys.Env } {
     if pos < n { bput(mut out, s[pos..n]) }
 }
 
+/// Validate the expanded pair before passing it to the line or NUL separated transport.
+priv fn mcp_field(data: [u8], start: u64, header: bool, key: bool) -> bool {
+    if key && start == data.len { return false }
+    for i in start..data.len {
+        let c = data[i]
+        if c == 0 { return false }
+        if !header {
+            if key && (c == '=' || c == '\n') { return false }
+        } else if key {
+            if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') { continue }
+            let punctuation = "!#$%&'*+-.^_`|~"
+            if std.text.find_byte_in(punctuation, 0, punctuation.len(), c) == punctuation.len() { return false }
+        } else if (c < 32 && c != '\t') || c == 127 { return false }
+    }
+    true
+}
+
 /// Adds the strings of a list, or the pairs of an object as headers or environment.
-priv fn mcp_strings(mut out: std.bytes.Bytes, raw: str, open: u8, header: bool) needs { std.sys.Env } {
+priv fn mcp_strings(mut out: std.bytes.Bytes, mut problem: str, raw: str, open: u8, header: bool) needs { std.sys.Env } {
     let w = Walk {}
-    let sep = if header { ":" } else { "=" }
     while mcp_step(raw, open, mut w) {
         if raw.byte(w.from) != '"' { continue }
         let .Some(value) = mcp_dec(raw[w.from..w.to]) else { continue }
+        let start = out.len()
         if open == '{' {
             let .Some(key) = mcp_dec(raw[w.key..w.key_end]) else { continue }
-            if key.is_empty() || key.contains("\n") || key.contains(sep) { continue }
-            if header && (key.contains("\r") || value.contains("\n") || value.contains("\r")) { continue }
-            mcp_expand_to(mut out, key)
+            mcp_expand_to(mut out, mut problem, key)
+            if !mcp_field(out.view_of(), start, header, true) {
+                if !header { out.truncate(start); continue }
+                mcp_problem(mut problem, "invalid HTTP header name")
+                // Still inspect the value for missing references, but never send this pair.
+                mcp_expand_to(mut out, mut problem, value)
+                out.truncate(start)
+                continue
+            }
             bput(mut out, if header { ": " } else { "=" })
         }
-        mcp_expand_to(mut out, value)
+        let at = out.len()
+        mcp_expand_to(mut out, mut problem, value)
+        if !mcp_field(out.view_of(), at, header, false) {
+            if header { mcp_problem(mut problem, "invalid HTTP header value") }
+            out.truncate(start)
+            continue
+        }
         bbyt(mut out, if header { '\n' } else { 0 })
     }
 }
@@ -259,18 +324,18 @@ pub fn Hub.add(mut h: Hub, name: str, st: view str, project: bool) needs { std.s
     let s: Server = Server { name: name.clone(), shown: if project { st.to_owned() } else { "" } }
     if app.json.text_at(st, "url") is .Some(uv) {
         let out: std.bytes.Bytes = std.bytes.Bytes.new()
-        mcp_expand_to(mut out, uv)
+        mcp_expand_to(mut out, mut s.problem, uv)
         s.url = std.bytes.Bytes.into_str_lossy(move out)
         s.http = true
-        mcp_strings(mut s.data, mcp_raw_at(st, "headers"), '{', true)
+        mcp_strings(mut s.data, mut s.problem, mcp_raw_at(st, "headers"), '{', true)
     } else if app.json.text_at(st, "command") is .Some(cv) {
-        mcp_expand_to(mut s.data, cv)
+        mcp_expand_to(mut s.data, mut s.problem, cv)
         bbyt(mut s.data, 0)
-        mcp_strings(mut s.data, mcp_raw_at(st, "args"), '[', false)
+        mcp_strings(mut s.data, mut s.problem, mcp_raw_at(st, "args"), '[', false)
         s.split = s.data.len()
-        mcp_strings(mut s.data, mcp_raw_at(st, "env"), '{', false)
+        mcp_strings(mut s.data, mut s.problem, mcp_raw_at(st, "env"), '{', false)
     }
-    if s.split < 2 && s.url.is_empty() { return }
+    if s.split < 2 && s.url.is_empty() && s.problem.is_empty() { return }
     if mcp_find_server(h, s.name) is .Some(pos) {
         let _ = std.mem.replace(mut h.servers[pos], move s)
     } else if h.servers.len() < MAX_SERVERS {
@@ -579,6 +644,7 @@ priv fn mcp_send(mut h: Hub, phase: u64) -> str needs { app.sys.C } {
     let http = h.servers[h.idx].http
     h.phase = phase
     if phase == PH_PROBE {
+        if !h.servers[h.idx].problem.is_empty() { return h.servers[h.idx].problem.clone() }
         h.servers[h.idx].era = 0
         if !http && h.servers[h.idx].handle < 0 {
             let d: [u8] = h.servers[h.idx].data.view_of()

@@ -98,6 +98,8 @@ Use `typ0 commit` to generate a commit message and commit staged changes. Run `t
 - **Project instructions.** Add project rules to `AGENTS.md` and [skills](https://agentskills.io) to `.agents/skills/`.
 - **Tools.** Connect MCP servers through `.mcp.json` or add [local extensions](tools/extensions/).
 
+In `.mcp.json`, `${API_BASE:-https://api.example.com}/mcp` uses the default when `API_BASE` is unset or empty. Defaults are literal, not expanded again. A required `${VAR}` that is unset or empty, or an invalid HTTP header after expansion, stops only that server from starting. Run `typ0 doctor` to see why.
+
 [Explore more integrations](tools/README.md), including remote workspaces, containers and browser embedding.
 
 ## Benchmarks

@@ -3,7 +3,7 @@ namespace app.doctor
 
 /// The rest of the 3 seconds is for the shell.
 priv const LONGEST_MS: u64 = 2300
-priv const NAMES: str = "e='\x1b[' version=${app.VERSION}; IFS='|' read -r json model known broken key who ms models account left error tag sandbox draws started waiting missing problem way _ <<'.'\n"
+priv const NAMES: str = "e='\x1b[' version=${app.VERSION}; IFS='|' read -r json model known broken key who ms models account left error tag sandbox draws started waiting skipped missing problem way _ <<'.'\n"
 /// Says what those mean, adds what a shell can see, and ends with 1 when something keeps typ0 from working.
 /// r STATE NAME TEXT FIX: "ok", "minor" for something that is missing, "fail". Backwards they sort in this order.
 /// Android's mksh aliases r to the history command.
@@ -64,6 +64,7 @@ set -- $(du -sh . & p=$!; (sleep .4; kill $p) >/dev/null & wait $p; kill $!)
 r ok files "~/.typ0 is writable${1:+, $1}"
 [ -e config.json ] && ! ls -lL config.json | grep -q '^-r.....-' && r minor config 'the rights of ~/.typ0/config.json are wrong' 'chmod 600 ~/.typ0/config.json'
 else r minor files '~/.typ0 cannot be written' 'look at its owner and the free space'; fi
+[ "$skipped" ] && r minor mcp "not started:$skipped" 'check the MCP headers and set missing variables or provide defaults'
 [ "$missing" ] && r minor mcp "no answer from$missing" 'run its command from mcp.json by hand'
 [ $started$waiting = 00 ] || r ok mcp "$started asked, $waiting wait for your yes in a session"
 [ $c ] && r ok terminal "$c colors, ${draws}pictures$k"
@@ -90,10 +91,15 @@ pub fn run(args: app.cli.Args, move cfg: app.config.Config, cwd: str, trusted: b
     app.catalog.open(mut asked, r, "${r.base}/credits", false)
     // One hub for each server, so that none waits for another.
     let servers: Vec<app.mcp.Hub> = []
+    let skipped = ""
     let waiting: u64 = 0
     let config = app.mcp.Hub.new(cwd)
     for s in move config.servers {
         if trusted || s.shown.is_empty() {
+            if !s.problem.is_empty() {
+                skipped.push(" ${s.name} (${s.problem})")
+                continue
+            }
             let h = app.mcp.Hub { cwd: cwd.clone(), servers: [s] }
             h.start("{}", from)
             servers.push(h)
@@ -126,8 +132,9 @@ pub fn run(args: app.cli.Args, move cfg: app.config.Config, cwd: str, trusted: b
     fact(mut text, app.sandbox.describe(cfg, cwd))
     fact(mut text, if app.images.may_draw() { "" } else { "no " })
     text.push("${servers.len()}|$waiting|")
+    fact(mut text, skipped)
     for h in mut servers {
-        if h.phase != 0 || !h.res_ok { text.push(" ${app.picker.clean(h.servers[0].name)}") }
+        if h.phase != 0 || !h.res_ok { text.push(" ${app.picker.clean(h.servers[0].name).replace("|", " ")}") }
         h.stop()
     }
     fact(mut text, "")
@@ -140,6 +147,6 @@ pub fn run(args: app.cli.Args, move cfg: app.config.Config, cwd: str, trusted: b
 
 @inline(never)
 priv fn fact(mut text: str, value: str) {
-    text.push(app.picker.clean(value))
+    text.push(app.picker.clean(value).replace("|", " "))
     text.push_byte('|')
 }
