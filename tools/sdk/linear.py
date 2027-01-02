@@ -505,9 +505,11 @@ class IssueAdapter:
         line = (json.dumps(record, ensure_ascii=True, separators=(",", ":"))
                 .encode("utf-8") + b"\n")
         try:
-            return team_api.request(credential, tenant, project, line)
+            receipt = team_api.request(credential, tenant, project, line)
         except Exception:
             raise AdapterError("indeterminate") from None
+        _need(_id(receipt), "indeterminate")
+        return receipt
 
     def create_job(self, team_api, credential, tenant, project, actor, job_id,
                    objective, origin_ref, selection, idempotency_key):
