@@ -400,7 +400,7 @@ def _check_payload(norm):
 class Quarantined:
     """Inert quarantined record bound to a receiving project. Grants no execution permission."""
 
-    __slots__ = ("_payload_json", "_digest", "_project_id", "_tenant_id")
+    __slots__ = ("_payload_json", "_digest", "_project_id", "_tenant_id", "_exchange")
 
     def __init__(self, payload, digest, project_id, tenant_id=None):
         if tenant_id is not None and not _is_token(tenant_id, MAX_TOKEN):
@@ -411,6 +411,7 @@ class Quarantined:
         self._digest = digest
         self._project_id = project_id
         self._tenant_id = tenant_id
+        self._exchange = None
 
     @property
     def digest(self):
@@ -591,6 +592,8 @@ def read_quarantined(record, *, project_id, model_id, authorize, is_revoked,
         raise PermissionError("project mismatch")
     if record._tenant_id != tenant_id:
         raise PermissionError("tenant mismatch")
+    if record._exchange is not None and record._exchange[0] != model_id:
+        raise PermissionError("model mismatch")
 
     d = record._digest
     if is_revoked(d, project_id, model_id) is not False:

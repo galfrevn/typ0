@@ -104,6 +104,7 @@ def exchange_quarantined(*, tenant_id, project_id, model_id, expected_digest,
         hw_after = host.high_water(tenant_id, project_id, expected_digest)
         if _bad_hw(hw_after) or hw_after != expected_revision:
             raise RuntimeError("high water mismatch after sync")
+        record._exchange = (model_id, expected_revision)
         return record
 
 
@@ -117,6 +118,8 @@ def read_exchanged(record, *, tenant_id, project_id, model_id, expected_revision
     if record.project_id != project_id:
         raise PermissionError("project mismatch")
     _check_scope(tenant_id, project_id, model_id, record.digest, expected_revision)
+    if record._exchange != (model_id, expected_revision):
+        raise PermissionError("exchange binding mismatch")
     if not callable(approve):
         raise TypeError("approve required")
     with host._store.transaction():

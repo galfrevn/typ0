@@ -1,6 +1,7 @@
 # Local Shared Quarantine API
 
 ## Exchange API
+- Changing the model or revision requires a fresh exchange even when the digest matches, so use `read_exchanged` for original records and `read_quarantined` for local imports.
 - `exchange_quarantined` is keyword only. Signature `exchange_quarantined(*, tenant_id, project_id, model_id, expected_digest, expected_revision, host, fetch, approve, validator, compatibility_local)`.
 - `fetch(tenant_id, project_id, model_id, expected_digest, expected_revision)` must return a bounded `str`. The JSON object must have exactly the keys `tenant`, `project`, `model`, `digest`, `revision`, `payload`. Duplicate keys are rejected. `tenant`, `project`, `model`, and `digest` must match the expected scope. `revision` must be a non-bool integer equal to `expected_revision`. `payload` must be a dict. Maximum length is `library.MAX_BYTES + 4096`.
 - `approve(tenant_id, project_id, model_id, expected_digest, expected_revision)` must return literal `True` on every call. It is called before fetch, during import review, and after sync. `validator` must be callable. `compatibility_local` is passed through.
