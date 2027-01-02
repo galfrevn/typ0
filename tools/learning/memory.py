@@ -310,17 +310,20 @@ class Memory:
         self._need(type(effect) is Effect)
         return effect, _effect_digest(effect)
 
+    def _lookup_version(self, con, version_id):
+        project = self.versions.project_id
+        return con.execute(
+            "SELECT "
+            + _VCOLS
+            + " FROM versions WHERE version_id=? AND project_id=?",
+            (version_id, project),
+        ).fetchone()
+
     def _find_version(self, version_id):
         self._need(_id(version_id))
-        project = self.versions.project_id
         try:
-            with self.versions._tx() as con:
-                return con.execute(
-                    "SELECT "
-                    + _VCOLS
-                    + " FROM versions WHERE version_id=? AND project_id=?",
-                    (version_id, project),
-                ).fetchone()
+            with self.versions._tx(read=True) as con:
+                return self._lookup_version(con, version_id)
         except PermissionError:
             raise
         except Exception:
@@ -335,7 +338,7 @@ class Memory:
         self._need(_id(decision_id))
         project = self.versions.project_id
         try:
-            with self.versions._tx() as con:
+            with self.versions._tx(read=True) as con:
                 row = con.execute(
                     "SELECT "
                     + _DCOLS
@@ -389,12 +392,27 @@ class Memory:
     def _cmd_shadow(self, reference):
         self._need(_id(reference))
         evidence = self._ev_version(reference)
-        self._auth("memory_shadow", reference, _digest(evidence))
-        row = self._find_version(reference)
+
+        def reader(con):
+            row = self._lookup_version(con, reference)
+            if row is None:
+                return (evidence, None, None, None)
+            self._need(self._version_matches(row, evidence))
+            if row[10] != "active":
+                return (evidence, row, None, None)
+            active = self.versions._active(con)
+            self._need(active is not None and active[0] == reference)
+            binding = self._snapshot_active(con, active)
+            return (evidence, row, binding[1], binding)
+
+        evidence, row, deadline, binding = self._auth_snapshot(
+            "memory_shadow", reference, reader
+        )
         if row is not None:
             self._need(self._version_matches(row, evidence))
             state = row[10] if row[10] in _STATES else "unknown"
             return "Version already recorded as %s." % state
+
         result = self.versions.freeze(
             reference,
             evidence["digest"],
@@ -569,18 +587,14 @@ class Memory:
             "WHERE project_id=? ORDER BY seq DESC LIMIT 1", (project,)
         ).fetchone()
         self._need(row == active)
-        row = con.execute(
-            "SELECT v.expires,d.expires_at,d.decision_id FROM versions v "
-            "JOIN decisions d ON d.decision_id=v.decision_id "
-            "AND d.version_id=v.version_id AND d.version_epoch=v.epoch "
-            "WHERE v.state='active' AND d.purpose='propose' "
-            "AND v.project_id=? AND v.version_id=?", (project, vid)
-        ).fetchone()
-        self._need(row is not None)
-        v_expires, d_expires, decision_id = row
+        dec, ver = self.versions._live_proposal(
+            con, vid, generation, int(time.time())
+        )
+        v_expires, d_expires = ver[8], dec[6]
+        decision_id = dec[0]
         self._need(_uint(v_expires) and _uint(d_expires) and _id(decision_id))
         deadline = min(v_expires, d_expires)
-        return active, deadline, row
+        return active, deadline, (ver, dec)
 
     def _auth_snapshot(self, name, label, reader):
         with self.versions._tx(read=True) as con:
