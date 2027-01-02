@@ -130,7 +130,7 @@ def format_page(approval, page):
     return text
 
 
-def read(cfg, authorize, approval, index, offset, artifact):
+def read(cfg, authorize, approval, index, offset, artifact, *, web=False):
     start = time.monotonic()
     role = authorize()
     _need(role in ("reader", "operator"))
@@ -154,7 +154,7 @@ def read(cfg, authorize, approval, index, offset, artifact):
     oid = hashlib.sha256(
         json.dumps(
             [
-                "diff",
+                "web-diff" if web else "diff",
                 cfg["tenant"],
                 approval,
                 h,
@@ -213,7 +213,7 @@ def read(cfg, authorize, approval, index, offset, artifact):
             expected_artifact_hash=h,
         )
         _need(page is not None and page.get("artifact_hash") == h)
-        text = format_page(approval, page)
+        text = page if web else format_page(approval, page)
         _need(pins == _files(cfg))
         _need(authorize() == role)
         require(

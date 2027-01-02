@@ -21,6 +21,7 @@
 }
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
+#diffPage pre, #diffMeta { white-space: pre-wrap; overflow-wrap: anywhere; }
 html { background: var(--bg); }
 body {
   margin: 0;
@@ -258,6 +259,34 @@ pre {
         <div class="btn-row">
           <button id="loadMoreBtn" type="button" hidden>Load more</button>
         </div>
+        <section class="subpanel" aria-labelledby="diffHeading">
+          <h3 id="diffHeading">Delivered changes</h3>
+          <p class="small">Ask your host for an approval ID and separate permission. You can review but not approve here.</p>
+          <form id="diffForm">
+            <div class="field">
+              <label for="diffApproval">Approval ID</label>
+              <input id="diffApproval" name="approvalId" type="text" maxlength="128" autocomplete="off" spellcheck="false">
+              <small>Max 128 characters.</small>
+            </div>
+            <div class="btn-row">
+              <button id="diffOpen" class="btn-primary" type="submit">Open</button>
+              <button id="diffClear" type="button">Clear</button>
+            </div>
+          </form>
+          <p id="diffStatus" role="status"></p>
+          <div id="diffPage" hidden>
+            <div id="diffMeta" tabindex="-1" role="region" aria-label="Delivered change details"></div>
+            <h3>Before</h3>
+            <pre id="diffBefore" class="mono"></pre>
+            <h3>After</h3>
+            <pre id="diffAfter" class="mono"></pre>
+          </div>
+          <div class="btn-row">
+            <button id="diffMore" type="button" hidden>More</button>
+            <button id="diffJump" type="button" hidden>Jump to change</button>
+            <button id="diffNext" type="button" hidden>Next file</button>
+          </div>
+        </section>
         <section class="subpanel" aria-labelledby="learningHeading">
           <h3 id="learningHeading">Learning service (optional)</h3>
           <p class="small">Explicit commands only. No automatic requests or credential storage. Evidence grants are independent: each mutation needs its own evidence and does not authorize other actions.</p>
@@ -573,6 +602,219 @@ pre {
     return /[^\x09\x0A\x20-\x7E]/.test(v) ? null : v;
   }
 
+  function validDiff(page, index, offset, artifact) {
+    const keys = [
+      "artifact_hash", "index", "count", "path", "before_size", "after_size",
+      "offset", "before", "after", "next_offset", "first_changed",
+      "before_end", "after_end"
+    ];
+    const isInt = (v) => typeof v === "number" && Number.isInteger(v);
+    const inRange = (v, lo, hi) => isInt(v) && v >= lo && v <= hi;
+    const isPrintable = (v, max) => {
+      if (typeof v !== "string" || v.length === 0 || v.length > max) return false;
+      for (let i = 0; i < v.length; i++) {
+        const c = v.charCodeAt(i);
+        if (c < 32 || c > 126) return false;
+      }
+      return true;
+    };
+    const isHex64 = (v) => typeof v === "string" && /^[0-9a-f]{64}$/.test(v);
+
+    if (!isPlainObject(page)) return false;
+    if (Object.keys(page).length !== keys.length) return false;
+    for (const key of keys) {
+      if (!Object.prototype.hasOwnProperty.call(page, key)) return false;
+    }
+
+    if (!inRange(index, 0, 255) || !inRange(offset, 0, 1048575)) return false;
+    if (artifact === null && (index !== 0 || offset !== 0)) return false;
+    if (page.index !== index || page.offset !== offset) return false;
+
+    if (!inRange(page.count, 1, 256) || index >= page.count) return false;
+    if (!inRange(page.before_size, 0, 1048576)) return false;
+    if (!inRange(page.after_size, 0, 1048576)) return false;
+
+    const maxSize = Math.max(page.before_size, page.after_size);
+    if (maxSize === 0 || offset >= maxSize) return false;
+
+    if (!isHex64(page.artifact_hash)) return false;
+    if (artifact !== null && page.artifact_hash !== artifact) return false;
+
+    if (!isPrintable(page.path, 514)) return false;
+    if (!isPrintable(page.before, 515)) return false;
+    if (!isPrintable(page.after, 515)) return false;
+
+    const nextOffset = offset + 128 < maxSize ? offset + 128 : null;
+    if (page.next_offset !== nextOffset) return false;
+
+    if (!inRange(page.first_changed, 0, 1048576)) return false;
+    if (!inRange(page.before_end, 0, page.before_size)) return false;
+    if (!inRange(page.after_end, 0, page.after_size)) return false;
+
+    if (page.first_changed > page.before_end ||
+        page.first_changed > page.after_end) return false;
+
+    if (page.before_size - page.before_end !==
+        page.after_size - page.after_end) return false;
+
+    return true;
+  }
+
+  function setupDiff() {
+    let seq = 0;
+    let busy = false;
+    let cur = null;
+
+    const form = $("diffForm");
+    const approval = $("diffApproval");
+    const open = $("diffOpen");
+    const clr = $("diffClear");
+    const status = $("diffStatus");
+    const pageEl = $("diffPage");
+    const meta = $("diffMeta");
+    const before = $("diffBefore");
+    const after = $("diffAfter");
+    const more = $("diffMore");
+    const jump = $("diffJump");
+    const next = $("diffNext");
+
+    meta.tabIndex = -1;
+
+    function invalidateResults() {
+      seq++;
+      busy = false;
+      open.disabled = false;
+      pageEl.hidden = true;
+      status.textContent = "";
+      meta.textContent = "";
+      before.textContent = "";
+      after.textContent = "";
+      more.hidden = jump.hidden = next.hidden = true;
+      more.disabled = jump.disabled = next.disabled = false;
+      cur = null;
+    }
+
+    function clearDiff(event) {
+      invalidateResults();
+      approval.value = "";
+      if (event) approval.focus();
+    }
+
+    async function request(index, offset, artifact) {
+      if (busy) return;
+
+      invalidateResults();
+
+      if (!state.connected) {
+        status.textContent = "Not connected";
+        return;
+      }
+
+      const a = approval.value;
+      if (!isId(a)) {
+        status.textContent = "Invalid approval";
+        return;
+      }
+
+      const t = seq;
+      const conn = state.conn;
+
+      busy = true;
+      open.disabled = true;
+      more.disabled = jump.disabled = next.disabled = true;
+      status.textContent = "Loading";
+
+      try {
+        const p = await apiPost(
+          "/v1/diff",
+          {
+            actor: state.actor,
+            project_id: state.project,
+            approval: a,
+            index,
+            offset,
+            artifact
+          },
+          state.conn
+        );
+
+        if (t !== seq || conn !== state.conn) return;
+
+        if (!validDiff(p, index, offset, artifact)) {
+          status.textContent = "Invalid response";
+          return;
+        }
+
+        render(p);
+        status.textContent = "Done";
+      } catch (e) {
+        if (t !== seq || conn !== state.conn) return;
+
+        const errStatus = e && e.status;
+        if (errStatus === 404) {
+          status.textContent = "Not available";
+        } else if (errStatus === 403) {
+          status.textContent = "Denied";
+        } else {
+          status.textContent = "Refused";
+        }
+      } finally {
+        if (t === seq && conn === state.conn) {
+          busy = false;
+          open.disabled = false;
+          more.disabled = jump.disabled = next.disabled = false;
+        }
+      }
+    }
+
+    function render(p) {
+      cur = p;
+      meta.textContent =
+        `File ${p.index + 1}/${p.count} ${p.path}\n` +
+        `before ${p.before_size} after ${p.after_size}\n` +
+        `changed ${p.first_changed}..${p.before_end} ${p.first_changed}..${p.after_end}\n` +
+        `hash ${p.artifact_hash} offset ${p.offset}`;
+      before.textContent = p.before;
+      after.textContent = p.after;
+      pageEl.hidden = false;
+      meta.focus();
+      more.hidden = !(p.next_offset != null);
+      jump.hidden = !(p.next_offset != null && p.first_changed > p.next_offset);
+      next.hidden = !(p.index + 1 < p.count);
+    }
+
+    form.addEventListener("submit", e => {
+      e.preventDefault();
+      request(0, 0, null);
+    });
+
+    approval.addEventListener("input", invalidateResults);
+
+    clr.addEventListener("click", clearDiff);
+
+    more.addEventListener("click", () => {
+      if (cur && cur.next_offset != null) {
+        request(cur.index, cur.next_offset, cur.artifact_hash);
+      }
+    });
+
+    jump.addEventListener("click", () => {
+      if (cur && cur.next_offset != null && cur.first_changed > cur.next_offset) {
+        request(cur.index, cur.first_changed, cur.artifact_hash);
+      }
+    });
+
+    next.addEventListener("click", () => {
+      if (cur && cur.index + 1 < cur.count) {
+        request(cur.index + 1, 0, cur.artifact_hash);
+      }
+    });
+
+    return clearDiff;
+  }
+
+  const clearDiff = setupDiff();
+
   function parseLearning(raw) {
     const s = raw.trim().replace(/\s+/g, " ");
     if (!s || s.length > 240) return null;
@@ -769,6 +1011,7 @@ pre {
     renderJob();
     updateQueueSelection();
     if (state.learning.inFlight) state.learning.unknown = state.learning.inFlight;
+    clearDiff();
     clearLearning(false);
   }
 
@@ -819,6 +1062,7 @@ pre {
     state.queue = { jobs: [], cursor: 0, hasMore: false, loading: false };
     state.job = null;
     clearSensitiveDom();
+    clearDiff();
     clearLearning(true);
     dom.signinError.hidden = true;
     dom.signinPanel.hidden = true;
@@ -862,6 +1106,7 @@ pre {
     dom.projectInput.value = "";
     dom.tokenInput.value = "";
     clearMessage();
+    clearDiff();
     clearLearning(true);
     renderQueue();
     renderJob();

@@ -17,6 +17,10 @@ Setup:
   mutations and noncoordinator for reads. cwd is never accepted from HTTP.
   Otherwise the callback is disabled. No token belongs in arguments.
 
+  inspection is an optional object with keys actor, cwd, dev, ino, and
+  reviews. When set, the console receives an opt-in diff callback gated by
+  a distinct web-diff scoped observe grant, not the terminal diff grant.
+
   Trusted Python hosts may call main with the separate bind_execution
   keyword. bind_execution is a trusted host callable supplied in Python,
   never through CLI, config, JSON, or HTTP. With it, ExecutionService is
@@ -218,7 +222,7 @@ def _read_config(path):
         "quota_microusd",
         "coordinator_token",
     }
-    allowed = required | {"port", "learning_cwd", "library_store"}
+    allowed = required | {"port", "learning_cwd", "library_store", "inspection"}
     keys = set(data.keys())
     if not (required <= keys <= allowed):
         _fail("invalid config keys")
@@ -353,6 +357,88 @@ def _make_learning(service, tenant, project, cwd):
             raise Denied("denied") from None
 
     return learning
+
+
+def _make_diff(service, data, path):
+    from tools.alpha import inspection, terminal
+
+    if type(data) is not dict or "inspection" not in data:
+        raise ValueError("invalid inspection")
+    ins = data["inspection"]
+    if type(ins) is not dict or set(ins) != {
+        "actor", "cwd", "dev", "ino", "reviews"
+    }:
+        raise ValueError("invalid inspection")
+    actor = ins["actor"]
+    cwd = ins["cwd"]
+    dev = ins["dev"]
+    ino = ins["ino"]
+    if not protocol._id(actor):
+        raise ValueError("invalid inspection")
+    if type(cwd) is not str or not cwd:
+        raise ValueError("invalid inspection")
+    if type(dev) is not int or type(ino) is not int:
+        raise ValueError("invalid inspection")
+    _validate_learning_cwd(cwd)
+    try:
+        st = os.stat(cwd)
+    except OSError:
+        raise ValueError("invalid inspection") from None
+    if st.st_dev != dev or st.st_ino != ino or st.st_uid != os.getuid():
+        raise ValueError("invalid inspection")
+    try:
+        safe = terminal._ancestors_safe([path, data["root"]], {(dev, ino)})
+        for p in (path, data["root"]):
+            if os.path.commonpath([cwd, p]) in (cwd, p):
+                safe = False
+                break
+    except Exception:
+        safe = False
+    if not safe:
+        raise ValueError("invalid inspection")
+    cfg = dict(
+        ins,
+        tenant=data["tenant"],
+        project=data["project"],
+        service_root=data["root"],
+    )
+    inspection.validate(cfg)
+
+    tenant = data["tenant"]
+    project = data["project"]
+
+    def diff(credential, req_tenant, req_project, req_actor,
+             approval, index, offset, artifact):
+        try:
+            if req_tenant != tenant or req_project != project or req_actor != actor:
+                raise Denied("denied")
+
+            def authorize():
+                current = _read_config(path)
+                if json.dumps(current, sort_keys=True) != json.dumps(data, sort_keys=True):
+                    raise Denied("denied")
+                with service._local_lock:
+                    auth_actor, role = service._api._authenticate_request(
+                        credential, tenant, project
+                    )
+                    if auth_actor != req_actor or role not in ("reader", "operator"):
+                        raise Denied("denied")
+                service.queue(credential, tenant, project, 0, 1)
+                return role
+
+            return inspection.read(
+                cfg,
+                authorize,
+                approval,
+                index,
+                offset,
+                artifact,
+                web=True,
+            )
+        except (Exception, SystemExit):
+            raise Denied("denied") from None
+
+    return diff
 
 
 def _make_library(service, tenant, project, store_path):
@@ -549,6 +635,13 @@ def main(argv=None, *, bind_execution=None):
         except Exception:
             _fail("invalid library store")
 
+    diff = None
+    if "inspection" in data:
+        try:
+            diff = _make_diff(service, data, args.config)
+        except Exception:
+            _fail("invalid inspection")
+
     try:
         server = web.make_server(
             service.web_api,
@@ -559,6 +652,7 @@ def main(argv=None, *, bind_execution=None):
             port=port,
             learning=learning,
             library=library,
+            diff=diff,
         )
     except Exception:
         _fail("invalid server")

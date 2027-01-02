@@ -166,6 +166,17 @@ if jumped is None:
     raise RuntimeError("inspect_change returned None")
 ```
 
+## Review a delivered change in the local web console
+
+1. Confirm you have PW0 and the pre-provisioned local service.
+2. Ask the host to set the optional `inspection` object in the service configuration file with exactly `actor`, `cwd`, `dev`, `ino`, and `reviews`. The host reads tenant and project from the outer config.
+3. For nested reviews, the approved snapshot, and grant setup, follow the [terminal guide](terminal.md#inspect-a-delivered-diff-in-the-terminal).
+4. For web access, replace only the literal `"diff"` in the grant hash with `"web-diff"`. A separate authority grant is required.
+5. Connect as a reader or operator.
+6. Open Delivered changes > Approval ID > Open.
+7. Use More, Jump, Next, and Clear as needed during review.
+8. No approvals are available here. Permissions are rechecked on each page. Browser memory may retain copies.
+
 ## Delivery database compatibility
 
 v1 stores replacement blobs in `patches`. New v2 stores delivery content in `files` and omits `patches.replacement`. Logical artifact hashes remain exact for both versions, with patch integrity reconstructed and verified from delivery content. The database path must be private and absolute, with private parent and file modes, ownership and link checks. Schema checks use SQLite `PRAGMA table_xinfo(patches)` and require exactly the expected columns. The database project must match the configured project and ledger, with separate ledger storage.

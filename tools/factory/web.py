@@ -72,6 +72,14 @@ JS contract for the trusted HTML page:
         cursorValue is an integer 0..2**53-1. Success returns
         {"jobs": [...], "cursor": <int>}.
 
+    Optional POST /v1/diff accepts JSON with only six keys and max 1024 bytes.
+    The keys are actor, project_id, approval, index, offset, artifact.
+    An optional callback must authorize a fresh actor and project on every page.
+    The callback must return the exact inspect_change page.
+    Missing permission returns a generic 403 response.
+    Missing credential returns 401.
+    A disabled route returns 404.
+
     Browser sends Host and Origin automatically; both must match
     http://127.0.0.1:<port>. No cookies or credentials mode are used.
     CSP permits inline script/style for this trusted page only and
@@ -179,6 +187,68 @@ def _digest_ok(digest):
     return True
 
 
+def _diff_page(page, index, offset, artifact):
+    keys = {
+        "artifact_hash", "index", "count", "path",
+        "before_size", "after_size", "offset", "before",
+        "after", "next_offset", "first_changed",
+        "before_end", "after_end",
+    }
+    if type(page) is not dict or set(page) != keys:
+        return False
+    p = page
+    int_keys = (
+        "index", "count", "offset", "before_size", "after_size",
+        "first_changed", "before_end", "after_end",
+    )
+    int_ok = all(type(p[k]) is int for k in int_keys)
+    next_ok = p["next_offset"] is None or type(p["next_offset"]) is int
+    if not int_ok or not next_ok:
+        return False
+    if (
+        p["index"] != index
+        or p["offset"] != offset
+        or not (0 <= p["index"] <= 255 and p["index"] < p["count"] <= 256)
+        or not (0 <= p["offset"] <= 1048575)
+    ):
+        return False
+    if not (
+        0 <= p["before_size"] <= 1048576
+        and 0 <= p["after_size"] <= 1048576
+    ):
+        return False
+    fc = p["first_changed"]
+    be = p["before_end"]
+    ae = p["after_end"]
+    if not (
+        0 <= fc <= be <= p["before_size"]
+        and 0 <= fc <= ae <= p["after_size"]
+    ):
+        return False
+    if p["before_size"] - be != p["after_size"] - ae:
+        return False
+    m = max(p["before_size"], p["after_size"])
+    if not (p["offset"] < m):
+        return False
+    exp = p["offset"] + 128 if p["offset"] + 128 < m else None
+    if p["next_offset"] != exp:
+        return False
+    ah = p["artifact_hash"]
+    if type(ah) is not str or not _digest_ok(ah):
+        return False
+    if artifact is not None and ah != artifact:
+        return False
+    for k, limit in (("path", 514), ("before", 515), ("after", 515)):
+        v = p[k]
+        if (
+            type(v) is not str
+            or not (1 <= len(v) <= limit)
+            or any(not (32 <= ord(c) <= 126) for c in v)
+        ):
+            return False
+    return True
+
+
 def _strict_json(data):
     def pairs(p):
         out = {}
@@ -207,7 +277,7 @@ class _Server(ThreadingHTTPServer):
 
     def __init__(self, addr, handler, *, api, tenant, project, queue,
                  html_bytes, learning=None, library=None,
-                 max_threads=_MAX_THREADS):
+                 max_threads=_MAX_THREADS, diff=None):
         self.api = api
         self.tenant = tenant
         self.project = project
@@ -215,6 +285,7 @@ class _Server(ThreadingHTTPServer):
         self.html_bytes = html_bytes
         self.learning = learning
         self.library = library
+        self.diff = diff
         self._sem = threading.Semaphore(max_threads)
         super().__init__(addr, handler)
 
@@ -390,6 +461,8 @@ class _Handler(BaseHTTPRequestHandler):
             allowed.append("/v1/learning")
         if self.server.library is not None:
             allowed.append("/v1/library")
+        if self.server.diff is not None:
+            allowed.append("/v1/diff")
         if path not in allowed:
             self._error("invalid", 404)
             return
@@ -417,6 +490,8 @@ class _Handler(BaseHTTPRequestHandler):
             max_len = _MAX_BODY_QUEUE
         elif path == "/v1/learning":
             max_len = _MAX_BODY_LEARNING
+        elif path == "/v1/diff":
+            max_len = 1024
         else:
             max_len = _MAX_BODY_LIBRARY
         if length > max_len:
@@ -428,7 +503,7 @@ class _Handler(BaseHTTPRequestHandler):
             return
         credential = self._credential()
         if credential is None:
-            if path in ("/v1/learning", "/v1/library"):
+            if path in ("/v1/learning", "/v1/library", "/v1/diff"):
                 self._error("denied", 401)
             else:
                 self._error("denied", 403)
@@ -439,6 +514,8 @@ class _Handler(BaseHTTPRequestHandler):
             self._handle_queue(credential, body)
         elif path == "/v1/learning":
             self._handle_learning(credential, body)
+        elif path == "/v1/diff":
+            self._handle_diff(credential, body)
         else:
             self._handle_library(credential, body)
 
@@ -558,6 +635,47 @@ class _Handler(BaseHTTPRequestHandler):
                 return
         self._send_json({"text": text}, 200)
 
+    def _handle_diff(self, credential, body):
+        if body is None:
+            return self._error("invalid", 400)
+        req = _strict_json(body)
+        if not isinstance(req, dict) or set(req) != {
+            "actor", "project_id", "approval", "index", "offset", "artifact"
+        }:
+            return self._error("invalid", 400)
+        actor = req["actor"]
+        project_id = req["project_id"]
+        approval = req["approval"]
+        index = req["index"]
+        offset = req["offset"]
+        artifact = req["artifact"]
+        if not (protocol._id(actor) and protocol._id(project_id) and protocol._id(approval)):
+            return self._error("invalid", 400)
+        if type(index) is not int or not (0 <= index <= 255):
+            return self._error("invalid", 400)
+        if type(offset) is not int or not (0 <= offset <= 1048575):
+            return self._error("invalid", 400)
+        if artifact is None:
+            if index != 0 or offset != 0:
+                return self._error("invalid", 400)
+        elif not _digest_ok(artifact):
+            return self._error("invalid", 400)
+        if project_id != self.server.project:
+            return self._error("scope", 400)
+        try:
+            page = self.server.diff(
+                credential, self.server.tenant, project_id,
+                actor, approval, index, offset, artifact
+            )
+            ok = _diff_page(page, index, offset, artifact)
+        except Denied:
+            return self._error("denied", 403, refused=True)
+        except Exception:
+            return self._error("indeterminate", 500)
+        if not ok:
+            return self._error("indeterminate", 500)
+        return self._send_json(page, 200)
+
     def _handle_library(self, credential, body):
         req = _strict_json(body)
         if type(req) is not dict or set(req.keys()) != {
@@ -661,7 +779,7 @@ class _Handler(BaseHTTPRequestHandler):
 
 
 def make_server(api, tenant, project, queue, html, *, port=0, learning=None,
-                library=None):
+                library=None, diff=None):
     """Create a bound loopback server. Not started automatically."""
     if not isinstance(api, TeamAPI):
         raise ValueError("api must be TeamAPI")
@@ -674,6 +792,8 @@ def make_server(api, tenant, project, queue, html, *, port=0, learning=None,
         raise ValueError("learning must be callable")
     if library is not None and not callable(library):
         raise ValueError("library must be callable")
+    if diff is not None and not callable(diff):
+        raise ValueError("diff must be callable")
     if type(port) is not int or port < 0 or port > 65535 or port == 80:
         raise ValueError("invalid port")
     if isinstance(html, (str, pathlib.Path)):
@@ -695,4 +815,5 @@ def make_server(api, tenant, project, queue, html, *, port=0, learning=None,
         html_bytes=html_bytes,
         learning=learning,
         library=library,
+        diff=diff,
     )
