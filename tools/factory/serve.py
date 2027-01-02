@@ -282,7 +282,7 @@ def _require_console():
 
 def _make_learning(service, tenant, project, cwd):
     from tools.alpha.local import (
-        _load_config, _match_route, _resolve_component,
+        _load_config, _match_route, _resolve_component, _require_unchanged,
     )
 
     try:
@@ -331,15 +331,20 @@ def _make_learning(service, tenant, project, cwd):
                                 live_role == role)
                     except Exception:
                         return False
+                read_until = []
                 handler = _resolve_component(
-                    config, digest, "memory", cwd, live=live
+                    config, digest, "memory", cwd, live=live,
+                    read_until=read_until,
                 )
                 text = handler(command)
                 if text == "Denied.":
                     raise Denied("denied")
                 if op in ("status", "list"):
                     service.queue(credential, tenant, project, 0, 1)
+                    _require_unchanged(route, digest)
                     if not live():
+                        raise Denied("denied")
+                    if len(read_until) != 1 or not read_until[0]():
                         raise Denied("denied")
                 return text
         except Denied:

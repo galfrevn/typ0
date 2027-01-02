@@ -681,7 +681,7 @@ def _check_private_file(path, must_exist):
         raise PermissionError("denied")
 
 
-def _make_high_auth(route, digest):
+def _make_high_auth(route, digest, read_until=None):
     def authorize(action, project, actor, reference, binding_digest):
         try:
             if not _token_ok(action):
@@ -692,7 +692,7 @@ def _make_high_auth(route, digest):
                 return False
             if not _verify_digest(digest) or not _check_pin(route):
                 return False
-            now = time.time()
+            track = read_until is not None and action in ("memory_status", "memory_list")
             for grant in route["grants"]:
                 if (grant["scope"] == "high" and
                         grant["purpose"] == action and
@@ -700,7 +700,16 @@ def _make_high_auth(route, digest):
                         grant["actor"] == actor and
                         grant["reference"] == reference and
                         grant["digest"] == binding_digest and
-                        grant["expires"] > now):
+                        grant["expires"] > time.time()):
+                    if track:
+                        deadline = grant["expires"]
+                        def valid():
+                            try:
+                                return deadline > time.time() or _make_high_auth(route, digest)(
+                                    action, project, actor, reference, binding_digest)
+                            except Exception:
+                                return False
+                        read_until.append(valid)
                     return True
             return False
         except Exception:
@@ -817,7 +826,7 @@ def _wrap_handler(inner, route, digest, alerts=False):
     return handler
 
 
-def _make_handler(route, digest, component, *, live=None):
+def _make_handler(route, digest, component, *, live=None, read_until=None):
     if component == "alerts":
         _check_private_file(route["capture"], True)
         _check_optional_private_dir(route["alerts_root"])
@@ -845,42 +854,67 @@ def _make_handler(route, digest, component, *, live=None):
         from tools.learning.memory import Memory
 
         low = _make_low_auth(route, digest)
-        high = _make_high_auth(route, digest)
+
         if live is not None:
             def wrap(auth):
-                def authorize(*args):
+                def authorize(*auth_args):
                     try:
                         if live() is not True:
                             return False
+                        return auth(*auth_args)
                     except Exception:
                         return False
-                    return auth(*args)
                 return authorize
             low = wrap(low)
-            high = wrap(high)
+
         resolve = _make_memory_resolve(route, digest)
         capture = Capture(route["capture"], route["project"], low)
         versions = Versions(route["versions"], route["project"], low)
-        memory = Memory(
-            versions,
-            capture,
-            route["actor"],
-            high,
-            resolve,
-        )
-        return _wrap_handler(memory, route, digest)
+
+        def handler(args):
+            local_until = []
+            high = _make_high_auth(route, digest, local_until)
+            if live is not None:
+                high = wrap(high)
+            memory = Memory(
+                versions,
+                capture,
+                route["actor"],
+                high,
+                resolve,
+            )
+            text = _wrap_handler(memory, route, digest)(args)
+            words = args.split(None, 1)
+            if words and words[0] in ("status", "list"):
+                if text not in ("Denied.", "Unavailable."):
+                    if len(local_until) != 1:
+                        raise PermissionError("denied")
+                    if live is not None:
+                        try:
+                            live_ok = live()
+                        except Exception:
+                            raise PermissionError("denied") from None
+                        if live_ok is not True:
+                            raise PermissionError("denied")
+                    valid = local_until[0]
+                    if not valid():
+                        raise PermissionError("denied")
+                    if read_until is not None:
+                        read_until.append(valid)
+            return text
+        return handler
 
     raise PermissionError("denied")
 
 
-def _resolve_component(config, digest, component, cwd, *, live=None):
+def _resolve_component(config, digest, component, cwd, *, live=None, read_until=None):
     if not _verify_digest(digest):
         raise PermissionError("denied")
     route = _match_route(config, cwd, False)
     if route is None or component not in route["components"]:
         raise PermissionError("denied")
     _ensure_trusted_outside(route["cwd"])
-    return _make_handler(route, digest, component, live=live)
+    return _make_handler(route, digest, component, live=live, read_until=read_until)
 
 
 def _build_routes():
